@@ -367,7 +367,7 @@ function clampOptionalPositive(value: number | undefined | null, min: number, ma
 }
 
 /** Conversation budget guard shared by sends and every handover attempt. */
-function budgetRefusal(channel: Channel, now: number): string | null {
+export function budgetRefusal(channel: Channel, now: number): string | null {
   const budgets = channel.budgets
   if (!budgets) return null
   if (budgets.max_runtime_ms !== null && now - channel.created_at > budgets.max_runtime_ms) {
@@ -1083,8 +1083,16 @@ export function pendingRecipients(state: State): string[] {
  * OWN channel's name (a session may sit in multiple channels; provenance in
  * the untrusted-message framing must never borrow another channel's label).
  */
-export function drainForDelivery(state: State, recipientSessionId: string): DeliveryPair[] {
-  const delivered = drainQueue(state, recipientSessionId)
+export function drainForDelivery(
+  state: State,
+  recipientSessionId: string,
+  opts: {
+    now?: number
+    canDeliver?: (msg: MessageEnvelope) => boolean
+    stopOnCanDeliverReject?: boolean
+  } = {},
+): DeliveryPair[] {
+  const delivered = drainQueue(state, recipientSessionId, opts)
   return delivered.map((envelope) => ({
     message_id: envelope.message_id,
     channel_name: Object.values(state.channels).find((c) => c.id === envelope.channel_id)?.name ?? "(unknown channel)",
@@ -1207,7 +1215,13 @@ export function sweepInFlight(
 export function drainQueue(
   state: State,
   recipientSessionId: string,
-  opts: { now?: number; canDeliver?: (msg: MessageEnvelope) => boolean } = {},
+  opts: {
+    now?: number
+    canDeliver?: (msg: MessageEnvelope) => boolean
+    /** When true, stop the FIFO at the first canDeliver rejection (spawn argv).
+     * Default false: skip ineligible messages (managed/pull filters). */
+    stopOnCanDeliverReject?: boolean
+  } = {},
 ): MessageEnvelope[] {
   const now = opts.now ?? Date.now()
   const queue = state.queues[recipientSessionId] ?? []
@@ -1253,17 +1267,25 @@ export function drainQueue(
       continue
     }
 
-    if (opts.canDeliver && !opts.canDeliver(msg)) {
+    // Channel lifetime/runtime budget before argv gates so an exhausted
+    // channel cannot consume the batch argv allowance and block another
+    // channel's eligible mail.
+    if (budgetRefusal(channel, now)) {
       remaining.push(id)
       continue
     }
 
-    // Sending can queue many envelopes before the first handover. Recheck
-    // for each attempt, including retries, so a batch cannot overrun its
-    // lifetime cap or deliver work after its runtime budget has elapsed.
-    // Keep the pending envelope visible for an explicit budget extension.
-    if (budgetRefusal(channel, now)) {
+    // Strict FIFO under argv/size gates: once the head does not fit, stop.
+    // Do not skip a large message to deliver a later smaller one.
+    if (opts.canDeliver && !opts.canDeliver(msg)) {
       remaining.push(id)
+      if (opts.stopOnCanDeliverReject) {
+        // Strict FIFO (spawn argv): do not leapfrog a larger head with a smaller later message.
+        const idx = queue.indexOf(id)
+        for (const rest of queue.slice(idx + 1)) remaining.push(rest)
+        break
+      }
+      // Eligibility filter (managed/pull): skip this message, keep draining.
       continue
     }
 

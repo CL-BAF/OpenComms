@@ -1,4 +1,4 @@
-﻿/**
+/**
  * Resume delivery uses argv-only child processes and persisted two-phase queues.
  * The host exposes no busy-check API; concurrent TUI turns may interleave.
  * Codex TUI-session resume remains unverified. Hosts without a verified native
@@ -9,12 +9,14 @@ import { execFile } from "node:child_process"
 import { existsSync } from "node:fs"
 import type { Member, State } from "../core/types.js"
 import {
+  budgetRefusal,
   commitDelivery,
   drainForDelivery,
   effectiveEndpointCapabilities,
   formatUntrustedMessage,
   requeueFailedDelivery,
 } from "../core/engine.js"
+import type { MessageEnvelope } from "../core/types.js"
 
 export interface SpawnCommand {
   /** Executable to spawn (resolved or bare name â€” resolved on PATH). */
@@ -320,81 +322,78 @@ async function deliverViaSpawnInner(deps: SpawnRunnerDeps, member: Member): Prom
   const refusal = spawnDeliveryRefusal(member)
   if (refusal) return { status: "skipped", detail: refusal }
 
-  // Pre-spawn argv size guard (P2-2): estimate the framed batch size from
-  // the PENDING queue without draining. Framing adds ~450 chars per
-  // envelope; the builder's fixed argv adds a little more.
+  // Argv size guard (issue #3 / P2-2): partial FIFO drain under platform budget.
+  // JOIN separators are only charged *between* framed messages (not on the head).
+  // Framing uses spawnArgumentCost(formatUntrustedMessage(...)) so estimates match
+  // the argv that is actually spawned.
   const builder = spawnBuilderFor(member.host)!
   const budget = spawnArgvBudget()
-  let estimated = 0
-  let oversizedIds: string[] = []
+  const JOIN = "\n\n---\n\n"
+  const joinCost = spawnArgumentCost(JOIN)
+
+  let batch: Array<{ id: string; channelName: string }> = []
+  let framed = ""
+  let headOversizedId: string | null = null
   try {
     await deps.withLock(() => {
       const state = deps.load()
       const cmd = builder.buildResumeCommand({ hostSessionId: member.host_session_id as string, cwd: deps.cwd })
       const fixedOverhead = [cmd.command, ...cmd.args].reduce((sum, arg) => sum + spawnArgumentCost(arg), 64)
+
+      // First *eligible* message oversized? Refuse without draining.
+      // Channel eligibility (paused / budget) is checked before argv size so an
+      // oversized ineligible head cannot block other channels' mail.
+      // Accounting matches canDeliver: no JOIN cost on the first framed message.
+      const now = Date.now()
       for (const id of state.queues[member.session_id] ?? []) {
         const msg = state.messages[id]
         if (!msg || msg.delivery_status !== "pending") continue
+        if (msg.recipient_session_id !== member.session_id) continue
+        const channel = Object.values(state.channels).find((c) => c.id === msg.channel_id)
+        if (!channel) continue
+        if (channel.paused) continue
+        if (budgetRefusal(channel, now)) continue
+        // Match drainQueue eligibility: stale window + recipient cooldown must not
+        // treat an ineligible oversized head as blocking the queue forever.
+        const recipient = channel.members.find((m) => m.session_id === member.session_id)
+        const staleMode = recipient?.stale_policy?.mode ?? "window"
+        if (staleMode === "window") {
+          const windowMs = recipient?.stale_policy?.window_ms ?? channel.stale_event_ms
+          if (now - msg.timestamp > windowMs) continue
+        }
+        const cooldownUntil = channel.cooldown_until[member.session_id] ?? 0
+        if (now < cooldownUntil) continue
+        const channelName = channel.name
+        const headCost = fixedOverhead + spawnArgumentCost(formatUntrustedMessage(msg, channelName))
+        if (headCost > budget) headOversizedId = id
+        break
+      }
+      if (headOversizedId) return null
+
+      // Running argv cost of messages already accepted into this batch.
+      let batchArgv = 0
+      let count = 0
+      const canDeliver = (msg: MessageEnvelope) => {
         const channelName =
           Object.values(state.channels).find((channel) => channel.id === msg.channel_id)?.name ?? msg.channel_id
-        const framedEstimate = spawnArgumentCost(formatUntrustedMessage(msg, channelName))
-        if (fixedOverhead + estimated + framedEstimate > budget) oversizedIds.push(id)
-        else estimated += framedEstimate + 6
+        const framedCost = spawnArgumentCost(formatUntrustedMessage(msg, channelName))
+        const sep = count === 0 ? 0 : joinCost
+        if (fixedOverhead + batchArgv + sep + framedCost > budget) return false
+        batchArgv += sep + framedCost
+        count += 1
+        return true
       }
-      return null
-    })
-  } catch (error) {
-    deps.recordError(`Spawn delivery size check for ${member.session_id} failed: ${(error as Error).message}`)
-    return { status: "failed", detail: "invalid host command; pending queue was preserved" }
-  }
-  if (oversizedIds.length > 0) {
-    // Do NOT drain: leave the queue untouched so the operator can shrink
-    // content or switch the member to pull. Record once per message id per
-    // process lifetime to avoid error spam.
-    const fresh = oversizedIds.filter((id) => !sizeGuardReported.has(id))
-    for (const id of fresh) sizeGuardReported.add(id)
-    if (fresh.length > 0) {
-      deps.recordError(
-        `Spawn delivery refused for ${member.session_id}: batch exceeds the spawn argv limit (~${budget} chars on ${process.platform}). Reduce message size or switch this member to pull delivery. Message ids: ${fresh.join(", ")}`,
-      )
-    }
-    return { status: "skipped", detail: `batch exceeds the spawn argv limit (~${budget} chars); queue left untouched` }
-  }
 
-  // Phase 1 (locked): drain + persist in_flight.
-  let batch: Array<{ id: string; channelName: string }> = []
-  let framed = ""
-  let budgetExceeded = false
-  try {
-    await deps.withLock(() => {
-      const state = deps.load()
-      // Recheck under the SAME lock as drain: new mail can arrive after the
-      // earlier diagnostic guard. Snapshot the exact envelopes before save.
-      const cmd = builder.buildResumeCommand({ hostSessionId: member.host_session_id as string, cwd: deps.cwd })
-      const pending = (state.queues[member.session_id] ?? [])
-        .flatMap((id) => {
-          const msg = state.messages[id]
-          if (!msg || msg.delivery_status !== "pending") return []
-          const name =
-            Object.values(state.channels).find((channel) => channel.id === msg.channel_id)?.name ?? msg.channel_id
-          return [formatUntrustedMessage(msg, name)]
-        })
-        .join("\n\n---\n\n")
-      const cost = [cmd.command, ...cmd.args, pending].reduce((sum, arg) => sum + spawnArgumentCost(arg), 64)
-      if (cost > budget) {
-        budgetExceeded = true
-        return null
-      }
       const queueSnapshot = () =>
         JSON.stringify((state.queues[member.session_id] ?? []).map((id) => [id, state.messages[id]?.delivery_status]))
       const before = queueSnapshot()
-      const pairs = drainForDelivery(state, member.session_id)
+      const pairs = drainForDelivery(state, member.session_id, { canDeliver, stopOnCanDeliverReject: true })
       framed = pairs
         .flatMap((pair) => {
           const msg = state.messages[pair.message_id]
           return msg ? [formatUntrustedMessage(msg, pair.channel_name)] : []
         })
-        .join("\n\n---\n\n")
+        .join(JOIN)
       // Terminal queue cleanup is a durable outcome even without a spawn.
       if (pairs.length > 0 || before !== queueSnapshot()) deps.save(state)
       batch = pairs.map((p) => ({ id: p.message_id, channelName: p.channel_name }))
@@ -404,11 +403,18 @@ async function deliverViaSpawnInner(deps: SpawnRunnerDeps, member: Member): Prom
     deps.recordError(`Spawn delivery drain for ${member.session_id} failed: ${(error as Error).message}`)
     return { status: "failed", detail: `drain failed: ${(error as Error).message}` }
   }
-  if (budgetExceeded)
+  if (headOversizedId) {
+    if (!sizeGuardReported.has(headOversizedId)) {
+      sizeGuardReported.add(headOversizedId)
+      deps.recordError(
+        `Spawn delivery refused for ${member.session_id}: message exceeds the spawn argv limit (~${budget} chars on ${process.platform}). Reduce message size or switch this member to pull delivery. Message ids: ${headOversizedId}`,
+      )
+    }
     return { status: "skipped", detail: `batch exceeds the spawn argv limit (~${budget} chars); queue left untouched` }
+  }
   if (batch.length === 0) return { status: "skipped", detail: "no pending messages" }
   if (!framed) {
-    // Snapshots lost the envelopes (pruned concurrently) â€” requeue by ids.
+    // Snapshots lost the envelopes (pruned concurrently) — requeue by ids.
     try {
       await deps.withLock(() => {
         const state = deps.load()
@@ -430,11 +436,9 @@ async function deliverViaSpawnInner(deps: SpawnRunnerDeps, member: Member): Prom
     cwd: deps.cwd,
   })
 
-  deps.setDelivering?.(member.session_id, true)
   try {
     const result = await deps.spawn(cmd, framed)
     if (result.ok) {
-      // Phase 2 (locked): the host CLI accepted + ran the turn.
       await deps.withLock(() => {
         const state = deps.load()
         commitDelivery(
@@ -450,13 +454,10 @@ async function deliverViaSpawnInner(deps: SpawnRunnerDeps, member: Member): Prom
         detail: `resumed ${builder.binary} session ${member.host_session_id} with ${batch.length} message(s)`,
       }
     }
-    // Failure: requeue in original FIFO order + visible error. Windows
-    // npm .cmd/.bat shims cannot be spawned without a shell (Node's
-    // CVE-2024-27980 fix) — enrich EINVAL with the actionable override.
     const failureDetail =
       /\bEINVAL\b/.test(result.error) || isWindowsShimPath(cmd.command)
         ? result.error +
-          ' | Windows shim/no-shell spawn failed: set OPENCOMMS_CLAUDE_BIN / OPENCOMMS_CODEX_BIN to a native executable or a command template, e.g. OPENCOMMS_CODEX_BIN="node C:\\path\\to\\codex.js"'
+          ' | Windows shim/no-shell spawn failed: set OPENCOMMS_CLAUDE_BIN / OPENCOMMS_CODEX_BIN to a native executable or a command template, e.g. OPENCOMMS_CODEX_BIN="node C:\\\\path\\\\to\\\\codex.js"'
         : result.error
     await deps.withLock(() => {
       const state = deps.load()
@@ -488,7 +489,6 @@ async function deliverViaSpawnInner(deps: SpawnRunnerDeps, member: Member): Prom
       /* best effort */
     }
     return { status: "failed", detail: (error as Error).message }
-  } finally {
-    deps.setDelivering?.(member.session_id, false)
   }
 }
+
