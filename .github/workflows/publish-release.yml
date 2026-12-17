@@ -32,10 +32,10 @@ jobs:
       version: ${{ steps.release.outputs.version }}
       pending: ${{ steps.release.outputs.pending }}
     steps:
-      - uses: actions/checkout@v4.2.2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-node@v4.4.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22.14.0
       - id: release
@@ -70,20 +70,20 @@ jobs:
     runs-on: windows-2022
     timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v4.2.2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-node@v4.4.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22.14.0
           cache: ${{ inputs.publish && 'npm' || '' }}
           cache-dependency-path: |
             package-lock.json
             desktop/package-lock.json
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # toolchain specified below
         with:
           toolchain: 1.99.0
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         if: inputs.publish == true
         with:
           workspaces: desktop/src-tauri -> target
@@ -94,6 +94,8 @@ jobs:
         run: npm ci
       - name: Install locked desktop dependencies
         run: npm ci --prefix desktop
+      - name: Audit desktop build dependencies
+        run: npm audit --prefix desktop
       - name: Typecheck source
         run: npm run typecheck
       - name: Check formatting
@@ -131,9 +133,7 @@ jobs:
         working-directory: desktop
         run: node node_modules/@tauri-apps/cli/tauri.js build --target x86_64-pc-windows-msvc --bundles nsis -- --locked
       - name: Install native WebDriver
-        run: cargo install tauri-driver --locked
-      - name: Install WebView2 driver helper
-        run: cargo install --git https://github.com/chippers/msedgedriver-tool --locked
+        run: cargo install tauri-driver --version 2.2.0 --locked
       - name: Smoke-test installed native GUI
         shell: pwsh
         env:
@@ -143,18 +143,13 @@ jobs:
           $installers = @(Get-ChildItem -LiteralPath 'desktop/src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis' -Filter '*.exe')
           if ($installers.Count -ne 1) { throw 'Expected exactly one freshly built native installer.' }
           $driverDir = Join-Path $env:RUNNER_TEMP 'opencomms-webdriver'
-          New-Item -ItemType Directory -Force -Path $driverDir | Out-Null
-          Push-Location $driverDir
-          & "$env:USERPROFILE/.cargo/bin/msedgedriver-tool.exe"
-          $downloadExit = $LASTEXITCODE
-          Pop-Location
-          if ($downloadExit -ne 0) { throw 'Matching WebView2 driver download failed.' }
-          node scripts/test-native-release.mjs --installer $installers[0].FullName --native-driver (Join-Path $driverDir 'msedgedriver.exe') --powershell (Get-Command pwsh.exe).Source
+          $driver = & ./scripts/prepare-webview-driver.ps1 -OutputDirectory $driverDir
+          node scripts/test-native-release.mjs --installer $installers[0].FullName --native-driver $driver --powershell (Get-Command pwsh.exe).Source
           if ($LASTEXITCODE -ne 0) { throw 'Installed native GUI verification failed.' }
           Copy-Item -LiteralPath $installers[0].FullName -Destination "dist-release/OpenComms-GUI-Setup-$env:RELEASE_VERSION.exe"
       - name: Retain native verification result
         if: always() && inputs.publish == true
-        uses: actions/upload-artifact@v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: native-verification
           if-no-files-found: ignore
@@ -162,7 +157,7 @@ jobs:
           path: .verification/native-release-summary.json
       - name: Upload verified Windows downloads
         if: github.ref == 'refs/heads/main' && inputs.publish == true
-        uses: actions/upload-artifact@v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-windows
           if-no-files-found: error
@@ -176,10 +171,10 @@ jobs:
     if: needs.prepare.outputs.pending == 'true'
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4.2.2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-node@v4.4.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22.14.0
           cache: ${{ inputs.publish && 'npm' || '' }}
@@ -191,6 +186,11 @@ jobs:
           npm run typecheck
           npm run test:unit
           npm run test:contract
+          npm run audit
+          npm audit
+          npm run test:package -- --online
+          npm run test:browser
+          node scripts/benchmark-tasks.mjs dist --smoke
           node scripts/build-shell-asset.mjs
           node scripts/test-native-assets.mjs
           npm run build:release
@@ -199,7 +199,7 @@ jobs:
           OPENCOMMS_TEST_STANDALONE=1 python3 scripts/test-terminal-linux.py
       - name: Upload verified Linux download
         if: github.ref == 'refs/heads/main' && inputs.publish == true
-        uses: actions/upload-artifact@v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-linux
           if-no-files-found: error
@@ -212,10 +212,10 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v4.2.2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/download-artifact@v4.3.0
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: release-*
           merge-multiple: true

@@ -172,3 +172,38 @@ test("Linux terminals are mandatory and the optional desktop job has no publishi
   ])
     assert.ok(job.includes(step), "Missing " + step)
 })
+
+test("release inputs are pinned and the npm, browser and scheduler checks precede artifact creation", () => {
+  const workflow = (name: string) =>
+    readFileSync(join(repoRoot, ".github", "workflows", name + "-release.yml"), "utf8").replaceAll("\r\n", "\n")
+  const release = workflow("publish")
+  for (const name of ["linux", "windows", "publish"]) {
+    const body = workflow(name)
+    const actions = body.split("\n").filter((line) => line.includes("uses: "))
+    assert.ok(actions.length >= 3)
+    for (const action of actions) assert.match(action, /uses: [\w./-]+@[a-f\d]{40}(?: +#.*)?$/)
+    assert.ok(body.includes("npm run audit"))
+    assert.ok(body.includes("npm run format:check"))
+    assert.doesNotMatch(body, /npm run test:(?:all|live|vendor)|npm publish/)
+    if (name === "windows") continue
+    const linux = body.slice(body.indexOf("\n  linux:"))
+    const build = linux.indexOf("npm run build:release")
+    for (const check of [
+      "npm audit\n",
+      "npm run test:package -- --online",
+      "npm run test:browser",
+      "node scripts/benchmark-tasks.mjs dist --smoke",
+    ]) {
+      assert.ok(linux.indexOf(check) >= 0 && linux.indexOf(check) < build, "Missing pre-build check: " + check)
+    }
+  }
+  assert.match(release, /npm audit --prefix desktop/)
+  assert.match(release, /cargo install tauri-driver --version \d+\.\d+\.\d+ --locked/)
+  assert.doesNotMatch(release, /cargo install --git/)
+  assert.match(release, /prepare-webview-driver\.ps1 -OutputDirectory \$driverDir/)
+  assert.match(release, /--native-driver \$driver /)
+  const helper = readFileSync(join(repoRoot, "scripts", "prepare-webview-driver.ps1"), "utf8")
+  assert.match(helper, /Get-AuthenticodeSignature -LiteralPath \$driver/)
+  assert.match(helper, /CN=Microsoft Corporation/)
+  assert.match(helper, /ProductVersion -ne \$version/)
+})

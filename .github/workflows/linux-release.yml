@@ -17,6 +17,10 @@ on:
     branches: ["main"]
     paths:
       - "src/**"
+      - "adapters/**"
+      - "assets/**"
+      - "LICENSE"
+      - "README.md"
       - "scripts/**"
       - "installer/**"
       - "desktop/**"
@@ -40,10 +44,10 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v4.2.2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-node@v4.4.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22.14.0
           cache: npm
@@ -54,14 +58,20 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p ci-failure
+          npm run format:check 2>&1 | tee ci-failure/format.txt
           npm run typecheck 2>&1 | tee ci-failure/typecheck.txt
           npm run test:unit 2>&1 | tee ci-failure/test-unit.txt
           npm run test:contract 2>&1 | tee ci-failure/test-contract.txt
+          npm run audit
+          npm audit
+          npm run test:package -- --online
+          npm run test:browser
+          node scripts/benchmark-tasks.mjs dist --smoke
           node scripts/build-shell-asset.mjs
           node scripts/test-native-assets.mjs
       - name: Upload failure logs
         if: failure() && github.event_name == 'workflow_dispatch' && inputs.retain_artifacts == true
-        uses: actions/upload-artifact@v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ci-failure-logs
           if-no-files-found: ignore
@@ -76,7 +86,7 @@ jobs:
         run: OPENCOMMS_TEST_STANDALONE=1 python3 scripts/test-terminal-linux.py
       - name: Upload release artifacts
         if: github.event_name == 'workflow_dispatch' && inputs.retain_artifacts == true
-        uses: actions/upload-artifact@v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: opencomms-linux
           if-no-files-found: error
@@ -94,10 +104,10 @@ jobs:
       CARGO_PROFILE_DEV_DEBUG: "0"
       CARGO_INCREMENTAL: "0"
     steps:
-      - uses: actions/checkout@v4.2.2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-node@v4.4.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22.14.0
       - name: Install WebKitGTK, packaging and private display dependencies

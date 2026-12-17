@@ -57,7 +57,7 @@ function fixture(projectDir, team, mode) {
   const scope = { channel, project_id: projectDir, worktree: projectDir }
   let publications = 0
   let waiting = 0
-  const { scheduler } = new OrchestratorApi({
+  const api = new OrchestratorApi({
     projectDir,
     // Simulate exactly the fixture workers seeded below, including in each
     // competing child. This measures storage, not a live host observation.
@@ -102,6 +102,7 @@ function fixture(projectDir, team, mode) {
     feed: { emit() {} },
     createRuntime: () => assert.fail("Runtime launch forbidden"),
   })
+  const { scheduler } = api
   async function seed() {
     const state = store.load()
     const engine = channels.load()
@@ -148,7 +149,7 @@ function fixture(projectDir, team, mode) {
     store.save(state)
     check(await scheduler.configure({ enabled: true, paused: false, concurrency: team, fallback: false }))
   }
-  return { channels, store, scheduler, seed, waitMs: () => waiting }
+  return { api, channels, store, scheduler, seed, waitMs: () => waiting }
 }
 
 async function work() {
@@ -321,19 +322,42 @@ async function trial(team, mode, round) {
   const expected = mode === "before" ? team - 1 : team
   const stopped = inspect(app, team, expected)
   assert.equal(stopped.rawPending, clean ? 0 : 1)
+  const queue = app.channels.load()
+  const reservation = app.store.load().tasks.find((task) => task.dispatch_state === "dispatching")
   const restart = await race(project, "restart", team, 1)
   assert.equal(existsSync(lock), false)
   assert.equal(restart.rows[0].scheduled, 0)
   assert.equal(restart.rows[0].first, before.first)
   const after = inspect(app, team, expected)
   assert.deepEqual(after.ids, stopped.ids)
-  assert.equal(after.counts.activeBlocked, team - expected)
+  assert.deepEqual(app.channels.load(), queue)
+  // A queue commit proves publication but cannot consume an operator review.
+  // Both interruption points keep the same attempt and reserve one slot.
+  assert.equal(after.rawPending, clean ? 0 : 1)
+  assert.equal(after.counts.activeBlocked, clean ? 0 : 1)
+  let decision = null
+  if (!clean) {
+    assert.ok(reservation?.dispatch_checkpoint)
+    assert.deepEqual(
+      app.store.load().tasks.find((t) => t.task_id === reservation.task_id),
+      reservation,
+    )
+    const { dispatch_recovery: proof, transitions, handoff } = check(app.api.getTask(reservation.task_id, true))
+    assert.equal(proof.dispatch_id, reservation.dispatch_checkpoint.dispatch_id)
+    assert.equal(proof.expected_revision, reservation.revision)
+    assert.equal(proof.cancel_unpublished.allowed, mode === "before", proof.cancel_unpublished.reason)
+    assert.equal(proof.confirm_queued.allowed, mode === "after", proof.confirm_queued.reason)
+    assert.deepEqual(transitions, [])
+    assert.equal(handoff, false)
+    decision = mode === "before" ? "cancel_unpublished" : "confirm_queued"
+  }
   return {
     team,
     mode,
     round,
     planned: before.counts,
     recovered: after.counts,
+    availableDecision: decision,
     planningMs: planned.ms,
     planCpuMs: planned.cpuMs,
     planWaitMs: planned.waitMs,
