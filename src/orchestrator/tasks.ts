@@ -1298,6 +1298,49 @@ export function publicTask(task: TaskRecord): TaskRecord {
   return view
 }
 
+/** A large restored history can dominate a task read. Keep immutable proof
+ * text out of the structured-clone buffer. Copy every mutable container,
+ * including extensions, and keep the original property order for cursors. */
+function cloneReadTask(task: TaskRecord): TaskRecord {
+  const history = task.history
+  if (!history?.some((entry) => entry.superseded_evidence?.length)) return structuredClone(task)
+  if (
+    history.some((entry) =>
+      entry.superseded_evidence?.some(
+        (row) =>
+          typeof row.criterion !== "string" || typeof row.reference !== "string" || typeof row.summary !== "string",
+      ),
+    )
+  )
+    return structuredClone(task)
+
+  const withoutText = history.map((entry) =>
+    entry.superseded_evidence
+      ? {
+          ...entry,
+          superseded_evidence: entry.superseded_evidence.map((row) => ({
+            ...row,
+            criterion: "",
+            reference: "",
+            summary: "",
+          })),
+        }
+      : entry,
+  )
+  const copy = structuredClone({ ...task, history: withoutText })
+  for (const [index, entry] of copy.history.entries()) {
+    if (!entry.superseded_evidence) continue
+    const source = history[index]!.superseded_evidence!
+    for (const [i, row] of entry.superseded_evidence.entries()) {
+      const { criterion, reference, summary } = source[i]!
+      row.criterion = criterion
+      row.reference = reference
+      row.summary = summary
+    }
+  }
+  return copy
+}
+
 /** Legacy acknowledgement carries no evidence about execution. Never mark it complete. */
 export function taskViews(
   stored: readonly TaskRecord[],
@@ -1308,7 +1351,7 @@ export function taskViews(
   projection: "read" | "journal" = "read",
   capacity?: JournalCapacity,
 ): TaskRecord[] {
-  const tasks = stored.map((t) => structuredClone(t))
+  const tasks = stored.map((t) => (projection === "read" ? cloneReadTask(t) : structuredClone(t)))
   const mismatched = new Set<string>()
   for (const task of tasks) {
     const original = task.message_id && messages[task.message_id]
