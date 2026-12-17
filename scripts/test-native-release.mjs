@@ -2,35 +2,71 @@
 import assert from "node:assert/strict"
 import { spawn, execFileSync } from "node:child_process"
 import { createHash } from "node:crypto"
-import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs"
+import {
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  readdirSync,
+  realpathSync,
+  writeFileSync,
+} from "node:fs"
 import { createServer } from "node:net"
 import { homedir } from "node:os"
-import { basename, join, resolve } from "node:path"
+import { basename, join, relative, resolve } from "node:path"
 import { fileURLToPath } from "node:url"
 
 if (process.platform !== "win32") throw new Error("The native release smoke test requires Windows and WebView2.")
+if (process.env.OPENCOMMS_DISPOSABLE_WINDOWS_PROFILE !== "1")
+  throw new Error(
+    "NSIS can change the current user's registry and shortcuts. Set OPENCOMMS_DISPOSABLE_WINDOWS_PROFILE=1 only on a disposable Windows account.",
+  )
 
 const repo = resolve(fileURLToPath(new URL("..", import.meta.url)))
-const option = (name) => {
-  const index = process.argv.indexOf(name)
-  return index < 0 ? null : process.argv[index + 1]
+const flags = new Map()
+for (let i = 2; i < process.argv.length; i += 2) {
+  const name = process.argv[i]
+  const value = process.argv[i + 1]
+  assert.ok(
+    ["--installer", "--driver", "--native-driver", "--powershell"].includes(name) &&
+      !flags.has(name) &&
+      value?.trim() &&
+      !value.startsWith("--"),
+    "Pass each supported executable flag once with a file path.",
+  )
+  flags.set(name, resolve(value))
 }
-const installer = option("--installer")
-assert.ok(installer && existsSync(installer), "Pass the built NSIS package with --installer <path>.")
-const driver = option("--driver") || join(homedir(), ".cargo", "bin", "tauri-driver.exe")
-assert.ok(existsSync(driver), "Install tauri-driver with cargo install tauri-driver --locked.")
-const nativeDriver = option("--native-driver")
-if (nativeDriver) assert.ok(existsSync(nativeDriver), "The supplied Microsoft Edge driver does not exist.")
-const powershellPath = option("--powershell")
-if (powershellPath) assert.ok(existsSync(powershellPath), "The supplied PowerShell executable does not exist.")
+function executable(path) {
+  assert.ok(
+    /\.exe$/i.test(path) && lstatSync(path).isFile() && relative(realpathSync(path), path) === "",
+    "Expected an unlinked executable.",
+  )
+  return path
+}
+assert.ok(flags.has("--installer"), "Pass the built NSIS package with --installer <path>.")
+const installer = executable(flags.get("--installer"))
+const driver = executable(flags.get("--driver") || join(homedir(), ".cargo", "bin", "tauri-driver.exe"))
+const nativeDriver = flags.has("--native-driver") && executable(flags.get("--native-driver"))
+const system = join(process.env.SystemRoot, "System32")
+const powershellPath = executable(
+  flags.get("--powershell") || join(system, "WindowsPowerShell", "v1.0", "powershell.exe"),
+)
+const taskkill = executable(join(system, "taskkill.exe"))
+const releaseCoordinator = executable(join(repo, "dist-release", "opencomms.exe"))
+const releaseGui = executable(
+  join(repo, "desktop", "src-tauri", "target", "x86_64-pc-windows-msvc", "release", "opencomms-desktop.exe"),
+)
 const version = JSON.parse(readFileSync(join(repo, "package.json"), "utf8")).version
 const evidence = join(repo, ".verification")
-const root = join(evidence, `native-release-${process.pid}-${Date.now()}`)
+mkdirSync(evidence, { recursive: true })
+assert.equal(relative(realpathSync(evidence), evidence), "", "Expected a local verification directory.")
+const root = mkdtempSync(join(evidence, "native-release-"))
 const installDir = join(root, "Install with spaces")
 const project = join(root, "Project")
 const profile = join(root, "Profile")
 const config = join(root, "Config")
-for (const path of [evidence, installDir, project, profile, config, join(profile, "AppData", "Local")]) {
+for (const path of [installDir, project, profile, config, join(profile, "AppData", "Local")]) {
   mkdirSync(path, { recursive: true })
 }
 
@@ -46,6 +82,9 @@ Object.assign(env, {
   USERPROFILE: profile,
   LOCALAPPDATA: join(profile, "AppData", "Local"),
   APPDATA: join(profile, "AppData", "Roaming"),
+  HOME: profile,
+  OPENCOMMS_NO_SPAWN: "1",
+  OPENCOMMS_NO_WIZARD: "1",
   OPENCOMMS_CONFIG_DIR: config,
 })
 mkdirSync(env.APPDATA, { recursive: true })
@@ -76,7 +115,7 @@ function nsisGuiBytes(built) {
   return { expected, offset }
 }
 const powershell = (code, extra = {}) =>
-  execFileSync(powershellPath || "powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", code], {
+  execFileSync(powershellPath, ["-NoProfile", "-NonInteractive", "-Command", code], {
     encoding: "utf8",
     windowsHide: true,
     env: { ...process.env, ...extra },
@@ -128,6 +167,7 @@ let address
 async function webdriver(method, path, body) {
   const response = await fetch(address + path, {
     method,
+    redirect: "error",
     headers: { "Content-Type": "application/json" },
     body: body === undefined ? undefined : JSON.stringify(body),
     signal: AbortSignal.timeout(120_000),
@@ -248,6 +288,10 @@ function findUninstaller() {
 }
 
 try {
+  const installerHash = hash(installer)
+  const coordinatorHash = hash(releaseCoordinator)
+  const builtGui = readFileSync(releaseGui)
+  const packagedGui = nsisGuiBytes(builtGui)
   assert.equal(installedProcesses().length, 0, "The isolated installation directory already has running processes.")
   check("native process inspector preflight succeeds before installation")
   // NSIS requires /D last and without quotes, even when the directory contains spaces.
@@ -257,13 +301,11 @@ try {
   const coordinator = join(installDir, "opencomms-coordinator.exe")
   assert.ok(existsSync(appPath), "NSIS package omitted the native executable.")
   assert.ok(existsSync(coordinator), "NSIS package omitted the coordinator beside the executable.")
-  const builtGui = readFileSync(
-    join(repo, "desktop", "src-tauri", "target", "x86_64-pc-windows-msvc", "release", "opencomms-desktop.exe"),
-  )
-  const installedGui = readFileSync(appPath)
-  const packagedGui = nsisGuiBytes(builtGui)
+  const installedGui = readFileSync(executable(appPath))
   nativeIdentity = {
     algorithm: "SHA-256",
+    installer_sha256: installerHash,
+    coordinator_sha256: coordinatorHash,
     build_sha256: createHash("sha256").update(builtGui).digest("hex"),
     expected_nsis_sha256: createHash("sha256").update(packagedGui.expected).digest("hex"),
     installed_sha256: createHash("sha256").update(installedGui).digest("hex"),
@@ -276,11 +318,7 @@ try {
     nativeIdentity.expected_nsis_sha256,
     "Installed GUI differs from the built executable beyond Tauri's documented NSIS marker.",
   )
-  assert.equal(
-    hash(coordinator),
-    hash(join(repo, "dist-release", "opencomms.exe")),
-    "Installed coordinator differs from the release SEA.",
-  )
+  assert.equal(hash(executable(coordinator)), coordinatorHash, "Installed coordinator differs from the release SEA.")
   assert.match(
     execFileSync(coordinator, ["version"], { env, encoding: "utf8", windowsHide: true, timeout: 15_000 }),
     new RegExp(`opencomms ${version.replaceAll(".", "\\.")}\\b`),
@@ -288,7 +326,10 @@ try {
   check("NSIS isolated installation and current coordinator identity")
 
   const port = await availablePort()
-  const nativePort = await availablePort()
+  const nativePort = await waitFor(async () => {
+    const candidate = await availablePort()
+    return candidate !== port && candidate
+  }, "distinct WebDriver ports")
   address = `http://127.0.0.1:${port}`
   const driverArgs = ["--port", String(port), "--native-port", String(nativePort)]
   if (nativeDriver) driverArgs.push("--native-driver", resolve(nativeDriver))
@@ -305,7 +346,7 @@ try {
     if (failure) throw failure
     if (driverProcess.exitCode !== null) throw new Error(`tauri-driver exited early: ${driverProcess.exitCode}`)
     try {
-      return (await fetch(`${address}/status`, { signal: AbortSignal.timeout(1000) })).ok
+      return (await fetch(`${address}/status`, { redirect: "error", signal: AbortSignal.timeout(1000) })).ok
     } catch {
       return false
     }
@@ -373,6 +414,7 @@ try {
   assert.equal(diagnostics.resolved, true)
   assert.equal(diagnostics.result.ok, true)
   assert.equal(diagnostics.result.data.version, version)
+  assert.equal(diagnostics.result.data.port, null, "Native bridge unexpectedly reported a network listener.")
   assert.ok(diagnostics.result.id && diagnostics.result.request_id, "Coordinator response lacks correlation metadata.")
   await click('[data-nav="settings"]')
   await click('[data-tab="diagnostics"]')
@@ -413,13 +455,23 @@ try {
   assert.equal(child.parent, gui.pid, "Coordinator was not launched by the installed GUI.")
   closeApp(gui.pid)
   await waitFor(() => installedProcesses().length === 0, "GUI and coordinator disappear after normal close", 30_000)
-  check("normal window close terminates and reaps its coordinator")
+  const runtime = join(env.LOCALAPPDATA, "OpenComms", "bridge-runtime")
+  const logs = readFileSync(join(runtime, "logs", "bridge.log"), "utf8")
+  assert.match(logs, /coordinator closed cleanly/)
+  assert.doesNotMatch(logs, /coordinator stopped without clean EOF|shutdown deadline exceeded/)
+  check("normal window close receives clean EOF and reaps its coordinator")
+  const geometry = JSON.parse(readFileSync(join(runtime, "window.json"), "utf8"))
+  assert.deepEqual(Object.keys(geometry).sort(), ["height", "maximized", "width"])
+  assert.equal(typeof geometry.maximized, "boolean")
+  assert.ok(Number.isInteger(geometry.width) && geometry.width >= 720 && geometry.width <= 8192)
+  assert.ok(Number.isInteger(geometry.height) && geometry.height >= 480 && geometry.height <= 4320)
+  check("normal window close persists bounded geometry in the disposable profile")
   await webdriver("DELETE", `/session/${session}`).catch(() => {})
   session = null
 
   const uninstaller = findUninstaller()
   assert.ok(uninstaller, "NSIS package did not install an uninstaller.")
-  await run(join(installDir, uninstaller), ["/S"])
+  await run(executable(join(installDir, uninstaller)), ["/S"])
   await waitFor(() => !existsSync(appPath) && !existsSync(coordinator), "native uninstall completes")
   installed = false
   assert.ok(
@@ -427,13 +479,15 @@ try {
     "Uninstall removed project state.",
   )
   check("NSIS uninstall removes executables and preserves project state")
+  assert.equal(hash(installer), installerHash, "NSIS package changed during verification.")
+  assert.equal(hash(releaseCoordinator), coordinatorHash, "Release coordinator changed during verification.")
 } catch (error) {
   failure = error
 } finally {
   if (session) await webdriver("DELETE", `/session/${session}`).catch(() => {})
-  if (driverProcess?.pid) {
+  if (driverProcess?.pid && driverProcess.exitCode === null && driverProcess.signalCode === null) {
     try {
-      execFileSync("taskkill.exe", ["/PID", String(driverProcess.pid), "/T", "/F"], {
+      execFileSync(taskkill, ["/PID", String(driverProcess.pid), "/T", "/F"], {
         windowsHide: true,
         stdio: "ignore",
       })
@@ -444,11 +498,11 @@ try {
     if (installed) {
       for (const row of installedProcesses()) {
         try {
-          execFileSync("taskkill.exe", ["/PID", String(row.pid), "/T", "/F"], { windowsHide: true, stdio: "ignore" })
+          execFileSync(taskkill, ["/PID", String(row.pid), "/T", "/F"], { windowsHide: true, stdio: "ignore" })
         } catch {}
       }
       const uninstaller = findUninstaller()
-      if (uninstaller) await run(join(installDir, uninstaller), ["/S"]).catch(() => {})
+      if (uninstaller) await run(executable(join(installDir, uninstaller)), ["/S"]).catch(() => {})
     }
   } catch {}
   writeFileSync(join(evidence, "native-release-driver.log"), driverLog)
@@ -461,7 +515,7 @@ try {
         platform: process.platform,
         node: process.version,
         process_inspector: {
-          runtime: basename(powershellPath || "powershell.exe"),
+          runtime: basename(powershellPath),
           timeout_ms: 15_000,
           environment: "host",
         },

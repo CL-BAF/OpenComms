@@ -106,8 +106,15 @@ pub struct Pending {
 impl Pending {
     pub fn receive(self) -> Reply {
         let remaining = self.deadline.saturating_duration_since(Instant::now());
-        self.response.recv_timeout(remaining).unwrap_or_else(|_| Err(BridgeError::new(
-            "temporarily_unavailable","Coordinator did not return a confirmed outcome. Check persisted state before retrying.",&self.id,&self.cmd,"unknown")))
+        self.response.recv_timeout(remaining).unwrap_or_else(|_| {
+            Err(BridgeError::new(
+                "temporarily_unavailable",
+                "Coordinator did not return a confirmed outcome. Check persisted state before retrying.",
+                &self.id,
+                &self.cmd,
+                "unknown",
+            ))
+        })
     }
 }
 impl Drop for Pending {
@@ -123,11 +130,16 @@ struct Status {
     generation: AtomicU64,
 }
 
+enum Completion {
+    Waiting(Receiver<()>),
+    Done(bool),
+}
+
 pub struct Dispatch {
     allowed: &'static [&'static str],
     status: Arc<Status>,
     queue: Mutex<Option<SyncSender<Request>>>,
-    finished: Mutex<Receiver<()>>,
+    finished: Mutex<Completion>,
 }
 
 impl Dispatch {
@@ -139,40 +151,42 @@ impl Dispatch {
         let (done, finished) = sync_channel(1);
         let status = Arc::new(Status::default());
         let worker = status.clone();
-        std::thread::spawn(move || {
-            for mut request in requests {
-                let reply = if worker.closing.load(Ordering::Acquire) {
-                    Err(request.rejected("OpenComms is closing."))
-                } else if worker.generation.load(Ordering::Acquire) != request.generation {
-                    Err(request.rejected(
+        let worker = std::thread::Builder::new()
+            .name("opencomms-dispatch".into())
+            .spawn(move || {
+                for mut request in requests {
+                    let reply = if worker.closing.load(Ordering::Acquire) {
+                        Err(request.rejected("OpenComms is closing."))
+                    } else if worker.generation.load(Ordering::Acquire) != request.generation {
+                        Err(request.rejected(
                         "Coordinator connection changed. Refresh the workspace before retrying.",
                     ))
-                } else if request.expired() {
-                    Err(request.rejected("Request expired before execution."))
-                } else {
-                    let reply = handle(&mut request, &worker.closing);
-                    // Backend refusals are correlated JSON responses. Only
-                    // transport faults invalidate work behind this request.
-                    if reply.is_err() {
+                    } else if request.expired() {
+                        Err(request.rejected("Request expired before execution."))
+                    } else {
+                        let reply = handle(&mut request, &worker.closing);
+                        // Backend refusals are correlated JSON responses. Only
+                        // transport faults invalidate work behind this request.
+                        if reply.is_err() {
+                            worker.generation.fetch_add(1, Ordering::AcqRel);
+                        }
+                        reply
+                    };
+                    if request.cmd == "workspace_select" {
                         worker.generation.fetch_add(1, Ordering::AcqRel);
+                        worker.selecting.store(false, Ordering::Release);
                     }
-                    reply
-                };
-                if request.cmd == "workspace_select" {
-                    worker.generation.fetch_add(1, Ordering::AcqRel);
-                    worker.selecting.store(false, Ordering::Release);
+                    let _ = request.response.send(reply);
                 }
-                let _ = request.response.send(reply);
-            }
-            // Drop the sidecar, close stdin and reap the child before reporting completion.
-            drop(handle);
-            let _ = done.send(());
-        });
+                // Drop the sidecar, close stdin and reap the child before reporting completion.
+                drop(handle);
+                let _ = done.send(());
+            });
         Self {
             allowed,
             status,
-            queue: Mutex::new(Some(queue)),
-            finished: Mutex::new(finished),
+            queue: Mutex::new(worker.ok().map(|_| queue)),
+            finished: Mutex::new(Completion::Waiting(finished)),
         }
     }
 
@@ -215,12 +229,12 @@ impl Dispatch {
             .queue
             .lock()
             .map_err(|_| reject("Coordinator queue unavailable. Restart OpenComms."))?;
-        let queue = lock
-            .as_ref()
-            .ok_or_else(|| reject("OpenComms is closing."))?;
         if self.status.closing.load(Ordering::Acquire) {
             return Err(reject("OpenComms is closing."));
         }
+        let queue = lock.as_ref().ok_or_else(|| {
+            reject("Coordinator worker unavailable. Check system resources and restart.")
+        })?;
         if self.status.selecting.load(Ordering::Acquire) {
             return Err(reject(
                 "Workspace change pending. Wait for selection before submitting more work.",
@@ -259,18 +273,25 @@ impl Dispatch {
     }
 
     pub fn shutdown(&self) -> bool {
-        if self.status.closing.swap(true, Ordering::AcqRel) {
-            return true;
-        }
+        self.status.closing.store(true, Ordering::Release);
         self.queue
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .take();
-        self.finished
+        // Concurrent exit handlers must wait for the same result. An earlier
+        // timeout or worker failure cannot become success on a second call.
+        let mut finished = self
+            .finished
             .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .recv_timeout(SHUTDOWN_TIMEOUT)
-            .is_ok()
+            .unwrap_or_else(|error| error.into_inner());
+        match &*finished {
+            Completion::Done(result) => *result,
+            Completion::Waiting(signal) => {
+                let result = signal.recv_timeout(SHUTDOWN_TIMEOUT).is_ok();
+                *finished = Completion::Done(result);
+                result
+            }
+        }
     }
 }
 impl Drop for Dispatch {
@@ -357,5 +378,21 @@ mod tests {
         assert!(queue.shutdown());
         assert_eq!(active.receive().unwrap_err().outcome, "unknown");
         assert_eq!(waiting.receive().unwrap_err().outcome, "not_executed");
+        assert!(queue.shutdown());
+    }
+
+    #[test]
+    fn a_missing_worker_cannot_report_shutdown_success_on_retry() {
+        let (sender, receiver) = sync_channel(1);
+        drop(sender);
+        let queue = Dispatch {
+            allowed: TEST_COMMANDS,
+            status: Arc::new(Status::default()),
+            queue: Mutex::new(None),
+            finished: Mutex::new(Completion::Waiting(receiver)),
+        };
+        assert!(queue.submit("read".into(), json!({})).is_err());
+        assert!(!queue.shutdown());
+        assert!(!queue.shutdown());
     }
 }

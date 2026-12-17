@@ -1,6 +1,7 @@
 import assert from "node:assert/strict"
 import { spawn, type ChildProcess } from "node:child_process"
-import { existsSync, readFileSync } from "node:fs"
+import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync } from "node:fs"
+import { tmpdir } from "node:os"
 import { dirname, join } from "node:path"
 import { test } from "node:test"
 import { fileURLToPath, pathToFileURL } from "node:url"
@@ -25,6 +26,7 @@ type Contract = { version: string; commands: string[]; identity: string; protoco
 const tools: {
   desktopContract: (bridge: typeof backend) => Contract
   checkGreeting: (line: string, contract: Contract) => void
+  createSidecarProbe: (profile: string) => { cwd: string; env: NodeJS.ProcessEnv; args: string[] }
   probeDesktopBridge: (child: ChildProcess, contract: Contract) => Promise<void>
 } = await import(pathToFileURL(join(root, "scripts", "build-desktop-sidecar.mjs")).href)
 const expected: Contract = {
@@ -84,6 +86,9 @@ test("native shell keeps the offline CSP, only two IPC permissions and a disable
   const host = readFileSync(join(tauri, "src", "main.rs"), "utf8")
   assert.match(host, /generate_handler!\[orchestrator_invoke, pick_project\]/)
   assert.doesNotMatch(host, /tauri_plugin_shell|\.plugin\(/)
+  for (const file of ["Cargo.toml", "Cargo.lock"]) {
+    assert.doesNotMatch(readFileSync(join(tauri, file), "utf8"), /tauri-plugin-shell/)
+  }
 })
 
 test("sidecar preflight refuses unexpected versions, duplicate, missing and extra capabilities, and oversized greetings", () => {
@@ -102,6 +107,32 @@ test("sidecar preflight refuses unexpected versions, duplicate, missing and extr
     () => tools.checkGreeting("sensitive fixture", expected),
     (error) => !String(error).includes("sensitive fixture"),
   )
+})
+
+test("sidecar staging creates its private runtime before launching the actual OpenComms bridge", async (t) => {
+  const profile = mkdtempSync(join(realpathSync(tmpdir()), "oc-stage with spaces-"))
+  t.after(() => rmSync(profile, { recursive: true, force: true }))
+  const { args, cwd, env } = tools.createSidecarProbe(profile)
+  assert.deepEqual(args, ["bridge", "--project", join(profile, "bootstrap"), "--bootstrap"])
+  assert.equal(cwd, args[2])
+  assert.ok(statSync(cwd).isDirectory())
+  assert.equal(env.OPENCOMMS_CONFIG_DIR, join(profile, "settings"))
+  assert.equal(env.OPENCOMMS_NO_SPAWN, "1")
+  assert.equal(env.OPENCOMMS_NO_WIZARD, "1")
+  for (const key of ["OPENCOMMS_VERSION", "OPENCOMMS_MEMBER_ID", "NODE_OPTIONS", "NODE_PATH", "CODEX_THREAD_ID"])
+    assert.equal(env[key], undefined)
+  assert.throws(() => tools.createSidecarProbe(profile), /EEXIST/)
+  const cli = fileURLToPath(new URL("../../../src/cli/main.js", import.meta.url))
+  await tools.probeDesktopBridge(
+    spawn(process.execPath, [cli, ...args], {
+      cwd,
+      env,
+      windowsHide: true,
+      stdio: ["pipe", "pipe", "ignore"],
+    }),
+    expected,
+  )
+  assert.equal(existsSync(join(cwd, ".opencomms", "state.json")), false)
 })
 
 test("packaging probe acknowledges only a verified greeting and requires clean EOF", async () => {

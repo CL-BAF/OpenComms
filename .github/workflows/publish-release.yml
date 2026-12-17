@@ -119,6 +119,8 @@ jobs:
       - name: Test Rust coordinator transport
         working-directory: desktop/src-tauri
         run: cargo test --locked
+      - name: Verify the native Rust bridge against the Windows release coordinator
+        run: node scripts/test-desktop-bridge.mjs --coordinator dist-release/opencomms.exe
       - name: Build native GUI installer
         working-directory: desktop
         run: node node_modules/@tauri-apps/cli/tauri.js build --target x86_64-pc-windows-msvc --bundles nsis -- --locked
@@ -129,6 +131,7 @@ jobs:
       - name: Smoke-test installed native GUI
         shell: pwsh
         env:
+          OPENCOMMS_DISPOSABLE_WINDOWS_PROFILE: "1"
           RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
         run: |
           $installers = @(Get-ChildItem -LiteralPath 'desktop/src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis' -Filter '*.exe')

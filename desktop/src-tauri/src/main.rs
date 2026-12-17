@@ -123,43 +123,17 @@ async fn orchestrator_invoke(
         })?
 }
 
-fn main() {
-    let runtime = storage::runtime_directory();
-    let connection = Arc::new(coordinator::desktop_bridge(
-        runtime.clone(),
-        ALLOWED_COMMANDS,
-    ));
-    let shutdown = Arc::clone(&connection);
-    let restore = runtime.clone();
-    let save = runtime.clone();
-    let app = tauri::Builder::default()
+#[cfg(all(windows, test))]
+#[path = "../../tests/hidden_webview.rs"]
+mod hidden_webview;
+
+fn native_builder(
+    connection: Arc<Dispatch>,
+    save: Result<std::path::PathBuf, String>,
+) -> tauri::Builder<tauri::Wry> {
+    tauri::Builder::default()
         .manage(connection)
         .invoke_handler(tauri::generate_handler![orchestrator_invoke, pick_project])
-        .setup(move |app| {
-            if let (Some(window), Ok(directory)) =
-                (app.get_webview_window("main"), restore.as_ref())
-            {
-                let saved = WindowState::load(directory).unwrap_or(WindowState {
-                    width: 1280,
-                    height: 800,
-                    maximized: false,
-                });
-                // Restore size only. Never strand the window on a disconnected display.
-                if let Ok(Some(monitor)) = window.current_monitor() {
-                    let available = monitor.size().to_logical::<f64>(monitor.scale_factor());
-                    let size = tauri::LogicalSize::new(
-                        f64::from(saved.width).min((available.width - 32.0).max(720.0)),
-                        f64::from(saved.height).min((available.height - 80.0).max(480.0)),
-                    );
-                    let _ = window.set_size(size);
-                    let _ = window.center();
-                }
-                if saved.maximized {
-                    let _ = window.maximize();
-                }
-            }
-            Ok(())
-        })
         .on_window_event(move |window, event| {
             if window.label() != "main"
                 || !matches!(event, tauri::WindowEvent::CloseRequested { .. })
@@ -197,6 +171,42 @@ fn main() {
                     storage::log(directory, "window settings could not be saved");
                 }
             }
+        })
+}
+
+fn main() {
+    let runtime = storage::runtime_directory();
+    let connection = Arc::new(coordinator::desktop_bridge(
+        runtime.clone(),
+        ALLOWED_COMMANDS,
+    ));
+    let shutdown = Arc::clone(&connection);
+    let restore = runtime.clone();
+    let app = native_builder(connection, runtime.clone())
+        .setup(move |app| {
+            if let (Some(window), Ok(directory)) =
+                (app.get_webview_window("main"), restore.as_ref())
+            {
+                let saved = WindowState::load(directory).unwrap_or(WindowState {
+                    width: 1280,
+                    height: 800,
+                    maximized: false,
+                });
+                // Restore size only. Never strand the window on a disconnected display.
+                if let Ok(Some(monitor)) = window.current_monitor() {
+                    let available = monitor.size().to_logical::<f64>(monitor.scale_factor());
+                    let size = tauri::LogicalSize::new(
+                        f64::from(saved.width).min((available.width - 32.0).max(720.0)),
+                        f64::from(saved.height).min((available.height - 80.0).max(480.0)),
+                    );
+                    let _ = window.set_size(size);
+                    let _ = window.center();
+                }
+                if saved.maximized {
+                    let _ = window.maximize();
+                }
+            }
+            Ok(())
         })
         .build(tauri::generate_context!())
         .expect("OpenComms desktop initialization failed");

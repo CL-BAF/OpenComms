@@ -20,13 +20,13 @@ It centers the restored window and limits its size to the current display.
 The settings file contains no project path, account, message or token.
 Invalid settings fall back to defaults.
 
-| Platform | Desktop data directory |
-| --- | --- |
-| Windows | `%LOCALAPPDATA%\OpenComms\bridge-runtime` |
-| Linux | `$XDG_STATE_HOME/OpenComms/bridge-runtime` or `~/.local/state/OpenComms/bridge-runtime` |
+| Platform | Desktop data directory                                                                  |
+| -------- | --------------------------------------------------------------------------------------- |
+| Windows  | `%LOCALAPPDATA%\OpenComms\bridge-runtime`                                               |
+| Linux    | `$XDG_STATE_HOME/OpenComms/bridge-runtime` or `~/.local/state/OpenComms/bridge-runtime` |
 
 The directory holds `window.json` and `logs/bridge.log`. The lifecycle log
-retains up to 50 lines and 16 KiB. It records connection events and locally
+retains up to 50 lines and 16 KiB. It records connections, clean or failed shutdown and locally
 generated request IDs for connection failures. It excludes request bodies,
 provider responses and command arguments. Check user profile permissions and
 links if storage initialization fails. The shell will not substitute a shared
@@ -81,8 +81,11 @@ coordinator binary. A missing or linked executable fails closed.
 
 ## Packaging
 
-Build on Windows x64 or Linux x86_64. The release builder prepares the
-platform executable and SHA256SUMS. The native packaging hook compiles the
+The sidecar builder targets Windows x64 and Linux x86_64. The manual release
+workflow targets NSIS on Windows and a standalone CLI archive on Linux.
+Linux desktop packaging still needs PNG icons and platform verification.
+The release builder prepares the platform executable and SHA256SUMS.
+The native packaging hook compiles the
 shared offline frontend, then verifies the release checksum, version,
 protocol, operation list and clean shutdown in an isolated temporary profile.
 It replaces the generated target-specific binary only after successful checks.
@@ -103,6 +106,34 @@ Cross-compiling an unverified sidecar is unsupported. Generated binaries
 stay out of Git. Automatic updates remain disabled until release provenance,
 signatures and safe rollback can be verified.
 
+### Local Windows builds without an installer
+
+The NSIS bundler consumes the target-suffixed file under
+`desktop/src-tauri/binaries`. A raw `tauri build --no-bundle` can leave the
+helper under `release/build` with Cargo 1.100.0 and tauri-build 2.6.3.
+The desktop executable only starts an adjacent coordinator. It never searches
+build folders or the current working directory. Use the following PowerShell
+commands from the repository root after preparing the Windows release
+executable and its checksum manifest. They create a new isolated directory
+for the pair and leave existing installations untouched.
+
+```powershell
+npm.cmd run tauri --prefix desktop -- build --target x86_64-pc-windows-msvc --no-bundle -- --locked
+if ($LASTEXITCODE -ne 0) { throw "Desktop compilation failed" }
+$source = 'desktop/src-tauri/binaries/opencomms-coordinator-x86_64-pc-windows-msvc.exe'
+$gui = 'desktop/src-tauri/target/x86_64-pc-windows-msvc/release/opencomms-desktop.exe'
+$pair = New-Item -ItemType Directory -Path ('desktop/src-tauri/target/local-' + [guid]::NewGuid().ToString('N'))
+Copy-Item -LiteralPath $gui -Destination $pair.FullName
+$adjacent = Join-Path $pair.FullName 'opencomms-coordinator.exe'
+Copy-Item -LiteralPath $source -Destination $adjacent
+if ((Get-FileHash -LiteralPath $adjacent).Hash -ne (Get-FileHash -LiteralPath 'dist-release/opencomms.exe').Hash) {
+    throw "Local coordinator differs from the verified release"
+}
+$pair.FullName
+```
+
+This local pair still requires WebView2. Do not distribute an unsigned test build.
+
 ## Verification
 
 ```sh
@@ -119,6 +150,39 @@ a local Node fixture for pipe tests and never launches an AI vendor. When a
 locked crate is unavailable, `--cached-deps package@locked.version.number`
 permits a cached compatible version in the temporary harness only. It reports
 all substitutions and leaves the production lockfile unchanged.
+
+After the standalone build, include the adjacent coordinator test on Windows
+with `node scripts/test-desktop-bridge.mjs --coordinator dist-release/opencomms.exe`.
+Use a trusted local executable and matching compiled JavaScript. The harness
+checks startup, project switches, stale requests, restart and clean shutdown
+in a temporary profile. It never runs an installer.
+
+### Hidden Windows workflow
+
+Windows x64 hosts with WebView2 can exercise the bundled UI without an
+installer. Stage the frontend and verified sidecar first. Then run the
+following in a dedicated PowerShell process at the repository root.
+
+```powershell
+$env:OPENCOMMS_TEST_HIDDEN_WEBVIEW = '1'
+node.exe scripts/test-desktop-bridge.mjs --coordinator dist-release/opencomms.exe --webview
+```
+
+Both the flag and environment variable are required. The ignored Rust test
+uses the actual named IPC handlers, a hidden window, an adjacent coordinator
+and a disposable browser profile. It exercises the project and channel forms,
+diagnostics, refusal of an unknown command, recovery, window settings and
+shutdown. The launcher allows 65 seconds for the test process, checks for
+exactly one passing workflow and checks cleanup. Keep normal WebView2
+permissions and sandboxing enabled. The test requires desktop access even
+though no window is displayed.
+
+The separate `scripts/test-native-release.mjs` smoke test runs a real NSIS
+installation and uninstall. Use a disposable Windows account and set
+`OPENCOMMS_DISPOSABLE_WINDOWS_PROFILE=1` there only. A temporary folder
+alone cannot isolate Windows installer records. See the
+[verification record](../docs/engineering/v1.6.0/NATIVE_VERIFICATION.md)
+for prerequisites, commands and remaining release checks.
 
 The TypeScript tests cover native permissions, version parity and package
 probe behavior. The bridge parity tests additionally exercise backend routing

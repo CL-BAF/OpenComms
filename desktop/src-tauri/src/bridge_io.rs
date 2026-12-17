@@ -1,6 +1,7 @@
 //! Bounded, correlated stdio framing. This module has no Tauri dependency.
+use serde::de::{MapAccess, Visitor};
 use serde::Serialize;
-use serde_json::Value;
+use serde_json::{Map, Value};
 use std::collections::HashSet;
 use std::io::{self, BufRead, BufReader, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -54,9 +55,35 @@ pub fn encode_request(id: &str, cmd: &str, args: &Value) -> Result<String, Strin
     Ok(line)
 }
 
+/// A duplicate wire field makes the outcome ambiguous. Reject it even if
+/// JSON escapes give the second spelling a different byte representation.
+fn envelope(raw: &str) -> Result<Value, serde_json::Error> {
+    use serde::Deserializer;
+    struct Fields;
+    impl<'de> Visitor<'de> for Fields {
+        type Value = Value;
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a bridge envelope")
+        }
+        fn visit_map<M: MapAccess<'de>>(self, mut fields: M) -> Result<Value, M::Error> {
+            let mut result = Map::new();
+            while let Some(name) = fields.next_key::<String>()? {
+                if result.contains_key(&name) {
+                    return Err(serde::de::Error::custom("duplicate envelope field"));
+                }
+                result.insert(name, fields.next_value()?);
+            }
+            Ok(Value::Object(result))
+        }
+    }
+    let mut parser = serde_json::Deserializer::from_str(raw);
+    let parsed = parser.deserialize_map(Fields)?;
+    parser.end()?;
+    Ok(parsed)
+}
+
 pub fn validate_hello(raw: &str, version: &str, allowed: &[&str]) -> Result<(), String> {
-    let hello: Value =
-        serde_json::from_str(raw).map_err(|_| "Invalid coordinator greeting.".to_string())?;
+    let hello: Value = envelope(raw).map_err(|_| "Invalid coordinator greeting.".to_string())?;
     if hello.get("hello").and_then(Value::as_str) != Some("opencomms-coordinator")
         || hello.get("protocol").and_then(Value::as_u64) != Some(1)
     {
@@ -114,22 +141,26 @@ pub struct WriteRequest {
     result: SyncSender<Result<(), String>>,
 }
 
-pub fn request_writer<W: Write + Send + 'static>(mut source: W) -> SyncSender<WriteRequest> {
+pub fn request_writer<W: Write + Send + 'static>(
+    mut source: W,
+) -> io::Result<SyncSender<WriteRequest>> {
     let (sender, receiver) = sync_channel::<WriteRequest>(1);
-    std::thread::spawn(move || {
-        for request in receiver {
-            let result = source
-                .write_all(request.line.as_bytes())
-                .and_then(|_| source.flush())
-                .map_err(|_| "Coordinator write failed.".to_string());
-            let failed = result.is_err();
-            let _ = request.result.send(result);
-            if failed {
-                break;
+    std::thread::Builder::new()
+        .name("opencomms-stdin".into())
+        .spawn(move || {
+            for request in receiver {
+                let result = source
+                    .write_all(request.line.as_bytes())
+                    .and_then(|_| source.flush())
+                    .map_err(|_| "Coordinator write failed.".to_string());
+                let failed = result.is_err();
+                let _ = request.result.send(result);
+                if failed {
+                    break;
+                }
             }
-        }
-    });
-    sender
+        })?;
+    Ok(sender)
 }
 
 pub fn write_frame(
@@ -178,26 +209,28 @@ pub fn read_line_bounded<R: BufRead>(reader: &mut R, limit: usize) -> Result<Str
 
 pub fn response_reader<R: io::Read + Send + 'static>(
     source: R,
-) -> Receiver<Result<String, String>> {
+) -> io::Result<Receiver<Result<String, String>>> {
     let (sender, receiver) = sync_channel(1);
-    std::thread::spawn(move || {
-        let mut reader = BufReader::new(source);
-        let mut limit = MAX_HELLO_BYTES;
-        loop {
-            let line = read_line_bounded(&mut reader, limit);
-            limit = MAX_LINE_BYTES;
-            let failed = line.is_err();
-            if sender.send(line).is_err() || failed {
-                break;
+    std::thread::Builder::new()
+        .name("opencomms-stdout".into())
+        .spawn(move || {
+            let mut reader = BufReader::new(source);
+            let mut limit = MAX_HELLO_BYTES;
+            loop {
+                let line = read_line_bounded(&mut reader, limit);
+                limit = MAX_LINE_BYTES;
+                let failed = line.is_err();
+                if sender.send(line).is_err() || failed {
+                    break;
+                }
             }
-        }
-    });
-    receiver
+        })?;
+    Ok(receiver)
 }
 
 pub fn validate_response(raw: &str, request_id: &str, operation: &str) -> Result<Value, String> {
     let response: Value =
-        serde_json::from_str(raw).map_err(|_| "Bridge response is not valid JSON.".to_string())?;
+        envelope(raw).map_err(|_| "Bridge response is not valid JSON.".to_string())?;
     if response.get("id").and_then(Value::as_str) != Some(request_id)
         || response.get("request_id").and_then(Value::as_str) != Some(request_id)
         || response.get("operation").and_then(Value::as_str) != Some(operation)
@@ -229,7 +262,11 @@ mod tests {
         assert!(read_line_bounded(&mut Cursor::new(b"partial"), 20).is_err());
         assert!(read_line_bounded(&mut Cursor::new(b"\xff\n"), 2).is_err());
         let huge = "a".repeat(MAX_HELLO_BYTES) + "\n";
-        assert!(response_reader(Cursor::new(huge)).recv().unwrap().is_err());
+        assert!(response_reader(Cursor::new(huge))
+            .unwrap()
+            .recv()
+            .unwrap()
+            .is_err());
     }
 
     #[test]
@@ -269,6 +306,19 @@ mod tests {
     }
 
     #[test]
+    fn ambiguous_wire_identity_and_outcomes_are_rejected() {
+        let hello = r#"{"hello":"opencomms-coordinator","protocol":0,"protocol":1,"version":"1.6.0","api":["a"]}"#;
+        assert!(validate_hello(hello, "1.6.0", &["a"]).is_err());
+        for response in [
+            r#"{"id":"a","request_id":"a","operation":"sample","ok":false,"o\u006b":true}"#,
+            r#"{"id":"b","id":"a","request_id":"a","operation":"sample","ok":true}"#,
+            r#"{"id":"a","request_id":"a","operation":"sample","ok":true}{}"#,
+        ] {
+            assert!(validate_response(response, "a", "sample").is_err());
+        }
+    }
+
+    #[test]
     fn encoder_enforces_byte_and_utf16_limits_without_injecting_frames() {
         assert!(encode_request("one", "read", &json!([])).is_err());
         let line = encode_request("one", "read", &json!({"text":"one\ntwo"})).unwrap();
@@ -292,7 +342,7 @@ mod tests {
             }
         }
         let (release, pending) = sync_channel(1);
-        let writer = request_writer(BlockedWriter(pending));
+        let writer = request_writer(BlockedWriter(pending)).unwrap();
         let open = AtomicBool::new(false);
         assert!(write_frame(
             &writer,

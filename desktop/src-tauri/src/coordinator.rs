@@ -17,6 +17,7 @@ struct Coordinator {
     child: Child,
     stdin: Option<SyncSender<bridge_io::WriteRequest>>,
     stdout: Receiver<Result<String, String>>,
+    lifecycle_dir: Option<PathBuf>,
 }
 
 impl Coordinator {
@@ -53,12 +54,23 @@ impl Coordinator {
             let _ = child.wait();
             return Err("Coordinator stdio unavailable.".into());
         };
-        // Own the process before reading untrusted bytes so every startup
-        // failure closes the pipes and reaps the child.
+        // Thread creation can fail under resource pressure. Dropping Child
+        // alone never reaps it, so handle this before transferring ownership.
+        let (Ok(writer), Ok(reader)) = (
+            bridge_io::request_writer(stdin),
+            bridge_io::response_reader(stdout),
+        ) else {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(
+                "Could not open coordinator pipes. Check system resources and retry.".into(),
+            );
+        };
         let coordinator = Self {
             child,
-            stdin: Some(bridge_io::request_writer(stdin)),
-            stdout: bridge_io::response_reader(stdout),
+            stdin: Some(writer),
+            stdout: reader,
+            lifecycle_dir: None,
         };
         let greeting = bridge_io::receive(&coordinator.stdout, deadline, closing, "handshake")??;
         bridge_io::validate_hello(&greeting, version, allowed)?;
@@ -109,7 +121,17 @@ impl Coordinator {
 impl Drop for Coordinator {
     fn drop(&mut self) {
         if self.stdin.is_some() {
-            self.stop(EOF_GRACE);
+            let clean = self.stop(EOF_GRACE);
+            if let Some(directory) = self.lifecycle_dir.as_ref() {
+                storage::log(
+                    directory,
+                    if clean {
+                        "coordinator closed cleanly"
+                    } else {
+                        "coordinator stopped without clean EOF"
+                    },
+                );
+            }
         }
     }
 }
@@ -165,7 +187,7 @@ pub fn desktop_bridge(runtime: Result<PathBuf, String>, allowed: Commands) -> Di
                 storage::log_request(directory, "coordinator unavailable", &req.id);
                 req.rejected(message)
             })?;
-            let coordinator = Coordinator::start(
+            let mut coordinator = Coordinator::start(
                 command,
                 allowed,
                 env!("CARGO_PKG_VERSION"),
@@ -181,6 +203,7 @@ pub fn desktop_bridge(runtime: Result<PathBuf, String>, allowed: Commands) -> Di
                 req.rejected(message)
             })?;
             storage::log(directory, "coordinator connected");
+            coordinator.lifecycle_dir = Some(directory.clone());
             connection = Some(coordinator);
         }
         let reply = connection

@@ -7,6 +7,7 @@ import {
   copyFileSync,
   existsSync,
   lstatSync,
+  mkdirSync,
   mkdtempSync,
   readFileSync,
   realpathSync,
@@ -129,6 +130,33 @@ export async function probeDesktopBridge(child, contract) {
   })
 }
 
+/** Match the Rust launcher. The CLI accepts only an existing runtime directory. */
+export function createSidecarProbe(profile) {
+  plain(profile, true)
+  const cwd = join(profile, "bootstrap")
+  mkdirSync(cwd, { mode: 0o700 })
+  const env = Object.fromEntries(
+    Object.entries(process.env).filter(([key]) =>
+      /^(SYSTEMROOT|WINDIR|COMSPEC|PATHEXT|PROCESSOR_ARCHITECTURE|NUMBER_OF_PROCESSORS)$/i.test(key),
+    ),
+  )
+  Object.assign(env, {
+    HOME: profile,
+    USERPROFILE: profile,
+    APPDATA: profile,
+    LOCALAPPDATA: profile,
+    XDG_CONFIG_HOME: profile,
+    XDG_STATE_HOME: profile,
+    OPENCOMMS_CONFIG_DIR: join(profile, "settings"),
+    OPENCOMMS_NO_SPAWN: "1",
+    OPENCOMMS_NO_WIZARD: "1",
+    TMP: profile,
+    TEMP: profile,
+    TMPDIR: profile,
+  })
+  return { cwd, env, args: ["bridge", "--project", cwd, "--bootstrap"] }
+}
+
 async function prepare() {
   const windows = process.platform === "win32"
   const target = windows ? "x86_64-pc-windows-msvc" : "x86_64-unknown-linux-gnu"
@@ -169,23 +197,10 @@ async function prepare() {
     profile = mkdtempSync(join(temp, "opencomms-sidecar-check-"))
     copyFileSync(source, staged, constants.COPYFILE_EXCL)
     if ((await digest(staged)) !== expected) throw new Error("Staged coordinator does not match the release.")
-    const env = {
-      ...process.env,
-      HOME: profile,
-      USERPROFILE: profile,
-      APPDATA: profile,
-      LOCALAPPDATA: profile,
-      XDG_CONFIG_HOME: profile,
-      XDG_STATE_HOME: profile,
-      OPENCOMMS_CONFIG_DIR: join(profile, "settings"),
-      OPENCOMMS_NO_SPAWN: "1",
-    }
-    delete env.OPENCOMMS_VERSION
-    delete env.NODE_OPTIONS
-    delete env.NODE_PATH
+    const probe = createSidecarProbe(profile)
     const version = execFileSync(staged, ["version"], {
-      cwd: profile,
-      env,
+      cwd: probe.cwd,
+      env: probe.env,
       windowsHide: true,
       timeout: 15_000,
       maxBuffer: 4096,
@@ -194,9 +209,9 @@ async function prepare() {
     })
     if (version.match(/^opencomms (\S+)/)?.[1] !== contract.version)
       throw new Error("Coordinator executable version mismatch.")
-    const child = spawn(staged, ["bridge", "--project", join(profile, "bootstrap"), "--bootstrap"], {
-      cwd: profile,
-      env,
+    const child = spawn(staged, probe.args, {
+      cwd: probe.cwd,
+      env: probe.env,
       stdio: ["pipe", "pipe", "ignore"],
       windowsHide: true,
     })
