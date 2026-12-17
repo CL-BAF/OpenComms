@@ -1473,6 +1473,19 @@ export function handoverRecipient(member: Member): string {
     .digest("hex")
 }
 
+/** Optimistic guard for a reviewed roster. An ID alone can be re-used by a new
+ * native session. Ignore message traffic while an operator is composing. */
+export function rosterRevision(channel: Channel): string {
+  return createHash("sha256")
+    .update(
+      JSON.stringify([
+        channel.id,
+        channel.members.map((m) => [handoverRecipient(m), m.role, m.role_prompt, m.delivery_mode, m.stale]),
+      ]),
+    )
+    .digest("hex")
+}
+
 /** A null blocker only describes the current snapshot. It does not authorize
  * a retry. The original receipt and explicit decision are checked at write time. */
 export function deliveryRetryBlocker(channel: Channel | undefined, msg: MessageEnvelope): string | null {
@@ -1832,6 +1845,7 @@ export function resumeSession(
 
 const heldSessionReason =
   "Resolve outstanding handovers before deleting this channel. Wait for in-flight messages and verify uncertain delivery with the recipient."
+const deleteConfirmation = "Deletion is destructive and permanent. Pass confirm=true (CLI: --confirm)."
 
 /**
  * Authorize deletion of one live session or one saved archive. Live deletion
@@ -1842,9 +1856,7 @@ export function deleteSession(
   state: State,
   input: { channel: string; session_id?: string | null; confirm: boolean; operator?: boolean },
 ): ToolResult {
-  if (input.confirm !== true) {
-    return fail("Deletion is destructive and permanent. Pass confirm=true (CLI: --confirm).")
-  }
+  if (input.confirm !== true) return fail(deleteConfirmation)
   const channel = findChannel(state, input.channel)
   if (channel) {
     const lifecycle = lifecycleRefusal(channel, "delete a live channel")
@@ -1857,6 +1869,13 @@ export function deleteSession(
     if (hasOutstandingHandovers(state, channel.id)) return fail(heldSessionReason)
     return ok(`Session "${channel.name}" marked for deletion (live state).`, { channel_id: channel.id, phase: "live" })
   }
+  return deleteSavedArchive(input)
+}
+
+/** The operator has selected an archive by ID under the project lock. A
+ * live channel with that ID as its name is a separate resource. */
+export function deleteSavedArchive(input: { channel: string; confirm: boolean; operator?: boolean }): ToolResult {
+  if (input.confirm !== true) return fail(deleteConfirmation)
   if (input.operator !== true) return fail("Only the local operator may delete a saved archive.")
   // The operator may pass an archive id directly.
   return ok(`Archived session ${input.channel} marked for deletion (archive file).`, {

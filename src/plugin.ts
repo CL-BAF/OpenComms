@@ -30,6 +30,7 @@ import {
   REJECT_REASON_INVALID_MESSAGE_TYPE,
   resumeChannel,
   resumeSession,
+  rosterRevision,
   sendMessage,
   status,
   timerAction,
@@ -100,14 +101,15 @@ export const OpenCommsPlugin: Plugin = async ({ client, project, directory, work
   // Keep only outstanding lookups. Deletion, disposal or a subsequent
   // lifecycle event can invalidate a response while the SDK or lock waits.
   const recovering = new Map<string, symbol>()
-  const registering = new Map<string, { pending: number }>()
+  const pending = new Map<string, { count: number }>()
+  const retiring = new Map<string, symbol>()
 
   // Read-only loads need no lock: state.json is replaced atomically, so a
   // reader never observes a torn write.
   const load = (): State => store.load()
 
   const visibleRoutes = (state: State, id: string) =>
-    disposed ? [] : linkedRoutes(state, id, scope).filter(({ member }) => !member.stale)
+    disposed || retiring.has(id) ? [] : linkedRoutes(state, id, scope).filter(({ member }) => !member.stale)
   const matchesHost = (state: State, id: string, name?: string) =>
     visibleRoutes(state, id).some(({ channel }) => name === undefined || channel.name === normalizeChannelName(name))
   const hostStatus = (state: State, id: string, name?: string) => {
@@ -143,26 +145,9 @@ export const OpenCommsPlugin: Plugin = async ({ client, project, directory, work
     .startupSweep()
     .catch((error) => recordError(`Startup in-flight sweep failed: ${(error as Error).message}`))
 
-  const withLockedState = async (
-    mutate: (state: State) => ToolResult,
-    shouldSave: (result: ToolResult) => boolean,
-  ): Promise<ToolResult> => {
-    return store.withLock(() => {
-      const state = load()
-      const result = mutate(state)
-      if (shouldSave(result)) store.save(state)
-      return result
-    })
-  }
-
-  const requireMember = (state: State, sessionId: string, channel?: string): ToolResult | null => {
-    if (!matchesHost(state, sessionId, channel)) {
-      return {
-        ok: false,
-        message: "No active link for this session. Check the channel and current native session before continuing.",
-      }
-    }
-    return null
+  const noLink: ToolResult = {
+    ok: false,
+    message: "No active link for this session. Check the channel and current native session before continuing.",
   }
 
   /**
@@ -200,28 +185,80 @@ export const OpenCommsPlugin: Plugin = async ({ client, project, directory, work
     }
   }
 
-  const registerRoot = async (id: string, mutate: (state: State) => ToolResult): Promise<ToolResult> => {
-    const refused = {
-      ok: false,
-      message: "Root session changed. Check the current session before retrying.",
-    }
-    if (disposed) return refused
-    // Independent registrations for different channels can run concurrently.
-    // A single deletion invalidates every lookup for the old root.
-    const group = registering.get(id) ?? { pending: 0 }
-    group.pending++
-    registering.set(id, group)
+  const changedSession: ToolResult = {
+    ok: false,
+    message: "Root session changed. Check the current session before retrying.",
+  }
+
+  // A deletion can invalidate several calls concurrently. Track only active
+  // invocations and discard the group even if the SDK or project lock throws.
+  const inSession = async (
+    id: string,
+    action: (current: () => boolean) => Promise<ToolResult>,
+  ): Promise<ToolResult> => {
+    if (disposed || retiring.has(id)) return changedSession
+    const group = pending.get(id) ?? { count: 0 }
+    group.count++
+    pending.set(id, group)
+    const current = () => pending.get(id) === group
     try {
-      const rejection = await requireRootSession(id)
-      if (rejection) return { ok: false, message: rejection }
-      return await withLockedState(
-        (state) => (registering.get(id) === group ? mutate(state) : refused),
-        (r) => r.ok,
-      )
+      return await action(current)
     } finally {
-      if (--group.pending === 0 && registering.get(id) === group) registering.delete(id)
+      if (--group.count === 0 && current()) pending.delete(id)
     }
   }
+
+  // Never hold the project writer while calling the provider SDK.
+  const withRoot = (id: string, action: (current: () => boolean) => ToolResult | Promise<ToolResult>) =>
+    inSession(id, async (current) => {
+      const rejection = await requireRootSession(id)
+      if (!current()) return changedSession
+      if (rejection) return { ok: false, message: rejection }
+      return action(current)
+    })
+
+  const registerRoot = (id: string, mutate: (state: State) => ToolResult, joining?: string) => {
+    if (disposed || retiring.has(id)) return changedSession
+    const target = joining ? normalizeChannelName(joining) : ""
+    const selected = (state: State) => (Object.hasOwn(state.channels, target) ? state.channels[target]?.id : undefined)
+    const before = target ? selected(load()) : undefined
+    return withRoot(id, (current) =>
+      store.withLock(() => {
+        if (!current()) return changedSession
+        const state = load()
+        if (target && selected(state) !== before)
+          return {
+            ok: false,
+            message: "Channel changed during root verification. Review the current channel before joining.",
+          }
+        const result = mutate(state)
+        if (result.ok) store.save(state)
+        return result
+      }),
+    )
+  }
+
+  // Check the exact link on both sides of lock acquisition. A rejoin can
+  // have the same host ID, role and channel name but a different lifetime.
+  const withMember = (id: string, channel: string | undefined, mutate: (state: State) => ToolResult, save = true) =>
+    inSession(id, async (current) => {
+      const name = normalizeChannelName(channel ?? "")
+      const route = (state: State) => {
+        const linked = visibleRoutes(state, id).find((r) => r.channel.name === name)
+        return linked && rosterRevision(linked.channel)
+      }
+      const before = route(load())
+      if (!before) return noLink
+      return store.withLock(() => {
+        if (!current()) return changedSession
+        const state = load()
+        if (route(state) !== before)
+          return { ok: false, message: "Channel membership changed. Review the current roster before trying again." }
+        const result = mutate(state)
+        if (result.ok && save) store.save(state)
+        return result
+      })
+    })
 
   const tools = {
     opencomms_create: tool({
@@ -289,17 +326,20 @@ export const OpenCommsPlugin: Plugin = async ({ client, project, directory, work
       async execute(args, ctx: ToolContext) {
         const role = normalizeRole(args.role)
         if (!role) return ROLE_RULES
-        const result = await registerRoot(ctx.sessionID, (state) =>
-          joinChannel(state, {
-            channel: args.channel,
-            role,
-            role_prompt: args.role_prompt,
-            session_id: ctx.sessionID,
-            project_id: projectId,
-            worktree: worktreePath,
-            host: "opencode",
-            host_session_id: ctx.sessionID,
-          }),
+        const result = await registerRoot(
+          ctx.sessionID,
+          (state) =>
+            joinChannel(state, {
+              channel: args.channel,
+              role,
+              role_prompt: args.role_prompt,
+              session_id: ctx.sessionID,
+              project_id: projectId,
+              worktree: worktreePath,
+              host: "opencode",
+              host_session_id: ctx.sessionID,
+            }),
+          args.channel,
         )
         return JSON.stringify(withArchiveContext(result, archives, args.channel))
       },
@@ -335,33 +375,28 @@ export const OpenCommsPlugin: Plugin = async ({ client, project, directory, work
       async execute(args, ctx: ToolContext) {
         let invalidType = false
         let notifyRecipients: string[] = []
-        const result = await withLockedState(
-          (state) => {
-            const blocked = requireMember(state, ctx.sessionID, args.channel)
-            if (blocked) return blocked
-            const requestedType = (args.type ?? undefined) as SenderMessageType | undefined
-            const sendResult = sendMessage(
-              state,
-              {
-                channel: args.channel,
-                type: requestedType,
-                content: args.content,
-                reply_to: args.reply_to ?? null,
-                to: args.to ?? null,
-                broadcast: args.broadcast,
-                session_description: args.session_description ?? null,
-              },
-              ctx.sessionID,
-            )
-            // Branch on the structured reason code, never on error text.
-            if (!sendResult.ok) {
-              const reason = (sendResult.data as { reason?: string } | undefined)?.reason
-              if (reason === REJECT_REASON_INVALID_MESSAGE_TYPE) invalidType = true
-            }
-            return sendResult
-          },
-          (r) => r.ok === true,
-        )
+        const result = await withMember(ctx.sessionID, args.channel, (state) => {
+          const requestedType = (args.type ?? undefined) as SenderMessageType | undefined
+          const sendResult = sendMessage(
+            state,
+            {
+              channel: args.channel,
+              type: requestedType,
+              content: args.content,
+              reply_to: args.reply_to ?? null,
+              to: args.to ?? null,
+              broadcast: args.broadcast,
+              session_description: args.session_description ?? null,
+            },
+            ctx.sessionID,
+          )
+          // Branch on the structured reason code, never on error text.
+          if (!sendResult.ok) {
+            const reason = (sendResult.data as { reason?: string } | undefined)?.reason
+            if (reason === REJECT_REASON_INVALID_MESSAGE_TYPE) invalidType = true
+          }
+          return sendResult
+        })
         // Fire deliveries only AFTER the state lock is released —
         // deliverPending acquires the lock itself and must never nest.
         if (result.ok) {
@@ -396,8 +431,7 @@ export const OpenCommsPlugin: Plugin = async ({ client, project, directory, work
       },
       async execute(args, ctx: ToolContext) {
         const state = load()
-        const blocked = requireMember(state, ctx.sessionID, args.channel)
-        if (blocked) return blocked.message
+        if (!matchesHost(state, ctx.sessionID, args.channel)) return noLink.message
         return JSON.stringify(
           inbox(state, {
             channel: args.channel,
@@ -443,18 +477,13 @@ export const OpenCommsPlugin: Plugin = async ({ client, project, directory, work
         role_prompt: tool.schema.string().describe("New persistent role instructions."),
       },
       async execute(args, ctx: ToolContext) {
-        const result = await withLockedState(
-          (state) => {
-            const blocked = requireMember(state, ctx.sessionID, args.channel)
-            if (blocked) return blocked
-            return updateRole(state, {
-              channel: args.channel,
-              session_id: ctx.sessionID,
-              role_prompt: args.role_prompt,
-            })
-          },
-          (r) => r.ok,
-        )
+        const result = await withMember(ctx.sessionID, args.channel, (state) => {
+          return updateRole(state, {
+            channel: args.channel,
+            session_id: ctx.sessionID,
+            role_prompt: args.role_prompt,
+          })
+        })
         return JSON.stringify(result)
       },
     }),
@@ -465,14 +494,9 @@ export const OpenCommsPlugin: Plugin = async ({ client, project, directory, work
         channel: tool.schema.string().describe("Channel name (case-insensitive)."),
       },
       async execute(args, ctx: ToolContext) {
-        const result = await withLockedState(
-          (state) => {
-            const blocked = requireMember(state, ctx.sessionID, args.channel)
-            if (blocked) return blocked
-            return pauseChannel(state, { channel: args.channel, session_id: ctx.sessionID })
-          },
-          (r) => r.ok,
-        )
+        const result = await withMember(ctx.sessionID, args.channel, (state) => {
+          return pauseChannel(state, { channel: args.channel, session_id: ctx.sessionID })
+        })
         return JSON.stringify(result)
       },
     }),
@@ -483,14 +507,9 @@ export const OpenCommsPlugin: Plugin = async ({ client, project, directory, work
         channel: tool.schema.string().describe("Channel name (case-insensitive)."),
       },
       async execute(args, ctx: ToolContext) {
-        const result = await withLockedState(
-          (state) => {
-            const blocked = requireMember(state, ctx.sessionID, args.channel)
-            if (blocked) return blocked
-            return resumeChannel(state, { channel: args.channel, session_id: ctx.sessionID })
-          },
-          (r) => r.ok,
-        )
+        const result = await withMember(ctx.sessionID, args.channel, (state) => {
+          return resumeChannel(state, { channel: args.channel, session_id: ctx.sessionID })
+        })
         return JSON.stringify(result)
       },
     }),
@@ -502,14 +521,9 @@ export const OpenCommsPlugin: Plugin = async ({ client, project, directory, work
         channel: tool.schema.string().describe("Channel name (case-insensitive)."),
       },
       async execute(args, ctx: ToolContext) {
-        const result = await withLockedState(
-          (state) => {
-            const blocked = requireMember(state, ctx.sessionID, args.channel)
-            if (blocked) return blocked
-            return disconnectChannel(state, { channel: args.channel, session_id: ctx.sessionID })
-          },
-          (r) => r.ok,
-        )
+        const result = await withMember(ctx.sessionID, args.channel, (state) => {
+          return disconnectChannel(state, { channel: args.channel, session_id: ctx.sessionID })
+        })
         return JSON.stringify(result)
       },
     }),
@@ -528,25 +542,20 @@ export const OpenCommsPlugin: Plugin = async ({ client, project, directory, work
       },
       async execute(args, ctx: ToolContext) {
         let notifyRecipients: string[] = []
-        const result = await withLockedState(
-          (state) => {
-            const blocked = requireMember(state, ctx.sessionID, args.channel)
-            if (blocked) return blocked
-            const kickResult = kickChannel(state, {
-              channel: args.channel,
-              session_id: ctx.sessionID,
-              target_session_id: args.target_session_id ?? null,
-              target_role: args.target_role ?? null,
-            })
-            if (kickResult.ok) {
-              notifyRecipients = (
-                (kickResult.data as { remaining_session_ids?: string[] } | undefined)?.remaining_session_ids ?? []
-              ).slice()
-            }
-            return kickResult
-          },
-          (r) => r.ok,
-        )
+        const result = await withMember(ctx.sessionID, args.channel, (state) => {
+          const kickResult = kickChannel(state, {
+            channel: args.channel,
+            session_id: ctx.sessionID,
+            target_session_id: args.target_session_id ?? null,
+            target_role: args.target_role ?? null,
+          })
+          if (kickResult.ok) {
+            notifyRecipients = (
+              (kickResult.data as { remaining_session_ids?: string[] } | undefined)?.remaining_session_ids ?? []
+            ).slice()
+          }
+          return kickResult
+        })
         for (const rid of notifyRecipients) delivery.notifyRecipient(rid)
         return JSON.stringify(result)
       },
@@ -570,20 +579,15 @@ export const OpenCommsPlugin: Plugin = async ({ client, project, directory, work
           .describe("For set_limit/switch on multi-member channels: target member by session id or role label."),
       },
       async execute(args, ctx: ToolContext) {
-        const result = await withLockedState(
-          (state) => {
-            const blocked = requireMember(state, ctx.sessionID, args.channel)
-            if (blocked) return blocked
-            return timerAction(state, {
-              channel: args.channel,
-              session_id: ctx.sessionID,
-              action: args.action as TimerInput["action"],
-              limit_ms: args.limit_ms ?? null,
-              to: args.to ?? null,
-            })
-          },
-          (r) => r.ok,
-        )
+        const result = await withMember(ctx.sessionID, args.channel, (state) => {
+          return timerAction(state, {
+            channel: args.channel,
+            session_id: ctx.sessionID,
+            action: args.action as TimerInput["action"],
+            limit_ms: args.limit_ms ?? null,
+            to: args.to ?? null,
+          })
+        })
         return JSON.stringify(result)
       },
     }),
@@ -602,10 +606,7 @@ export const OpenCommsPlugin: Plugin = async ({ client, project, directory, work
       },
       async execute(args, ctx: ToolContext) {
         // Phase A (locked): build + persist the archive, then purge live state.
-        const result = await store.withLock(() => {
-          const state = load()
-          const blocked = requireMember(state, ctx.sessionID, args.channel)
-          if (blocked) return blocked
+        const result = await withMember(ctx.sessionID, args.channel, (state) => {
           const built = buildSessionArchive(state, {
             channel: args.channel,
             session_id: ctx.sessionID,
@@ -624,7 +625,6 @@ export const OpenCommsPlugin: Plugin = async ({ client, project, directory, work
             archive.summary = `Session "${archive.name}" archived. ${archive.description ?? "No description recorded."}`
           archives.save(archive)
           commitSessionSave(state, archive.channel_id)
-          store.save(state)
           return {
             ok: true,
             message: `Session "${archive.name}" SAVED. Autonomous activity stopped; archive written (id ${archive.channel_id}). Resume with opencomms_resume_session.`,
@@ -650,28 +650,23 @@ export const OpenCommsPlugin: Plugin = async ({ client, project, directory, work
           .describe("Name for the new session (default: original, suffixed -r2.. when taken)."),
       },
       async execute(args, ctx: ToolContext) {
-        let result: ToolResult | null = null
-        await store.withLock(() => {
-          const state = load()
+        if (disposed || retiring.has(ctx.sessionID)) return JSON.stringify(changedSession)
+        const selected = archives.resolve(args.channel)?.channel_id
+        const result = await registerRoot(ctx.sessionID, (state) => {
           const archive = archives.resolve(args.channel)
-          if (!archive) {
-            result = { ok: false, message: `No saved session matches "${args.channel}".` }
-            return
-          }
-          if (!archive.members.some((m) => linkedEndpoint(m, ctx.sessionID))) {
-            result = {
+          if (archive?.channel_id !== selected)
+            return { ok: false, message: "Saved session changed. Review the archive ID before resuming." }
+          if (!archive || !archive.members.some((m) => linkedEndpoint(m, ctx.sessionID)))
+            return {
               ok: false,
-              message: `Only archived members may resume "${archive.name}" (you are not in the archived roster). Ask an archived member or the operator (opencomms session resume via CLI).`,
+              message: "Only archived members can resume a saved session. Check the archive ID and original root.",
             }
-            return
-          }
-          result = resumeSession(state, {
+          return resumeSession(state, {
             archive,
             new_name: args.new_name ?? null,
             project_id: projectId,
             worktree: worktreePath,
           })
-          if (result.ok) store.save(state)
         })
         return JSON.stringify(result)
       },
@@ -685,10 +680,7 @@ export const OpenCommsPlugin: Plugin = async ({ client, project, directory, work
         confirm: tool.schema.boolean().describe("Must be true — deletion is permanent."),
       },
       async execute(args, ctx: ToolContext) {
-        const result = await store.withLock(() => {
-          const state = load()
-          const blocked = requireMember(state, ctx.sessionID, args.channel)
-          if (blocked) return blocked
+        const result = await withMember(ctx.sessionID, args.channel, (state) => {
           const decided = deleteSession(state, {
             channel: args.channel,
             session_id: ctx.sessionID,
@@ -698,7 +690,6 @@ export const OpenCommsPlugin: Plugin = async ({ client, project, directory, work
           const { phase, channel_id } = decided.data as { phase: string; channel_id: string }
           if (phase !== "live") return { ok: false, message: "Only the local operator may delete a saved archive." }
           commitSessionSave(state, channel_id)
-          store.save(state)
           return { ok: true, message: "Live session deleted." }
         })
         return JSON.stringify(result)
@@ -724,7 +715,11 @@ export const OpenCommsPlugin: Plugin = async ({ client, project, directory, work
         before_id: tool.schema.string().optional().describe("Exclusive message cursor returned by the previous page."),
       },
       async execute(args, ctx: ToolContext) {
-        return JSON.stringify(queryArchive(archives, ctx.sessionID, (m) => linkedEndpoint(m, ctx.sessionID), args))
+        return JSON.stringify(
+          await withRoot(ctx.sessionID, () =>
+            queryArchive(archives, ctx.sessionID, (m) => linkedEndpoint(m, ctx.sessionID), args),
+          ),
+        )
       },
     }),
   }
@@ -750,7 +745,8 @@ export const OpenCommsPlugin: Plugin = async ({ client, project, directory, work
         if (canonical(e.properties.directory) !== canonical(directory)) return
         disposed = true
         recovering.clear()
-        registering.clear()
+        pending.clear()
+        retiring.clear()
         delivery.dispose()
         return
       }
@@ -760,23 +756,30 @@ export const OpenCommsPlugin: Plugin = async ({ client, project, directory, work
           return
         const sessionId = info.id
         recovering.delete(sessionId)
-        registering.delete(sessionId)
+        pending.delete(sessionId)
         delivery.forget(sessionId)
         const retired = new Set(linkedRoutes(load(), sessionId, scope).map((route) => route.fingerprint))
         if (!retired.size) return
-        await store.withLock(() => {
-          const state = load()
-          const matches = linkedRoutes(state, sessionId, scope).filter((route) => retired.has(route.fingerprint))
-          if (!matches.length) return
-          // A concurrent rejoin must not be marked stale by the older deletion.
-          const channels = Object.fromEntries(matches.map(({ channel }) => [channel.name, channel]))
-          markStale({ ...state, channels }, sessionId)
-          store.save(state)
-        })
+        const token = Symbol()
+        retiring.set(sessionId, token)
+        try {
+          await store.withLock(() => {
+            const state = load()
+            const matches = linkedRoutes(state, sessionId, scope).filter((route) => retired.has(route.fingerprint))
+            if (!matches.length) return
+            // A concurrent rejoin must not be marked stale by the older deletion.
+            const channels = Object.fromEntries(matches.map(({ channel }) => [channel.name, channel]))
+            markStale({ ...state, channels }, sessionId)
+            store.save(state)
+          })
+        } finally {
+          if (retiring.get(sessionId) === token) retiring.delete(sessionId)
+        }
         return
       }
       if (e.type !== "session.idle" && e.type !== "session.status") return
       const sessionId = e.properties.sessionID
+      if (retiring.has(sessionId)) return
       recovering.delete(sessionId)
       const current = load()
       const routes = linkedRoutes(current, sessionId, scope)
@@ -854,28 +857,31 @@ export const OpenCommsPlugin: Plugin = async ({ client, project, directory, work
             result = { ok: false, message: `${ROLE_RULES} ${usage}` }
             break
           }
-          result = await registerRoot(input.sessionID, (state) =>
-            isCreate
-              ? createChannel(state, {
-                  channel: channel ?? "",
-                  role,
-                  role_prompt: rolePrompt,
-                  session_id: input.sessionID,
-                  project_id: projectId,
-                  worktree: worktreePath,
-                  host: "opencode",
-                  host_session_id: input.sessionID,
-                })
-              : joinChannel(state, {
-                  channel: channel ?? "",
-                  role,
-                  role_prompt: rolePrompt,
-                  session_id: input.sessionID,
-                  project_id: projectId,
-                  worktree: worktreePath,
-                  host: "opencode",
-                  host_session_id: input.sessionID,
-                }),
+          result = await registerRoot(
+            input.sessionID,
+            (state) =>
+              isCreate
+                ? createChannel(state, {
+                    channel: channel ?? "",
+                    role,
+                    role_prompt: rolePrompt,
+                    session_id: input.sessionID,
+                    project_id: projectId,
+                    worktree: worktreePath,
+                    host: "opencode",
+                    host_session_id: input.sessionID,
+                  })
+                : joinChannel(state, {
+                    channel: channel ?? "",
+                    role,
+                    role_prompt: rolePrompt,
+                    session_id: input.sessionID,
+                    project_id: projectId,
+                    worktree: worktreePath,
+                    host: "opencode",
+                    host_session_id: input.sessionID,
+                  }),
+            isCreate ? undefined : channel,
           )
           if (!isCreate) result = withArchiveContext(result, archives, channel ?? "")
           break
@@ -887,28 +893,26 @@ export const OpenCommsPlugin: Plugin = async ({ client, project, directory, work
         case "resume":
         case "disconnect":
         case "inbox": {
-          result = await store.withLock(() => {
-            const state = load()
-            const blocked = requireMember(state, input.sessionID, channel)
-            if (blocked) return blocked
-            let r: ToolResult
-            if (sub === "pause") r = pauseChannel(state, { channel: channel ?? "", session_id: input.sessionID })
-            else if (sub === "resume") r = resumeChannel(state, { channel: channel ?? "", session_id: input.sessionID })
-            else if (sub === "disconnect")
-              r = disconnectChannel(state, { channel: channel ?? "", session_id: input.sessionID })
-            else r = inbox(state, { channel: channel ?? "", session_id: input.sessionID })
-            const shouldSave = r.ok && sub !== "inbox"
-            if (shouldSave) store.save(state)
-            return r
-          })
+          result = await withMember(
+            input.sessionID,
+            channel,
+            (state) => {
+              let r: ToolResult
+              if (sub === "pause") r = pauseChannel(state, { channel: channel ?? "", session_id: input.sessionID })
+              else if (sub === "resume")
+                r = resumeChannel(state, { channel: channel ?? "", session_id: input.sessionID })
+              else if (sub === "disconnect")
+                r = disconnectChannel(state, { channel: channel ?? "", session_id: input.sessionID })
+              else r = inbox(state, { channel: channel ?? "", session_id: input.sessionID })
+              return r
+            },
+            sub !== "inbox",
+          )
           break
         }
         case "kick": {
           let notifyRecipients: string[] = []
-          result = await store.withLock(() => {
-            const state = load()
-            const blocked = requireMember(state, input.sessionID, channel)
-            if (blocked) return blocked
+          result = await withMember(input.sessionID, channel, (state) => {
             const target = uniqueTarget(
               Object.values(state.channels).find((c) => c.name === channel?.toLowerCase())?.members ?? [],
               params.target ?? "",
@@ -923,7 +927,6 @@ export const OpenCommsPlugin: Plugin = async ({ client, project, directory, work
                 (r.data as { remaining_session_ids?: string[] } | undefined)?.remaining_session_ids ?? []
               ).slice()
             }
-            if (r.ok) store.save(state)
             return r
           })
           for (const rid of notifyRecipients) delivery.notifyRecipient(rid)
@@ -933,16 +936,12 @@ export const OpenCommsPlugin: Plugin = async ({ client, project, directory, work
           result = history(snapshot, { channel: channel ?? "", session_id: input.sessionID })
           break
         case "updaterole": {
-          result = await store.withLock(() => {
-            const state = load()
-            const blocked = requireMember(state, input.sessionID, channel)
-            if (blocked) return blocked
+          result = await withMember(input.sessionID, channel, (state) => {
             const r = updateRole(state, {
               channel: channel ?? "",
               session_id: input.sessionID,
               role_prompt: rolePrompt,
             })
-            if (r.ok) store.save(state)
             return r
           })
           break
@@ -951,10 +950,7 @@ export const OpenCommsPlugin: Plugin = async ({ client, project, directory, work
           const action = (params["action"] ?? "status").toLowerCase() as TimerInput["action"]
           const limitMsRaw = params["limitms"]
           const toRaw = params["to"] ?? params["limitrole"] // legacy LimitRole alias
-          result = await store.withLock(() => {
-            const state = load()
-            const blocked = requireMember(state, input.sessionID, channel)
-            if (blocked) return blocked
+          result = await withMember(input.sessionID, channel, (state) => {
             const r = timerAction(state, {
               channel: channel ?? "",
               session_id: input.sessionID,
@@ -962,7 +958,6 @@ export const OpenCommsPlugin: Plugin = async ({ client, project, directory, work
               limit_ms: limitMsRaw !== undefined ? Number(limitMsRaw) : null,
               to: toRaw ?? null,
             })
-            if (r.ok) store.save(state)
             return r
           })
           break

@@ -18,25 +18,36 @@ type ToolMap = Record<string, { execute: (args: never, ctx: never) => Promise<st
 interface Harness {
   dir: string
   tools: ToolMap
+  event: (type: string, properties: object) => Promise<void>
+  native: { parentID?: string; projectID: string; lookup?: () => Promise<void> }
   cleanup: () => void
 }
 
 async function makeHarness(): Promise<Harness> {
   const dir = mkdtempSync(join(tmpdir(), "oc-plugin-"))
+  const native: Harness["native"] = { projectID: PROJECT_ID }
   const hooks = (await (OpenCommsPlugin as (input: unknown) => Promise<unknown>)({
     client: {
       session: {
-        get: async ({ path }: { path: { id: string } }) => ({
-          data: { id: path.id, projectID: PROJECT_ID, directory: dir, parentID: undefined },
-        }),
+        get: async ({ path }: { path: { id: string } }) => {
+          const { lookup, ...root } = native
+          await lookup?.()
+          return { data: { id: path.id, directory: dir, ...root } }
+        },
         prompt: async () => ({ data: null }),
       },
     },
     project: { id: PROJECT_ID },
     directory: dir,
     worktree: dir,
-  })) as unknown as { tool: ToolMap }
-  return { dir, tools: hooks.tool, cleanup: () => rmSync(dir, { recursive: true, force: true }) }
+  })) as unknown as { tool: ToolMap; event: (input: unknown) => Promise<void> }
+  return {
+    dir,
+    tools: hooks.tool,
+    native,
+    event: (type, properties) => hooks.event({ event: { type, properties } }),
+    cleanup: () => rmSync(dir, { recursive: true, force: true }),
+  }
 }
 
 test("opencomms_status tool scopes the roster to the calling session", async () => {
@@ -64,6 +75,176 @@ test("opencomms_status tool scopes the roster to the calling session", async () 
   } finally {
     h.cleanup()
   }
+})
+
+test("OpenCode holds a join if its target was replaced during root verification", async (t) => {
+  const { call, dir, native } = await archivedPlugin(t)
+  const channel = "verified-target"
+  const create = () => call("create", { channel, role: "Builder", role_prompt: "work" })
+  assert.ok((await create()).ok)
+  let proceed!: () => void
+  native.lookup = () =>
+    new Promise<void>((r) => {
+      proceed = r
+    })
+  const args = { channel, role: "Review", role_prompt: "verify" }
+  const pending = call("join", args, SESSION_B)
+  delete native.lookup
+  try {
+    assert.ok((await call("delete_session", { channel, confirm: true })).ok)
+    assert.ok((await create()).ok)
+  } finally {
+    proceed()
+  }
+  assert.equal((await pending).ok, false)
+  assert.equal(new StateStore(dir).load().channels[channel]!.members.length, 1)
+  assert.ok((await call("join", args, SESSION_B)).ok)
+})
+
+test("OpenCode invalidates archive lookups for the deleted root only", async (t) => {
+  const { call, dir, id, native, event } = await archivedPlugin(t)
+  let reply!: () => void
+  const waiting = new Promise<void>((r) => {
+    reply = r
+  })
+  native.lookup = () => waiting
+  const args = { channel: id, mode: "summary" }
+  const a = call("archive", args),
+    b = call("archive", args, SESSION_B)
+  await event("session.deleted", { info: { id: SESSION_A, projectID: PROJECT_ID, directory: dir } })
+  reply()
+  const [first, second] = await Promise.all([a, b])
+  assert.equal(first.ok, false)
+  assert.doesNotMatch(JSON.stringify(first), /archive A/)
+  assert.equal(second.ok, true)
+})
+
+test("OpenCode refuses to switch a pending resume to a newer archive with the same name", async (t) => {
+  const { call, dir, id, channel } = await archivedPlugin(t)
+  const project = new StateStore(dir)
+  const archives = new ArchiveStore(dir)
+  const earlier = archives.get(id)!
+  const release = await busyProject(project, () =>
+    archives.save({
+      ...earlier,
+      channel_id: "chn_later",
+      messages: [],
+      message_count: 0,
+      saved_at: earlier.saved_at + 100,
+      summary: "different",
+    }),
+  )
+  const late = call("resume_session", { channel, new_name: "wrong" })
+  await release()
+  assert.equal((await late).ok, false)
+  assert.equal(project.load().channels.wrong, undefined)
+  const retry = await call("resume_session", { channel: id, new_name: "verified" })
+  assert.equal(retry.data.parent_channel_id, id)
+})
+
+test("OpenCode does not deliver to a replacement peer when a named role changes under lock", async (t) => {
+  const { call, dir } = await archivedPlugin(t)
+  const channel = "targets"
+  assert.ok((await call("create", { channel, role: "Builder", role_prompt: "work" })).ok)
+  assert.ok((await call("join", { channel, role: "Review", role_prompt: "read" }, SESSION_B)).ok)
+  const project = new StateStore(dir)
+  const release = await busyProject(project, () => {
+    const state = project.load()
+    const peer = state.channels[channel]!.members.find((m) => m.session_id === SESSION_B)!
+    peer.joined_at++
+    project.save(state)
+  })
+  const late = call("send", { channel, to: "Review", content: "queued before rejoin" })
+  await release()
+  assert.equal((await late).ok, false)
+  assert.ok(!Object.values(project.load().messages).some((m) => m.content === "queued before rejoin"))
+  assert.ok((await call("send", { channel, to: "Review", content: "reviewed after rejoin" })).ok)
+})
+
+/** Keep the writer in another async context while the plugin waits for it. */
+async function busyProject(store: StateStore, beforeRelease?: () => void) {
+  let entered!: () => void, release!: () => void
+  const waiting = new Promise<void>((resolve) => {
+    entered = resolve
+  })
+  const gate = new Promise<void>((resolve) => {
+    release = resolve
+  })
+  const writer = store.withLock(async () => {
+    entered()
+    await gate
+    beforeRelease?.()
+  })
+  await waiting
+  return async () => {
+    release()
+    await writer
+  }
+}
+
+for (const type of ["server.instance.disposed", "session.deleted"]) {
+  test("OpenCode cancels queued archive resume on " + type, async (t) => {
+    const { call, dir, id, event } = await archivedPlugin(t)
+    const project = new StateStore(dir)
+    const release = await busyProject(project)
+    const result = call("resume_session", { channel: id, new_name: "late" })
+    try {
+      await new Promise<void>((r) => setImmediate(r))
+      await event(type, { directory: dir, info: { id: SESSION_A, projectID: PROJECT_ID, directory: dir } })
+    } finally {
+      await release()
+    }
+    assert.equal((await result).ok, false)
+    assert.equal(project.load().channels.late, undefined)
+    assert.ok(new ArchiveStore(dir).get(id))
+  })
+}
+
+test("OpenCode rejects archive reads, continuations and resumes for expired native roots", async (t) => {
+  const { call, dir, id, event, native } = await archivedPlugin(t)
+  const query = { channel: id, mode: "messages", limit: 1 }
+  const first = (await call("archive", query)).data
+  assert.ok(first.next_before_id)
+  const older = { ...query, before_id: first.next_before_id }
+  const refused = async () => {
+    for (const args of [{}, { channel: id, mode: "summary" }, older]) {
+      const result = await call("archive", args)
+      assert.equal(result.ok, false)
+      assert.doesNotMatch(JSON.stringify(result), /retained-private|archive A/)
+    }
+    assert.equal((await call("resume_session", { channel: id, new_name: "late" })).ok, false)
+    assert.equal(new StateStore(dir).load().channels.late, undefined)
+  }
+  native.parentID = "parent"
+  await refused()
+  delete native.parentID
+  native.projectID = "another"
+  await refused()
+  native.projectID = PROJECT_ID
+  await event("server.instance.disposed", { directory: join(dir, "other") })
+  assert.ok((await call("archive", older)).ok)
+  await event("server.instance.disposed", { directory: dir })
+  await refused()
+})
+
+test("OpenCode refuses a live write when the original membership changes during lock acquisition", async (t) => {
+  const { call, dir } = await archivedPlugin(t)
+  const channel = "replacement"
+  assert.ok((await call("create", { channel, role: "Builder", role_prompt: "work" })).ok)
+  const project = new StateStore(dir)
+  const state = project.load()
+  const release = await busyProject(project, () => project.save(state))
+  const late = call("pause", { channel })
+  try {
+    const member = state.channels[channel]!.members[0]!
+    member.joined_at++
+    // Replace the native session's membership before the waiting call resumes.
+    await new Promise<void>((r) => setImmediate(r))
+  } finally {
+    await release()
+  }
+  assert.equal((await late).ok, false)
+  assert.equal(project.load().channels[channel]!.paused, false)
 })
 
 test("Archive list continuation checks membership and ordering without exposing a cursor from another roster", async (t) => {
@@ -143,7 +324,7 @@ async function archivedPlugin(t: import("node:test").TestContext) {
     assert.ok((await call("send", { channel, to: "Verifier", content: "retained-private-" + i })).ok)
   const saved = await call("save_session", { channel, summary: "archive A" })
   assert.ok(saved.ok)
-  return { call, channel, dir: h.dir, id: saved.data.archive_id as string }
+  return { call, channel, dir: h.dir, id: saved.data.archive_id as string, native: h.native, event: h.event }
 }
 
 test("OpenCode archive reads reject unsupported modes and ambiguous cursors without content", async (t) => {
