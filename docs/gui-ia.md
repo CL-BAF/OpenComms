@@ -1,11 +1,9 @@
-# OpenComms Desktop GUI — Information Architecture (FINAL, shipped)
+# Desktop navigation proposal · v1.3 series (archived)
 
-Owner: Frontend. Status: SHIPPED — this document described the contract for
-the surfaces that now run in the native Tauri app (ADR-0006, tagged
-v1.3.1-gui-native). The original M0 proposal text is preserved below for
-history; the final-state notes in §9a/§10 supersede it where they differ.
-Consumes the Orchestrator API (contract v0.3) — no invented endpoints, no
-fake data; surfaces whose endpoints are missing stay visibly disabled.
+The [original proposal and milestone notes](https://github.com/CL-BAF/OpenComms/blob/8a6d8de7bffab21059ab4d63cfd0838ac074e361/docs/gui-ia.md) describe a previous layout and protocol. The old navigation labels, IPC command counts, remote controls and packaging targets are historical. Use the [current walkthrough](GUI.md), [operator inventory](GUI_ACTION_AUDIT.md), [API](orchestrator-api.md) and [desktop verification](../desktop/README.md) for supported behavior.
+
+<details>
+<summary>Original information architecture and v1.3 milestone report</summary>
 
 ## 1. Design principles
 
@@ -54,6 +52,7 @@ Owner opens the app → sees Lead first.
 - **Quick actions:** New session, Create agent, Assign task (disabled pre-M2).
 
 Endpoints needed (contract v0):
+
 - `GET /api/orchestrator/agents` (filter to the Lead-designated agent)
 - `GET /api/orchestrator/trust` (pending requests; M1 = read-only stub)
 - `GET /api/orchestrator/events?since=` (owner-inbox notices)
@@ -86,6 +85,7 @@ Managed-agent roster — the M1 GUI deliverable.
   (redacted), stop/restart controls with confirm modals.
 
 Endpoints (contract v0):
+
 - `GET /api/orchestrator/agents`
 - `POST /api/orchestrator/agents/create`
 - `POST /api/orchestrator/agents/stop` (+`force`)
@@ -148,7 +148,7 @@ Remote-node UI renders disabled until M3; local node renders from M1 stubs.
   identical when/if an ADR moves transport to Tauri IPC.
 - No fake data anywhere; disabled states carry explanatory copy instead.
 
-## 9a. Final state (ADR-0006 — what shipped)
+## 9a. Reported v1.3 layout and packaging targets
 
 - **Transport:** Tauri IPC, NOT loopback HTTP. The webview loads bundled
   assets (`dist-shell/index.html`, the real console build); the data layer
@@ -173,7 +173,7 @@ Remote-node UI renders disabled until M3; local node renders from M1 stubs.
 - **Tag trail:** v1.1.0-gui → v1.2.0-gui → v1.2.1-gui-interim →
   v1.3.0-gui-native → v1.3.1-gui-native. Every step Reviewer-gated.
 
-## 10. Sequencing (all complete)
+## 10. Milestone sequence
 
 1. **M0:** spike shell wrapped the existing console; this doc was the
    contract-coordination artifact.
@@ -185,3 +185,5 @@ Remote-node UI renders disabled until M3; local node renders from M1 stubs.
    (docs/gui-cli-parity.md) with Platform.
 6. **M4.5:** native re-scope — bundled assets + IPC data layer (ADR-0006);
    shipped as v1.3.1-gui-native.
+
+</details>

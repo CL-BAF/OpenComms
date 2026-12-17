@@ -1,29 +1,40 @@
-# OpenComms Distributed Orchestration Overhaul — Master Plan
+# Archived orchestration plan · September 2026
 
-Owner: Lead (ses_f712b9a4cffebyiTDO0O8F0rWi). Channel: `opencommupdate`.
-Status: living document. Changes require Lead approval; material changes logged in the Decision Log.
+The [original plan and decision log at public commit `8a6d8de`](https://github.com/CL-BAF/OpenComms/blob/8a6d8de7bffab21059ab4d63cfd0838ac074e361/docs/OVERHAUL_PLAN.md) captured proposals made against v1.1.0. The earlier roster, file assignments and release directions have expired. Current implementation and verification are covered by the [architecture](ARCHITECTURE.md), [orchestrator design](orchestrator-design.md), [decision log](engineering/v1.6.0/DECISIONS.md) and [roadmap](engineering/v1.6.0/ROADMAP.md).
 
-## 1. Mission
+## Original engineering question
 
-Evolve OpenComms from a session-linking messaging layer into a **distributed AI-orchestration platform**:
+Could a coordinator manage explicitly authorised workers while keeping communication between existing user sessions intact? The plan proposed runtime adapters over the existing project channel engine, a shared operator API and a desktop shell. It treated machine pairing, remote execution and signed updates as separate research topics.
 
-- The owner manually starts **only** a built-in Lead.
-- That Lead creates, supervises, and manages other AI agents **locally** and — only after explicit per-machine approval — on remote machines (nodes).
-- Multi-machine operation is **optional and never assumed**; all features must work single-machine.
-- Delivery: a **shared Tauri desktop GUI** (Windows + Linux) and a **complete CLI/headless mode** (server Linux, no display).
-- Existing manual workflows (manual session create/join, push/pull delivery, slash commands) **remain supported**.
+## Progress by original milestone
 
-Out of scope: anything WebSalesAI.
+| Milestone | Earlier goal                                         | Where to check current behavior                                                                                              |
+| --------- | ---------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------- |
+| M0        | Establish host contracts and local test cases        | [Historical OpenCode experiment](spike-spawn-opencode.md) and [current verification boundaries](INTEGRATION_VERIFICATION.md) |
+| M1        | Launch a local worker and join a channel             | [Managed and linked capabilities](CAPABILITIES.md)                                                                           |
+| M2        | Supervise a worker and assign work with evidence     | [Tasks and review](TASK_EXECUTION.md)                                                                                        |
+| M3        | Explore opt-in registration of other machines        | [Operator API](orchestrator-api.md). A registry entry grants no remote execution authority.                                  |
+| M4        | Share project operations across desktop and terminal | [Interface comparison](gui-cli-parity.md) and [desktop packaging](../desktop/README.md)                                      |
+| M5        | Harden handovers, limits, auditing and packaging     | [Verification ledger](engineering/v1.6.0/TEST_RESULTS.md) and [release checks](engineering/v1.6.0/RELEASE_CI.md)             |
 
-## 2. Current-State Grounding (2026-09-11, verified)
+## Decisions that shaped the implementation
 
-- Package `opencomms` v1.1.0; core = `src/core/{types,store,engine}.ts` (schema v2, atomic writes, lock discipline), OpenCode glue = `src/plugin.ts`, MCP server = `src/mcp/`, CLI = `src/cli/main.ts`.
-- GUI today = **loopback HTTP server** (`src/gui/server.ts`, routes under `/api/*`) + **embedded static HTML/JS** (`src/gui/ui.ts`). No Tauri app, no `src-tauri/`, no desktop shell — Frontend must scaffold it.
-- Multi-host support: OpenCode (push/pull), Claude Code + Codex (spawn-push via documented CLI resume, `src/hosts/spawn-delivery.ts`), Claude Desktop/ChatGPT (pull-only).
-- Spawn machinery exists for **delivery to already-running sessions**; it is NOT agent lifecycle management (no create/start/stop/status/supervision).
-- Hosts available on this dev machine: `opencode` only (claude/codex not installed). First spawn spike therefore targets OpenCode (`opencode run` / serve-based spawn), with Claude Code/Codex following the same `AgentRuntime` interface.
+- **Separate identities.** A managed runtime record, native host session, channel member and task have different lifetimes. The original OpenCode experiment suggested a dedicated managed record keyed separately from provider identity. A noninteractive resume starts a separate process and cannot establish collaboration with an existing interactive terminal.
+- **Reuse the engine.** Store orchestrator data beside the channel journal and route handovers through that channel. The operator and a peer have distinct authorities. Keep owner decisions outside peer tools.
+- **Keep platform details at the boundary.** The early desktop prototype used loopback HTTP. The current native shell uses matching offline assets and an adjacent coordinator over standard input and output. The browser continues to use loopback.
+- **Test installation from outside the source tree.** Earlier Linux reports described a standalone executable depending on its working directory and an OpenCode installation that needed checkout files. That work prompted the standalone asset and working-directory tests. See the [Linux gap analysis](headless-linux-plan.md) and [installation review](engineering/v1.6.0/INSTALLATION_REVIEW.md).
+- **Retain control over releases.** Early proposals discussed automatic update signatures and build targets. The native updater remains disabled. Historical tag plans do not grant permission to merge, upload or publish.
 
-## 3. Target Architecture (baseline; ADRs refine)
+## Historical decision records
+
+The original [milestones and Linux reports](https://github.com/CL-BAF/OpenComms/blob/8a6d8de7bffab21059ab4d63cfd0838ac074e361/docs/OVERHAUL_PLAN.md#L44-L63) and [September decisions](https://github.com/CL-BAF/OpenComms/blob/8a6d8de7bffab21059ab4d63cfd0838ac074e361/docs/OVERHAUL_PLAN.md#L89-L118) preserve the sequencing and unresolved tradeoffs. The research files under [research](research/) and [architecture decisions](adr/) describe the assumptions available then. Consult current runtime and release evidence before applying any proposal.
+
+<details>
+<summary>Original milestone criteria and planning notes</summary>
+
+These dated proposals preserve the design discussions. The deployment, remote transport and update mechanisms described here were goals. Follow the current release and provider guides for supported operations.
+
+### Original target architecture
 
 ```
 Owner → GUI (Tauri desktop | loopback console | CLI/headless)
@@ -41,7 +52,7 @@ Owner → GUI (Tauri desktop | loopback console | CLI/headless)
 - Lead is a special AgentRuntime instance with the built-in Lead role; it coordinates other agents, assigns tasks, verifies via Reviewer.
 - The existing channel/messaging engine remains the transport; orchestration builds on top, not beside.
 
-## 4. Milestones
+### Original milestones
 
 - **M0 — Ground truth & spikes** (now): repo surveys, API contract v0, Tauri scaffold spike, same-machine spawn spike (OpenCode), Linux headless gap analysis, research batch-1, ADR stubs.
 - **M1 — Same-machine agent spawn (vertical slice)**: `AgentRuntime` (opencode first) + orchestrator state + Lead "create agent" tool + spawn/stop/status + GUI "Team" view showing real spawned agents. Exit: owner creates a worker agent from the GUI/CLI and it joins a channel as a member. Needs Reviewer verification.
@@ -50,53 +61,15 @@ Owner → GUI (Tauri desktop | loopback console | CLI/headless)
 - **M4 — Tauri GUI parity + headless CLI**: full parity across GUI surfaces (Sessions/Team/Nodes/Activity/Settings), CLI command parity, headless daemon mode for server Linux.
 - **M5 — Hardening**: budgets, audit log, permissions UI, docs, release installers for Win+Linux.
 
-### Workstream L — Linux install/update overhaul (INSERTED, high priority; owner: Platform + Backend)
-
-Owner directive (2026-09-12): fix and overhaul the Linux installation and update experience. Triggers from Debian 13 field testing:
-- SEA binary resolves its own resources via `process.cwd()` because the CLI bundle is CJS and `import.meta` is unavailable (`repoRootForCli()` fallback) — `opencomms version` from `/tmp` resolves `<cwd>/opencomms` and ENOENTs. Broken standalone behavior.
-- `opencomms install opencode` reaches for source-tree `install.mjs` — standalone exe must not depend on the repo.
-- Installer can install incomplete/failed build artifacts (only smoke-checks after copying).
-- No prebuilt Linux release artifact, no pinned build Node, no `opencomms update`, no one-command install.
-
-Requirements (binding, full text in owner directive): one-command install (`curl … install.sh | bash`), `opencomms update` (+ `--check`), atomic replace w/ rollback, verify-then-install, prebuilt x86_64 (+arm64 if clean) artifacts, supported-Node enforcement with clear early failure, five-location separation (executable / packaged resources / source repo / target project / cwd), host-installer audit for source-tree dependence, CJS-vs-ESM SEA decision with documented rationale, cwd-independence regression tests exercising the real binary from /tmp, /, $HOME, project dirs, README NORMAL-vs-DEVELOPMENT split, installer/update security review. Windows + all provider functionality must not regress; full suite must pass.
-
-Work split: **Platform** owns install.sh redesign, release pipeline (pinned Node, artifacts, checksums), `opencomms update`, README, Linux regression tests. **Backend** owns the SEA/runtime path-architecture fix (executable-vs-cwd vs packaged resources, import.meta/CJS resolution, host installer de-repo-ing) as it touches src/cli/**, src/adapters/**, scripts/bundle.mjs — Backend owns src/** logic; Platform owns scripts/install.sh + release + packaging. Cross-cutting coordination through Lead. Reviewer gates: full security review of installer/update code + cwd-independence test verification + Windows regression proof. M1 orchestrator work continues in parallel (Backend: orchestrator first, then SEA fix; Platform: this overhaul is now their primary).
-
-## 5. Workstream Ownership (non-overlapping)
-
-| Area | Owner | Files (initial) |
-|------|-------|-----------------|
-| Orchestrator core, AgentRuntime, node model, spawn/lifecycle, trust gate | **Backend** | `src/orchestrator/**`, `src/hosts/**`, `src/core/engine.ts` (coordinated changes only) |
-| Tauri desktop GUI (Win/Linux), console UI, settings/surfaces | **Frontend** | `desktop/**` (Tauri app), `src/gui/**` |
-| Headless CLI/daemon, Linux packaging, systemd, cross-platform verification | **Platform** | `src/cli/**`, `scripts/**` (Linux), `installer/**` (Linux), `docs/WINDOWS_RELEASE.md` untouched except coordinated |
-| Research: evidence reports w/ URLs on high-risk architecture topics | **Researcher** | `docs/research/**` only |
-| Architecture, plan, ADRs, API contract, cross-cutting integration | **Lead** | `docs/**`, `src/plugin.ts` (glue), merges/reviews |
-| Independent QA/security gate | **Reviewer** | no write ownership; reviews diffs, runs tests, reports findings |
-
-Lead assigns, Reviewer verifies milestone exits. Cross-cutting changes are integrated by Lead to avoid merge conflicts.
-
-Roster (channel `opencommupdate`): Lead ses_f712b9a4cffebyiTDO0O8F0rWi · Backend ses_f712a522affeHeW1uGteRbQEws · Frontend ses_f712a30b2ffebN2PqNx4nvzRvY · Platform ses_f712a151cffewzD4P4V4aryHlb · Reviewer ses_f7129af6affedXE83x4HrLvqoM · Researcher ses_f7129973bffeWivFk3Zs9Qe1oj.
-
-## 6. Working Rules
-
-1. Non-overlapping file ownership; cross-cutting edits go through Lead.
-2. Milestone exits require **Reviewer verification** before being reported done.
-3. All agents report progress to Lead on `opencommupdate`; Lead reports to owner.
-4. Spikes are disposable code — no polish, must be clearly marked spike branches/paths.
-5. Multi-machine: never assume; remote = explicit approval flow only.
-6. Manual workflows stay working: after each milestone, verify manual create/join/send still works.
-
-## 7. Decision Log
+### Original decision log
 
 - 2026-09-11 (Lead): Orchestration state lives in `.opencomms/` beside channel state (single project-local data dir).
 - 2026-09-11 (Lead): AgentRuntime is host-adapter-based; OpenCode is the first runtime target (only host installed on dev machine).
 - 2026-09-11 (Lead): Tauri app owns no business logic; it consumes the Orchestrator API (contract v0 in docs/orchestrator-api.md). The loopback HTTP server remains for CLI/headless + console, and Tauri wraps it in M0 spike.
 - 2026-09-11 (Lead): Remote nodes = explicit pairing + per-machine owner approval; never auto-discovered, never assumed.
 
-## 8. Research-anchored Decisions (from Researcher batch-1, evidence-with-URLs in docs/research/)
+### Selected research decisions from September 2026
 
-- 2026-09-11 (Lead, ADR-0002): For OpenCode orchestration, spawn = `opencode serve` (headless HTTP, OpenAPI spec, basic-auth via env, SSE) + HTTP API — NOT TUI prompt injection. Existing spawn-push resume remains for already-running TUI sessions. (Evidence: opencode.ai/docs/server)
-- 2026-09-11 (Lead, ADR-0002): AgentRuntime interface ops: create(quiet, role prompt) / resume(sessionRef, prompt) / abort / status / permissions-drain / output-stream — validated against opencode serve, claude -p/-r/--bg, codex exec/resume evidence. (Researcher §7)
 - 2026-09-11 (Lead, ADR-0001): Node transport v1 = outbound-only WSS node→coordinator (Buildkite model); no mesh VPN dependency; bearer token over wss only (Codex --remote token rule as security floor); framing identical local vs remote. M3.
 - 2026-09-11 (Lead, ADR-0003): Node pairing = short-lived credentials + auto-rotation (SPIFFE pattern) over either Noise-XX-pinned-keys or owner-rooted mTLS — exact mechanism decided at M3 planning; pairing-code UX (Tailscale/codex style) is the model. Private keys never leave the node.
 - 2026-09-11 (Lead, ADR-0003): Secrets tiering: OS keyring first (DPAPI user-scope Win / libsecret Linux), encrypted-file fallback for headless (keyring absent), never plaintext; DPAPI non-interactive path only (prompt flow removed Feb 2027). (Researcher §6)
@@ -113,6 +86,7 @@ Roster (channel `opencommupdate`): Lead ses_f712b9a4cffebyiTDO0O8F0rWi · Backen
 - 2026-09-11 (Lead, M0 close-out): Windows shim caveat generalized — orchestrator resolves the NATIVE opencode.exe (not npm .cmd/.ps1 shim) before spawn, with override env (same pattern as OPENCOMMS_CLAUDE_BIN/OPENCOMMS_CODEX_BIN). Recorded as M1 implementation requirement.
 - 2026-09-11 (Lead, M1, FINAL — resolves my earlier contradictory routing, per Reviewer): Agent worktree default = `<project>/.opencomms/agents/<agt_id>/worktree` (Option A). Project-local scratch inside the existing state dir; `.opencomms/` is already gitignored wholesale so no new ignore entry; Platform smoke tests assert state.json content byte-identical (agents/ scratch allowed to appear) — already true in both tests; design §2 text + Platform note already match this choice. No root-level `.opencomms-agents/` dir.
 - 2026-09-12 (Lead, M1/L, commit process): Hunk-level coordination on shared files requires an EXPLICIT handoff snapshot (working-tree state declared + acknowledged before the next owner touches the file). The gate-2 tree-collision ate Platform's update-wiring hunks + install.sh v2.1 + build-exe preflight + tarball builder + test scripts mid-landing; recovered from git dangling objects with disclosure-first incident handling (Platform). Recovery verified; Reviewer re-verifies 2591921. Rule adopted for all future shared-file sequencing.
-- 2026-09-12 (Lead, M1/L): Stray files iOS/ + RECON_NOTES.md (unrelated DigitalPass demo work) are NEVER staged/pushed; owner decision on removal pending.
+
 - 2026-09-12 (Lead, M5 ledger): rename(2)-atomic rollback restore in update.ts (P4, Platform); O_EXCL mkTempIn (P4); script-integrity pinning for release-pinned installer checksums (P3-C); Linux-CI live execution of installer/self-update/test paths (honest-verification ledger).
-- 2026-09-12 (Lead, OWNER DIRECTIVE, Tauri GUI release): when the Tauri desktop GUI is complete, commit it to the repo AS A RELEASE and clearly specify it is the TAURI GUI (no longer a web GUI). Requirements: (1) the desktop/ Tauri app ships as a tagged release artifact (Windows first; Linux when toolchain verifies); (2) README + release notes must state the desktop GUI is Tauri-native — "webgui" naming is retired for the desktop app (the loopback HTML console remains the CLI/headless fallback, documented as such); (3) release notes name it explicitly: OpenComms Tauri Desktop GUI; (4) the real Node coordinator sidecar (pinned 22.14.0 build) replaces the stand-in binary in the release artifact; (5) Reviewer verifies the release artifact + naming before the tag pushes. Sequencing: Frontend owns the app + slot-5+ commits; Platform owns release packaging; Lead owns docs/README wording + tag; all gated.
+
+</details>
