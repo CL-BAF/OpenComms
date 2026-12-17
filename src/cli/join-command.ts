@@ -61,3 +61,6 @@ export function joinCommandFor(sessionName: string, host: string = "opencode"): 
       }
   }
 }
+
+export const REVIEW_PROJECT =
+  "Project state has no root binding. Ask the local operator to review the original checkout with opencomms init --bind-project --project . before using linked commands."

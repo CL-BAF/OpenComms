@@ -3,6 +3,7 @@
 import { realpathSync } from "node:fs"
 import { isAbsolute, join, relative } from "node:path"
 import { documentRevision } from "../core/atomic-file.js"
+import { REVIEW_PROJECT } from "./join-command.js"
 import { projectBinding } from "../core/document.js"
 import { handoverRecipient, normalizeChannelName } from "../core/engine.js"
 import { safeKey, validMemberId } from "../core/identity.js"
@@ -164,7 +165,9 @@ function checkedState(store: StateStore, request: Request, actor: ReturnType<typ
     throw wrongIdentity()
   if (!documentRevision(store.file)) throw unavailable()
   const state = store.load()
-  if (state.recovery_required || state.project_binding !== projectBinding(store.projectDir)) throw unavailable()
+  if (state.recovery_required) throw unavailable()
+  if (state.project_binding === undefined) throw new Refusal("route_unavailable", REVIEW_PROJECT, 3)
+  if (state.project_binding !== projectBinding(store.projectDir)) throw unavailable()
   // A receipt is internal to the exact pinned process and original project.
   // MCP checks each attempt and membership separately, including retirement.
   if (settling && action === "pull") return state

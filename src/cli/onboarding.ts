@@ -22,7 +22,8 @@ import {
   type Options,
   type ProjectCommand,
 } from "./diagnostic-command.js"
-import { joinCommandFor } from "./join-command.js"
+import { bindProject } from "./project-binding.js"
+import { REVIEW_PROJECT, joinCommandFor } from "./join-command.js"
 
 const usage: Record<ProjectCommand, string> = {
   init: "init [--non-interactive] [--host <id>] [--install] [--id <member>] [--role <role>] [--session <native> | --bind-current] [--channel <name>] [--create-channel] [--status | --verify [--peer <member>] [--challenge <hex>]]",
@@ -33,8 +34,17 @@ const usage: Record<ProjectCommand, string> = {
 }
 const options: Record<ProjectCommand, { flags: string[]; values: string[] }> = {
   init: {
-    flags: ["install", "bind-current", "create-channel", "status", "verify", "non-interactive"],
-    values: ["host", "id", "role", "session", "channel", "peer", "challenge"],
+    flags: [
+      "install",
+      "bind-current",
+      "bind-project",
+      "confirm",
+      "create-channel",
+      "status",
+      "verify",
+      "non-interactive",
+    ],
+    values: ["host", "id", "role", "session", "channel", "peer", "challenge", "revision"],
   },
   doctor: { flags: ["fix"], values: ["port"] },
   diagnostics: { flags: [], values: ["limit"] },
@@ -238,6 +248,9 @@ function setupGuidance(
 async function initialize(projectDir: string, args: Options): Promise<CommandResult> {
   const json = args.has("json")
   const invalid = (detail: string) => refused(json, detail, 2)
+  if (args.has("bind-project")) return bindProject(projectDir, args)
+  if (args.has("revision") || args.has("confirm"))
+    return invalid("Use --revision and --confirm only with --bind-project.")
   const host = args.get("host"),
     id = args.get("id"),
     role = args.get("role"),
@@ -358,6 +371,7 @@ async function initialize(projectDir: string, args: Options): Promise<CommandRes
   if (!current || ![current.state.status, current.orchestration.status].every((s) => ["absent", "ok"].includes(s)))
     return incomplete("Unable to verify project state after setup. Run opencomms doctor.")
   const state = current.state.value
+  const binding = state ? (state.project_binding === current.binding ? "bound" : "review_required") : "absent"
   const selected = channel ? state?.channels[channel] : undefined
   if (selected && relative(selected.worktree, projectDir) !== "")
     return incomplete("This channel belongs to a different worktree. Keep the original host in its project.")
@@ -399,6 +413,7 @@ async function initialize(projectDir: string, args: Options): Promise<CommandRes
   if (install && host && providers.find((p) => p.id === host)?.configuration === "broken")
     guidance.unshift("Configuration needs attention. Run opencomms doctor and check the intended member registration.")
   if (stopped) guidance.unshift("Coordination is stopped. Review the project before resuming.")
+  if (binding === "review_required") guidance.unshift(REVIEW_PROJECT)
   const note = exchange
     ? "Local records confirm a delivered message and a correlated reply."
     : "No matching two-way delivery recorded."
@@ -412,6 +427,7 @@ async function initialize(projectDir: string, args: Options): Promise<CommandRes
       providers,
       connectors,
       registration,
+      project_binding: binding,
       membership:
         id && channel ? (!member ? "absent" : conflict ? "conflict" : member.stale ? "stale" : "joined") : null,
       pin: id ? (!pin ? "absent" : conflict ? "conflict" : pin.host_session_id ? "bound" : "unbound") : null,
@@ -504,7 +520,13 @@ export async function onboardingCommand(
 ): Promise<CommandResult> {
   const json = argv.includes("--json")
   if (!Object.hasOwn(usage, command)) return refused(json, "Unknown project command.", 2)
-  const help = "opencomms " + usage[command] + " [--project <dir>] [--json]"
+  const help =
+    "opencomms " +
+    usage[command] +
+    " [--project <dir>] [--json]" +
+    (command === "init"
+      ? "\nopencomms init --bind-project --project <original-root> [--revision <reviewed-value> --confirm] [--json]"
+      : "")
   const args = parse(command, argv, projectDir)
   if (!args) return refused(json, help, 2)
   if (args.has("help")) return result(json, 0, { usage: help }, [help])

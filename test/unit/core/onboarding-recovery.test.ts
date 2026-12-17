@@ -90,6 +90,8 @@ test("managed worktree records stay project-scoped and a restore cannot orphan a
   assert.ok(createSessionAsOperator(channels, { channel: "work", project_id: "local-project", worktree }).ok)
   state.save(channels)
   assert.equal(diagnosticExport(dir).health.state, "wrong_project")
+  const preview = () => onboardingCommand("init", ["--bind-project", "--project", dir, "--json"], dir)
+  assert.equal((await preview()).code, 1)
   registry.agents.push({
     id: newAgentId(),
     name: "fixture",
@@ -111,6 +113,11 @@ test("managed worktree records stay project-scoped and a restore cannot orphan a
   })
   orchestrator.save(registry)
   assert.equal(diagnosticExport(dir).health.state, "ok")
+  const before = readFileSync(state.file)
+  const scoped = await preview()
+  assert.equal(scoped.code, 0, scoped.output)
+  assert.equal(JSON.parse(scoped.output).status, "bound")
+  assert.deepEqual(readFileSync(state.file), before)
   const rejected = await restore("orchestrator", name, "--confirm")
   assert.equal(rejected.code, 1)
   assert.match(rejected.output, /stop managed runtimes/)

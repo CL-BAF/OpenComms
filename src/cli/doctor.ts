@@ -22,6 +22,7 @@ import { codexConfiguration, detectCodex } from "../adapters/codex/install.js"
 import { detectClaudeCode } from "../adapters/claude-code/install.js"
 import { serverConfiguration } from "../adapters/claude-code/config.js"
 import { detectChatGptDesktop } from "../adapters/chatgpt/install.js"
+import { REVIEW_PROJECT } from "./join-command.js"
 import { VERSION } from "../version.js"
 import { createDefaultManager } from "../integrations/registry.js"
 import { geminiDefaultMember } from "../integrations/adapters/gemini-cli.js"
@@ -472,7 +473,9 @@ export async function doctorReportWithManager(
   const state = docs.state.value
   const checks = [
     check("project", "Project root", "ok", "Selected an existing project directory."),
-    documentCheck("state", "Project state", docs.state.status),
+    state && state.project_binding === undefined
+      ? check("state", "Project state", "warn", REVIEW_PROJECT)
+      : documentCheck("state", "Project state", docs.state.status),
     documentCheck("orchestrator", "Orchestration state", docs.orchestration.status),
     pinsCheck(target, state),
     permsCheck(target),

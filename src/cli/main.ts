@@ -700,6 +700,7 @@ export function runCli(argv: string[]): CliResult {
           "  opencomms channels [--project <dir>]",
           "  opencomms members <channel> [--project <dir>]",
           "  opencomms init [--project <dir>] [--host <host>] [--status|--install] [--json]  # init --help for registration and verification",
+          "  opencomms init --bind-project --project <original-root> [--revision <reviewed-value> --confirm]",
           "  opencomms tui [--project <dir>] [--refresh-ms <500..60000>] [--no-color]",
           "  opencomms doctor [--project <dir>] [--fix] [--port <number>] [--json]",
           "    Inspect before --fix. Rerun doctor after repairs to verify current status.",

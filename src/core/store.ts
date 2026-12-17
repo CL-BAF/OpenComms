@@ -285,7 +285,7 @@ export function validateState(
  * channel in the old directory. Only this fully inert shape is safe to merge
  * automatically: any v2 activity remains authoritative and untouched.
  */
-function isEmptyOperatorState(state: State): boolean {
+export function isEmptyOperatorState(state: State): boolean {
   return (
     !state.coordination_stopped &&
     !state.coordination_epoch &&
@@ -394,6 +394,11 @@ function backfillState(state: State): void {
   }
   if (!Array.isArray(state.errors)) state.errors = []
 }
+
+// Ordinary changes to a loaded legacy document must not adopt the current
+// root as a side effect. Keep this property of the original snapshot even
+// when a different StateStore for the same project commits the write.
+const unboundSnapshots = new WeakSet<State>()
 
 export class StateStore {
   readonly dir: string
@@ -549,6 +554,7 @@ export class StateStore {
       return base
     })
     if (state) {
+      if (state.project_binding === undefined) unboundSnapshots.add(state)
       backfillState(state)
       return state
     }
@@ -558,7 +564,10 @@ export class StateStore {
   }
 
   save(state: State): void {
-    state.project_binding ??= this.binding
+    if (unboundSnapshots.has(state)) {
+      if (state.project_binding !== undefined)
+        throw new Error("Review the original project before binding existing state.")
+    } else state.project_binding ??= this.binding
     saveDocument(this.file, state, this.validate)
   }
 

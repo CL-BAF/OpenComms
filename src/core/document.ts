@@ -122,6 +122,11 @@ function snapshotBytes(file: string): Buffer {
 const snapshotScope = (file: string) => projectBinding(dirname(dirname(file))).slice(0, 16)
 const digest = (raw: Buffer) => createHash("sha256").update(raw).digest("hex")
 
+/** Hash the exact private bytes without creating a backup or triggering a migration. */
+export function snapshotDigest(file: string): string {
+  return digest(snapshotBytes(file))
+}
+
 /** Store immutable, content-addressed copies of the exact on-disk bytes.
  * The caller can hold one project lease across both stores. */
 export function backupDocument<T extends { project_binding?: string }>(

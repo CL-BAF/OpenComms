@@ -1,6 +1,6 @@
 # Set up and verify a project
 
-Run OpenComms from the existing project root. Keep each linked session in its original worktree. Add `--project <existing-directory>` to any command here to select that root explicitly.
+Run OpenComms from the existing project root. If a prior installation has unbound project state, review [the original checkout](MIGRATION.md#legacy-state-without-a-project-binding) with `opencomms init --bind-project --project .` before joining. This preview makes no changes. Keep each linked session in its original worktree. Add `--project <existing-directory>` to any command here to select that root explicitly.
 
 ```sh
 opencomms init --status --json
@@ -61,7 +61,7 @@ opencomms doctor --json
 opencomms diagnostics --json
 ```
 
-Restore replaces one document and retains its previous bytes in a scoped `pre-restore` file. Repeat with `--store orchestrator` and its own backup if needed. Each recovered document starts with coordination stopped. Existing uncertain or in-flight handovers block replacement. A damaged document may contain unreadable history, so check the actual recipients before considering any replay.
+Restore replaces one document and retains its previous bytes in a scoped `pre-restore` file. Review the result before considering a separate `--store orchestrator` restore. Recovering channel state can put previously pending messages on hold. Resolve those outcomes with the original recipients before attempting a second restore. Each recovered document starts with coordination stopped. Existing uncertain or in-flight handovers block replacement. A damaged document may contain unreadable history, so check the actual recipients before considering any replay.
 
 State recovery marks previously pending and in-flight deliveries uncertain and clears the delivery queue. Orchestration recovery disables scheduling, requires confirmation of restored plans, clears remote approvals and rotates the owner token. It marks managed runtime records stopped without touching running processes. Inspect both stores, tasks, host identities and trust before authorising a resume.
 

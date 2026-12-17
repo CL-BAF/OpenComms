@@ -1,63 +1,125 @@
-# Migration Guide (v1 -> v2)
+# Upgrade and recover an OpenComms project
 
-## What changed
+This guide covers the public v1.5.0 build (`8a6d8de`) to v1.6.0, older single-host projects and a controlled return to an earlier installation. **Keep the original project directory, previous software and a complete private copy of the project state.** Upgrading a package and recovering a project are separate operations.
 
-| | v1 (pre-2.x plugin) | v2 (host-neutral) |
-|---|---|---|
-| State dir | `<project>/.opencode-comms/` | `<project>/.opencomms/` |
-| Schema | version 1 | version 2 (member host model) |
-| Members | OpenCode-only | any host (host/surface/delivery_mode/stale_policy) |
-| Staleness | global 5-min window | per-member policy (PUSH keeps window; PULL never ages out) |
-| Hosts | OpenCode only | OpenCode, Claude Code, Claude Desktop, Codex (+ experimental scaffold for ChatGPT) |
+## What changes on disk
 
-## Automatic migration
+| Record                                    | v1.5.0                                                 | v1.6.0                                                                                                                                                                                                  |
+| ----------------------------------------- | ------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `.opencomms/state.json`                   | Channel schema 2                                       | Still 2. Adds a project binding, membership and delivery identity, emergency stop tracking and the `uncertain` delivery state.                                                                          |
+| `.opencomms/orchestrator.json`            | Orchestrator schema 1, task and team template schema 1 | Same version numbers. Adds project binding, optional scheduling, workflow stages, evidence history, transfer checkpoints and recovery records. Missing scheduling settings grant no automatic dispatch. |
+| `.opencomms/archives/`                    | Schema 1, one file per saved channel ID                | Schema 1 with project checks. Legacy archives can lack a binding. A saved archive is separate from the live state backup.                                                                               |
+| `.opencomms/pins/` and host configuration | Member registration, sometimes only a name and host    | Per-member project and optional native-session binding. An existing member name alone cannot identify the active host conversation.                                                                     |
+| Project writes                            | Some orchestration writers used their own lock         | Both stores use the same project lock. Each document is replaced individually. There is no transaction spanning every file.                                                                             |
 
-On the first load of any v2 component, when a VALID v1 state exists and no
-migration marker exists:
+Schema numbers describe a document format. They do **not** guarantee older readers understand later fields, stop conditions, task journals or recovery holds. Never run different versions against the same active workspace.
 
-1. Backup: legacy file copied to `.opencomms/state.v1.bak.json`.
-2. Migrate: v1 channels/messages/queues/timers are preserved verbatim;
-   member rows are enriched with the v2 model (host label from
-   `LEGACY_HOST_ID`, surface `cli`, delivery `push`, host_session_id set,
-   stale_policy `{ window, 5min }` — identical PUSH behavior).
-3. Marker: `.opencomms/MIGRATED_FROM_V1` is written; later loads never
-   re-migrate.
-4. The legacy directory and file are left UNTOUCHED.
-5. A migration notice is recorded in state errors (visible via
-   `opencomms status`).
+## Before changing versions
 
-If an earlier GUI version created only empty, agentless v2 sessions before the
-migration ran, OpenComms safely recovers the v1 state: same-name empty
-placeholders are replaced, unrelated empty placeholders are retained, and the
-previous v2 file is backed up as `state.v2.empty.bak.json`. A v2 state with
-any members, messages, or queued work is never auto-merged.
+1. Identify the exact project root, Git worktree, package or standalone version, coordinator and copies of OpenComms loaded in each host. Record current channel IDs, task owners, paused channels, unresolved handovers and the original host sessions privately. Keep credentials, owner tokens and private session IDs out of Git.
+2. Stop accepting new work. Have the participants finish or explicitly account for existing tasks. Check outstanding messages at the original receivers. If a handover might have reached a host, do not resend it. Leave the work on hold until the outcome can be established.
+3. Stop the project's old writers. Include the browser server, native coordinator, background integrations, plugin and hook activity. Keep the user-owned conversations intact. If a running host cannot safely unload or pause an older writer, defer the cutover. Preserve a working path back to that coordinator while testing the candidate on a disposable project.
+4. Use a trusted local backup method to save the project, uncommitted work and worktrees, all of `.opencomms/`, any `.opencode-comms/`, host configuration and the prior matching integration files. Include archives and pins. Keep this copy outside the live tree in private storage. Verify that it can be read and compare file sizes and hashes before proceeding.
+5. Preserve the previous software and its matching installation instructions. Use a disposable project to rehearse the upgrade. Do not operate on a copied live state tree at a different path or redirect a live host into the rehearsal.
 
-Tests: `test/unit/core/migration.test.ts` (single migration, marker
-discipline, tampered legacy rejected fail-closed, no-legacy no-op).
+**The original v1.5.0 CLI has no `backup` command.** Make the independent copy first. A Git checkout cannot recover ignored state, consumer-side actions or unsaved work.
 
-## Cutover discipline (IMPORTANT)
+## Move a v1.5.0 project to v1.6.0
 
-- **Do not run the pre-1.x plugin after migration.** The old plugin reads
-  only `.opencode-comms/`; it would see pre-migration state. The v2
-  installer replaces the old plugin file in the same install step; if you
-  kept a manual copy, remove it. (The old plugin CANNOT corrupt v2 state —
-  its validator rejects schema v2 and it never writes it — but it would
-  show stale, empty channels and confuse users.)
-- The v2 OpenCode installer (`install.mjs` / `opencomms install opencode`)
-  copies the new plugin over the old path and registers it in
-  `opencode.json`; re-run it after upgrading.
+1. Use the reviewed v1.6.0 build for your installation method. Verify `opencomms version` and which executable the shell resolves. The npm build requires Node.js 22.14.0 or newer. Host-side Node scripts can still need Node when the coordinator is standalone. The public OpenCode plugin targets V1, `>=1.18.0 <2`. Keep a desktop shell and coordinator from the same build.
+2. From the original project root, run the candidate's read-only checks before normal operation.
 
-## Rollback
+   ```sh
+   opencomms doctor --project . --json
+   opencomms diagnostics --project . --json
+   opencomms init --status --project . --json
+   ```
 
-Not automatic. To roll back manually: uninstall v2 components, restore
-`state.v1.bak.json` over `.opencode-comms/state.json`, reinstall the 1.x
-plugin. Channels/members created AFTER migration exist only in v2 state
-and will not appear under v1.
+   Inspect both document statuses, detected integration versions, pending, in-flight and uncertain counts, identity conflicts and any existing stop. Keep the reports private. `doctor --fix` changes supported installations. Review its scope separately.
 
-## Multi-project safety
+3. If the project has valid current-format documents, make additional verified snapshots with `opencomms backup --project . --json`. Retain its output with the independent copy. A project with only the old `.opencode-comms/` directory follows the [legacy path](#import-a-legacy-schema-1-channel-file).
+4. Review the original root and worktree before allowing a write. A successful save can record a binding derived from the canonical absolute path. Existing bound records from another location are refused. Do not strip a binding, edit a native ID, rename backups or move state between worktrees to remove a refusal.
+5. Review **Integrations** or [project setup](ONBOARDING.md) for each host. Update the project files using the selected build. Keep custom settings and inspect file changes before granting trust. Reload only through supported host controls. A running MCP server or loaded plugin can still use its previous code. An installed hook cannot retroactively replay a session-start event.
+6. Compare each OpenComms member to its original host and channel. For an existing Claude Code or Codex member that needs native binding, use the same member name and the [existing-session instructions](GUI.md#coordinate-two-existing-sessions). An additional member can need its own host configuration. An existing different binding requires separate, explicit review of the prior session and outstanding deliveries. Never use a guessed ID.
+7. Inspect the channel timeline and task journal. Resolve interrupted handoffs and uncertain deliveries before releasing new work. Confirm two-way communication with a [fresh challenge and reply](ONBOARDING.md#confirm-a-real-exchange). Recheck managed session ownership and current availability, then review policy before intentionally enabling scheduling. Enabling it can dispatch existing plans and consume provider quota.
 
-Migration is per project directory (state lives under the project), so
-migrating one project never touches another. The lock file (`.state.lock`)
-and atomic writes are unchanged; mixed versions across DIFFERENT projects
-are safe, mixed versions in ONE project are the unsupported cutover window
-above.
+### Legacy state without a project binding
+
+Some v1.5.0 files are structurally valid but contain no `project_binding`. Older orchestrator documents also have to match the local node derived from their original worktree. Unbound legacy state provides less evidence of origin than a bound file. Check its provenance separately.
+
+The `linked` command checks the native session, its member pin **and** the project document. Ordinary channel updates and member registration preserve the unbound state of an older document. A newly created v1.6.0 document receives its binding on first save. If `doctor` or `init --status` reports that the project needs review, the local operator can bind it without joining, pausing or recreating a channel.
+
+1. Confirm that this is the original checkout. Use the exact original path spelling, including capitalization on Windows, because older local node records can depend on it. Preserve the old files and keep linked conversations open. Stop competing writers. Check the original receiving hosts for outstanding deliveries.
+2. From the original root, run the read-only preview.
+
+   ```sh
+   opencomms init --bind-project --project . --json
+   ```
+
+3. Check the reported directory and channel count against the project you reviewed. A `bound` result needs no change. For `review_required`, use the returned `revision` from this exact checkout in place of `REVIEWED_REVISION`.
+
+   ```sh
+   opencomms init --bind-project --project . --revision REVIEWED_REVISION --confirm --json
+   opencomms doctor --project . --json
+   ```
+
+4. Keep the reported private backup. A changed project or document needs a fresh review. The operation checks the absolute worktree of every channel, refuses in-flight delivery or a possible schema 1 import over empty channels and adds only the root binding. Existing schema 2 activity takes precedence over an old schema 1 directory. Keep both directories intact. It leaves the orchestration journal, emergency stop, memberships, pins and retained envelopes unchanged. The revision identifies a reviewed file. It cannot establish who originally wrote that file.
+5. Recheck the current host pin. Join only from the original host if the member is absent. Older pending messages may lack the recipient evidence needed for a linked preview or pull. Check the original recipient and preserve unresolved entries for review.
+
+If the project was moved, the worktree is missing or a different root is recorded, keep both copies and return to the original directory. Do not edit JSON, switch conversations or force a fresh channel to get past a binding refusal.
+
+## Import a legacy schema 1 channel file
+
+The old layout is `.opencode-comms/state.json`. **Schema 1 in that directory is different from the current orchestrator's schema 1.** Check and copy the original file before the first normal channel-store load. Read-only diagnostic inspection alone does not perform the import.
+
+[StateStore](../src/core/store.ts) checks for a legacy file when `.opencomms/MIGRATED_FROM_V1` is absent. Under the project lock it validates both inputs.
+
+- A valid current conversation wins. The only automatic merge is an inert current document with no membership, messages, nonempty queues, delivery receipts or emergency coordination state, and only active, unpaused placeholders. Real legacy channels replace same-name placeholders. Unrelated empty placeholders are retained.
+- The importer preserves the original legacy bytes as `.opencomms/state.v1.bak.json` and, for the placeholder case, the former current file as `state.v2.empty.bak.json`. A pre-existing backup with different bytes blocks migration. The original legacy file remains in place.
+- The imported members use the legacy host label, CLI surface, push delivery, original session identity and a five-minute age window. The importer carries over channels, retained messages, queues and timer data. It fills missing defaults and converts older role-keyed timer data where possible. It records a migration notice.
+- The importer writes schema 2 with `migrated_from_v1` before creating the marker. If that final marker write is interrupted, a later load can recreate it from the imported document without importing the old channels again. Never delete the marker to force another import.
+- Invalid legacy input is left alone. With no current document a load can return an empty in-memory state and an error notice. **Stop if expected channels are missing.** Preserve both directories and resolve the source problem before creating new work. A malformed current document instead requires recovery.
+
+The migration copies are separate from the scoped recovery snapshots below. The CLI will refuse a legacy backup name as a `restore` source.
+
+## Backups and recovery
+
+### Know what was captured
+
+`opencomms backup --project . --json` checks both present documents under one project lock. Use `--store state` or `--store orchestrator` for one. The result lists `backups` with `store`, `file`, `sha256` and `size_bytes`, plus `absent`. A selected damaged or foreign document, unsafe file or no documents to copy can cause refusal. Check every result. Two files are written individually, so an interrupted run can leave only one copy.
+
+The backup contains the exact validated bytes from disk. Identical snapshots can share a file. Current names have the form `state.backup.<project-scope>.<sha256>.json` or `orchestrator.backup.<project-scope>.<sha256>.json` inside `.opencomms/`. The scope is tied to the project path. A digest detects changes to the bytes. Protect the source and retained digest independently. These local copies contain private project data and may include owner credentials. They exclude archives, logs, pins, host settings and working files.
+
+If the application rejects a current document, a normal load can retain its bytes in a content-addressed `unreadable` or `rejected` file and return a stopped recovery view. Read-only diagnostics do not create those copies. A path, permission or size failure may prevent any recovery copy. The 256 MiB per-document ceiling is independent of the record counts. Never treat a recovery view as an empty project, delete the lock to force access or start editing saved JSON.
+
+### Restore only after reconciling work
+
+1. Stop coordinators, service activity and managed runtimes safely. Preserve an independent copy of the current files, even damaged ones. Check both stores and the original hosts. The guard refuses visible in-flight or uncertain deliveries and unfinished dispatches or transfers. Restoring the journal also requires no running tasks, pending managed lifecycle operations or active managed agents. Damaged or missing bytes can hide activity from these checks.
+2. Identify which **one** document needs recovery. Match the original project, store, exact filename and trusted digest. Use the [restore syntax](ONBOARDING.md#back-up-and-recover). Pass the basename inside `.opencomms/`, never an absolute path. The CLI accepts scoped `backup` and `pre-restore` files for that store and requires `--confirm`. An invalid retained copy may be useful for diagnosis without being eligible for restoration.
+3. Restore preserves the previous bytes when present and stops coordination in the replaced document. It leaves the other file and real host processes unchanged. Inspect both documents again. Replacing both files is **not** an atomic rollback. Restoring queued state can introduce holds that prevent a second restore. Never acknowledge or reject an unknown delivery merely to clear this guard.
+4. Check the effects for the selected store.
+
+   | Restored document     | Required checks before authorising a resume                                                                                                                                                                                                                                                                                                                                                      |
+   | --------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+   | Channel state         | Pending and in-flight envelopes become `uncertain`. Existing uncertain outcomes stay unresolved. The queue is cleared. Check the original receivers and attempts. A retired or unproven route cannot be retried. Use [orphan recovery](engineering/v1.6.0/ORPHAN_RECOVERY.md) for a missing channel.                                                                                             |
+   | Orchestration journal | Managed records are marked stopped. Previous remote approvals and grants are cleared, pairing requests and codes are reset and the owner token rotates. Scheduling and fallback are off. Restored scheduled tasks require confirmation. Check whether any work already ran, including after the snapshot. Verify task revisions and [interrupted handoffs](engineering/v1.6.0/TASK_RECOVERY.md). |
+
+5. Check host identity, current channel IDs, independent review records, dependencies and ownership against the actual work. Reapprove trust only when justified. Resume coordination deliberately with an operator console. Recheck individual channel pauses. Managed relaunch and automatic scheduling need their own decisions.
+
+If a restore reports that the write happened but the stop could not be confirmed, keep writers stopped. Inspect the files and reread the current state before any further change.
+
+## Return to an earlier build
+
+There is no automatic backwards converter. The previous reader may ignore a delivery hold or emergency gate, requeue a handover or write state without a new identity field. Even successful parsing cannot prove a safe downgrade.
+
+- **Before any candidate writes**, verify the state and configuration hashes still match the pre-upgrade copy. Restore the earlier application together with its matching plugin, MCP, hook and desktop components. Resume only after checking the original channel, session and project.
+- **After any candidate writes**, first stop activity, preserve the complete current tree separately and reconcile work performed since the earlier backup. Provider actions and edits survive a state rollback. Prefer repairing the current version. If the operator chooses to revert, recover the complete matching pre-upgrade snapshot to the original location while all writers are stopped. Preserve later edits, evidence and messages separately. Never give an older build the newer live stores or merge the two JSON histories. If no coherent prior snapshot exists, keep the new state and seek project-specific recovery.
+- **For a schema 1 return**, preserve the complete schema 2 tree and the legacy directory. Check the untouched original against the saved pre-import copy before using the original software. Activity after import exists only in the newer history. Do not overwrite an independently changed legacy file.
+
+## Verification scope
+
+An isolated fixture generated by the public `8a6d8de` engine and stores was opened by `f424968`. Both pre-write snapshots matched the original bytes. The new build preserved the owner credential on load, disabled automatic scheduling by default and held a legacy in-flight message without replay. Outstanding delivery blocked both restores. After an explicit fixture resolution, journal restoration rotated the owner credential and channel restoration put both old pending and in-flight records on hold with an empty queue. This exercise used synthetic local records and no provider accounts.
+
+A second fixture used the original v1.5.0 store and member registration, then the new CLI. It reproduced the join refusal with a scoped pin and unbound state. After the read-only review and explicit confirmation, the original backup bytes, pins and orchestration journal matched, and the synthetic member joined exactly once. The [binding regression suite](../test/unit/core/project-binding.test.ts) covers stale approvals, conflicting backups and outstanding handovers.
+
+Regression sources include [legacy cutover](../test/unit/core/migration.test.ts), [verified backups and recovery](../test/unit/core/onboarding-recovery.test.ts), [emergency coordination](../test/unit/core/coordination-state.test.ts) and [scheduler lifecycle](../test/unit/core/scheduler-lifecycle.test.ts). See the [architecture](ARCHITECTURE.md) and [delivery protocol](PROTOCOL.md) for the underlying checks.
