@@ -83,7 +83,6 @@ coordinator binary. A missing or linked executable fails closed.
 
 The sidecar builder targets Windows x64 and Linux x86_64. The manual release
 workflow targets NSIS on Windows and a standalone CLI archive on Linux.
-Linux desktop packaging still needs PNG icons and platform verification.
 The release builder prepares the platform executable and SHA256SUMS.
 The native packaging hook compiles the
 shared offline frontend, then verifies the release checksum, version,
@@ -105,6 +104,47 @@ The sidecar target can also be supplied explicitly with
 Cross-compiling an unverified sidecar is unsupported. Generated binaries
 stay out of Git. Automatic updates remain disabled until release provenance,
 signatures and safe rollback can be verified.
+
+### Windows coordinator builds
+
+Use the exact Node version in `package.json` under `engines.buildNode`.
+For a signed Node distribution, the release builder needs Windows SDK
+SignTool in the versioned Windows Kits directory. To verify a standalone
+build in a fresh directory without invoking an installer, run
+`node scripts/build-exe.mjs --out test/output/unsigned-check --require-unsigned`.
+
+The builder follows the [Node SEA procedure](https://nodejs.org/download/release/v22.14.0/docs/api/single-executable-applications.html)
+on a new private copy of Node. It removes the inherited signature using
+[SignTool](https://learn.microsoft.com/en-us/windows/win32/seccrypto/signtool#remove-command-options)
+before injection, checks the resulting executable for a remaining certificate
+table and runs its version command. It leaves the installed Node binary alone.
+If the SDK is unavailable, `npm run build:exe` permits a local-only build
+with a warning. The Windows release command stops when it cannot produce a
+clean unsigned image. Neither command signs OpenComms or verifies its publisher.
+
+### Linux desktop packaging
+
+On a Linux x86_64 build host, prepare the [Tauri system dependencies](https://v2.tauri.app/start/prerequisites/#linux)
+and development dependencies above. Run these commands from the repository
+root. The frontend hook generates [RGBA icons](https://v2.tauri.app/develop/icons/)
+from the project drawing automatically. The first command can also be run
+alone to prepare the icons before a direct Cargo check.
+
+```sh
+node scripts/make-icon.mjs --linux
+npm run build:release
+node scripts/build-shell-asset.mjs
+node scripts/test-native-assets.mjs
+node scripts/build-desktop-sidecar.mjs --target x86_64-unknown-linux-gnu
+cargo test --locked --manifest-path desktop/src-tauri/Cargo.toml
+npm run tauri --prefix desktop -- build --target x86_64-unknown-linux-gnu --bundles deb,appimage -- --locked
+```
+
+Tauri merges `src-tauri/tauri.linux.conf.json` on Linux. The four generated
+PNGs under `desktop/src-tauri/icons` stay out of Git. The existing Windows
+ICO assets remain untouched. Check the Debian and AppImage outputs on Linux,
+including project selection, WebKit rendering, coordinator startup and exit.
+Linux desktop packaging and installed behaviour still require platform testing.
 
 ### Local Windows builds without an installer
 

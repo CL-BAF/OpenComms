@@ -17,7 +17,7 @@ The locked Windows desktop application compiled and the NSIS installer was built
 | Hidden Windows WebView2                       | Passed                 | Three consecutive runs in 2.23 s, 2.19 s and 2.19 s using WebView2 159.0.4402.55. All three removed their private profiles.                                                                                                                     |
 | Installer preflight                           | Passed                 | A missing disposable-profile opt-in, unknown argument, duplicate flag and missing installer each stopped before setup. The hidden workflow rejected missing consent, missing coordinator or cached-dependency substitutions.                    |
 | Installed WebView, real uninstall and signing | Untested               | Require a disposable Windows account, final assets and a matching WebView2 driver.                                                                                                                                                              |
-| Linux GUI and packages                        | Untested               | Require Linux system libraries, PNG assets, a native sidecar, GTK/WebKit tests and package verification. The Linux CLI archive is a separate deliverable.                                                                                       |
+| Linux GUI and packages                        | Untested               | RGBA assets verified on Windows. Linux requires its system libraries, native sidecar, GTK/WebKit tests and package verification. The Linux CLI archive is a separate deliverable.                                                               |
 
 ## Private build inputs and results
 
@@ -85,7 +85,7 @@ Three restricted-session attempts hit the 65 second process timeout before the w
 1. Use a trusted build environment with the locked npm and Rust packages available. Prepare frontend and sidecar assets using the [desktop build instructions](../../../desktop/README.md). The [Tauri sidecar format](https://v2.tauri.app/develop/sidecar/) requires the target suffix on the staged executable.
 2. Run `cargo test --locked --manifest-path desktop/src-tauri/Cargo.toml` and `node scripts/test-desktop-bridge.mjs --coordinator dist-release/opencomms.exe` on the Windows build. The manual workflow runs these before building the NSIS package. Verify the final release bytes again whenever the UI or coordinator changes.
 3. Use only a disposable Windows account. The [external Tauri WebDriver route](https://v2.tauri.app/develop/tests/webdriver/) requires `tauri-driver` and a compatible Edge driver. The release workflow sets `OPENCOMMS_DISPOSABLE_WINDOWS_PROFILE=1` for the installed smoke step. Run `node scripts/test-native-release.mjs --installer <NSIS.exe> --native-driver <msedgedriver.exe> --powershell <pwsh.exe>` with the matching GUI, coordinator and offline assets available. The script checks hashes, project selection, persistent channel state, release identity, refusal of unknown commands, direct child ownership, clean shutdown, window settings and project preservation across uninstall. Inspect `.verification/native-release-summary.json`. This step changes the account's installer records.
-4. The desktop bundle requests Debian and AppImage targets. Only `icon.ico` is present. [Tauri’s icon requirements](https://v2.tauri.app/develop/icons/) specify square 32-bit RGBA PNGs for Linux. Prepare and validate those assets and test each package on Linux before claiming support.
+4. Generate the PNGs and verify both Debian and AppImage packages on a Linux x86_64 host following the [Linux desktop build sequence](../../../desktop/README.md#linux-desktop-packaging). Include installed icon discovery and launch from the desktop environment.
 
 ## Operational decisions
 
@@ -94,6 +94,24 @@ The webview retains only the project picker and named orchestration calls. The s
 Closing the main window still stops the coordinator. [Tauri system tray support](https://v2.tauri.app/learn/system-tray/) requires the tray feature. Keeping a coordinator alive after close also needs explicit operator controls, a visible exit action and platform tests. No tray, background service or notification permission was enabled.
 
 The updater stays disabled. [Tauri’s updater](https://v2.tauri.app/plugin/updater/#signing-updates) requires signed updates and a verification key. No signing trust root, approved update endpoint, release provenance verification or tested rollback is configured. Keep manual installation until those conditions are met.
+
+## Release asset checks
+
+These isolated checks used the `3363753` sources plus the packaging changes on Windows x64, Node 22.14.0 and Windows SDK 10.0.26100.0. They did not install software or produce a signed release.
+
+### Windows executable
+
+The original build passed the version smoke despite reporting a corrupted signature during resource injection. The output still contained the installed Node image’s [PE certificate table](https://learn.microsoft.com/en-us/windows/win32/debug/pe-format#the-attribute-certificate-table-image-only) entry at offset 83,334,144 with length 10,392. The local build now follows [Node’s SEA instructions](https://nodejs.org/download/release/v22.14.0/docs/api/single-executable-applications.html) and invokes [SignTool remove /s](https://learn.microsoft.com/en-us/windows/win32/seccrypto/signtool#remove-command-options) on a fresh, exclusive copy before postject. It checks the certificate directory again after injection.
+
+1. `node scripts/build-exe.mjs --out test/output/unsigned-check --require-unsigned` ran successfully. Two isolated builds both returned `opencomms 1.6.0 (state schema v2)`. Each produced an unsigned 86,712,832-byte executable with SHA-256 `4f7cf426bc1af2b01fc4e45ffd02aa9e9de9c5d3635d1cb7c1122c39605c0292`. Independent header reads confirmed zero offset and length. The postject warning disappeared. The original Node binary retained its earlier SHA-256.
+2. With the SDK directory unavailable to a child process, the same release gate stopped before compilation. The existing output hash stayed unchanged. With the developer-only fallback, the smoke ran with an explicit distribution warning and retained the original invalid certificate entry. Discard that output for any release.
+3. The separate esbuild CommonJS warning for `import.meta.dirname` remains. Its anchor lookup is conditional on running outside SEA. No signing, publisher validation, installer test or provenance assertion follows from this smoke.
+
+### Linux icons
+
+[Tauri’s Linux platform configuration](https://v2.tauri.app/reference/config/) selects four PNGs generated from the existing project drawing. The [icon requirements](https://v2.tauri.app/develop/icons/) call for square RGBA files. With the Linux target selected for the frontend hook on Windows, `node scripts/build-shell-asset.mjs` and `node scripts/test-native-assets.mjs` passed. A separate System.Drawing decode verified 32, 128, 256 and 512 pixel squares, transparent corners, opaque dark tiles and green status dots. Both tracked ICOs retained their original bytes.
+
+`node --test --test-concurrency=1 dist-test/test/unit/core/release-assets.test.js dist-test/test/unit/core/release.test.js` passed 9/9 after compiling to an isolated equivalent of `dist-test`. The fixtures cover repeat generation, PNG chunk checksums, dimensions, RGBA values, existing Windows artwork, malformed PE headers, SDK discovery, linked output refusal, the missing-SDK release guard, and existing release checks. No Linux runtime, AppImage or Debian package was exercised.
 
 ## Recovery after a workspace change
 

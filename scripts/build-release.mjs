@@ -25,7 +25,8 @@ if (process.platform === "linux" && process.arch !== "x64")
 mkdirSync(outDir, { recursive: true })
 const node = process.execPath
 const buildExe = join(repoRoot, "scripts", "build-exe.mjs")
-execFileSync(node, [buildExe, "--out", "dist-release"], { cwd: repoRoot, stdio: "inherit" })
+const gate = process.platform === "win32" ? ["--require-unsigned"] : []
+execFileSync(node, [buildExe, "--out", "dist-release", ...gate], { cwd: repoRoot, stdio: "inherit" })
 
 const exe = join(outDir, process.platform === "win32" ? "opencomms.exe" : "opencomms")
 if (!existsSync(exe)) throw new Error(`Release executable missing: ${exe}`)

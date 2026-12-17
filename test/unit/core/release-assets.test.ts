@@ -1,0 +1,203 @@
+import { test, type TestContext } from "node:test"
+import assert from "node:assert/strict"
+import { execFileSync, spawnSync } from "node:child_process"
+import {
+  copyFileSync,
+  existsSync,
+  linkSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  readdirSync,
+  realpathSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs"
+import { dirname, join } from "node:path"
+import { fileURLToPath, pathToFileURL } from "node:url"
+import { crc32, inflateSync } from "node:zlib"
+
+function repositoryRoot(start: string): string {
+  for (let current = start; current !== dirname(current); current = dirname(current)) {
+    if (
+      existsSync(join(current, "scripts", "make-icon.mjs")) &&
+      existsSync(join(current, "desktop", "src-tauri", "tauri.conf.json"))
+    )
+      return current
+  }
+  throw new Error("Cannot locate the OpenComms packaging sources.")
+}
+const root = repositoryRoot(dirname(fileURLToPath(import.meta.url)))
+const scripts = join(root, "scripts")
+const tauri = join(root, "desktop", "src-tauri")
+const builder = await import(pathToFileURL(join(scripts, "build-exe.mjs")).href)
+
+function fixture(t: TestContext): string {
+  const dir = join(root, "test", "output")
+  mkdirSync(dir, { recursive: true })
+  const scratch = mkdtempSync(join(realpathSync.native(dir), "release-assets-"))
+  t.after(() => rmSync(scratch, { recursive: true, force: true, maxRetries: 3 }))
+  mkdirSync(join(scratch, "scripts"))
+  return scratch
+}
+
+function verifyPng(bytes: Buffer, size: number) {
+  assert.equal(bytes.toString("hex", 0, 8), "89504e470d0a1a0a")
+  let offset = 8
+  const chunk = (name: string) => {
+    const end = offset + 8 + bytes.readUInt32BE(offset)
+    assert.equal(bytes.toString("ascii", offset + 4, offset + 8), name)
+    assert.equal(crc32(bytes.subarray(offset + 4, end)), bytes.readUInt32BE(end))
+    const value = bytes.subarray(offset + 8, end)
+    offset = end + 4
+    return value
+  }
+  const header = chunk("IHDR")
+  assert.equal(header.readUInt32BE(0), size)
+  assert.equal(header.readUInt32BE(4), size)
+  assert.deepEqual([...header.subarray(8)], [8, 6, 0, 0, 0])
+  const stride = size * 4 + 1
+  const pixels = inflateSync(chunk("IDAT"), { maxOutputLength: stride * size })
+  assert.equal(pixels.length, stride * size)
+  assert.equal(chunk("IEND").length, 0)
+  assert.equal(offset, bytes.length)
+  for (let y = 0; y < size; y++) assert.equal(pixels[y * stride], 0)
+  const pixel = (x: number, y: number) =>
+    pixels.readUInt32BE(Math.round(y * size) * stride + 1 + Math.round(x * size) * 4)
+  assert.equal(pixel(0, 0), 0)
+  assert.equal(pixel(0.5, 0.5), 0x1c1c1cff)
+  assert.equal(pixel(0.5, 0.23), 0xe8e8e8ff)
+  assert.equal(pixel(0.72, 0.76), 0x7fa878ff)
+}
+
+test("Linux produces repeatable RGBA icons from the project drawing and leaves the Windows ICO and module intact", (t) => {
+  const scratch = fixture(t)
+  const generator = join(scratch, "scripts", "make-icon.mjs")
+  copyFileSync(join(scripts, "make-icon.mjs"), generator)
+  const generate = (...args: string[]) =>
+    execFileSync(process.execPath, [generator, ...args], { cwd: scratch, windowsHide: true, timeout: 15000 })
+  generate()
+  const original = readFileSync(join(root, "assets", "opencomms.ico"))
+  assert.deepEqual(readFileSync(join(tauri, "icons", "icon.ico")), original)
+  const embedded = join(scratch, "src", "cli", "icon-base64.ts")
+  const before = readFileSync(embedded)
+  const config = JSON.parse(readFileSync(join(tauri, "tauri.linux.conf.json"), "utf8"))
+  assert.deepEqual(config.bundle.targets, ["deb", "appimage"])
+  const icons = new Map([
+    ["icons/32x32.png", 32],
+    ["icons/128x128.png", 128],
+    ["icons/128x128@2x.png", 256],
+    ["icons/icon.png", 512],
+  ])
+  assert.deepEqual(config.bundle.icon, [...icons.keys()])
+  const png = (file: string) => readFileSync(join(scratch, "desktop", "src-tauri", file))
+  generate("--linux")
+  const first = [...icons.keys()].map(png)
+  for (const [file, size] of icons) verifyPng(png(file), size)
+  generate("--linux")
+  assert.deepEqual([...icons.keys()].map(png), first)
+  assert.deepEqual(readFileSync(join(scratch, "assets", "opencomms.ico")), original)
+  assert.deepEqual(readFileSync(embedded), before)
+})
+
+test("Windows release gate rejects malformed headers and treats either nonzero certificate field as present", (t) => {
+  const file = join(fixture(t), "header.dat")
+  const check = (bytes: Buffer) => {
+    writeFileSync(file, bytes)
+    return builder.hasCertificateTable(file)
+  }
+  assert.throws(() => check(Buffer.alloc(0)), /Truncated/)
+  assert.throws(() => check(Buffer.alloc(64)), /Windows executable/)
+  for (const directories of [96, 112]) {
+    // A header fixture with no certificate data or executable code.
+    const header = Buffer.alloc(64 + 24 + directories + 16 * 8)
+    header.write("MZ", 0)
+    header.writeUInt32LE(64, 60)
+    header.write("PE", 64)
+    header.writeUInt16LE(directories + 16 * 8, 64 + 20)
+    header.writeUInt16LE(directories === 96 ? 0x10b : 0x20b, 64 + 24)
+    const start = 64 + 24 + directories
+    assert.throws(() => check(header), /certificate directory/)
+    header.writeUInt32LE(16, start - 4)
+    assert.equal(check(header), false)
+    header.writeUInt32LE(1, start + 32)
+    assert.equal(check(header), true)
+    header.writeUInt32LE(0, start + 32)
+    header.writeUInt32LE(1, start + 36)
+    assert.equal(check(header), true)
+    assert.throws(() => check(header.subarray(0, -1)), /Truncated/)
+  }
+})
+
+test("SDK discovery requires an absolute versioned Windows Kits directory and matching architecture", (t) => {
+  const scratch = fixture(t)
+  const path = (version: string) => join(scratch, "Windows Kits", "10", "bin", version, "x64", "signtool.exe")
+  for (const version of ["10.0.9000.0", "10.0.26100.0", "10.0.99999.0-dev"]) {
+    mkdirSync(dirname(path(version)), { recursive: true })
+    writeFileSync(path(version), "")
+  }
+  assert.equal(builder.findSignTool(scratch, "x64"), path("10.0.26100.0"))
+  assert.equal(builder.findSignTool(scratch, "arm64"), undefined)
+  assert.equal(builder.findSignTool(".", "x64"), undefined)
+  assert.equal(builder.findSignTool(undefined, "x64"), undefined)
+})
+
+test("linked executable or README outputs stop a build before copying Node", (t) => {
+  const scratch = fixture(t)
+  const build = join(scratch, "scripts", "build-exe.mjs")
+  copyFileSync(join(scripts, "build-exe.mjs"), build)
+  writeFileSync(join(scratch, "package.json"), JSON.stringify({ engines: { buildNode: process.versions.node } }))
+  const original = join(scratch, "unrelated")
+  writeFileSync(original, "untouched")
+  for (const name of ["README.txt", process.platform === "win32" ? "opencomms.exe" : "opencomms"]) {
+    const target = join(scratch, name + "-dir")
+    mkdirSync(target)
+    linkSync(original, join(target, name))
+    const result = spawnSync(process.execPath, [build, "--out", target], {
+      cwd: scratch,
+      env: { ...process.env, "ProgramFiles(x86)": join(scratch, "missing-sdk"), OPENCOMMS_NPM_CLI: original },
+      encoding: "utf8",
+      windowsHide: true,
+      timeout: 15000,
+    })
+    assert.ifError(result.error)
+    assert.equal(result.status, 1)
+    assert.match(result.stderr, /without linked artifacts/)
+    assert.deepEqual(readdirSync(target), [name])
+    assert.equal(readFileSync(original, "utf8"), "untouched")
+  }
+})
+
+test("a missing Windows SDK stops a signed Node release before compilation and preserves prior artifacts", (t) => {
+  const pkg = JSON.parse(readFileSync(join(root, "package.json"), "utf8"))
+  if (
+    process.platform !== "win32" ||
+    process.versions.node !== pkg.engines.buildNode ||
+    !builder.hasCertificateTable(process.execPath)
+  ) {
+    return t.skip("Requires the signed, pinned Windows Node distribution")
+  }
+  const scratch = fixture(t)
+  const target = join(scratch, "dist-release")
+  mkdirSync(target)
+  writeFileSync(join(target, "opencomms.exe"), "previous output")
+  writeFileSync(join(scratch, "package.json"), JSON.stringify(pkg))
+  for (const file of ["build-release.mjs", "build-exe.mjs"]) {
+    copyFileSync(join(scripts, file), join(scratch, "scripts", file))
+  }
+  const stop = join(scratch, "stop.cjs")
+  writeFileSync(stop, 'throw new Error("Unexpected npm invocation")')
+  const result = spawnSync(process.execPath, [join(scratch, "scripts", "build-release.mjs")], {
+    cwd: scratch,
+    env: { ...process.env, "ProgramFiles(x86)": join(scratch, "missing-sdk"), OPENCOMMS_NPM_CLI: stop },
+    encoding: "utf8",
+    windowsHide: true,
+    timeout: 15000,
+  })
+  assert.ifError(result.error)
+  assert.equal(result.status, 1)
+  assert.match(result.stderr, /Windows SDK SignTool missing.*Windows release build stopped/)
+  assert.doesNotMatch(result.stderr, /Unexpected npm invocation/)
+  assert.deepEqual(readdirSync(target), ["opencomms.exe"])
+  assert.equal(readFileSync(join(target, "opencomms.exe"), "utf8"), "previous output")
+})
