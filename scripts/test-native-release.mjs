@@ -16,6 +16,7 @@ import { createServer } from "node:net"
 import { homedir } from "node:os"
 import { basename, join, relative, resolve } from "node:path"
 import { fileURLToPath } from "node:url"
+import { releaseChecks } from "./test-native-selectors.mjs"
 
 if (process.platform !== "win32") throw new Error("The native release smoke test requires Windows and WebView2.")
 if (process.env.OPENCOMMS_DISPOSABLE_WINDOWS_PROFILE !== "1")
@@ -198,6 +199,14 @@ async function fill(selector, text) {
   await webdriver("POST", `/session/${session}/element/${id}/clear`, {})
   await webdriver("POST", `/session/${session}/element/${id}/value`, { text })
 }
+const ui = releaseChecks({
+  click,
+  fill,
+  // Serialize only the fixed test predicates. The project and version travel
+  // as WebDriver arguments and never form part of the script.
+  wait: (predicate, value, description) =>
+    waitFor(() => execute("return (" + predicate.toString() + ")(arguments[0]);", [value]), description),
+})
 async function invoke(cmd, args = {}) {
   return webdriver("POST", `/session/${session}/execute/async`, {
     script:
@@ -357,13 +366,7 @@ try {
   session = opened.sessionId
   assert.ok(session, "WebDriver did not create a native WebView session.")
   await webdriver("POST", `/session/${session}/timeouts`, { script: 125_000, implicit: 0, pageLoad: 60_000 })
-  await waitFor(
-    () =>
-      execute(
-        "return !!window.__TAURI__?.core?.invoke && typeof renderRoute==='function' && !!document.querySelector('#projectBtn');",
-      ),
-    "offline console boot",
-  )
+  await ui.ready()
   const pageUrl = await webdriver("GET", `/session/${session}/url`)
   assert.ok(!/^https?:\/\/(localhost|127\.0\.0\.1)(:|\/)/i.test(pageUrl), "Native GUI loaded a loopback HTTP page.")
   check("installed WebView loads bundled GUI and real Tauri IPC")
@@ -380,24 +383,10 @@ try {
   )
   check("installed GUI script matches the current offline asset build")
 
-  await click("#projectBtn")
-  await fill("#projectPathInput", project)
-  await click('#modalForm button[type="submit"]')
-  await waitFor(
-    () =>
-      execute(
-        "return !document.querySelector('#modalForm') && document.querySelector('#projectPath').textContent===arguments[0];",
-        [project],
-      ),
-    "project selected through GUI",
-  )
+  await ui.select(project)
   check("GUI project selection rebinds the packaged coordinator")
 
-  await click('[data-nav="sessions"]')
-  await click("#newBtnInline")
-  await fill("#sessionName", "native-release-smoke")
-  await click('#modalForm button[type="submit"]')
-  await waitFor(() => visible('[data-open="native-release-smoke"]'), "created session card")
+  await ui.createChannel()
   const statePath = join(project, ".opencomms", "state.json")
   assert.ok(
     JSON.parse(readFileSync(statePath, "utf8")).channels["native-release-smoke"],
@@ -416,16 +405,7 @@ try {
   assert.equal(diagnostics.result.data.version, version)
   assert.equal(diagnostics.result.data.port, null, "Native bridge unexpectedly reported a network listener.")
   assert.ok(diagnostics.result.id && diagnostics.result.request_id, "Coordinator response lacks correlation metadata.")
-  await click('[data-nav="settings"]')
-  await click('[data-tab="diagnostics"]')
-  await waitFor(
-    () =>
-      execute(
-        "return Array.from(document.querySelectorAll('.diagnostic-row')).some(e=>e.textContent.includes('OpenComms version')&&e.textContent.includes(arguments[0]));",
-        [version],
-      ),
-    "current GUI Diagnostics version",
-  )
+  await ui.diagnostics(version)
   check("packaged GUI and coordinator report the release version")
 
   const capability = await invoke("capabilities")

@@ -42,7 +42,7 @@
     "test:vendor": "npm run build && npm run build:test && node --test --test-concurrency=1 dist-test/test/live/managed-vendor.test.js",
     "test:all": "npm run build && npm run build:test && node --test --test-concurrency=1 --test-timeout=300000 \"dist-test/test/unit/**/*.test.js\" \"dist-test/test/contract/*.test.js\" dist-test/test/live/live.test.js dist-test/test/live/managed-vendor.test.js",
     "audit": "npm audit --omit=dev",
-    "test:browser": "npm run build && node scripts/test-browser-startup.mjs && node scripts/test-browser-workflows.mjs && node scripts/test-browser-focus.mjs && node scripts/test-browser-workspace.mjs"
+    "test:browser": "npm run build && node scripts/test-browser-startup.mjs && node scripts/test-browser-workflows.mjs && node scripts/test-browser-focus.mjs && node scripts/test-browser-workspace.mjs && node scripts/test-native-selectors.mjs"
   },
   "dependencies": {
     "toml": "5.0.1"
