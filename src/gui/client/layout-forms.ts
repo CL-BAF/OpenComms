@@ -151,6 +151,16 @@ body.modal-open {
   display: grid;
   gap: 15px;
 }
+.console-access h2 {
+  margin: 0;
+  font-size: 1.35rem;
+}
+.console-access p {
+  margin: 0;
+  color: var(--muted);
+  line-height: 1.6;
+  overflow-wrap: anywhere;
+}
 .console-access label {
   display: grid;
   gap: 9px;

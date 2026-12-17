@@ -410,6 +410,7 @@ $("#navShade").onclick = () => {
 }
 matchMedia("(max-width:820px)").addEventListener("change", () => toggleNavigation(false))
 document.addEventListener("keydown", (e) => {
+  if ($("#accessDialog") || ($(".app-shell").inert && !$("#modalForm"))) return
   if (e.key === "Tab" && document.body.classList.contains("nav-open")) {
     const nav = qAll("#sidebar button:enabled")
     if ((e.shiftKey && document.activeElement === nav[0]) || (!e.shiftKey && document.activeElement === nav.at(-1))) {

@@ -69,6 +69,26 @@ function unconfirmedWrite(id) {
       id,
   }
 }
+function validCapabilities(data) {
+  if (
+    data?.contract_version !== 1 ||
+    typeof data.instance_id !== "string" ||
+    !data.instance_id ||
+    typeof data.project_epoch !== "string" ||
+    !data.project_epoch ||
+    typeof data.coordination_stopped !== "boolean" ||
+    !data.actions ||
+    typeof data.actions !== "object" ||
+    Array.isArray(data.actions)
+  )
+    return false
+  return ["workspace_state", "workspace_select", "capabilities", "diagnostics"].every(
+    (command) => typeof data.actions[command]?.state === "string",
+  )
+}
+function localPickerResult(id, message) {
+  return { ok: false, request_id: id, outcome: "not_executed", message }
+}
 var api = async function (path, options) {
   var opts = options || {},
     method = opts.method || "GET",
@@ -97,12 +117,33 @@ var api = async function (path, options) {
       var result
       if (invokeNative) {
         if (path === "/api/workspace/browse" && method === "POST" && pickProjectNative) {
-          var picked = await pickProjectNative()
-          if (!picked) return { ok: false, message: "No project selected." }
+          const target = consoleLink.epoch(),
+            before = projectEpoch,
+            form = $("#modalForm")
+          let picked
+          try {
+            picked = await pickProjectNative()
+          } catch {
+            return localPickerResult(id, "The folder picker is unavailable. Enter the project directory instead.")
+          }
+          if (!picked) return localPickerResult(id, "No project selected.")
+          if (
+            typeof picked !== "string" ||
+            !target ||
+            consoleLink.closed ||
+            before !== projectEpoch ||
+            target !== consoleLink.epoch() ||
+            (form && !form.isConnected) ||
+            $("#accessDialog")
+          )
+            return localPickerResult(
+              id,
+              "The workspace changed while choosing a folder. Review the current project before continuing.",
+            )
           result = await invokeRoute("/api/workspace", "POST", {
             path: picked,
             operation_id: id,
-            __workspace_epoch: consoleLink.epoch() || undefined,
+            __workspace_epoch: target,
           })
         } else
           result = await invokeRoute(
@@ -126,7 +167,17 @@ var api = async function (path, options) {
           return unconfirmedWrite(id)
         if (!res.ok) result.ok = false
       }
-      consoleLink.checkTarget(result, method === "POST" && path.startsWith("/api/workspace") && result.ok)
+      const workspace = path === "/api/workspace" || path === "/api/workspace/browse"
+      const selecting = method === "POST" && workspace
+      if (typeof result?.ok !== "boolean") throw new Error("Missing coordinator result.")
+      if (result.ok && (workspace || path === "/api/capabilities")) {
+        if (
+          !(workspace ? consoleLink.validWorkspace(result.data) : validCapabilities(result.data)) ||
+          (!invokeNative && res.headers.get("X-OpenComms-Project") !== result.data.project_epoch)
+        )
+          throw new Error("Unverified project data.")
+      }
+      consoleLink.checkTarget(result, selecting && result.ok)
       setConnection(true)
       if (result.ok === false) {
         var state = (result.error && result.error.state) || result.code || "execution_failed"
@@ -143,10 +194,22 @@ var api = async function (path, options) {
         return { ok: false, message: "Reload the workspace and inspect the project before continuing." }
       }
       setConnection("reconnecting")
-      if (error && typeof error === "object" && error.message && error.request_id)
-        return Object.assign({ ok: false, error: { state: error.code || "temporarily_unavailable" } }, error, {
-          message: error.message + " [request " + error.request_id + " · outcome " + (error.outcome || "unknown") + "]",
-        })
+      if (
+        invokeNative &&
+        error?.ok === false &&
+        typeof error.message === "string" &&
+        typeof error.request_id === "string" &&
+        /^[A-Za-z0-9_-]{1,128}$/.test(error.request_id)
+      ) {
+        const outcome = error.outcome === "not_executed" ? "not_executed" : "unknown"
+        return {
+          ok: false,
+          request_id: error.request_id,
+          outcome,
+          error: { state: cleanDisplayLine(error.error?.state || error.code || "temporarily_unavailable") },
+          message: cleanDisplayLine(error.message) + " [request " + error.request_id + " · outcome " + outcome + "]",
+        }
+      }
       return {
         ok: false,
         request_id: id,
@@ -169,6 +232,22 @@ var api = async function (path, options) {
     pendingWrites.delete(key)
   }
 }
+// Limit the wait for startup reads. Rust still owns its queue and its deadline.
+async function invokeChecked(command, args) {
+  const reply = invokeNative(command, args)
+  if (command !== "workspace_state" && command !== "capabilities") return reply
+  let timeout
+  try {
+    return await Promise.race([
+      reply,
+      new Promise((_, reject) => {
+        timeout = setTimeout(() => reject(new Error("Coordinator read timed out.")), 15000)
+      }),
+    ])
+  } finally {
+    clearTimeout(timeout)
+  }
+}
 var invokeRoute = async function (path, method, body) {
   var action = resolveAction(path, method, body, ACTION_ROUTES)
   if (!action)
@@ -178,7 +257,7 @@ var invokeRoute = async function (path, method, body) {
       message:
         "This transport has no supported action for " + method + " " + path + ". Use the CLI for this operation.",
     }
-  const reply = await invokeNative(action.command, action.args)
+  const reply = await invokeChecked(action.command, action.args)
   if (
     method !== "GET" &&
     (!reply ||

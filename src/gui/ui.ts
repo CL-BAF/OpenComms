@@ -142,7 +142,7 @@ export const GUI_HTML = String.raw`<!doctype html>
 </head>
 <body>
 <a href="#view" class="skip-link">Skip to content</a>
-<div class="app-shell">
+<div class="app-shell" inert>
 <aside class="sidebar" id="sidebar" aria-label="Workspace navigation">
   <div class="brand">${brand}<span>OpenComms</span><span class="version" id="version"></span></div>
   <button class="project-switch" id="projectBtn">${drawIcon("context")}<span><span class="project-label">Project</span><span id="projectPath">Choose a project</span></span>${drawIcon("more")}</button>

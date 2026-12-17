@@ -51,3 +51,12 @@ An isolated Windows x64 checkout combined these native changes with the matching
 - Rust tests, `CI=true`, `CI=1` and the hidden WebView mode suppress native prompts and taskbar attention. No window, picker or notification was displayed. Visible dialog labels, attention handling by the OS, startup failure presentation, Linux desktop behavior and installed packages still require separate checks.
 
 The parent review compared the ordered 59-command Rust and TypeScript tables. The close guard and coordinator both start the write group at `session_create`. The parity test now checks the order and every route's mutation category. The owner-only `audit_log` read sends its confirmation in a POST body and does not write. All 21 bridge parity and local console access checks passed in a clean Windows build, using an earlier matching standalone sidecar for the handshake.
+
+### Verified console startup and project selection
+
+The original startup path could prompt for a replacement browser key after a temporary outage or show an empty project after a failed native read. The new [startup suite](../../../scripts/test-browser-startup.mjs) reproduced the first issue on the previous revision. Startup now validates the workspace, its project epoch and capability contract with a 15-second read deadline. Controls stay inert until these checks succeed. A temporary failure offers a read-only retry. A rejected key still requires authentication.
+
+- A cancelled or unavailable native picker keeps the form open with manual path entry focused. A changed project or retired form invalidates the selection before dispatch.
+- A confirmed selection followed by a read error offers a retry without submitting again. A lost receipt requires an explicit reload before further changes.
+- Chrome tested malformed and unavailable responses at each startup step, a second failed retry, both selection outcomes, key expiry and picker failure using HTTP and the simulated native transport. A real hidden Windows WebView2 separately exercised the successful workflow, workspace change and reload with the matching built sidecar. Visible native dialog interactions remain unchecked.
+- Run `npm run test:browser` with Chrome installed. It runs startup, main workflows, keyboard focus and Git coordination. The main workflow passed 66 checks on each transport. An overlapping local access, connector and bridge rerun passed 46 tests. Cargo passed 34 checks, the separate process bridge passed 28 and the opt-in WebView2 test passed in 2.56 seconds.

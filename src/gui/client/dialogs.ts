@@ -133,15 +133,24 @@ var openProjectModal = async function () {
   if (projectModalPending) return
   projectModalPending = true
   const changed = async (x) => {
-    if (!x.ok || !x.data?.current_project) return formError(x.message || "Select an existing project.")
+    if (!handle.form.isConnected || consoleLink.closed) return
+    if (x.outcome === "uncertain" || x.outcome === "unknown" || (x.ok && !x.data?.current_project)) {
+      closeModal()
+      consoleLink.unconfirmedSelection()
+      return
+    }
+    if (!x.ok) {
+      formError(x.message || "Select an existing project.")
+      if (x.outcome === "not_executed") $("#projectPathInput")?.focus()
+      return
+    }
     ++projectEpoch
     ++viewToken
-    app.workspace = x.data
     capabilityData = {}
-    await loadCapabilities()
     closeModal()
-    toast(x.message)
-    await renderRoute(app.route)
+    $("#view").replaceChildren()
+    await consoleLink.selected(x, app.route)
+    if (!$("#accessDialog")) toast(x.message)
   }
   const submitProject = async (fd) => {
     const path = String(fd.get("path") || "").trim()

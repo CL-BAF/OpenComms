@@ -6,6 +6,7 @@ var consoleLink = (function () {
     disposed = false,
     retry = 700,
     controller,
+    streamTimer,
     refreshTimer,
     nextPoll
   const cacheName = "opencomms.console"
@@ -18,29 +19,39 @@ var consoleLink = (function () {
       /* A private browser may decline persistence. */
     }
   }
-  function gate(message, stale) {
+  function stopUpdates() {
+    if (controller) controller.abort()
+    if (streamTimer !== undefined) clearTimeout(streamTimer)
+    cancelRefresh()
+  }
+  function gate(message, stale = false, retryRead = null, title = "Workspace changed") {
     setConnection(false)
     if (stale) disposed = true
-    if (controller) controller.abort()
-    cancelRefresh()
-    let dialog = $("#accessDialog")
-    if (stale && dialog?.querySelector("input")) {
-      dialog.close()
-      dialog.remove()
-      dialog = null
+    stopUpdates()
+    const previous = $("#accessDialog")
+    if (previous) {
+      if (!stale && !retryRead && previous.querySelector("input")) {
+        previous.querySelector("[role=alert]").textContent = message
+        return
+      }
+      previous.close()
+      previous.remove()
     }
-    if (dialog) {
-      dialog.querySelector("[role=alert]").textContent = message
-      return
-    }
-    dialog = document.createElement("dialog")
+    const dialog = document.createElement("dialog")
     dialog.id = "accessDialog"
+    dialog.setAttribute("aria-labelledby", "accessTitle")
+    dialog.setAttribute("aria-describedby", "accessReason")
     dialog.innerHTML =
-      '<form class="console-access"><div class="eyebrow">OpenComms · Local console</div><h2></h2><p role="alert"></p><label>Private access key<input type="password" name="key" maxlength="64" required spellcheck="false" autocomplete="off"></label><button class="primary"></button></form>'
-    dialog.querySelector("h2").textContent = stale ? "Workspace changed" : "Unlock this console"
+      '<form class="console-access"><div class="eyebrow">OpenComms · Local console</div><h2 id="accessTitle"></h2><p id="accessReason" role="alert"></p><label>Private access key<input type="password" name="key" maxlength="64" required spellcheck="false" autocomplete="off"></label><button class="primary"></button></form>'
+    dialog.querySelector("h2").textContent = stale
+      ? title
+      : retryRead
+        ? "Connection interrupted"
+        : "Unlock this console"
     dialog.querySelector("[role=alert]").textContent = message
-    dialog.querySelector("button").textContent = stale ? "Reload workspace" : "Unlock"
-    if (stale) dialog.querySelector("label").remove()
+    const submit = dialog.querySelector("button")
+    submit.textContent = stale ? "Reload workspace" : retryRead ? "Retry connection" : "Unlock"
+    if (stale || retryRead) dialog.querySelector("label").remove()
     dialog.addEventListener("cancel", function (event) {
       event.preventDefault()
     })
@@ -50,38 +61,60 @@ var consoleLink = (function () {
         location.reload()
         return
       }
-      const field = dialog.querySelector("input")
-      const access = field.value.trim()
-      field.value = ""
-      const submit = dialog.querySelector("button")
-      if (submit.disabled) return
+      if (submit.disabled || disposed) return
       submit.disabled = true
-      const workspace = await authorize(access)
-      if (workspace) {
-        dialog.close()
-        dialog.remove()
-        start(workspace)
-      } else {
-        submit.disabled = false
-        field.focus()
+      dialog.setAttribute("aria-busy", "true")
+      try {
+        if (retryRead) return await retryRead()
+        const field = dialog.querySelector("input")
+        const access = field.value.trim()
+        field.value = ""
+        const workspace = await authorize(access)
+        if (workspace) await start(workspace)
+      } finally {
+        if (dialog.isConnected) {
+          submit.disabled = false
+          dialog.removeAttribute("aria-busy")
+          ;(dialog.querySelector("input") || submit).focus()
+        }
       }
     }
     document.body.append(dialog)
     dialog.showModal()
+  }
+  // Retry only the failed reads. Repeating a ticket exchange, project selection
+  // or other operator request could consume a second grant or change state.
+  function recovery(step, retryRead, selected = false) {
+    const context = selected ? "The project was selected. " : ""
+    const hint = invokeNative
+      ? "If this continues, restart OpenComms and check the bundled coordinator."
+      : "Check that the local OpenComms console is still running."
+    gate(
+      context + "Could not verify " + step + ". " + hint + " Retrying only reads the current workspace.",
+      false,
+      retryRead,
+    )
   }
   async function authorize(value) {
     try {
       if (/^[A-Za-z0-9_-]{43}$/.test(value)) {
         const reply = await fetch("/api/workspace", {
           headers: { Authorization: "Bearer " + value },
+          signal: globalThis.AbortSignal?.timeout?.(15000),
           cache: "no-store",
           redirect: "error",
         })
+        if (reply.status !== 401 && reply.status !== 403 && !reply.ok) throw new Error("Workspace unavailable.")
         if (reply.ok && !disposed) {
           const workspace = await reply.json()
           const target = reply.headers.get("X-OpenComms-Project")
           if (disposed) return false
-          if (!target || workspace?.ok !== true || workspace.data?.project_epoch !== target)
+          if (
+            !target ||
+            workspace?.ok !== true ||
+            workspace.data?.project_epoch !== target ||
+            !validWorkspace(workspace.data)
+          )
             throw new Error("Unverified workspace.")
           checkTarget(workspace, false)
           save(value)
@@ -89,7 +122,12 @@ var consoleLink = (function () {
         }
       }
     } catch {
-      /* Give the same safe recovery instruction. */
+      if (!disposed)
+        recovery("the workspace", async () => {
+          const initial = await authorize(value)
+          if (initial) await start(initial)
+        })
+      return false
     }
     if (disposed) return false
     save("")
@@ -98,6 +136,15 @@ var consoleLink = (function () {
     )
     return false
   }
+  function validWorkspace(data) {
+    return (
+      typeof data?.project_epoch === "string" &&
+      !!data.project_epoch &&
+      (data.current_project === null || (typeof data.current_project === "string" && !!data.current_project)) &&
+      Array.isArray(data.recent_projects) &&
+      data.recent_projects.every((item) => typeof item?.path === "string" && typeof item.exists === "boolean")
+    )
+  }
   function checkTarget(result, selecting) {
     if (disposed) throw new Error("Console closed.")
     if (result?.ok === false && result.data?.reason === "workspace_changed") {
@@ -105,7 +152,7 @@ var consoleLink = (function () {
       throw new Error("Project changed.")
     }
     const target = result && result.data && result.data.project_epoch
-    if (!target) return
+    if (typeof target !== "string" || !target) return
     if (!epoch || selecting) epoch = target
     else if (epoch !== target) {
       gate("Another window selected a different project. Review the new workspace before making changes.", true)
@@ -114,9 +161,11 @@ var consoleLink = (function () {
   }
   async function request(path, options) {
     if (disposed || !key) throw new Error("Console locked.")
+    const initialRead = options.method !== "POST" && (path === "/api/workspace" || path === "/api/capabilities")
     const reply = await fetch(
       path,
       Object.assign({}, options, {
+        signal: options.signal ?? (initialRead ? globalThis.AbortSignal?.timeout?.(15000) : undefined),
         headers: Object.assign(
           {},
           options.headers,
@@ -183,7 +232,7 @@ var consoleLink = (function () {
       if (!disposed && key && !active.signal.aborted) {
         active.abort()
         setConnection("reconnecting")
-        setTimeout(stream, retry)
+        streamTimer = setTimeout(stream, retry)
         retry = Math.min(15000, retry * 2)
       }
     }
@@ -206,21 +255,30 @@ var consoleLink = (function () {
       }
     }, prefs.refresh)
   }
-  async function start(initial) {
+  async function start(initial, route = "overview", selected = false) {
     if (disposed) return
-    await loadWorkspace(initial)
-    if (disposed) return
-    await loadCapabilities()
+    stopUpdates()
+    const workspace = await loadWorkspace(initial)
     if (disposed || (!invokeNative && !key)) return
-    renderRoute("overview")
+    const retryRead = () => start(undefined, route, selected)
+    if (!workspace?.ok) return recovery("the workspace", retryRead, selected)
+    const capabilities = await loadCapabilities()
+    if (disposed || (!invokeNative && !key)) return
+    if (!capabilities?.ok) return recovery("coordinator capabilities", retryRead, selected)
+    const dialog = $("#accessDialog")
+    if (dialog) {
+      dialog.close()
+      dialog.remove()
+    }
+    $(".app-shell").inert = false
+    renderRoute(route)
     if (invokeNative) configureRefresh()
     else stream()
   }
   async function connect() {
     setConnection(false)
     if (invokeNative) {
-      start()
-      return
+      return start()
     }
     const ticket = new URLSearchParams(location.hash.slice(1)).get("ticket")
     if (location.hash) history.replaceState(null, "", location.pathname)
@@ -229,6 +287,7 @@ var consoleLink = (function () {
         const res = await fetch("/api/unlock", {
           method: "POST",
           headers: { Authorization: "Bearer " + ticket },
+          signal: globalThis.AbortSignal?.timeout?.(15000),
           redirect: "error",
         })
         if (res.ok) key = (await res.json()).key
@@ -241,8 +300,7 @@ var consoleLink = (function () {
   }
   window.addEventListener("pagehide", function () {
     disposed = true
-    cancelRefresh()
-    if (controller) controller.abort()
+    stopUpdates()
   })
   window.addEventListener("pageshow", function (e) {
     if (e.persisted) location.reload()
@@ -253,6 +311,19 @@ var consoleLink = (function () {
       return disposed
     },
     configureRefresh,
+    validWorkspace,
+    unconfirmedSelection() {
+      gate(
+        "The project change may have succeeded. Reload to check the current workspace before making another change.",
+        true,
+        null,
+        "Project selection unconfirmed",
+      )
+    },
+    selected(initial, route) {
+      $(".app-shell").inert = true
+      return start(initial, route, true)
+    },
     request: request,
     checkTarget: checkTarget,
     epoch: function () {
