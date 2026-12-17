@@ -169,6 +169,16 @@ export async function consoleRequest(
     }
     if (!isPayload(payload) || (response.status !== 200 && payload.ok) || (mutation && response.status >= 500))
       return ambiguous(malformed, response.status)
+    // Older consoles can omit a receipt. A supplied receipt must refer to
+    // this exact write before any command renders or annotates the response.
+    if (mutation) {
+      const receipt = response.headers?.get("X-OpenComms-Request-Id")
+      if (
+        (receipt != null && receipt !== operationId) ||
+        (payload.request_id !== undefined && payload.request_id !== operationId)
+      )
+        return ambiguous("The console receipt does not match this request.", response.status)
+    }
     return { status: response.status, payload }
   } catch (error) {
     const detail = test?.fetch ? " (" + (error as Error).message + ")" : ""
