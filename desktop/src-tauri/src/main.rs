@@ -202,7 +202,7 @@ fn confirm_close(window: &tauri::Window, connection: Arc<Dispatch>) {
     });
 }
 
-#[cfg(all(windows, test))]
+#[cfg(all(test, any(windows, target_os = "linux")))]
 #[path = "../../tests/hidden_webview.rs"]
 mod hidden_webview;
 

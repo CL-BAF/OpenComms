@@ -39,3 +39,9 @@ The test checkout used `830d762` with these packaging changes, Windows x64, Node
 - Three workflow documents parsed locally with 56 steps. Git Bash syntax-only mode passed on nine Bash run blocks and `scripts/install.sh`. The Windows PowerShell parser accepted 27 run blocks. These checks do not evaluate the Actions expression engine or execute hosted jobs.
 - The isolated `--require-unsigned` Windows executable reported OpenComms 1.6.0, state schema v2. Its SHA-256 was `a4920f9f4bc5693499684ca36a58c4c78ab1ed8fe6d98b9fcb6063b660e8d762`. Both PE certificate fields were zero. The build emitted neither the inherited signature warning nor the CommonJS metadata warning. An isolated `doctor` finished with zero failures and left its empty project unchanged. The ESM lookup read the actual compiled plugin bundle.
 - Hosted Actions, Linux execution, Inno compilation, installed applications and an intentionally signed input remain unverified by this run. No installers, publication jobs or signing operations ran during these checks.
+
+## Additional Linux checks
+
+Both Linux release paths now test interruption and restoration on real pseudoterminals. The separate opt-in `verify_desktop` job in the Linux smoke workflow prepares GTK, WebKit and software rendering on Ubuntu 24.04. It uses an explicit target and locked offline Cargo builds after fetching dependencies, verifies the real coordinator, runs an isolated WebKit workflow and checks one freshly built .deb by digest. It has read-only repository permissions and has no upload step. It leaves the public release asset set unchanged.
+
+The revised three workflows parsed with 62 steps. Bash accepted 13 run blocks and the installer script. The Windows PowerShell parser accepted 27 blocks. The release, artifact and bridge suite passed 24/24. [Linux execution](LINUX_VERIFICATION.md) records what ran locally, including a separate Debian installation. An Actions runner has yet to execute this revision.

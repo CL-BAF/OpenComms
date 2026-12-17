@@ -145,3 +145,30 @@ test("publishing is an explicit opt-in bound to the reviewed main commit and pac
     assert.ok(verify.includes(copied))
   }
 })
+
+test("Linux terminals are mandatory and the optional desktop job has no publishing authority", () => {
+  const workflow = (name: string) =>
+    readFileSync(join(repoRoot, ".github", "workflows", name + "-release.yml"), "utf8").replaceAll("\r\n", "\n")
+  const linux = workflow("linux")
+  const publish = workflow("publish")
+  for (const body of [linux, publish]) {
+    const terminal = body.indexOf("OPENCOMMS_TEST_STANDALONE=1 python3 scripts/test-terminal-linux.py")
+    const standalone = body.indexOf("node scripts/test-standalone-artifacts.mjs dist-release/opencomms\n")
+    assert.ok(standalone >= 0 && terminal > standalone)
+    assert.ok(terminal < body.indexOf("actions/upload-artifact@", standalone))
+  }
+  assert.match(linux, /verify_desktop:\s+description: .+\s+type: boolean\s+required: true\s+default: false/)
+  const job = linux.slice(linux.indexOf("\n  desktop:\n"))
+  assert.match(job, /if: github\.event_name == 'workflow_dispatch' && inputs\.verify_desktop == true/)
+  assert.doesNotMatch(job, /actions\/upload|cache:|contents: write|--no-sandbox|DISABLE_SANDBOX/)
+  for (const step of [
+    "cargo fetch --locked",
+    "cargo test --offline --locked",
+    "--coordinator dist-release/opencomms --webview",
+    "--bundles deb -- --locked --offline",
+    'test "$' + '{#packages[@]}" -eq 1',
+    "scripts/test-linux-desktop.mjs --deb",
+    '--sha256 "$digest"',
+  ])
+    assert.ok(job.includes(step), "Missing " + step)
+})

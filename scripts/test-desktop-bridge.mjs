@@ -1,8 +1,9 @@
 #!/usr/bin/env node
 // Default to the transport-only test crate. Explicit --webview opt-in builds
-// the real Windows test executable and runs only the hidden WebView2 workflow.
+// the real test executable and runs only the hidden WebView2 or WebKit workflow.
 import { execFileSync } from "node:child_process"
 import {
+  accessSync,
   constants,
   copyFileSync,
   lstatSync,
@@ -25,6 +26,10 @@ mkdirSync(output, { recursive: true })
 const temp = realpathSync(output)
 const folder = mkdtempSync(join(temp, "desktop-bridge-"))
 let launchedWebview = false
+const windows = process.platform === "win32"
+const target = windows ? "x86_64-pc-windows-msvc" : "x86_64-unknown-linux-gnu"
+const extension = windows ? ".exe" : ""
+const browser = windows ? "Windows WebView2" : "Linux WebKit"
 const args = process.argv.slice(2)
 const usage =
   "Usage: node scripts/test-desktop-bridge.mjs [--coordinator <trusted standalone build> [--dist <compiled directory>]] [--webview | --cached-deps package@locked.version.number ...]"
@@ -39,6 +44,70 @@ function localFile(path) {
   const stat = lstatSync(path)
   if (!stat.isFile() || stat.isSymbolicLink() || relative(realpathSync(path), path) !== "")
     throw new Error("Expected an unlinked local build artifact.")
+}
+function checkLinuxDesktop() {
+  if (process.getuid() === 0 || process.geteuid() === 0)
+    throw new Error("Run the hidden WebKit test as an unprivileged user with normal sandboxing enabled.")
+  for (const tool of ["xvfb-run", "Xvfb", "xauth", "dbus-run-session", "dbus-daemon", "timeout"]) {
+    try {
+      accessSync("/usr/bin/" + tool, constants.X_OK)
+    } catch {
+      throw new Error("Hidden WebKit test unavailable. Provide /usr/bin/" + tool + " in the Linux test environment.")
+    }
+  }
+  for (const path of ["/tmp/.X99-lock", "/tmp/.X11-unix/X99"]) {
+    if (lstatSync(path, { throwIfNoEntry: false }))
+      throw new Error("Display :99 is in use. Run the hidden WebKit test in a clean, isolated Linux environment.")
+  }
+}
+function hiddenWorkflow(suite, profile, temporary, isolated) {
+  const args = ["--ignored", "--exact", "hidden_webview::bundled_workflow", "--test-threads=1", "--nocapture"]
+  const env = { ...isolated, OPENCOMMS_TEST_HIDDEN_WEBVIEW: "1" }
+  let command = suite
+  if (windows) {
+    env.WEBVIEW2_USER_DATA_FOLDER = join(profile, "webview")
+  } else {
+    checkLinuxDesktop()
+    const authority = join(temporary, "Xauthority")
+    writeFileSync(authority, "", { flag: "wx", mode: 0o600 })
+    // Supply a private display and session bus. Never inherit desktop, bus,
+    // renderer or sandbox overrides from the account running the harness.
+    Object.assign(env, {
+      PATH: "/usr/bin:/bin",
+      LANG: "C.UTF-8",
+      GDK_BACKEND: "x11",
+      LIBGL_ALWAYS_SOFTWARE: "1",
+      GSETTINGS_BACKEND: "memory",
+      XDG_CACHE_HOME: join(profile, "cache"),
+      XDG_DATA_HOME: join(profile, "data"),
+      XDG_RUNTIME_DIR: join(profile, "run"),
+    })
+    for (const dir of [env.XDG_CACHE_HOME, env.XDG_DATA_HOME, env.XDG_RUNTIME_DIR]) mkdirSync(dir, { mode: 0o700 })
+    command = "/usr/bin/xvfb-run"
+    // Expire the test inside both wrappers so they can reap their own children.
+    args.unshift(
+      "-n",
+      "99",
+      "-f",
+      authority,
+      "-s",
+      "-screen 0 1280x800x24 -nolisten tcp",
+      "/usr/bin/dbus-run-session",
+      "--",
+      "/usr/bin/timeout",
+      "--kill-after=5s",
+      "135s",
+      suite,
+    )
+  }
+  return execFileSync(command, args, {
+    cwd: folder,
+    env,
+    timeout: windows ? 65_000 : 155_000,
+    stdio: ["ignore", "pipe", "inherit"],
+    encoding: "utf8",
+    windowsHide: true,
+  })
 }
 // WebView2 can finish a profile write after both the window and the Rust
 // process have exited. Retry from the root, checking ownership on every pass,
@@ -67,7 +136,7 @@ async function cleanup() {
       await delay(250)
     }
     if (performance.now() >= deadline && lstatSync(folder, { throwIfNoEntry: false }))
-      throw new Error("The desktop fixture is still in use after 15 seconds. Check the WebView2 test profile.")
+      throw new Error("The desktop fixture is still in use after 15 seconds. Check the webview test profile.")
   }
 }
 function compiledModule(dist, module) {
@@ -147,15 +216,16 @@ try {
   const webview = args.includes("--webview")
   if (webview) {
     if (
-      process.platform !== "win32" ||
+      !["win32", "linux"].includes(process.platform) ||
       process.arch !== "x64" ||
       !coordinator ||
       args.length !== 1 ||
       process.env.OPENCOMMS_TEST_HIDDEN_WEBVIEW !== "1"
     )
       throw new Error(
-        "Hidden WebView2 requires Windows x64, --coordinator, the exact desktop lock and OPENCOMMS_TEST_HIDDEN_WEBVIEW=1.",
+        "Hidden webview requires Windows or Linux x64, --coordinator, the exact desktop lock and OPENCOMMS_TEST_HIDDEN_WEBVIEW=1.",
       )
+    if (!windows) checkLinuxDesktop()
     args.splice(0, 1)
   }
   const cached = args[0] === "--cached-deps"
@@ -176,9 +246,9 @@ try {
     digest = (await compiledModule(dist, "cli/update.js")).digest
     expected = await digest(coordinator)
     if (webview) {
-      const staged = join(source, "binaries", "opencomms-coordinator-x86_64-pc-windows-msvc.exe")
+      const staged = join(source, "binaries", "opencomms-coordinator-" + target + extension)
       localFile(staged)
-      if ((await digest(staged)) !== expected) throw new Error("Restage the matching Windows desktop sidecar first.")
+      if ((await digest(staged)) !== expected) throw new Error("Restage the matching desktop sidecar first.")
       execFileSync(process.execPath, [join(root, "scripts", "test-native-assets.mjs")], {
         cwd: root,
         stdio: "inherit",
@@ -201,7 +271,7 @@ try {
       "test",
       "--offline",
       "--locked",
-      ...(webview ? ["--bin", "opencomms-desktop", "--target", "x86_64-pc-windows-msvc"] : ["--lib"]),
+      ...(webview ? ["--bin", "opencomms-desktop", "--target", target] : ["--lib"]),
       "--no-run",
       "--message-format=json-render-diagnostics",
       "--target-dir",
@@ -230,7 +300,6 @@ try {
     profile = join(folder, "private profile"),
     temporary = join(folder, "temporary")
   for (const dir of [install, profile, temporary]) mkdirSync(dir, { mode: 0o700 })
-  const extension = process.platform === "win32" ? ".exe" : ""
   const suite = join(install, "bridge-tests" + extension)
   copyFileSync(exe, suite, constants.COPYFILE_EXCL)
   if (coordinator) {
@@ -261,20 +330,9 @@ try {
   })
   if (webview) {
     launchedWebview = true
-    const result = execFileSync(
-      suite,
-      ["--ignored", "--exact", "hidden_webview::bundled_workflow", "--test-threads=1", "--nocapture"],
-      {
-        cwd: folder,
-        env: { ...isolated, OPENCOMMS_TEST_HIDDEN_WEBVIEW: "1", WEBVIEW2_USER_DATA_FOLDER: join(profile, "webview") },
-        timeout: 65_000,
-        stdio: ["ignore", "pipe", "inherit"],
-        encoding: "utf8",
-        windowsHide: true,
-      },
-    )
+    const result = hiddenWorkflow(suite, profile, temporary, isolated)
     if (!/test result: ok\. 1 passed; 0 failed; 0 ignored;/.test(result))
-      throw new Error("Expected one successful hidden WebView2 test.")
+      throw new Error("Expected one successful hidden " + browser + " test.")
     console.log(result.trim())
   } else {
     execFileSync(suite, [], { cwd: folder, env: isolated, timeout: 180_000, stdio: "inherit", windowsHide: true })
@@ -294,5 +352,7 @@ try {
 }
 if (launchedWebview)
   console.log(
-    "Hidden Windows WebView2 workflow passed and the disposable profile was removed. Installed application testing remains separate.",
+    "Hidden " +
+      browser +
+      " workflow passed and the disposable profile was removed. Installed application testing remains separate.",
   )

@@ -33,3 +33,7 @@ Two preliminary shell invocations reported status 1 after terminal restoration. 
 The final run recorded SHA-256 `00af9fc878170d314c672767489978f46f52b67aea1c1f6331d13c5874f4c795` for `dist/cli/main.js` and `e7837361d5193f4d7af60ad3d3a20106fefd1a5631cbe8bcb4812e997fb2343d` for the sorted compiled TUI modules using the launcher's digest procedure. These hashes identify the tested build only.
 
 The PTY host offered a fixed viewport. The [terminal stream tests](TUI_VERIFICATION.md) independently covered resizing and narrow rendering. This run leaves physical Windows Terminal, Linux terminals, packaged executables and authenticated host interactions unverified.
+
+## Linux and executable follow-up
+
+The [Linux verification run](LINUX_VERIFICATION.md#command-line-and-terminal) exercised both the compiled command and the standalone Linux build under a real pseudoterminal. The earlier fixed-viewport restriction above applies to that Windows fixture. The Linux check resizes the terminal and verifies that both normal and interrupted exits restore the original attributes.

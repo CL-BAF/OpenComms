@@ -40,11 +40,7 @@
   "bundle": {
     "active": true,
     "targets": ["nsis", "deb", "appimage"],
-    "linux": {
-      "deb": {
-        "depends": ["libwebkit2gtk-4.1-0", "libgtk-3-0"]
-      }
-    },
+    "category": "DeveloperTool",
     "externalBin": ["binaries/opencomms-coordinator"],
     "createUpdaterArtifacts": false
   }

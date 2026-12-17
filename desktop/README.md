@@ -168,7 +168,47 @@ Tauri merges `src-tauri/tauri.linux.conf.json` on Linux. The four generated
 PNGs under `desktop/src-tauri/icons` stay out of Git. The existing Windows
 ICO assets remain untouched. Check the Debian and AppImage outputs on Linux,
 including project selection, WebKit rendering, coordinator startup and exit.
-Linux desktop packaging and installed behaviour still require platform testing.
+
+### Extracted Debian desktop smoke test
+
+After building, keep the matching unbundled GUI under
+`desktop/src-tauri/target/x86_64-unknown-linux-gnu/release` and the standalone
+`dist-release/opencomms`. Use a disposable Linux x64 guest as a non-root
+user with the [hidden Linux workflow](#hidden-linux-workflow) prerequisites,
+an executable `/tmp`, procfs, `dpkg-deb`, `desktop-file-validate`, `xdpyinfo`,
+`xwininfo`, `xprop`, Python 3 with ctypes and libX11. Leave display `:98` free.
+Set `DEB` to the freshly built package and `DEB_SHA256` to its digest from
+the trusted build. The optional capture requires `xwd` and a new output file.
+
+```sh
+node scripts/test-linux-desktop.mjs --deb "$DEB" --sha256 "$DEB_SHA256" \
+  --capture "$PWD/test/output/desktop.xwd"
+```
+
+The test checks metadata and extracted files, accounts for Tauri's Debian
+bundle marker, and starts only the verified GUI and adjacent coordinator in
+an empty private profile on authenticated Xvfb with a new session bus. It
+matches window and process identities before capture and normal close, then
+checks saved geometry and coordinator shutdown. Review the captured window
+for visual defects. The smoke test runs no package maintainer scripts.
+
+For an additional installation check, use a fresh, disposable Debian or
+Ubuntu guest. Transfer the same reviewed package and the matching checkout.
+Verify its SHA-256 against the original build record before installing it.
+After the package manager has installed it, run the same command as an
+unprivileged user with `--installed`. Use a new capture name or omit the
+capture option. The harness compares the package database, file ownership,
+permissions and bytes of all seven installed files with the trusted package.
+Only then does it open the installed window and check its coordinator.
+Reinstall, repeat the check and remove the package inside the guest. Verify
+that personal project state and preferences survive. This mode requires
+`dpkg-query` but does not need a copy of the build's target directory.
+
+The Linux release smoke workflow has a manual `verify_desktop` option. It
+tests the extracted Debian package. It never uploads the desktop build or
+installs it. Keep WebKit sandboxing enabled. If the test runner cannot
+provide an isolated display or the required sandbox support, use a
+compatible guest. See the [Linux verification record](../docs/engineering/v1.6.0/LINUX_VERIFICATION.md).
 
 ### Local Windows builds without an installer
 
@@ -247,6 +287,34 @@ installation and uninstall. Use a disposable Windows account and set
 alone cannot isolate Windows installer records. See the
 [verification record](../docs/engineering/v1.6.0/NATIVE_VERIFICATION.md)
 for prerequisites, commands and remaining release checks.
+
+### Hidden Linux workflow
+
+Use a disposable Linux x86_64 environment with GTK 3, WebKitGTK 4.1,
+software rendering, normal WebKit sandbox support and a non-root account.
+The test expects `xvfb-run`, `Xvfb`, `xauth`, `dbus-run-session`,
+`dbus-daemon` and GNU `timeout` in `/usr/bin`. Leave local display `:99`
+unused. The harness starts its own authenticated Xvfb without TCP and a
+private session bus. It sets separate XDG and browser directories and does
+not inherit the account's display, bus settings or sandbox overrides.
+
+Prepare the Linux icons, frontend and matching sidecar using the
+[Linux packaging steps](#linux-desktop-packaging). Cache the locked Linux
+dependencies first. Run from the repository root.
+
+```sh
+OPENCOMMS_TEST_HIDDEN_WEBVIEW=1 node scripts/test-desktop-bridge.mjs \
+  --coordinator dist-release/opencomms --webview
+```
+
+The harness compiles the ignored Tauri test offline for
+`x86_64-unknown-linux-gnu`. It waits for WebKit's initial page load and
+checks the bundled `tauri://localhost` page through the same workflow as
+Windows. The test process has 135 seconds before timeout, with 155 seconds
+for the outer launcher including teardown. Compilation runs separately.
+If prerequisites are missing, record the explicit failure and run the
+transport-only command without `--webview` for narrower coverage. Test
+Debian and AppImage installation separately on a disposable host.
 
 The TypeScript tests cover native permissions, version parity and package
 probe behavior. The bridge parity tests additionally exercise backend routing

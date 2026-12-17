@@ -1,6 +1,6 @@
 // Loaded by the ignored Rust test only. Poll from Rust, since timers in an
 // invisible document may be throttled. Advance each form exactly once.
-function hiddenWorkflow(project, replacement) {
+function hiddenWorkflow(project, replacement, expectedOrigin) {
   const find = (selector) => document.querySelector(selector)
   if (document.readyState !== "complete" || !find("#projectBtn")) return "boot"
   const step = (name) => (window.openCommsTestStage = name)
@@ -17,7 +17,8 @@ function hiddenWorkflow(project, replacement) {
     switch (state) {
       case "start":
         if (!window.__TAURI__?.core?.invoke || !window.app?.workspace) return "bootstrap"
-        if (location.hostname !== "tauri.localhost") return step("failed-origin")
+        // WebKit's custom scheme can report an opaque location.origin.
+        if (location.protocol + "//" + location.host !== expectedOrigin) return step("failed-origin")
         if (sessionStorage.getItem(reloadMarker) === "yes") {
           if (!find("#teamStrip")) return "reloading"
           if (window.app.workspace.current_project !== replacement || find("#accessDialog"))

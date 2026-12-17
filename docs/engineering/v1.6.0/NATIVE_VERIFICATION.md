@@ -119,3 +119,7 @@ An old native view could remain labelled connected after a coordinator restart a
 
 - Windows Node 22.14.0 built matched offline assets and an unsigned development coordinator with SHA-256 `05db5850d0e80a28f42655c75ced19bdcb38299df888637b1728732cbe02a632`. The sidecar check verified all 59 named operations. The isolated bridge, browser access and operator suites passed 83/83. The JS browser contract also exchanged coordinators and confirmed stale writes were blocked and explicit reload selected the replacement.
 - The hidden Windows WebView2 workflow ran the real Tauri IPC test executable against that adjacent coordinator. It selected a disposable project, created a channel, verified diagnostics and an unsupported command, selected a second project directly through the coordinator and attempted to act from the old view. The test verified the offline prompt, no change from the stale write, explicit reload into the correct project, persisted first channel, clean IPC shutdown and removal of the private profile. The workflow passed in 2.35 seconds. This exercised the compiled test window with bundled assets. An independently installed application still needs acceptance testing.
+
+## Linux follow-up
+
+Subsequent [Linux command, native and packaging checks](LINUX_VERIFICATION.md) passed the real WebKit workflow, extracted package, installed desktop launch, reinstallation and purge on a disposable Debian target. The earlier Windows-only statements above describe their original checkpoints. The Linux result does not establish Windows installer compatibility.
