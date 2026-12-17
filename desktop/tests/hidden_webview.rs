@@ -132,7 +132,21 @@ fn bundled_workflow() {
                         return Err("WebView2 creation failed".to_string());
                     };
                     eprintln!("Hidden WebView2 created.");
-                    let result = run_workflow(&window, &selected);
+                    // This test supplies its own setup hook. Exercise the same
+                    // placement path, always with maximization disabled.
+                    let normal=WindowState{width:1024,height:680,maximized:false};
+                    let result=restore_window(&window,normal)
+                        .map_err(|_|"Hidden window placement failed".to_string())
+                        .and_then(|()|{
+                            if !matches!(window.is_visible(),Ok(false)){
+                                return Err("The test window must stay hidden".to_string());
+                            }
+                            if !matches!(window.inner_size(),Ok(size) if size.width>0 && size.height>0){
+                                return Err("Hidden window has no usable content area".to_string());
+                            }
+                            eprintln!("Hidden window placement applied.");
+                            run_workflow(&window,&selected)
+                        });
                     eprintln!("Closing hidden WebView2.");
                     let closed = window.close();
                     drop(window);

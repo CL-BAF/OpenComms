@@ -176,9 +176,22 @@ pub struct WindowState {
     pub maximized: bool,
 }
 
+impl Default for WindowState {
+    fn default() -> Self {
+        Self {
+            width: 1280,
+            height: 800,
+            maximized: false,
+        }
+    }
+}
+
 impl WindowState {
+    pub const MIN_WIDTH: u32 = 720;
+    pub const MIN_HEIGHT: u32 = 480;
     pub fn valid(&self) -> bool {
-        (720..=8192).contains(&self.width) && (480..=4320).contains(&self.height)
+        (Self::MIN_WIDTH..=8192).contains(&self.width)
+            && (Self::MIN_HEIGHT..=4320).contains(&self.height)
     }
 
     pub fn load(directory: &Path) -> Option<Self> {
