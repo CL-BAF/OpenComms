@@ -1,6 +1,9 @@
 /** Loopback clients for task, member and session operations. */
 
-import { matchesDispatchReceipt } from "../gui/dispatch-view.js"
+import { resolve } from "node:path"
+import { dispatchView, matchesDispatchReceipt } from "../gui/dispatch-view.js"
+import { handoffView } from "../gui/handoff-view.js"
+import { readOperatorDetail } from "../orchestrator/task-detail-reader.js"
 import { cleanDisplayLine } from "../core/display.js"
 import { MAX_RETAINED_TASKS } from "../core/task-limits.js"
 import { consoleRequest, exitCodeForStatus } from "./console-client.js"
@@ -285,13 +288,294 @@ export async function taskAssign(argv: string[]): Promise<TaskCliResult> {
   return ok(`${payload.message ?? `Task assigned to ${agentId}.`}\nrequest_id=${requestId}`)
 }
 
+type TaskDetail = TaskLabel & {
+  task: TaskLabel
+  messages: TaskLabel[]
+  events: TaskLabel[]
+  transitions: string[]
+  omitted_messages: number
+  omitted_events: number
+}
+const record = (v: unknown): v is TaskLabel => !!v && typeof v === "object" && !Array.isArray(v)
+const count = (v: unknown): v is number => Number.isSafeInteger(v) && Number(v) >= 0
+function evidenceRows(v: unknown): v is TaskLabel[] {
+  return (
+    Array.isArray(v) &&
+    v.length <= 128 &&
+    v.every(
+      (e) =>
+        record(e) &&
+        ["kind", "criterion", "summary", "reference"].every((k) => typeof e[k] === "string") &&
+        typeof e.passed === "boolean",
+    )
+  )
+}
+const gate = (v: unknown): v is TaskLabel =>
+  record(v) && typeof v.allowed === "boolean" && typeof v.reason === "string" && !!v.reason.trim()
+function validRecovery(v: TaskLabel, task: TaskLabel) {
+  if (v.recovery != null && v.dispatch_recovery != null) return false
+  const h = v.recovery ?? v.dispatch_recovery
+  if (h == null) return true
+  if (!record(h) || h.expected_revision !== task.revision || !gate(h.confirm_queued)) return false
+  const other = v.recovery ? h.restore_previous : h.cancel_unpublished
+  if (!gate(other) || (other.allowed && h.confirm_queued.allowed)) return false
+  return v.recovery
+    ? typeof h.handoff_request_id === "string" && /^[A-Za-z0-9_-]{1,128}$/.test(h.handoff_request_id)
+    : typeof h.dispatch_id === "string" &&
+        /^dsp_[0-9a-f]{32}$/.test(h.dispatch_id) &&
+        h.message_id === task.message_id &&
+        h.owner === task.owner &&
+        h.channel_id === task.channel_id
+}
+
+/** Check the public projection, including omission counts. Older consoles
+ * can ignore view=detail and return the raw transcript instead. */
+function validDetail(v: unknown, id: string): v is TaskDetail {
+  if (!record(v) || !record(v.task)) return false
+  const task = v.task
+  if (
+    task.task_id !== id ||
+    !count(task.revision) ||
+    task.revision === 0 ||
+    "dispatch_checkpoint" in task ||
+    "assignment_digest" in task ||
+    typeof task.title !== "string" ||
+    typeof task.body !== "string" ||
+    typeof task.execution_state !== "string" ||
+    typeof task.delivery_state !== "string" ||
+    !evidenceRows(task.evidence) ||
+    (task.history !== undefined &&
+      (!Array.isArray(task.history) ||
+        task.history.length > 64 ||
+        !task.history.every(
+          (h) =>
+            record(h) &&
+            count(h.revision) &&
+            (h.superseded_evidence === undefined || evidenceRows(h.superseded_evidence)),
+        ))) ||
+    (task.history_omitted !== undefined && !count(task.history_omitted))
+  )
+    return false
+  return (
+    validRecovery(v, task) &&
+    (v.review_limit === undefined || typeof v.review_limit === "string") &&
+    typeof v.handoff === "boolean" &&
+    Array.isArray(v.transitions) &&
+    v.transitions.every((t) => typeof t === "string") &&
+    count(v.omitted_messages) &&
+    count(v.omitted_events) &&
+    Array.isArray(v.events) &&
+    v.events.length <= 100 &&
+    v.events.every((e) => record(e) && typeof e.type === "string" && count(e.seq)) &&
+    Array.isArray(v.messages) &&
+    v.messages.length <= 24 &&
+    v.messages.every(
+      (m) =>
+        record(m) &&
+        typeof m.message_id === "string" &&
+        typeof m.content === "string" &&
+        typeof m.truncated === "boolean",
+    )
+  )
+}
+
+function detailJson(v: unknown) {
+  return JSON.stringify(v, (_key, value: unknown) => {
+    if (typeof value !== "string") return value
+    const line = cleanDisplayLine(value)
+    // Keep multiline evidence intact for scripts. JSON escapes whitespace.
+    return line === value.replace(/[\r\n\t]/g, " ") ? value : line
+  })
+}
+
+function detailText(data: TaskDetail) {
+  const t = data.task
+  const recovery = dispatchView(data, cleanDisplayLine) ?? handoffView(data, cleanDisplayLine)
+  const lines = [
+    taskLine(t, true),
+    "Transitions available · " + (data.transitions.map(cleanDisplayLine).join(", ") || "none"),
+    ...(data.review_limit ? [cleanDisplayLine(data.review_limit)] : []),
+    "Handoff available · " + (data.handoff ? "yes" : "no"),
+    "Earlier transitions omitted · " + (t.history_omitted ?? 0),
+    "Earlier messages omitted · " + data.omitted_messages,
+    "Earlier events omitted · " + data.omitted_events,
+  ]
+  if (recovery)
+    lines.push(
+      "",
+      "Operator recovery · inspect the original sessions before acting",
+      ...recovery.fields.map((f) => f.label + " · " + f.value),
+      recovery.reason,
+      recovery.warning,
+      ...(recovery.choice ? ["Available decision · " + recovery.choice.decision] : []),
+    )
+  lines.push("", "Task and evidence · untrusted content", cleanDisplayLine(t.body))
+  function field(label: string, value: unknown) {
+    if (value == null || value === "") return
+    for (const item of Array.isArray(value) ? value : [value])
+      lines.push(label + " · " + (record(item) ? detailJson(item) : cleanDisplayLine(item)))
+  }
+  function evidence(entries: unknown) {
+    if (!Array.isArray(entries)) return
+    for (const e of entries)
+      if (record(e))
+        lines.push(
+          (e.passed === true ? "PASS" : "FAIL") +
+            " · " +
+            cleanDisplayLine(e.kind) +
+            " · " +
+            cleanDisplayLine(e.criterion),
+          "  " + cleanDisplayLine(e.summary),
+          "  Reference · " + cleanDisplayLine(e.reference),
+        )
+  }
+  for (const key of [
+    "scope",
+    "channel_id",
+    "ownership",
+    "ownership_conflicts",
+    "dependencies",
+    "dependency_blockers",
+    "acceptance_criteria",
+    "artifacts",
+    "workflow",
+    "schedule",
+    "dispatch_resolution",
+    "reassignments",
+    "review",
+  ])
+    field(key.replaceAll("_", " "), t[key])
+  evidence(t.evidence)
+  if (Array.isArray(t.history) && t.history.length) {
+    lines.push("", "Retained transitions and superseded evidence")
+    for (const h of t.history) {
+      const { superseded_evidence, ...entry } = h
+      lines.push(detailJson(entry))
+      evidence(superseded_evidence)
+    }
+  }
+  lines.push("", "Recent messages · untrusted excerpts (" + data.messages.length + ")")
+  for (const m of data.messages)
+    lines.push(
+      [
+        m.message_id,
+        m.timestamp,
+        m.operator_origin === true ? "operator" : "peer",
+        m.sender_role,
+        m.recipient_role,
+        m.delivery_status,
+        m.correlation_id,
+        m.truncated ? "truncated" : null,
+      ]
+        .filter((x) => x != null)
+        .map(cleanDisplayLine)
+        .join(" | "),
+      "  " + cleanDisplayLine(m.content),
+    )
+  lines.push("", "Recent events (" + data.events.length + ")")
+  for (const e of data.events)
+    lines.push(
+      [e.seq, e.at, e.type, e.agent_id]
+        .filter((x) => x != null)
+        .map(cleanDisplayLine)
+        .join(" | "),
+    )
+  return lines.join("\n")
+}
+
+async function showDetail(argv: string[], id: string): Promise<TaskCliResult> {
+  const json = argv.includes("--json")
+  const issue = (exit: number, code: string, message: string) =>
+    fail(exit, json ? boardJson({ ok: false, code, message }) : cleanDisplayLine(message))
+  const binding: { epoch?: string } = {}
+  const port = process.env.OPENCOMMS_ORCH_API_PORT
+  const deps = injectedDeps
+  const project = resolve(flagValue(argv, "--project") ?? process.cwd())
+  let status = 0
+  const result = await readOperatorDetail(async (cursor) => {
+    if (port !== process.env.OPENCOMMS_ORCH_API_PORT)
+      return {
+        ok: false,
+        code: "snapshot_changed",
+        message: "The console port changed. Verify the selected project and start over.",
+      }
+    const query = new URLSearchParams({ view: "detail" })
+    if (cursor) {
+      query.set("offset", String(cursor.offset))
+      query.set("snapshot", cursor.snapshot)
+    }
+    const page = await consoleRequest(tasksPath + "/" + id + "?" + query, undefined, project, deps, binding)
+    status = page.status
+    const p = page.payload
+    if (p.ok && (p.outcome !== undefined || p.code !== undefined))
+      return {
+        ok: false,
+        code: "invalid_response",
+        message: "Contradictory task detail response. Verify the current project and start over.",
+      }
+    if (status !== 200 || !p.ok) {
+      const code =
+        status === 413
+          ? "response_unavailable"
+          : status === 409
+            ? "snapshot_changed"
+            : typeof p.code === "string"
+              ? p.code
+              : "read_failed"
+      return { ok: false, code, message: p.message ?? "Could not read task detail. Check the selected project." }
+    }
+    return { ok: true, message: "ok", data: p.data }
+  })
+  if (!result.ok)
+    return issue(
+      result.code === "snapshot_changed" ? 3 : exitCodeForStatus(status),
+      result.code ?? "invalid_response",
+      result.message,
+    )
+  if (!validDetail(result.data, id))
+    return issue(1, "invalid_response", "Invalid task detail. Verify the task ID and console version before acting.")
+  try {
+    return ok(json ? detailJson(result) : detailText(result.data))
+  } catch {
+    return issue(
+      1,
+      "response_unavailable",
+      "Task detail cannot be displayed. Inspect the task board and preserve the project journal for review.",
+    )
+  }
+}
+
 export async function taskShow(argv: string[]): Promise<TaskCliResult> {
+  const syntax = invalidArguments(["task", "show", ...argv])
+  if (syntax) return invalid(argv, syntax)
   const id = flagValue(argv, "--id") ?? taskPositionals("show", argv)[0]
-  if (!id) return invalid(argv, "Usage: opencomms task show <task_id> [--json]")
-  const { status, payload } = await fetchJson(argv, `/api/orchestrator/tasks/${encodeURIComponent(id)}`)
-  return {
-    code: payload.ok && status === 200 ? 0 : exitCodeForStatus(status),
-    output: JSON.stringify(payload, null, argv.includes("--json") ? undefined : 2),
+  if (!id) return invalid(argv, "Usage: opencomms task show <task_id> [--detail] [--json]")
+  if (argv.includes("--detail")) {
+    if (!/^tsk_[0-9a-f]{24}$/.test(id)) return invalid(argv, "Use the exact task ID from opencomms task list --board.")
+    return showDetail(argv, id)
+  }
+  const { status, payload } = await fetchJson(argv, "/api/orchestrator/tasks/" + encodeURIComponent(id))
+  const tooLarge = () => {
+    const key = /^tsk_[0-9a-f]{24}$/.test(id) ? id : "<task_id>"
+    const message =
+      "The full transcript exceeds the response limit. Use opencomms task show " +
+      key +
+      " --detail for evidence and recent message excerpts."
+    return fail(
+      exitCodeForStatus(status),
+      argv.includes("--json")
+        ? boardJson({ ok: false, code: "response_unavailable", message, request_id: payload.request_id })
+        : message,
+    )
+  }
+  if (!payload.ok && (status === 413 || payload.code === "response_unavailable")) return tooLarge()
+  try {
+    return {
+      code: payload.ok && status === 200 ? 0 : exitCodeForStatus(status),
+      output: JSON.stringify(payload, null, argv.includes("--json") ? undefined : 2),
+    }
+  } catch {
+    return tooLarge()
   }
 }
 

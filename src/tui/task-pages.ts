@@ -1,6 +1,6 @@
 /** Read the same revisioned operator projections as the browser and desktop.
  * Never render or authorize changes from a partially fetched snapshot. */
-import { createHash } from "node:crypto"
+import { readOperatorDetail } from "../orchestrator/task-detail-reader.js"
 import type { ApiResult } from "../orchestrator/api.js"
 import { MAX_RETAINED_TASKS } from "../orchestrator/tasks.js"
 import type { Call, Fields } from "./backend.js"
@@ -83,49 +83,8 @@ function checkedDetail(data: unknown, selected: Fields): ApiResult {
 }
 
 export async function readTask(call: Call, selected: Fields): Promise<ApiResult> {
-  const pieces: Buffer[] = []
-  let offset = 0,
-    total = 0,
-    snapshot = ""
-  for (;;) {
-    const response = await call("task_get", {
-      view: "detail",
-      task_id: selected.task_id,
-      ...(offset ? { offset, snapshot } : {}),
-    })
-    if (!response.ok) return response
-    const page = response.data
-    if (!record(page)) return incomplete()
-    if (!offset && page.task) return checkedDetail(page, selected)
-    if (
-      !digest(page.snapshot) ||
-      typeof page.total !== "number" ||
-      !Number.isSafeInteger(page.total) ||
-      page.total < 1 ||
-      page.total > 32 * 1024 * 1024 ||
-      page.offset !== offset ||
-      typeof page.fragment !== "string" ||
-      !page.fragment ||
-      page.fragment.length > 3_000_000 ||
-      pieces.length >= 32 ||
-      (offset && (snapshot !== page.snapshot || total !== page.total))
-    )
-      return incomplete()
-    snapshot = page.snapshot
-    total = page.total
-    const bytes = Buffer.from(page.fragment, "base64")
-    if (!bytes.length || bytes.toString("base64") !== page.fragment) return incomplete()
-    offset += bytes.length
-    if (offset > total || page.next_offset !== (offset === total ? null : offset)) return incomplete()
-    pieces.push(bytes)
-    if (offset === total) {
-      const wire = Buffer.concat(pieces, total)
-      if (createHash("sha256").update(wire).digest("hex") !== snapshot) return incomplete()
-      try {
-        return checkedDetail(JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(wire)), selected)
-      } catch {
-        return incomplete()
-      }
-    }
-  }
+  const result = await readOperatorDetail((cursor) =>
+    call("task_get", { view: "detail", task_id: selected.task_id, ...cursor }),
+  )
+  return result.ok ? checkedDetail(result.data, selected) : result
 }

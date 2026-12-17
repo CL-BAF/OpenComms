@@ -611,6 +611,8 @@ export function runCli(argv: string[]): CliResult {
           "  opencomms task <list|show|assign|transition|reassign|recover|context> [...] [--project <dir>] [--json]",
           "  opencomms task list --board [--query <text>] [--offset <positive> --snapshot <hex>] [--project <dir>] [--json]",
           "    Read one page. Search marks matches in JSON. Continue with the same query until next_offset is null.",
+          "  opencomms task show <task_id> [--detail] [--project <dir>] [--json]",
+          "    Use --detail for the public task record, evidence, recovery options and recent message excerpts.",
           "  opencomms task recover <task_id> --dispatch-id <id> --revision <n> --decision <cancel_unpublished|confirm_queued> --confirm",
           "  opencomms task recover <task_id> --handoff-request <id> --revision <n> --decision <restore_previous|confirm_queued> --confirm",
           "  opencomms task plan --record-file <plan.json> [--request-id <id>]",

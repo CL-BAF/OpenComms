@@ -1,0 +1,422 @@
+/** Operator detail reads never submit a transition or replay another request. */
+import assert from "node:assert/strict"
+import { execFile } from "node:child_process"
+import { createHash } from "node:crypto"
+import { createServer } from "node:http"
+import { join } from "node:path"
+import { test, type TestContext } from "node:test"
+import { fileURLToPath } from "node:url"
+import { promisify } from "node:util"
+import { setTaskDeps, taskShow } from "../../../src/cli/tasks.js"
+import { consoleProof, exposeConsoleKey, newConsoleKey } from "../../../src/gui/access.js"
+import { startGuiServer } from "../../../src/gui/server.js"
+import { dispatchFixture, ok } from "./dispatch-fixture.js"
+
+const id = "tsk_" + "a".repeat(24)
+const args = [id, "--detail", "--json"]
+const data = {
+  task: {
+    task_id: id,
+    revision: 2,
+    title: "Repair entry",
+    body: "A multiline\nbody",
+    owner: "reader",
+    execution_state: "review",
+    delivery_state: "delivered",
+    evidence: [{ criterion: "report", kind: "check", reference: "receipt.log", summary: "Verified 界", passed: true }],
+    artifacts: ["log.txt"],
+    history_omitted: 3,
+    history: [
+      {
+        revision: 2,
+        from: "running",
+        to: "review",
+        actor_id: "reader",
+        superseded_evidence: [
+          { criterion: "report", kind: "check", reference: "older.txt", summary: "Earlier proof", passed: false },
+        ],
+      },
+    ],
+  },
+  handoff: false,
+  review_limit: "Final review round. Returning to work prevents another review.",
+  transitions: [],
+  recovery: null,
+  dispatch_recovery: null,
+  omitted_messages: 7,
+  omitted_events: 8,
+  events: [{ type: "assignment", seq: 7, at: 123, agent_id: null }],
+  messages: [
+    {
+      message_id: "ocm_example",
+      message_type: "reply",
+      delivery_status: "delivered",
+      timestamp: 123,
+      correlation_id: "correlation",
+      sender_role: "Reader",
+      recipient_role: "Engineer",
+      content: "EXCERPT",
+      truncated: true,
+    },
+  ],
+}
+const wire = Buffer.from(JSON.stringify(data))
+const snapshot = createHash("sha256").update(wire).digest("hex")
+const split = wire.indexOf(Buffer.from("界")) + 1
+function page(offset: number, end: number) {
+  return {
+    total: wire.length,
+    offset,
+    next_offset: end === wire.length ? null : end,
+    snapshot,
+    fragment: wire.subarray(offset, end).toString("base64"),
+  }
+}
+const first = page(0, split)
+const last = page(split, wire.length)
+const reply = (data: unknown) => Response.json({ ok: true, message: "ok", data })
+function fake(t: TestContext, get: (url: URL, i: number) => Response) {
+  const calls: Array<{ url: URL; method?: string }> = []
+  setTaskDeps({
+    fetch: async (path, options) => {
+      const url = new URL(String(path))
+      calls.push({ url, method: options?.method })
+      return get(url, calls.length - 1)
+    },
+  })
+  t.after(() => setTaskDeps(null))
+  return calls
+}
+
+test("task show preserves the original raw command and suggests one explicit bounded read for a 413", async (t) => {
+  let large = false
+  const original = { ok: true, message: "ok", data: { task: data.task, messages: [{ content: "raw" }] } }
+  const calls = fake(t, () =>
+    large
+      ? Response.json({ ok: false, code: "response_unavailable", message: "Too big" }, { status: 413 })
+      : Response.json(original),
+  )
+  assert.deepEqual(JSON.parse((await taskShow(["--id", id, "--json"])).output), original)
+  large = true
+  for (const flags of [[], ["--json"]]) {
+    const error = await taskShow([id, ...flags])
+    assert.notEqual(error.code, 0)
+    assert.ok(error.output.includes("opencomms task show " + id + " --detail"), error.output)
+    if (flags.length) assert.equal(JSON.parse(error.output).code, "response_unavailable")
+  }
+  assert.equal(calls.length, 3)
+  assert.ok(calls.every((c) => c.method === "GET" && !c.url.search))
+})
+
+test("task detail rejects invalid selectors or paging flags before contacting the console", async (t) => {
+  const calls = fake(t, () => reply(data))
+  for (const flags of [
+    [id, "--id", id],
+    [id, "--detail"],
+    [id, "--snapshot", snapshot],
+    [id, "--offset", "1"],
+    [".."],
+    ["alias"],
+    ["--id", ""],
+    [],
+  ]) {
+    const result = await taskShow([...flags, "--detail", "--json"])
+    assert.equal(result.code, 2, result.output)
+    assert.equal(JSON.parse(result.output).ok, false)
+  }
+  assert.equal(calls.length, 0)
+})
+
+test("task detail rejoins bytes across a UTF-8 boundary and returns a complete JSON envelope", async (t) => {
+  const calls = fake(t, (_url, i) => reply(i ? last : first))
+  const result = await taskShow(["--detail", "--id", id, "--json"])
+  assert.equal(result.code, 0, result.output)
+  assert.deepEqual(JSON.parse(result.output), { ok: true, message: "ok", data })
+  assert.deepEqual(
+    calls.map((c) => [c.method, c.url.pathname, Object.fromEntries(c.url.searchParams)]),
+    [
+      ["GET", "/api/orchestrator/tasks/" + id, { view: "detail" }],
+      ["GET", "/api/orchestrator/tasks/" + id, { view: "detail", snapshot, offset: String(split) }],
+    ],
+  )
+})
+
+test("readable task detail labels evidence, prior records, recovery and the limits of message excerpts", async (t) => {
+  const f = await dispatchFixture(t, "before")
+  const interrupted = ok<{ dispatch_recovery: { dispatch_id: string } }>(f.api.getTask(f.id, true))
+  let current: unknown = interrupted
+  const calls = fake(t, () => reply(current))
+  const recovery = await taskShow([f.id, "--detail"])
+  assert.equal(recovery.code, 0, recovery.output)
+  assert.ok(recovery.output.includes(interrupted.dispatch_recovery.dispatch_id))
+  assert.match(recovery.output, /recovery/i)
+  current = { ...data, messages: [{ ...data.messages[0], content: "EXCERPT\u001b[31m\nBearer secret-credential" }] }
+  for (const json of [false, true]) {
+    const result = await taskShow([id, "--detail", ...(json ? ["--json"] : [])])
+    assert.equal(result.code, 0, result.output)
+    assert.doesNotMatch(result.output, /\x1b|secret-credential/)
+    for (const part of ["Earlier proof", "receipt.log", "Verified 界", "EXCERPT", "correlation"])
+      assert.ok(result.output.includes(part), result.output)
+    if (json) continue
+    for (const label of [
+      /untrusted/i,
+      /truncated/i,
+      /Final review round/,
+      /messages omitted.*7/i,
+      /events omitted.*8/i,
+      /transitions omitted.*3/i,
+    ])
+      assert.match(result.output, label)
+  }
+  assert.ok(calls.every((c) => c.method === "GET"))
+})
+
+test("task detail rejects incompatible, partial or mixed snapshots with no transcript or evidence in the failure", async (t) => {
+  let pages: unknown[] = []
+  const calls = fake(t, () => reply(pages.shift()))
+  const corrupt = Buffer.from(wire)
+  corrupt[split] = 255
+  for (const responses of [
+    [{ task: data.task, messages: data.messages }],
+    [{ ...data, task: { ...data.task, task_id: "tsk_" + "b".repeat(24) } }],
+    [{ ...data, messages: [null] }],
+    [{ ...data, task: { ...data.task, history: [{ revision: 1, superseded_evidence: [null] }] } }],
+    [{ ...data, task: { ...data.task, dispatch_checkpoint: {} } }],
+    [{ ...data, dispatch_recovery: { expected_revision: data.task.revision } }],
+    [{ ...data, omitted_events: -1 }],
+    [{ ...data, review_limit: ["Unexpected shape"] }],
+    [{ ...data, ...first }],
+    [{ ...first, fragment: "" }],
+    [{ ...first, fragment: "***" }],
+    [{ ...first, next_offset: 0 }],
+    [first, { ...last, next_offset: wire.length }],
+    [first, { ...last, total: last.total + 1 }],
+    [first, { ...last, snapshot: "f".repeat(64) }],
+    [first, { ...last, offset: 0 }],
+    [first, { ...last, fragment: Buffer.alloc(wire.length - split).toString("base64") }],
+    [
+      {
+        ...last,
+        offset: 0,
+        fragment: corrupt.toString("base64"),
+        snapshot: createHash("sha256").update(corrupt).digest("hex"),
+      },
+    ],
+  ]) {
+    pages = responses.slice()
+    const n = calls.length
+    const result = await taskShow(args)
+    assert.notEqual(result.code, 0, result.output)
+    assert.equal(JSON.parse(result.output).ok, false)
+    assert.doesNotMatch(result.output, /EXCERPT|receipt.log|Earlier proof|fragment|Verified/)
+    assert.equal(calls.length - n, responses.length)
+  }
+})
+
+test("task detail preserves held handoff selectors and refuses contradictory consoles", async (t) => {
+  const held = { allowed: false, reason: "Inspect both sessions." }
+  const recovery = {
+    handoff_request_id: "handoff_1",
+    from_owner: "reader",
+    to_owner: "editor",
+    expected_revision: 2,
+    from_message_id: "old",
+    message_id: "new",
+    restore_previous: held,
+    confirm_queued: held,
+  }
+  let current = () => reply({ ...data, recovery })
+  const calls = fake(t, () => current())
+  const text = await taskShow([id, "--detail"])
+  assert.equal(text.code, 0, text.output)
+  assert.match(text.output, /handoff_1/)
+  assert.match(text.output, /Inspect both sessions/)
+  assert.doesNotMatch(text.output, /Available decision/)
+  assert.deepEqual(JSON.parse((await taskShow(args)).output).data.recovery, recovery)
+  current = () => reply({ ...data, recovery: { ...recovery, expected_revision: 1 } })
+  assert.notEqual((await taskShow(args)).code, 0)
+  current = () => Response.json({ ok: true, code: "snapshot_changed", data })
+  const changed = await taskShow(args)
+  assert.notEqual(changed.code, 0)
+  assert.doesNotMatch(changed.output, /EXCERPT|receipt.log/)
+  assert.deepEqual(
+    calls.map((c) => c.method),
+    ["GET", "GET", "GET", "GET"],
+  )
+})
+
+test("bounded detail refuses a stale response and never starts again", async (t) => {
+  const calls = fake(t, (_url, i) =>
+    i === 0
+      ? reply(first)
+      : Response.json({ ok: false, code: "snapshot_changed", message: "Reload task", data }, { status: 409 }),
+  )
+  const fail = await taskShow(args)
+  assert.equal(fail.code, 3, fail.output)
+  assert.equal(JSON.parse(fail.output).code, "snapshot_changed")
+  assert.doesNotMatch(fail.output, /receipt.log|EXCERPT/)
+  assert.equal(calls.length, 2)
+})
+
+test("task detail bounds an individual HTTP response, restored historical data and the number of pages", async (t) => {
+  // Restored histories can have 64 transitions with 128 superseded proofs each.
+  // This exceeds the 32 MiB client bound even though generated history trims at 12 MB.
+  let response = () => reply({ ...first, total: 32 * 1024 * 1024 + 1 })
+  const calls = fake(t, () => response())
+  const unavailable = async () => {
+    const result = await taskShow(args)
+    assert.notEqual(result.code, 0)
+    assert.equal(JSON.parse(result.output).code, "response_unavailable", result.output.slice(0, 150))
+    assert.doesNotMatch(result.output, /EXCERPT|receipt.log/)
+  }
+  await unavailable()
+  response = () => reply({ ...data, padding: "x".repeat(2_600_000) })
+  await unavailable()
+  let cancelled = false
+  response = () =>
+    new Response(
+      new ReadableStream(
+        {
+          pull(c) {
+            c.enqueue(Buffer.from("{}"))
+            c.close()
+          },
+          cancel() {
+            cancelled = true
+          },
+        },
+        { highWaterMark: 0 },
+      ),
+      { headers: { "Content-Length": "2800000" } },
+    )
+  await unavailable()
+  assert.ok(cancelled)
+  let n = 0
+  response = () => reply(page(n, ++n))
+  await unavailable()
+  assert.equal(n, 32)
+  assert.equal(calls.length, 35)
+})
+
+function profile(t: TestContext, project: string) {
+  const old = process.env
+  process.env = {
+    ...old,
+    OPENCOMMS_NO_SPAWN: "1",
+    OPENCOMMS_NO_WIZARD: "1",
+    OPENCOMMS_CONFIG_DIR: join(project, "settings"),
+    OPENCOMMS_ORCH_SERVE_PASSWORD: "",
+  }
+  t.after(() => {
+    process.env = old
+  })
+}
+
+test("a second page rechecks the verified workspace and refuses a new epoch for the same directory", async (t) => {
+  const f = await dispatchFixture(t, "complete")
+  const project = f.deps.projectDir
+  profile(t, project)
+  const key = newConsoleKey()
+  let epochs = 0
+  const paths: string[] = []
+  const server = createServer((req, res) => {
+    const challenge = req.headers["x-opencomms-challenge"]
+    if (req.url === "/" && typeof challenge === "string" && !req.headers.authorization) {
+      res.writeHead(204, { "X-OpenComms-Proof": consoleProof(key, challenge) })
+      res.end()
+      return
+    }
+    if (req.headers.authorization !== "Bearer " + key) {
+      res.writeHead(401)
+      res.end()
+      return
+    }
+    res.setHeader("Content-Type", "application/json")
+    if (req.url === "/api/workspace") {
+      res.end(JSON.stringify({ ok: true, data: { current_project: project, project_epoch: "epoch-" + ++epochs } }))
+      return
+    }
+    paths.push(req.url!)
+    res.end(JSON.stringify({ ok: true, message: "ok", data: paths.length === 1 ? first : last }))
+  })
+  await new Promise<void>((done) => server.listen(0, "127.0.0.1", done))
+  const { port } = server.address() as { port: number }
+  process.env.OPENCOMMS_ORCH_API_PORT = String(port)
+  const published = exposeConsoleKey(port, key)
+  try {
+    const result = await taskShow([...args, "--project", project])
+    assert.equal(result.code, 3, result.output)
+    assert.match(result.output, /project|workspace/i)
+    assert.doesNotMatch(result.output, /EXCERPT|receipt.log/)
+    assert.equal(epochs, 2)
+    assert.deepEqual(paths, ["/api/orchestrator/tasks/" + id + "?view=detail"])
+  } finally {
+    published.close()
+    await new Promise<void>((done) => server.close(() => done()))
+  }
+})
+
+test("compiled task show reads a real multi-page public record without exposing coordinator-only proof", async (t) => {
+  const f = await dispatchFixture(t, "complete")
+  const project = f.deps.projectDir
+  profile(t, project)
+  const evidence = Array.from({ length: 128 }, (_, i) => ({
+    criterion: String(i) + "x".repeat(1990),
+    summary: "界".repeat(4000),
+    reference: "é".repeat(4000),
+    kind: "check" as const,
+    passed: true,
+  }))
+  await f.journal.update((s) => {
+    s.coordination = { stopped: true, emergency_paused_channels: [] }
+    s.tasks[0]!.evidence = evidence
+  })
+  const size = Buffer.byteLength(JSON.stringify(evidence))
+  assert.ok(size > 2_500_000)
+  const server = await startGuiServer({ projectDir: project, hostname: "127.0.0.1", port: 0 })
+  const key = exposeConsoleKey(server.port, server.token)
+  try {
+    const { stdout, stderr } = await promisify(execFile)(
+      process.execPath,
+      [
+        fileURLToPath(new URL("../../../src/cli/main.js", import.meta.url)),
+        "task",
+        "show",
+        f.id,
+        "--detail",
+        "--json",
+        "--project",
+        project,
+      ],
+      {
+        windowsHide: true,
+        timeout: 30000,
+        cwd: project,
+        maxBuffer: 5_000_000,
+        env: {
+          SystemRoot: process.env.SystemRoot,
+          PATH: "",
+          HOME: project,
+          USERPROFILE: project,
+          OPENCOMMS_CONFIG_DIR: process.env.OPENCOMMS_CONFIG_DIR,
+          OPENCOMMS_ORCH_API_PORT: String(server.port),
+          OPENCOMMS_NO_SPAWN: "1",
+          OPENCOMMS_NO_WIZARD: "1",
+        },
+      },
+    )
+    assert.equal(stderr.trim(), "")
+    assert.ok(!stdout.includes(server.token))
+    const output = JSON.parse(stdout)
+    assert.equal(output.ok, true)
+    assert.equal(output.data.task.task_id, f.id)
+    assert.equal(output.data.task.assignment_digest, undefined)
+    assert.equal(output.data.task.dispatch_checkpoint, undefined)
+    assert.equal(output.data.messages.length, 1)
+    assert.equal(output.data.omitted_messages, 0)
+    assert.deepEqual(output.data.task.evidence, evidence)
+  } finally {
+    key.close()
+    await server.close()
+  }
+})

@@ -26,19 +26,21 @@ function isPayload(value: unknown): value is Payload {
 // taskBoardPage budgets 1,500,000 bytes for rows. Leave room for the HTTP
 // envelope and redaction. This limit never applies to legacy full task reads.
 const boardBytes = 1_500_000 + 64 * 1024
-const oversized = Symbol("oversized board response")
-async function readTaskBoard(response: Response): Promise<unknown> {
+// taskDetailPage inlines at most 2,500,000 bytes or a 2,400,000-byte base64 fragment.
+const detailBytes = 2_500_000 + 64 * 1024
+const oversized = Symbol("oversized task page")
+async function readTaskPage(response: Response, limit: number): Promise<unknown> {
   const reader = response.body?.getReader()
-  if (!reader) throw new Error("Missing task board response.")
+  if (!reader) throw new Error("Missing task page.")
   let complete = false
   try {
-    if (Number(response.headers.get("content-length")) > boardBytes) return oversized
-    const buffer = new Uint8Array(boardBytes)
+    if (Number(response.headers.get("content-length")) > limit) return oversized
+    const buffer = new Uint8Array(limit)
     let used = 0
     while (true) {
       const part = await reader.read()
       if (part.done) break
-      if (part.value.byteLength > boardBytes - used) return oversized
+      if (part.value.byteLength > limit - used) return oversized
       buffer.set(part.value, used)
       used += part.value.byteLength
     }
@@ -106,6 +108,7 @@ export async function consoleRequest(
   init: Request | undefined,
   project: string | undefined,
   test?: TestClient | null,
+  detailRead?: { epoch?: string },
 ): Promise<{ status: number; payload: Payload }> {
   const failure = (message: string, status = 0) => ({ status, payload: { ok: false, message } })
   const port = process.env.OPENCOMMS_ORCH_API_PORT ?? "4919"
@@ -164,6 +167,12 @@ export async function consoleRequest(
           "The running console is on a different project. Select the intended project in the console, then run from its root or pass --project.",
           409,
         )
+      if (detailRead) {
+        // Even a round trip to another project and back invalidates this read.
+        detailRead.epoch ??= data.project_epoch
+        if (detailRead.epoch !== data.project_epoch)
+          return failure("The workspace changed during the task read. Verify the selected project and start over.", 409)
+      }
       headers["X-OpenComms-Project"] = data.project_epoch
     }
   } catch {
@@ -207,10 +216,13 @@ export async function consoleRequest(
         !mutation &&
         path.startsWith("/api/orchestrator/tasks?") &&
         new URLSearchParams(path.slice(path.indexOf("?") + 1)).get("view") === "board"
-      payload = board ? await readTaskBoard(response) : await response.json()
+      const limit = board ? boardBytes : detailRead && !mutation ? detailBytes : 0
+      payload = limit ? await readTaskPage(response, limit) : await response.json()
       if (payload === oversized)
         return failure(
-          "Task board response exceeds the page limit. Check the console version and request the first board page again.",
+          board
+            ? "Task board response exceeds the page limit. Check the console version and request the first board page again."
+            : "Task detail exceeds the page limit. Check the console version and inspect the task board.",
           413,
         )
     } catch {

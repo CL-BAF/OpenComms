@@ -31,7 +31,7 @@ const agentOptions: Record<string, Options> = {
 const taskOptions: Record<string, Options> = {
   list: { switches: "board", values: "query offset snapshot" },
   plan: { values: "record-file request-id" },
-  show: { arguments: 1, minArguments: 0, values: "id" },
+  show: { arguments: 1, minArguments: 0, values: "id", switches: "detail" },
   assign: {
     values: "agent title body channel request-id scope expected-agent channel-id",
     repeated: "criterion dependency owns",
