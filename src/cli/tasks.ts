@@ -1,6 +1,8 @@
 /** Loopback clients for task, member and session operations. */
 
 import { matchesDispatchReceipt } from "../gui/dispatch-view.js"
+import { cleanDisplayLine } from "../core/display.js"
+import { MAX_RETAINED_TASKS } from "../core/task-limits.js"
 import { consoleRequest, exitCodeForStatus } from "./console-client.js"
 import { invalidArguments, removalPositionals, taskPositionals } from "./arguments.js"
 import {
@@ -64,23 +66,172 @@ function fetchJson(argv: string[], path: string, init?: { method?: string; body?
   return consoleRequest(path, init, flagValue(argv, "--project"), injectedDeps)
 }
 
-export async function taskList(argv: string[]): Promise<TaskCliResult> {
+const tasksPath = "/api/orchestrator/tasks"
+const cursorPattern = /^[0-9a-f]{64}$/
+type TaskLabel = Record<string, unknown>
+interface BoardPage {
+  tasks: TaskLabel[]
+  total: number
+  next_offset: number | null
+  snapshot: string
+}
+
+function taskLine(t: TaskLabel, board = false) {
+  const field = (value: unknown) => (value == null ? String(value) : cleanDisplayLine(value))
+  const owner = t.owner ?? t.agent_id ?? (board ? "unassigned" : t.agent_id)
+  const parts = [field(t.task_id) + " " + field(t.title)]
+  if (board) parts.push("revision=" + field(t.revision))
+  parts.push(
+    "owner=" + field(owner),
+    "execution=" + field(t.execution_state ?? "unknown"),
+    "delivery=" + field(t.delivery_state ?? t.status),
+  )
+  if (t.blocker) parts.push("blocker=" + field(t.blocker))
+  if (t.channel) parts.push("channel=" + field(t.channel))
+  return parts.join(" | ")
+}
+
+// The cursor counts *all* rows, even if no match appears until a later page.
+// A console predating the projection may ignore view=board and send full records.
+function validBoard(value: unknown, offset: number, query?: string): value is BoardPage {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false
+  const { tasks, total, next_offset, snapshot } = value as BoardPage
+  if (
+    !Array.isArray(tasks) ||
+    !Number.isSafeInteger(total) ||
+    total < 0 ||
+    total > MAX_RETAINED_TASKS ||
+    typeof snapshot !== "string" ||
+    !cursorPattern.test(snapshot)
+  )
+    return false
+  const end = offset + tasks.length
+  if (end > total || (!tasks.length && total > 0) || next_offset !== (end < total ? end : null)) return false
+  const ids = new Set<string>()
+  for (const t of tasks) {
+    if (
+      !t ||
+      typeof t !== "object" ||
+      Array.isArray(t) ||
+      typeof t.task_id !== "string" ||
+      !/^tsk_[0-9a-f]{24}$/.test(t.task_id) ||
+      ids.has(t.task_id) ||
+      !Number.isSafeInteger(t.revision) ||
+      Number(t.revision) < 1 ||
+      typeof t.matches !== "boolean" ||
+      (!query && !t.matches) ||
+      typeof t.title !== "string" ||
+      typeof t.execution_state !== "string" ||
+      typeof t.delivery_state !== "string" ||
+      [t.owner, t.agent_id, t.blocker, t.channel].some((v) => v != null && typeof v !== "string") ||
+      "body" in t ||
+      "history" in t ||
+      "evidence" in t
+    )
+      return false
+    ids.add(t.task_id)
+  }
+  return true
+}
+
+function boardJson(value: unknown) {
+  return JSON.stringify(value, (_key, v: unknown) => (typeof v === "string" ? cleanDisplayLine(v) : v))
+}
+
+async function taskBoard(argv: string[]): Promise<TaskCliResult> {
   const asJson = argv.includes("--json")
-  const { status, payload } = await fetchJson(argv, "/api/orchestrator/tasks")
-  if (asJson)
-    return { code: status === 200 && payload.ok ? 0 : exitCodeForStatus(status), output: JSON.stringify(payload) }
+  const query = flagValue(argv, "--query")
+  const snapshot = flagValue(argv, "--snapshot")
+  const offset = snapshot === undefined ? 0 : positiveDecimal(flagValue(argv, "--offset"))
+  if (
+    query !== undefined &&
+    (query.length > 256 || /[\x00-\x1f\x7f-\x9f\u2028\u2029\u202a-\u202e\u2066-\u2069\ud800-\udfff]/u.test(query))
+  )
+    return invalid(argv, "Use --query with at most 256 characters of single-line text.")
+  if (offset === undefined || offset >= MAX_RETAINED_TASKS || (snapshot !== undefined && !cursorPattern.test(snapshot)))
+    return invalid(
+      argv,
+      "Copy the positive decimal --offset and 64-character lowercase hexadecimal --snapshot from the preceding page.",
+    )
+  const params = new URLSearchParams({ view: "board" })
+  if (query !== undefined) params.set("query", query)
+  if (snapshot !== undefined) {
+    params.set("offset", String(offset))
+    params.set("snapshot", snapshot)
+  }
+  const { status, payload } = await fetchJson(argv, tasksPath + "?" + params)
+  const issue = (code: number, message: string, kind: string) =>
+    fail(code, asJson ? boardJson({ ok: false, code: kind, message, request_id: payload.request_id }) : message)
+  const stale = "Tasks or the query changed. Restart the same board query without --offset and --snapshot."
+  if (payload.code === "snapshot_changed") return issue(exitCodeForStatus(status), stale, "snapshot_changed")
+  if (!payload.ok || status !== 200)
+    return fail(
+      exitCodeForStatus(status),
+      asJson ? boardJson(payload) : cleanDisplayLine(payload.message ?? "Task board unavailable."),
+    )
+  const data = payload.data
+  if (!validBoard(data, offset, query))
+    return issue(
+      1,
+      "Invalid task board page. Check the console version and restart the board read.",
+      "invalid_response",
+    )
+  if (snapshot !== undefined && snapshot !== data.snapshot) return issue(1, stale, "snapshot_changed")
+  if (asJson) return ok(boardJson(payload))
+  if (!data.total) return ok("No tasks.")
+  const matches = data.tasks.filter((t) => t.matches)
+  const range = offset + 1 + "–" + (offset + data.tasks.length) + " of " + data.total
+  const lines = ["Task board · rows " + range + " · matches on this page " + matches.length]
+  if (!matches.length) lines.push("No matches on this page.")
+  for (const t of matches) lines.push(taskLine(t, true))
+  if (data.next_offset !== null)
+    lines.push(
+      "Continue with the same project and query using --offset " + data.next_offset + " --snapshot " + data.snapshot,
+    )
+  return ok(lines.join("\n"))
+}
+
+export async function taskList(argv: string[]): Promise<TaskCliResult> {
+  const syntax = invalidArguments(["task", "list", ...argv])
+  if (syntax) return invalid(argv, syntax)
+  if (argv.includes("--board")) return taskBoard(argv)
+  const asJson = argv.includes("--json")
+  const { status, payload } = await fetchJson(argv, tasksPath)
+  const tooLarge = () => {
+    const message = "The full task list could not be displayed. Use opencomms task list --board for a bounded page."
+    return fail(
+      exitCodeForStatus(status),
+      asJson
+        ? boardJson({ ok: false, code: "response_unavailable", message, request_id: payload.request_id })
+        : message,
+    )
+  }
   if (!payload.ok || status !== 200) {
-    return fail(exitCodeForStatus(status), payload.message ?? `task list failed (HTTP ${status})`)
+    if (
+      status === 413 ||
+      payload.code === "response_unavailable" ||
+      /too large|exceeds.*limit|invalid string length|invalid console response \(HTTP 200\)/i.test(
+        payload.message ?? "",
+      )
+    )
+      return tooLarge()
+    return fail(
+      exitCodeForStatus(status),
+      asJson ? JSON.stringify(payload) : cleanDisplayLine(payload.message ?? `task list failed (HTTP ${status})`),
+    )
+  }
+  if (asJson) {
+    try {
+      return ok(JSON.stringify(payload))
+    } catch {
+      return tooLarge()
+    }
   }
   const tasks = (payload.data as { tasks?: Array<Record<string, unknown>> })?.tasks ?? []
   if (!Array.isArray(tasks) || tasks.some((t) => !t || typeof t !== "object"))
     return fail(1, "Invalid task list from the coordinator.")
   if (tasks.length === 0) return ok("No tasks.")
-  const lines = tasks.map(
-    (t) =>
-      `${String(t["task_id"])} ${String(t["title"])} | owner=${String(t["owner"] ?? t["agent_id"])} | execution=${String(t["execution_state"] ?? "unknown")} | delivery=${String(t["delivery_state"] ?? t["status"])}${t["blocker"] ? ` | blocker=${String(t["blocker"])}` : ""}${t["channel"] ? ` | channel=${String(t["channel"])}` : ""}`,
-  )
-  return ok(lines.join("\n"))
+  return ok(tasks.map((t) => taskLine(t)).join("\n"))
 }
 
 export async function taskAssign(argv: string[]): Promise<TaskCliResult> {

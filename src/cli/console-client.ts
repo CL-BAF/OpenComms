@@ -16,11 +16,38 @@ export function exitCodeForStatus(status: number): number {
   return 1
 }
 
-type Payload = { ok: boolean; data?: unknown; message?: string; request_id?: string; outcome?: string }
+type Payload = { ok: boolean; data?: unknown; message?: string; request_id?: string; outcome?: string; code?: unknown }
 function isPayload(value: unknown): value is Payload {
   if (!value || typeof value !== "object" || Array.isArray(value)) return false
   const payload = value as Partial<Payload>
   return typeof payload.ok === "boolean" && (payload.message === undefined || typeof payload.message === "string")
+}
+
+// taskBoardPage budgets 1,500,000 bytes for rows. Leave room for the HTTP
+// envelope and redaction. This limit never applies to legacy full task reads.
+const boardBytes = 1_500_000 + 64 * 1024
+const oversized = Symbol("oversized board response")
+async function readTaskBoard(response: Response): Promise<unknown> {
+  const reader = response.body?.getReader()
+  if (!reader) throw new Error("Missing task board response.")
+  let complete = false
+  try {
+    if (Number(response.headers.get("content-length")) > boardBytes) return oversized
+    const buffer = new Uint8Array(boardBytes)
+    let used = 0
+    while (true) {
+      const part = await reader.read()
+      if (part.done) break
+      if (part.value.byteLength > boardBytes - used) return oversized
+      buffer.set(part.value, used)
+      used += part.value.byteLength
+    }
+    complete = true
+    return JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(buffer.subarray(0, used)))
+  } finally {
+    if (!complete) await reader.cancel().catch(() => {})
+    reader.releaseLock()
+  }
 }
 type Request = { method?: string; body?: unknown }
 export type TestClient = {
@@ -176,7 +203,16 @@ export async function consoleRequest(
     const malformed = "Invalid console response (HTTP " + response.status + ")."
     let payload: unknown
     try {
-      payload = await response.json()
+      const board =
+        !mutation &&
+        path.startsWith("/api/orchestrator/tasks?") &&
+        new URLSearchParams(path.slice(path.indexOf("?") + 1)).get("view") === "board"
+      payload = board ? await readTaskBoard(response) : await response.json()
+      if (payload === oversized)
+        return failure(
+          "Task board response exceeds the page limit. Check the console version and request the first board page again.",
+          413,
+        )
     } catch {
       return ambiguous(malformed, response.status)
     }

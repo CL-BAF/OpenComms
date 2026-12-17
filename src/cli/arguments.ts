@@ -28,7 +28,7 @@ const agentOptions: Record<string, Options> = {
   create: { values: "name host role prompt model node request-id", switches: "isolated-worktree" },
 }
 const taskOptions: Record<string, Options> = {
-  list: {},
+  list: { switches: "board", values: "query offset snapshot" },
   plan: { values: "record-file request-id" },
   show: { arguments: 1, minArguments: 0, values: "id" },
   assign: {
@@ -183,6 +183,12 @@ export function invalidArguments(argv: string[]): string | undefined {
     if (seen.has("session") && seen.has("bind-current")) return "Choose either --session or --bind-current."
     if (seen.has("previous-session") !== seen.has("confirm"))
       return "A rebind requires --previous-session and --confirm together."
+  }
+  if (command === "task" && sub === "list") {
+    if (!seen.has("board") && (seen.has("query") || seen.has("offset") || seen.has("snapshot")))
+      return "Use --board with --query or a task board cursor."
+    if (seen.has("offset") !== seen.has("snapshot"))
+      return "Use --offset and --snapshot together, copied from the preceding board page."
   }
   if (
     command === "session" &&

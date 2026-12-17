@@ -23,6 +23,10 @@ opencomms task list --project . --json
 
 The CLI checks the listener proof, selected project and project epoch. For a different port, set `OPENCOMMS_ORCH_API_PORT` in the client terminal. Never enter a console key into a peer conversation.
 
+For large journals use `opencomms task list --board --project . --json`. Add `--query "filters"` for a case-insensitive search of task details, including bodies, file claims and acceptance criteria. A page contains compact previews. Use `task show` to inspect a full record privately.
+
+Text output shows matches on the current page. In JSON, filter `data.tasks` by `matches: true`. The server marks matches and counts **all rows** in `data.total`. Even a page with zero matches can have a continuation. Repeat the same project and query with `--offset <next_offset> --snapshot <snapshot>` from `data` until `next_offset` is `null`. If the server reports `snapshot_changed`, discard the partial traversal and restart without either cursor flag. Keep sensitive text out of command arguments.
+
 Choose a previously authorised managed worker and link its managed session to the channel through the console if needed. Verify its project or worktree, role, host and model requirements. Copy the agent ID, `identity_revision` and `channel_id` from the reviewed records. A linked user-owned session can participate in channel discussions without becoming a managed worker. See [managed agents](orchestrator-api.md#managed-agents).
 
 ## Assign now or plan for later
