@@ -4,8 +4,8 @@ import fs from "node:fs"
 import { syncBuiltinESMExports } from "node:module"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import { StateStore, emptyState } from "../../src/core/store.js"
-import { OrchestratorStore, emptyOrchestratorState } from "../../src/orchestrator/state.js"
+import { StateStore } from "../../src/core/store.js"
+import { OrchestratorStore } from "../../src/orchestrator/state.js"
 
 const stores = [
   {
@@ -16,7 +16,7 @@ const stores = [
         file: store.file,
         dir: store.dir,
         save(revision: number) {
-          const state = { ...emptyState(), revision }
+          const state = Object.assign(store.load(), { revision })
           store.save(state)
         },
       }
@@ -30,7 +30,7 @@ const stores = [
         file: store.file,
         dir: store.dir,
         save(revision: number) {
-          const state = { ...emptyOrchestratorState(dir), revision }
+          const state = Object.assign(store.load(), { revision })
           store.save(state)
         },
       }
@@ -85,8 +85,14 @@ for (const fixture of stores) {
       const previous = fs.readFileSync(store.file, "utf8")
       const write = fs.writeFileSync
       const error = Object.assign(new Error("disk full"), { code: "ENOSPC" })
-      t.mock.method(fs, "writeFileSync", (file: fs.PathOrFileDescriptor) => {
-        write(file, "partial")
+      let faults = 0
+      t.mock.method(fs, "writeFileSync", (...args: Parameters<typeof fs.writeFileSync>) => {
+        const [file, , options] = args
+        // Lock ownership is written to an open descriptor first. Inject only
+        // on the state document's temporary file after that lock is held.
+        if (typeof file !== "string" || !file.endsWith(".tmp")) return write(...args)
+        faults++
+        write(file, "partial", options)
         throw error
       })
       const rename = t.mock.method(fs, "renameSync")
@@ -100,6 +106,7 @@ for (const fixture of stores) {
           return true
         },
       )
+      assert.equal(faults, 1)
       assert.equal(rename.mock.callCount(), 0)
       assert.equal(fs.readFileSync(store.file, "utf8"), previous)
       assert.deepEqual(

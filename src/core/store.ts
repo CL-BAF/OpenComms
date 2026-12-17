@@ -51,6 +51,10 @@ export function emptyState(): State {
 
 const ROLE_PATTERN = /^[A-Za-z][A-Za-z0-9 _-]{0,31}$/
 
+function hexId(value: unknown, length: 32 | 64): boolean {
+  return typeof value === "string" && value.length === length && !/[^a-f0-9]/.test(value)
+}
+
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value)
 }
@@ -63,8 +67,7 @@ export function isValidMember(m: unknown, legacy = false): boolean {
     ROLE_PATTERN.test(m["role"]) &&
     typeof m["role_prompt"] === "string" &&
     Number.isFinite(m["joined_at"]) &&
-    (m["membership_id"] === undefined ||
-      (typeof m["membership_id"] === "string" && /^[a-f0-9]{32}$/.test(m["membership_id"]))) &&
+    (m["membership_id"] === undefined || hexId(m["membership_id"], 32)) &&
     (m["stale"] === undefined || typeof m["stale"] === "boolean") &&
     (m["host_session_id"] == null || safeKey(m["host_session_id"])) &&
     (m["stale_policy"] === undefined ||
@@ -150,14 +153,9 @@ export function isValidEnvelope(msg: unknown, id: string): boolean {
     Number(msg.attempts) >= 0 &&
     typeof msg.delivery_status === "string" &&
     messageStatuses.has(msg.delivery_status) &&
-    (msg.sender_endpoint === undefined ||
-      (msg.operator_origin === undefined &&
-        typeof msg.sender_endpoint === "string" &&
-        /^[a-f0-9]{64}$/.test(msg.sender_endpoint))) &&
-    (msg.addressed_membership === undefined ||
-      (typeof msg.addressed_membership === "string" && /^[a-f0-9]{32}$/.test(msg.addressed_membership))) &&
-    (msg.delivery_recipient === undefined ||
-      (typeof msg.delivery_recipient === "string" && /^[a-f0-9]{64}$/.test(msg.delivery_recipient))) &&
+    (msg.sender_endpoint === undefined || (msg.operator_origin === undefined && hexId(msg.sender_endpoint, 64))) &&
+    (msg.addressed_membership === undefined || hexId(msg.addressed_membership, 32)) &&
+    (msg.delivery_recipient === undefined || hexId(msg.delivery_recipient, 64)) &&
     (msg.delivery_owner_pid === undefined ||
       (Number.isSafeInteger(msg.delivery_owner_pid) && Number(msg.delivery_owner_pid) > 0)) &&
     (msg.delivery_started_at === undefined || Number.isFinite(msg.delivery_started_at)) &&
@@ -203,14 +201,15 @@ export function validateState(
     if (ch.name !== key) return { ok: false, reason: `channel key "${key}" does not match channel name "${ch.name}"` }
   }
   if (!isRecord(messages)) return { ok: false, reason: "messages is not an object" }
+  const pending = new Set<string>()
   for (const id of Object.keys(messages)) {
-    const msg = (messages as Record<string, unknown>)[id]!
+    const msg = (messages as State["messages"])[id]!
     if (!isValidEnvelope(msg, id)) {
       return { ok: false, reason: `message "${id}" has invalid shape` }
     }
+    if (msg.delivery_status === "pending") pending.add(id)
   }
   if (!isRecord(queues)) return { ok: false, reason: "queues is not an object" }
-  const queued = new Set<string>()
   for (const key of Object.keys(queues)) {
     const q = (queues as Record<string, unknown>)[key]!
     if (
@@ -222,12 +221,9 @@ export function validateState(
     ) {
       return { ok: false, reason: `queue "${key}" is not a string array` }
     }
-    for (const id of q) queued.add(id)
+    for (const id of q) pending.delete(id)
   }
-  for (const [id, msg] of Object.entries(messages)) {
-    if (isRecord(msg) && msg.delivery_status === "pending" && !queued.has(id))
-      return { ok: false, reason: "Pending message is missing from its recipient queue" }
-  }
+  if (pending.size) return { ok: false, reason: "Pending message is missing from its recipient queue" }
   if (!isRecord(deliveredTo)) return { ok: false, reason: "delivered_to is not an object" }
   for (const key of Object.keys(deliveredTo)) {
     const d = (deliveredTo as Record<string, unknown>)[key]!
@@ -354,7 +350,8 @@ function backfillState(state: State): void {
       }
     }
   }
-  for (const msg of Object.values(state.messages)) {
+  for (const id of Object.keys(state.messages)) {
+    const msg = state.messages[id]!
     if (msg.root_message_id === undefined) msg.root_message_id = null
     if (msg.delivery_method === undefined) msg.delivery_method = null
   }

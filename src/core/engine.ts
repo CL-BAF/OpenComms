@@ -339,31 +339,48 @@ function resolveRecipients(
 const protectedStatus = (status: DeliveryStatus) =>
   status === "pending" || status === "in_flight" || status === "uncertain"
 
-/** Refuse new work when the bounded store is full of unresolved mail.
- * A broadcast must fit in its entirety before any recipient is enqueued. */
-function hasCapacity(state: State, count: number): boolean {
-  if (Object.keys(state.messages).length + count <= MAX_PERSISTED_MESSAGES) return true
-  return (
-    Object.values(state.messages).filter((m) => protectedStatus(m.delivery_status)).length + count <=
-    MAX_PERSISTED_MESSAGES
-  )
+/** Select only terminal history, keeping insertion order for equal timestamps.
+ * A single eviction is the common case once the store is full. */
+function oldestTerminal(state: State, ids: string[], count: number): string[] {
+  if (count === 1) {
+    let oldest: MessageEnvelope | undefined
+    for (const id of ids) {
+      const msg = state.messages[id]!
+      if (!protectedStatus(msg.delivery_status) && (!oldest || msg.timestamp < oldest.timestamp)) oldest = msg
+    }
+    return oldest ? [oldest.message_id] : []
+  }
+  return ids
+    .filter((id) => !protectedStatus(state.messages[id]!.delivery_status))
+    .sort((a, b) => state.messages[a]!.timestamp - state.messages[b]!.timestamp)
+    .slice(0, count)
 }
 
-/** Evict oldest terminal history only. Never silently discard pending work. */
-export function pruneMessages(state: State): void {
-  const excess = Object.keys(state.messages).length - MAX_PERSISTED_MESSAGES
-  if (excess <= 0) return
-  const removable = Object.values(state.messages)
-    .filter((m) => !protectedStatus(m.delivery_status))
-    .sort((a, b) => a.timestamp - b.timestamp)
-    .slice(0, excess)
-  for (const { message_id: id } of removable) {
+/** Plan a whole send without touching history. The caller must complete all
+ * other checks before applying these evictions in the same synchronous call. */
+function retentionForSend(state: State, count: number): string[] | null {
+  const ids = Object.keys(state.messages)
+  const excess = ids.length + count - MAX_PERSISTED_MESSAGES
+  if (excess <= 0) return []
+  const removable = oldestTerminal(state, ids, excess)
+  return removable.length === excess ? removable : null
+}
+
+function evictHistory(state: State, removable: string[]): void {
+  for (const id of removable) {
     delete state.messages[id]
     delete state.delivered_to[id]
   }
   for (const [recipient, queue] of Object.entries(state.queues)) {
     state.queues[recipient] = queue.filter((id) => Object.hasOwn(state.messages, id))
   }
+}
+
+/** Evict oldest terminal history only. Never silently discard pending work. */
+export function pruneMessages(state: State): void {
+  const ids = Object.keys(state.messages)
+  const excess = ids.length - MAX_PERSISTED_MESSAGES
+  if (excess > 0) evictHistory(state, oldestTerminal(state, ids, excess))
 }
 
 /** Sweep expired seen_content entries (TTL = stale window). */
@@ -873,12 +890,14 @@ function queueRemovalNotices(
   kickedRole: string,
 ): void {
   const now = Date.now()
-  if (!hasCapacity(state, channel.members.length)) {
+  const evictions = retentionForSend(state, channel.members.length)
+  if (!evictions) {
     state.errors.push({
       at: now,
       message: "A member was removed. Notices could not be queued because message storage is full.",
     })
     state.errors = state.errors.slice(-200)
+    pruneMessages(state)
     return
   }
   for (const remaining of channel.members) {
@@ -906,6 +925,7 @@ function queueRemovalNotices(
     queue.push(notice.message_id)
     state.queues[remaining.session_id] = queue
   }
+  if (evictions.length) evictHistory(state, evictions)
 }
 
 /**
@@ -936,7 +956,6 @@ export function removeMemberAsOperator(
   const kickedRole = target.role
   removeMember(state, channel, kickedSessionId)
   queueRemovalNotices(state, channel, "operator", "Operator", kickedSessionId, kickedRole)
-  pruneMessages(state)
   return ok(
     `Removed ${kickedRole} (${kickedSessionId}) from session "${channel.name}". Only the OpenComms link was severed — no provider processes were touched.`,
     {
@@ -1007,8 +1026,6 @@ export function kickChannel(state: State, input: KickInput): ToolResult {
   // Inform every remaining member so silence is never mistaken for a stall:
   // one distinct system envelope per recipient, queued normally.
   queueRemovalNotices(state, channel, input.session_id, caller.role, kickedSessionId, kickedRole)
-
-  pruneMessages(state)
 
   const rosterNote =
     channel.members.length > 1
@@ -1103,7 +1120,8 @@ function enqueueMessage(state: State, input: SendInput, senderSessionId: string,
     return fail(`No live recipient on channel "${input.channel}" (all other members are stale).`)
   }
 
-  if (!hasCapacity(state, recipients.length))
+  const evictions = retentionForSend(state, recipients.length)
+  if (!evictions)
     return fail("Message storage is full of unresolved deliveries. Drain or reconcile existing mail before retrying.")
   const now = Date.now()
 
@@ -1179,12 +1197,15 @@ function enqueueMessage(state: State, input: SendInput, senderSessionId: string,
   channel.seen_content[key] = now
 
   const envelopes: MessageEnvelope[] = []
+  const origin = senderMember
+    ? { sender_endpoint: handoverRecipient(senderMember) }
+    : { operator_origin: true as const }
   for (const recipient of recipients) {
     const envelope: MessageEnvelope = {
       message_id: newMessageId(),
       channel_id: channel.id,
       sender_session_id: senderSessionId,
-      ...(senderMember ? { sender_endpoint: handoverRecipient(senderMember) } : { operator_origin: true as const }),
+      ...origin,
       // Keep mail for a known native recipient bound even before the first attempt.
       ...(recipient.host_session_id
         ? { delivery_recipient: handoverRecipient(recipient) }
@@ -1229,7 +1250,7 @@ function enqueueMessage(state: State, input: SendInput, senderSessionId: string,
   channel.timer.active_member_id = recipients[0]!.session_id
   channel.timer.segment_started_at = now
 
-  pruneMessages(state)
+  if (evictions.length) evictHistory(state, evictions)
 
   const targetDesc =
     recipients.length === 1
@@ -1447,22 +1468,30 @@ export function drainQueue(
 ): MessageEnvelope[] {
   if (state.coordination_stopped || state.recovery_required || !validMemberId(recipientSessionId)) return []
   const now = opts.now ?? Date.now()
-  const channels = new Map(Object.values(state.channels).map((c) => [c.id, c]))
   const selected = opts.channel === undefined ? null : findChannel(state, opts.channel)
   if (selected === undefined) return []
-  const blocked = new Set(
-    Object.values(state.messages)
-      .filter(
-        (m) =>
-          m.recipient_session_id === recipientSessionId &&
-          (m.delivery_status === "uncertain" || m.delivery_status === "in_flight"),
-      )
-      .map((m) => m.channel_id),
-  )
+  const queue = state.queues[recipientSessionId] ?? []
+  if (queue.length === 0) {
+    state.queues[recipientSessionId] = []
+    return []
+  }
+  const channels = new Map(Object.values(state.channels).map((c) => [c.id, c]))
+  const blocked = new Set<string>()
+  const messageIds = Object.keys(state.messages)
+  for (const id of messageIds) {
+    const msg = state.messages[id]!
+    if (
+      msg.recipient_session_id === recipientSessionId &&
+      (msg.delivery_status === "uncertain" || msg.delivery_status === "in_flight")
+    )
+      blocked.add(msg.channel_id)
+  }
+  // This synchronous loop changes only delivery fields. An external predicate
+  // may change membership or message count, so retain fresh checks around it.
+  const endpoints = opts.canDeliver ? null : new Map<Member, string>()
   const begun = new Set<string>()
   const limit = clampOptionalInt(opts.limit, 1, 100, 100)
   let size = 0
-  const queue = state.queues[recipientSessionId] ?? []
   const drained: MessageEnvelope[] = []
   const remaining: string[] = []
 
@@ -1497,9 +1526,11 @@ export function drainQueue(
       remaining.push(id)
       continue
     }
+    const endpoint = endpoints?.get(recipient) ?? handoverRecipient(recipient)
+    endpoints?.set(recipient, endpoint)
     if (
       (msg.addressed_membership && msg.addressed_membership !== recipient.membership_id) ||
-      (msg.delivery_recipient && msg.delivery_recipient !== handoverRecipient(recipient))
+      (msg.delivery_recipient && msg.delivery_recipient !== endpoint)
     ) {
       if (msg.attempts === 0) {
         msg.delivery_status = "rejected"
@@ -1550,7 +1581,7 @@ export function drainQueue(
 
     msg.delivery_status = "in_flight"
     msg.delivery_owner_pid = process.pid
-    msg.delivery_recipient = handoverRecipient(recipient)
+    msg.delivery_recipient = endpoints ? endpoint : handoverRecipient(recipient)
     msg.delivery_started_at = now
     msg.attempts += 1
     size += msg.content.length
@@ -1564,7 +1595,7 @@ export function drainQueue(
   }
 
   state.queues[recipientSessionId] = remaining
-  if (drained.length > 0) pruneMessages(state)
+  if (drained.length && (opts.canDeliver || messageIds.length > MAX_PERSISTED_MESSAGES)) pruneMessages(state)
   return drained
 }
 

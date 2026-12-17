@@ -8,103 +8,122 @@ import { join } from "node:path"
 import { OrchestratorStore, newAgentId } from "../../../src/orchestrator/state.js"
 import { OrchestratorApi } from "../../../src/orchestrator/api.js"
 import { createOrchestratorFeed } from "../../../src/orchestrator/events.js"
-import { emptyState } from "../../../src/core/store.js"
-import { createChannel, sendMessage, drainForDelivery } from "../../../src/core/engine.js"
-import type { State } from "../../../src/core/types.js"
+import { StateStore } from "../../../src/core/store.js"
+import {
+  createChannel,
+  joinChannel,
+  sendMessage,
+  sendMessageAsOperator,
+  drainForDelivery,
+} from "../../../src/core/engine.js"
+import type { CreateInput, State } from "../../../src/core/types.js"
 
 const PROJECT = "proj_budget"
-const WORKTREE = "C:\\repo-budget"
+const recipient = "worker-route"
+
+function fixture(dir: string, channel: string, budgets: CreateInput["budgets"]) {
+  const channelStore = new StateStore(dir)
+  const store = new OrchestratorStore(dir, channelStore)
+  const agentId = newAgentId()
+  const engineState = channelStore.load()
+  const common = { channel, project_id: PROJECT, worktree: dir }
+  assert.ok(
+    createChannel(engineState, {
+      ...common,
+      role: "Coordinator",
+      role_prompt: "coord",
+      session_id: "op0",
+      budgets,
+    }).ok,
+  )
+  assert.ok(
+    joinChannel(engineState, {
+      ...common,
+      session_id: recipient,
+      role: "Worker",
+      role_prompt: "w",
+      host: "opencode",
+      surface: "api",
+      delivery_mode: "pull",
+      host_session_id: "ses_worker",
+      stale_policy: { mode: "none", window_ms: null },
+    }).ok,
+  )
+  const state = store.load()
+  state.agents.push({
+    id: agentId,
+    name: "worker",
+    host: "opencode",
+    role: "Worker",
+    role_prompt: "w",
+    runtime: "opencode",
+    node_id: state.local_node_id,
+    worktree: dir,
+    status: "running",
+    member_id: recipient,
+    host_session_id: "ses_worker",
+    spawn_cmd_redacted: "cmd",
+    designated: null,
+    channel_ids: [channel],
+    last_heartbeat: null,
+    created_at: Date.now(),
+    restart_count: 0,
+    model: "opencode/big-pickle",
+  })
+  store.save(state)
+  let calls = 0
+  const api = new OrchestratorApi({
+    projectDir: dir,
+    servePassword: () => "",
+    serveModel: () => "opencode/big-pickle",
+    servePort: () => 0,
+    withLock: (fn) => store.withLock(fn),
+    loadOrchestrator: () => store.load(),
+    saveOrchestrator: (s) => store.save(s),
+    loadChannelEngineState: () => channelStore.load(),
+    saveChannelEngineState: (s) => channelStore.save(s as State),
+    engineSend: (snapshot, input) => {
+      calls++
+      return sendMessageAsOperator(snapshot as State, {
+        channel: input.channel,
+        content: input.content,
+        type: input.message_type,
+        to: input.to,
+      })
+    },
+    feed: createOrchestratorFeed(async (fn) => {
+      const s = store.load()
+      const seq = fn(s)
+      store.save(s)
+      return seq
+    }),
+    projectId: () => PROJECT,
+  })
+  return {
+    engineState,
+    async assign() {
+      channelStore.save(engineState)
+      const assigned = await api.assignTask({
+        agent_id: agentId,
+        task: { title: "Work", body: "Do the thing", channel },
+      })
+      assert.equal(calls, 1, assigned.message)
+      assert.deepEqual(channelStore.load().messages, engineState.messages)
+      assert.equal(store.load().tasks[0]?.dispatch_state, "failed")
+      return assigned
+    },
+  }
+}
 
 test("M5 budgets: orchestrator task assignment respects the channel message budget (no bypass)", async () => {
   const dir = mkdtempSync(join(tmpdir(), "ocm-budget-"))
   try {
-    const orchStore = new OrchestratorStore(dir)
-    const budgetAgentId = newAgentId()
-    newAgentId()
-    const engineState = emptyState()
-
-    createChannel(engineState, {
-      channel: "budgeted",
-      role: "Coordinator",
-      role_prompt: "coord",
-      session_id: "op0",
-      project_id: PROJECT,
-      worktree: WORKTREE,
-      budgets: { max_delivered_messages: 1 },
-    })
-    engineState.channels["budgeted"]!.members.push({
-      session_id: "ses_worker",
-      role: "Worker",
-      role_prompt: "w",
-      joined_at: Date.now(),
-      stale: false,
-      stale_at: null,
-      host: "opencode",
-      surface: "cli",
-      delivery_mode: "push",
-      host_session_id: "ses_worker",
-      stale_policy: { mode: "window", window_ms: 300_000 },
-    } as never)
+    const { engineState, assign } = fixture(dir, "budgeted", { max_delivered_messages: 1 })
     // Handover consumes the budget when drained, before host acceptance.
-    sendMessage(engineState, { channel: "budgeted", content: "consume budget" }, "op0")
-    drainForDelivery(engineState, "ses_worker")
-
-    const orchStore2 = orchStore
-    const api = new OrchestratorApi({
-      projectDir: dir,
-      servePassword: () => "x",
-      serveModel: () => "opencode/big-pickle",
-      servePort: () => 0,
-      withLock: (fn) => orchStore2.withLock(fn),
-      loadOrchestrator: () => orchStore2.load(),
-      saveOrchestrator: (s) => orchStore2.save(s),
-      loadChannelEngineState: () => engineState,
-      // A valid sender must be a channel member before the engine checks its budget.
-      engineSend: (state, input, _sender) =>
-        sendMessage(
-          state as unknown as State,
-          { channel: input.channel, content: input.content, type: input.message_type },
-          "op0",
-        ),
-      saveChannelEngineState: () => {},
-      feed: createOrchestratorFeed(async (fn) => {
-        const s = orchStore2.load()
-        const seq = fn(s)
-        orchStore2.save(s)
-        return seq
-      }),
-      projectId: () => PROJECT,
-    })
-
-    await orchStore2.withLock(() => {
-      const s = orchStore2.load()
-      s.agents.push({
-        id: budgetAgentId,
-        name: "worker",
-        host: "opencode",
-        role: "Worker",
-        role_prompt: "w",
-        runtime: "opencode",
-        node_id: s.local_node_id,
-        worktree: join(dir, "wt"),
-        status: "running",
-        host_session_id: "ses_worker",
-        spawn_cmd_redacted: "cmd",
-        designated: null,
-        channel_ids: ["budgeted"],
-        last_heartbeat: null,
-        created_at: Date.now(),
-        restart_count: 0,
-        model: "opencode/big-pickle",
-      })
-      orchStore2.save(s)
-      return 0
-    })
-
-    const assigned = await api.assignTask({
-      agent_id: budgetAgentId,
-      task: { title: "Work", body: "Do the thing", channel: "budgeted" },
-    })
+    assert.ok(sendMessage(engineState, { channel: "budgeted", content: "consume budget" }, "op0").ok)
+    assert.equal(drainForDelivery(engineState, recipient).length, 1)
+    assert.equal(engineState.channels.budgeted!.delivered_total, 1)
+    const assigned = await assign()
     assert.equal(assigned.ok, false)
     assert.match(assigned.message, /message budget/)
   } finally {
@@ -115,87 +134,9 @@ test("M5 budgets: orchestrator task assignment respects the channel message budg
 test("M5 budgets: orchestrator task assignment respects the runtime budget", async () => {
   const dir = mkdtempSync(join(tmpdir(), "ocm-runtime-"))
   try {
-    const orchStore = new OrchestratorStore(dir)
-    newAgentId()
-    const runtimeAgentId = newAgentId()
-    const engineState = emptyState()
-    createChannel(engineState, {
-      channel: "runtime",
-      role: "Coordinator",
-      role_prompt: "coord",
-      session_id: "op0",
-      project_id: PROJECT,
-      worktree: WORKTREE,
-      budgets: { max_runtime_ms: 60_000 },
-    })
-    engineState.channels["runtime"]!.members.push({
-      session_id: "ses_worker",
-      role: "Worker",
-      role_prompt: "w",
-      joined_at: Date.now(),
-      stale: false,
-      stale_at: null,
-      host: "opencode",
-      surface: "cli",
-      delivery_mode: "push",
-      host_session_id: "ses_worker",
-      stale_policy: { mode: "window", window_ms: 300_000 },
-    } as never)
-
+    const { engineState, assign } = fixture(dir, "runtime", { max_runtime_ms: 60_000 })
     engineState.channels["runtime"]!.created_at = Date.now() - 120_000
-
-    const api = new OrchestratorApi({
-      projectDir: dir,
-      servePassword: () => "x",
-      serveModel: () => "opencode/big-pickle",
-      servePort: () => 0,
-      withLock: (fn) => orchStore.withLock(fn),
-      loadOrchestrator: () => orchStore.load(),
-      saveOrchestrator: (s) => orchStore.save(s),
-      loadChannelEngineState: () => engineState,
-      engineSend: (state, input, _sender) =>
-        sendMessage(
-          state as unknown as State,
-          { channel: input.channel, content: input.content, type: input.message_type },
-          "op0",
-        ),
-      saveChannelEngineState: () => {},
-      feed: createOrchestratorFeed(async (fn) => {
-        const s = orchStore.load()
-        const seq = fn(s)
-        orchStore.save(s)
-        return seq
-      }),
-      projectId: () => PROJECT,
-    })
-    await orchStore.withLock(() => {
-      const s = orchStore.load()
-      s.agents.push({
-        id: runtimeAgentId,
-        name: "worker",
-        host: "opencode",
-        role: "Worker",
-        role_prompt: "w",
-        runtime: "opencode",
-        node_id: s.local_node_id,
-        worktree: join(dir, "wt"),
-        status: "running",
-        host_session_id: "ses_worker",
-        spawn_cmd_redacted: "cmd",
-        designated: null,
-        channel_ids: ["runtime"],
-        last_heartbeat: null,
-        created_at: Date.now(),
-        restart_count: 0,
-        model: "opencode/big-pickle",
-      })
-      orchStore.save(s)
-      return 0
-    })
-    const assigned = await api.assignTask({
-      agent_id: runtimeAgentId,
-      task: { title: "Work", body: "Do the thing", channel: "runtime" },
-    })
+    const assigned = await assign()
     assert.equal(assigned.ok, false)
     assert.match(assigned.message, /runtime budget/)
   } finally {
