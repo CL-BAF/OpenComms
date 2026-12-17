@@ -104,6 +104,8 @@ jobs:
         run: npm run test:unit
       - name: Run contract tests
         run: npm run test:contract
+      - name: Verify installed npm command and plugin on Windows
+        run: npm run test:package -- --online
       - name: Locate Inno Setup
         shell: pwsh
         run: |

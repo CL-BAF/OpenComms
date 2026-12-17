@@ -120,6 +120,7 @@ test("publishing is an explicit opt-in bound to the reviewed main commit and pac
     "npm run format:check",
     "npm run test:unit",
     "npm run test:contract",
+    "npm run test:package -- --online",
     "npm run build:release",
     "npm run test:windows-release",
     "node scripts/test-standalone-artifacts.mjs dist-release/opencomms.exe",
@@ -130,7 +131,14 @@ test("publishing is an explicit opt-in bound to the reviewed main commit and pac
       "Windows must check each exit code independently for " + command,
     )
   }
-  assert.match(windows, /OPENCOMMS_DISPOSABLE_WINDOWS_PROFILE: "1"\n        run: npm run test:windows-release/)
+  for (const job of [windows, workflow("windows-release")]) {
+    const npmConsumer = job.indexOf("\n        run: npm run test:package -- --online\n")
+    assert.ok(
+      npmConsumer > 0 && npmConsumer < job.indexOf("\n        run: npm run build:release\n"),
+      "Verify Windows npm command shims and bare plugin imports before packaging Windows installers",
+    )
+    assert.match(job, /OPENCOMMS_DISPOSABLE_WINDOWS_PROFILE: "1"\n        run: npm run test:windows-release/)
+  }
   for (const os of ["windows", "linux"]) {
     const build = workflow(os + "-release")
     assert.match(
