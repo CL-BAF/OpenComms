@@ -44,7 +44,7 @@ async function openCreateAgentModal() {
     "Create a managed agent",
     "<p>Launch a separate host session in the selected workspace. The host keeps its permission policy and may charge for use.</p>" +
       '<div class="field"><label for="agentName">Name</label><input id="agentName" name="name" required maxlength="200" placeholder="Documentation engineer"></div>' +
-      '<div class="inline-fields"><label class="field">Role<input name="role" required maxlength="32" pattern="[A-Za-z][A-Za-z0-9 _\-]*" placeholder="Editor"></label>' +
+      '<div class="inline-fields"><label class="field">Role<input name="role" required maxlength="32" pattern="[A-Za-z][A-Za-z0-9 _\\-]*" placeholder="Editor"></label>' +
       '<label class="field">Runtime<select name="host" id="agentHost">' +
       runtimes.map((r) => '<option value="' + esc(r.runtime) + '">' + esc(hostName(r.runtime)) + "</option>").join("") +
       "</select></label></div>" +

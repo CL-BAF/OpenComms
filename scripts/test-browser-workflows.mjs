@@ -6,6 +6,7 @@ import { join } from "node:path"
 import { pathToFileURL } from "node:url"
 import { startGuiServer } from "../dist/gui/server.js"
 import { OrchestratorStore, newAgentId, pushEvent } from "../dist/orchestrator/state.js"
+import { newTaskId } from "../dist/orchestrator/api.js"
 import { StateStore } from "../dist/core/store.js"
 import { joinChannel, sendMessage } from "../dist/core/engine.js"
 import { dispatchBridgeCommand } from "../dist/orchestrator/bridge.js"
@@ -238,13 +239,213 @@ async function rosterWorkflow(page, fixture, prefix, orchestrator) {
   await page.getByRole("button", { name: "View join instructions", exact: true }).click()
   await page.locator("#hostSel").waitFor()
 }
+async function planningBoardWorkflow(page, store, orchestrator, channel, prefix, assigned) {
+  const form = page.locator("#modalForm")
+  const submit = async (name) => {
+    await form.getByRole("button", { name, exact: true }).click()
+    await form.waitFor({ state: "detached" })
+  }
+  const choose = async (key) => form.locator('[name="' + key + '"]').check()
+  const fill = async (key, value) => form.locator('[name="' + key + '"]').fill(value)
+  const before = Object.keys(store.load().messages).length
+  await page.locator('[data-nav="workflows"]').click()
+  await page.locator("#policyButton").click()
+  await choose("paused")
+  await choose("enabled")
+  await fill("concurrency", "2")
+  await submit("Apply policy")
+  await page.locator("#schedulePause").filter({ hasText: "Resume" }).waitFor()
+  const policy = orchestrator.load().scheduler
+  assert.equal(policy.paused, true)
+  assert.equal(policy.enabled, true)
+  assert.equal(policy.concurrency, 2)
+  assert.equal(await page.locator("#scheduleRun").count(), 0)
+  const workflow = prefix + " workflow · Confirm ordering under parallel writers"
+  await page.locator("#newWorkflow").click()
+  await page.locator("#workflowTemplate").selectOption("research")
+  assert.equal(await page.locator("#workflowStages").inputValue(), "Research\nValidate\nSummarise")
+  await page.locator("#workflowStages").fill("Measure\nValidate\nReport")
+  await form.locator('[name="channel"]').selectOption(channel)
+  await fill("description", workflow)
+  await fill("ownership", "src/core/store.ts")
+  await fill("priority", "74")
+  await form.locator(".form-extra summary").click()
+  await form.locator('[name="dependencies"]').selectOption(assigned.task_id)
+  await submit("Create workflow")
+  const flow = orchestrator
+    .load()
+    .tasks.filter((t) => t.body === workflow)
+    .sort((a, b) => a.workflow.index - b.workflow.index)
+  assert.equal(flow.length, 3)
+  let previous = assigned.task_id
+  for (const [i, t] of flow.entries()) {
+    assert.equal(t.channel_id, store.load().channels[channel].id)
+    assert.equal(t.workflow.name, ["Measure", "Validate", "Report"][i])
+    assert.equal(t.schedule.priority, 74)
+    assert.equal(t.dispatch_state, "planned")
+    assert.deepEqual(t.dependencies, [previous])
+    previous = t.task_id
+  }
+  const stage = page.locator('.stage[data-task-ref="' + flow[1].task_id + '"]')
+  await stage.waitFor()
+  await noPageOverflow(page, "workflow runs")
+  await page.screenshot({ path: ".verification/" + prefix + "-workflow-stages.png" })
+  await stage.click()
+  await page.locator('#view [data-execution="ready"]').waitFor()
+  assert.equal(await page.evaluate(() => taskDetailId), flow[1].task_id)
+  await page.locator("#taskGraph").click()
+  const graph = page.locator("#graphPick")
+  await graph.waitFor()
+  assert.equal(await graph.inputValue(), flow[1].task_id)
+  const prev = '[data-graph-task="' + flow[0].task_id + '"]'
+  const next = '[data-graph-task="' + flow[2].task_id + '"]'
+  await page.locator(prev).waitFor()
+  await page.locator(next).focus()
+  await page.keyboard.press("Enter")
+  assert.equal(await graph.inputValue(), flow[2].task_id)
+  await graph.selectOption(flow[1].task_id)
+  await page.screenshot({ path: ".verification/" + prefix + "-dependencies.png" })
+  await page.setViewportSize({ width: 382, height: 800 })
+  await noPageOverflow(page, "dependency graph mobile")
+  await page.screenshot({ path: ".verification/" + prefix + "-dependencies-mobile.png", fullPage: true })
+  await page.locator('[data-layout="kanban"]').click()
+  await page.locator(".kanban").waitFor()
+  assert.equal(await page.locator('[data-layout][aria-pressed="true"]').getAttribute("data-layout"), "kanban")
+  await noPageOverflow(page, "task lanes mobile")
+  await page.setViewportSize({ width: 1400, height: 900 })
+  if (await page.locator("#clearBoard").count()) await page.locator("#clearBoard").click()
+  await page.locator('.kanban [data-task="' + flow[1].task_id + '"]').waitFor()
+  await page.screenshot({ path: ".verification/" + prefix + "-kanban.png", animations: "disabled" })
+  await page.locator("#boardGroup").selectOption("blocked")
+  await page.locator(".kanban .lane").filter({ hasText: "Blocked" }).waitFor()
+  await page.waitForFunction(() => document.querySelectorAll(".kanban .lane").length === 1)
+  assert.equal(await page.locator('.kanban [data-task="' + flow[0].task_id + '"]').count(), 0)
+  assert.equal(await page.locator('.kanban [data-task="' + flow[2].task_id + '"]').count(), 1)
+  await page.locator('[data-layout="list"]').click()
+  const planTitle = prefix + " follow-up · Verify retained journal"
+  await page.locator("#boardPlan").click()
+  await form.locator('[name="channel"]').selectOption(channel)
+  await fill("description", planTitle)
+  await fill("acceptance_criteria", "Reload after restart\nConfirm three distinct stages")
+  await submit("Save plan")
+  const plan = orchestrator.load().tasks.find((t) => t.body === planTitle)
+  assert.ok(plan)
+  assert.equal(plan.acceptance_criteria.length, 2)
+  const target = page.locator('[data-task-detail="' + plan.task_id + '"]')
+  await target.waitFor()
+  assert.equal(await page.locator("#boardGroup").inputValue(), "")
+  assert.equal(await page.locator("#boardQuery").inputValue(), "")
+  await page.locator("#view h2").click()
+  await page.screenshot({ path: ".verification/" + prefix + "-board.png", animations: "disabled" })
+  await target.click()
+  await page.locator('#view [data-execution="ready"]').waitFor()
+  await page.locator("#taskUpdate").click()
+  assert.equal(await form.locator("#nextState option").count(), 1)
+  assert.equal(await form.locator("#nextState").inputValue(), "cancelled")
+  assert.equal(await form.locator("#operatorDecision").isChecked(), false)
+  await page.locator("#operatorDecision").check()
+  await submit("Record outcome")
+  await page.locator('[data-execution="cancelled"]').waitFor()
+  assert.equal(orchestrator.load().tasks.find((t) => t.task_id === plan.task_id).execution_state, "cancelled")
+  assert.equal(Object.keys(store.load().messages).length, before, "Paused policy creates no assignment")
+  await page.locator('#view [data-jump="workspace"]').click()
+  await page.waitForFunction(() => app.route === "workspace")
+  await noPageOverflow(page, "git workspace view")
+  await page.locator('[data-nav="workflows"]').click()
+  await page.locator("#policyButton").click()
+  await form.locator('[name="enabled"]').uncheck()
+  await submit("Apply policy")
+  assert.equal(orchestrator.load().scheduler.enabled, false)
+}
+async function handoffWorkflow(page, store, orchestrator, channel, prefix, fixture, completed) {
+  const second = prefix + "-plan"
+  const target = await seedWorker(store, orchestrator, second, prefix + "-replacement")
+  const title = prefix + " handoff fixture"
+  const modal = page.locator("#modalForm")
+  await page.locator('[data-nav="tasks"]').click()
+  await page.locator("#assignTaskBtn").click()
+  await page.locator("#taskAgent").selectOption(fixture.id)
+  await page.locator("#taskTitle").fill(title)
+  await page.locator("#taskBody").fill("Verify an operator handoff on a disposable project.")
+  await page.locator("#taskChannel").selectOption(channel)
+  await modal.locator('[name="acceptance_criteria"]').fill("New owner receives exactly one assignment.")
+  await modal.getByRole("button", { name: "Assign task", exact: true }).click()
+  await modal.waitFor({ state: "detached" })
+  const read = () => orchestrator.load().tasks.find((t) => t.title === title)
+  const original = read()
+  assert.ok(original)
+  await page.locator('[data-task-detail="' + original.task_id + '"]').click()
+  await page.locator("#taskReassign").click()
+  await page.locator("#taskAgent").selectOption(target.id)
+  assert.equal(await page.locator("#taskChannel").inputValue(), second)
+  assert.equal(await page.locator("#taskChannel option").count(), 1)
+  assert.match(await page.locator("#destinationInfo").innerText(), new RegExp(target.sessions[1]))
+  await modal.locator('[name="reason"]').fill("Explicit transfer to the reviewed replacement.")
+  assert.equal(await modal.locator('[name="handoff_confirmed"]').isChecked(), false)
+  await modal.locator('[name="handoff_confirmed"]').check()
+  await modal.getByRole("button", { name: "Reassign with context", exact: true }).click()
+  await modal.waitFor({ state: "detached" })
+  await page.getByText("Explicit transfer to the reviewed replacement.", { exact: true }).waitFor()
+  const current = read()
+  assert.equal(current.agent_id, target.id)
+  assert.equal(current.channel_id, store.load().channels[second].id)
+  assert.equal(current.reassignments.length, 1)
+  assert.equal(store.load().messages[original.message_id].delivery_status, "rejected")
+  assert.equal(store.load().queues[target.sessions[1]].filter((id) => id === current.message_id).length, 1)
+  await transitionTask(page, "cancelled", (form) => form.locator("#operatorDecision").check())
+
+  // A retained evidence record larger than the desktop response limit.
+  // The same client reader must reassemble every UTF-8 fragment.
+  const largeId = newTaskId()
+  const data = {
+    ...structuredClone(completed),
+    task_id: largeId,
+    request_id: null,
+    request_fingerprint: null,
+    message_id: null,
+    related_message_ids: [],
+    title: prefix + " multiline history fixture",
+    artifacts: Array.from({ length: 64 }, (_, i) => "参考".repeat(1990) + i),
+    evidence: [
+      completed.evidence[0],
+      ...Array.from({ length: 127 }, (_, i) => ({
+        criterion: "検証".repeat(500) + i,
+        kind: "check",
+        reference: "結果".repeat(1998),
+        summary: "✓".repeat(3996) + i,
+        passed: true,
+      })),
+    ],
+  }
+  assert.ok(Buffer.byteLength(JSON.stringify(data)) > 4000000)
+  await orchestrator.update((s) => {
+    s.tasks.push(data)
+  })
+  try {
+    await page.locator("#taskBack").click()
+    await page.locator('[data-task-detail="' + largeId + '"]').click()
+    await page.locator('#view [data-execution="verified_complete"]').waitFor()
+    assert.equal(await page.locator(".evidence-block").count(), 128)
+    assert.equal(
+      await page.locator(".evidence-block .evidence-line p").last().textContent(),
+      data.evidence.at(-1).summary,
+    )
+    await noPageOverflow(page, "multilingual evidence")
+    await page.locator("#taskBack").click()
+    await page.locator("#taskSearch").waitFor()
+  } finally {
+    await orchestrator.update((s) => {
+      s.tasks = s.tasks.filter((t) => t.task_id !== largeId)
+    })
+  }
+}
 async function transitionTask(page, state, fill) {
   await page.locator("#taskUpdate").click()
   await page.locator('#modalForm [name="state"]').selectOption(state)
   if (fill) await fill(page.locator("#modalForm"))
   await page.getByRole("button", { name: "Record outcome", exact: true }).click()
   await page.locator("#modalForm").waitFor({ state: "detached" })
-  await page.locator("#view").getByText(`Execution: ${state}`, { exact: false }).waitFor()
+  await page.locator('#view [data-execution="' + state + '"]').waitFor()
 }
 try {
   for (const native of [false, true]) {
@@ -452,7 +653,7 @@ try {
     await page
       .locator("#taskBody")
       .fill("Persisted backend/UI fixture. No vendor agent runs or implements external behavior.")
-    await page.locator("#taskChannel").fill(channel)
+    await page.locator("#taskChannel").selectOption(channel)
     await page.locator('#modalForm [name="acceptance_criteria"]').fill(criterion)
     await page.locator('#modalForm [name="scope"]').fill("UI task lifecycle and backend persistence")
     await page.locator('#modalForm [name="ownership"]').fill("scripts/test-browser-workflows.mjs")
@@ -478,13 +679,38 @@ try {
     await page.locator(`[data-task-detail="${assigned.task_id}"]`).click()
     await transitionTask(page, "running")
     assert.equal(orchestrator.load().tasks.find((task) => task.task_id === assigned.task_id).execution_state, "running")
-    await transitionTask(page, "review")
+    await transitionTask(page, "review", async (form) => {
+      await form.locator('[name="reference_0"]').fill("checks/first-attempt.log")
+      await form.locator('[name="summary_0"]').fill("First pass still needs a verified observation.")
+      await form.locator('[name="artifacts"]').fill("artifacts/initial.txt")
+    })
+    await page.getByText("Needs evidence", { exact: true }).waitFor()
+    await transitionTask(page, "running", async (form) => {
+      await form.locator('[name="reviewer"]').fill(prefix + " fixture reviewer")
+      await form.locator('[name="review_summary"]').fill("Recheck the persisted task outcome and capture the receipt.")
+    })
+    await transitionTask(page, "review", async (form) => {
+      assert.equal(await form.locator('[name="reference_0"]').inputValue(), "checks/first-attempt.log")
+      await form.locator('[name="reference_0"]').fill("checks/persisted-result.log")
+      await form.locator('[name="summary_0"]').fill("Observed the transition and tested the persisted receipt.")
+      await form.locator('[name="passed_0"]').check()
+      await form.locator('[name="artifacts"]').fill("artifacts/revised.txt")
+      await form.locator("#moreProof").click()
+      await form.locator('[name="kind_1"]').selectOption("behavior")
+      await form.locator('[name="reference_1"]').fill("checks/recorded-review.log")
+      await form.locator('[name="summary_1"]').fill("Observed independent review feedback survive a new round.")
+      await form.locator('[name="passed_1"]').check()
+    })
+    await page.locator(".prior-proof summary").click()
+    assert.match(await page.locator(".prior-proof[open]").innerText(), /first-attempt\.log/)
     await refresh(page)
     assert.equal(await page.evaluate(() => taskDetailId), assigned.task_id)
     assert.equal(orchestrator.load().tasks.find((task) => task.task_id === assigned.task_id).execution_state, "review")
     // A completion click without criterion evidence and review must remain a rejected backend outcome.
     await page.locator("#taskUpdate").click()
     await page.locator('#modalForm [name="state"]').selectOption("verified_complete")
+    assert.equal(await page.locator("#operatorDecision").isChecked(), false)
+    await page.locator("#operatorDecision").check()
     await page.getByRole("button", { name: "Record outcome", exact: true }).click()
     await page
       .locator("#modalForm .form-error")
@@ -522,18 +748,30 @@ try {
       .fill("Reviewed UI/backend fixture evidence. This does not claim live vendor execution.")
     await page.getByRole("button", { name: "Record outcome", exact: true }).click()
     await page.locator("#modalForm").waitFor({ state: "detached" })
-    await page.locator("#view").getByText("Execution: verified_complete", { exact: false }).waitFor()
+    await page.locator('#view [data-execution="verified_complete"]').waitFor()
+    await page.getByText("Queued message withdrawn on close", { exact: true }).waitFor()
+    await page.locator("#view h2").click()
+    await noPageOverflow(page, "task detail")
+    await page.setViewportSize({ width: 382, height: 800 })
+    await noPageOverflow(page, "task detail mobile")
+    await page.setViewportSize({ width: 1400, height: 900 })
     const completed = orchestrator.load().tasks.find((task) => task.task_id === assigned.task_id)
     assert.equal(completed.execution_state, "verified_complete")
     assert.equal(completed.delivery_state, "failed", "A terminal task revokes an undelivered assignment")
     assert.equal(completed.acknowledged_at, null, "Task evidence does not fabricate host acceptance")
-    assert.notEqual(
+    assert.equal(
       store.load().messages[completed.message_id]?.delivery_status,
-      "queued",
+      "rejected",
       "Closed task cannot dispatch later",
     )
     assert.equal(completed.evidence[0].criterion, criterion)
     assert.equal(completed.evidence[0].passed, true)
+    assert.equal(completed.review_rounds, 2)
+    assert.equal(completed.evidence.length, 2)
+    assert.equal(completed.evidence[1].reference, "checks/recorded-review.log")
+    assert.ok(completed.history.some((h) => h.review?.outcome === "changes_requested"))
+    assert.ok(completed.history.some((h) => h.superseded_artifacts?.includes("artifacts/initial.txt")))
+    assert.ok(completed.history.some((h) => h.superseded_evidence?.some((e) => e.passed === false)))
     assert.equal(completed.review.outcome, "accepted")
     await page.screenshot({ path: `.verification/${prefix}-task-complete.png`, fullPage: true })
     await page.locator("#taskBack").click()
@@ -541,6 +779,8 @@ try {
     assert.equal(await page.locator('#taskSearch input[name="query"]').inputValue(), taskTitle)
     await channelWorkflow(page, store, channel, fixture, prefix)
     await rosterWorkflow(page, fixture, prefix, orchestrator)
+    await planningBoardWorkflow(page, store, orchestrator, channel, prefix, assigned)
+    await handoffWorkflow(page, store, orchestrator, channel, prefix, fixture, completed)
     await orchestrator.withLock(() => {
       const state = orchestrator.load()
       for (let i = 0; i < 130; i++)
@@ -639,6 +879,16 @@ try {
         "overview totals, channel metadata and unknown usage",
         "roster lookup, identity and managed controls remain separate",
         "managed resume cancelled and linked setup opens join instructions",
+        "request changes and retain multiple proofs across review rounds",
+        "old artifact and failed proof visible in execution history",
+        "explicit handoff validates the selected agent, workspace and destination channel",
+        "paginated multi-megabyte multilingual evidence read",
+        "enable paused scheduling without dispatch",
+        "create and persist customized workflow stages",
+        "navigate task dependencies with the keyboard",
+        "responsive Kanban lanes and execution groups",
+        "plan and cancel from filtered board with explicit confirmation",
+        "task to Git workspace navigation",
         "pagination cursor refresh",
         "context query refresh",
         "emergency pause",

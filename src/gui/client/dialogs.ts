@@ -7,9 +7,14 @@ var toast = function (message) {
   el.className = "toast"
   el.textContent = message || "Done"
   $("#toastRoot").appendChild(el)
-  setTimeout(function () {
+  const expire = () => {
     el.remove()
-  }, 2800)
+    document.removeEventListener("pointerdown", expire, true)
+    document.removeEventListener("keydown", expire, true)
+  }
+  document.addEventListener("pointerdown", expire, true)
+  document.addEventListener("keydown", expire, true)
+  setTimeout(expire, 2800)
 }
 var modalFocus = null
 var closeModal = function () {
@@ -200,7 +205,7 @@ var openProjectModal = async function () {
 var openNewModal = function () {
   modal(
     "New session",
-    '<p class="settings-note">This action creates an OpenComms channel. Connect existing sessions or explicitly create a managed agent from Agents.</p><div class="field"><label for="sessionName">Session name</label><input id="sessionName" name="name" type="text" maxlength="64" pattern="[A-Za-z0-9][A-Za-z0-9_-]*" required placeholder="feature-review" /><div class="field-help">Letters, digits, hyphens and underscores.</div></div><div class="field"><label for="maxMembers">Maximum members</label><input id="maxMembers" name="max_members" type="number" min="2" max="32" value="8" required /></div><div class="field"><label>Workspace for this session<select name="worktree_agent_id"><option value="">Selected project source tree</option>' +
+    '<p class="settings-note">This action creates an OpenComms channel. Connect existing sessions or explicitly create a managed agent from Agents.</p><div class="field"><label for="sessionName">Session name</label><input id="sessionName" name="name" type="text" maxlength="64" pattern="[A-Za-z0-9][A-Za-z0-9_\\-]*" required placeholder="feature-review" /><div class="field-help">Letters, digits, hyphens and underscores.</div></div><div class="field"><label for="maxMembers">Maximum members</label><input id="maxMembers" name="max_members" type="number" min="2" max="32" value="8" required /></div><div class="field"><label>Workspace for this session<select name="worktree_agent_id"><option value="">Selected project source tree</option>' +
       Object.keys(capabilityData.agents || {})
         .filter(function (id) {
           return capabilityData.agents[id].worktree !== projectLabel()
@@ -362,76 +367,60 @@ var openRemoveModal = function (name, id, role, channel_id, expected_roster) {
     },
   )
 }
-var openAssignTaskModal = function (agentRows) {
-  var eligible = (agentRows || []).filter(function (a) {
-    return (a.status === "running" || a.status === "idle") && (a.channel_ids || []).length
-  })
-  if (!eligible.length) {
+var openAssignTaskModal = function (agentRows, channels) {
+  const workers = taskWorkers(agentRows, channels)
+  if (!workers.length) {
     modal(
       "Assign task",
-      '<p class="settings-note">No running or idle worker agents are available to receive a task. Spawn an agent on the Team surface first — the server refuses assignment to stopped or starting agents until their host identity is linked to the channel.</p>',
+      "<p>No idle or running worker is linked to an active, unpaused channel. Inspect Agents for host and workspace details.</p>",
       "Assign task",
       null,
     )
     return
   }
-  var agentOptions = eligible
-    .map(function (a) {
-      return '<option value="' + esc(a.id) + '">' + esc(a.name) + " (" + esc(a.status) + ")" + "</option>"
-    })
-    .join("")
   modal(
     "Assign task",
-    '<p class="settings-note">Assigns a task to a worker agent by sending a framed task message through the agent\'s channel (POST /api/orchestrator/tasks/assign). Delivery and execution are tracked separately. Acknowledgement never completes a task; verification requires matching evidence and review.</p><div class="field"><label for="taskAgent">Agent</label><select id="taskAgent" name="agent_id" required>' +
-      agentOptions +
-      '</select><div class="field-help">Only running or idle agents with a linked channel are offered.</div></div><div class="field"><label for="taskTitle">Title</label><input id="taskTitle" name="title" type="text" maxlength="200" required placeholder="Ship the failing test" /></div><div class="field"><label for="taskBody">Task body</label><textarea id="taskBody" name="task_body" maxlength="90000" required placeholder="What to do, constraints, definition of done…"></textarea><div class="field-help">Sent verbatim to the agent; 90,000 character cap (engine framing budget).</div></div><div class="field"><label for="taskChannel">Channel</label><input id="taskChannel" name="channel" type="text" maxlength="64" pattern="[A-Za-z0-9][A-Za-z0-9_-]*" required placeholder="feature-work" /><div class="field-help">The agent\'s OpenComms channel.</div></div><div class="field"><label>Acceptance criteria (one per line)<textarea name="acceptance_criteria" required></textarea></label></div><div class="field"><label>Maximum review rounds<input name="max_review_rounds" type="number" min="1" max="20" value="3" /></label></div><div class="field"><label>Scope<input name="scope" maxlength="4000" /></label></div><div class="field"><label>Dependencies (task IDs, one per line)<textarea name="dependencies"></textarea></label></div><div class="field"><label>Advisory file ownership (paths, one per line)<textarea name="ownership"></textarea></label></div><p class="form-error"></p>',
+    '<p class="settings-note">Send one assignment to the selected member. Acknowledgement confirms receipt. Completion needs evidence and an independent review.</p>' +
+      workerPicker(workers) +
+      '<label class="field">Title<input id="taskTitle" name="title" maxlength="200" required placeholder="Verify message ordering"></label>' +
+      '<label class="field">Task body<textarea id="taskBody" name="task_body" maxlength="90000" required placeholder="What to do, constraints and the expected result"></textarea></label>' +
+      '<label class="field">Acceptance criteria · one per line<textarea name="acceptance_criteria" required></textarea></label>' +
+      '<div class="inline-fields"><label class="field">Scope<input name="scope" maxlength="4000"></label><label class="field">Review limit<input name="max_review_rounds" type="number" min="1" max="20" value="3" required></label></div>' +
+      '<label class="field">Dependencies · one task ID per line<textarea name="dependencies"></textarea></label>' +
+      '<label class="field">Advisory file ownership · one path per line<textarea name="ownership"></textarea></label>' +
+      '<label class="check"><input type="checkbox" name="allow_ownership_conflict"> I have reviewed and accept any overlapping file ownership.</label><p class="form-error" role="alert"></p>',
     "Assign task",
-    async function (fd) {
-      var agentId = String(fd.get("agent_id") || "").trim(),
-        title = String(fd.get("title") || "").trim(),
-        body = String(fd.get("task_body") || "").trim(),
-        channel = String(fd.get("channel") || "").trim()
-      if (!agentId) {
-        formError("Pick an agent.")
-        return
-      }
-      if (!title) {
-        formError("Title is required.")
-        return
-      }
-      if (!body) {
-        formError("Task body is required.")
-        return
-      }
-      if (!/^[A-Za-z0-9][A-Za-z0-9_-]*$/.test(channel)) {
-        formError("Channel must be a valid session name (letters, digits, - or _).")
-        return
-      }
-      var x = await api("/api/orchestrator/tasks/assign", {
-        method: "POST",
-        body: JSON.stringify({
-          agent_id: agentId,
-          task: {
-            title: title,
-            body: body,
-            channel: channel,
-            max_review_rounds: Number(fd.get("max_review_rounds")),
-            scope: String(fd.get("scope") || ""),
-            acceptance_criteria: lines(fd.get("acceptance_criteria")),
-            dependencies: lines(fd.get("dependencies")),
-            ownership: lines(fd.get("ownership")),
-          },
-        }),
+    async (fd) => {
+      const destination = workerTarget(fd, workers)
+      if (!destination) return formError("Choose a worker and a channel with a matching workspace.")
+      const { channel, ...target } = destination
+      const title = fd.get("title").trim(),
+        body = fd.get("task_body").trim(),
+        criteria = lines(fd.get("acceptance_criteria"))
+      if (!title || !body || !criteria.length)
+        return formError("Provide a title, a task description and at least one acceptance criterion.")
+      const r = await postJson("/api/orchestrator/tasks/assign", {
+        ...target,
+        task: {
+          title,
+          body,
+          channel,
+          allow_ownership_conflict: fd.has("allow_ownership_conflict"),
+          acceptance_criteria: criteria,
+          scope: String(fd.get("scope") || ""),
+          max_review_rounds: Number(fd.get("max_review_rounds")),
+          dependencies: lines(fd.get("dependencies")),
+          ownership: lines(fd.get("ownership")),
+        },
       })
-      if (!x.ok) {
-        formError(x.message)
-        return
-      }
+      if (!r.ok) return formError(r.message)
       closeModal()
-      toast(x.message)
+      toast(r.message)
+      resetBoard()
       renderTasks()
     },
   )
+  bindWorkerPicker(workers)
 }
 var openAuditModal = function () {
   modal(

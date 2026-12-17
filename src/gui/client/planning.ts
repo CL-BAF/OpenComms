@@ -74,7 +74,7 @@ async function openPlan(workflow = false) {
   const [sessions, templates, allTasks] = await Promise.all([
     api("/api/sessions"),
     workflow ? api("/api/orchestrator/workflows") : Promise.resolve({ ok: true }),
-    api("/api/orchestrator/tasks"),
+    readTaskIndex(),
   ])
   if (token !== viewToken) return
   const failure = [sessions, templates, allTasks].find((x) => !x.ok)
@@ -82,7 +82,7 @@ async function openPlan(workflow = false) {
     toast(failure.message)
     return
   }
-  const channels = sessions.data.live || []
+  const channels = (sessions.data.live || []).filter((c) => c.lifecycle === "active" && c.id)
   if (!channels.length) {
     modal(
       "Create a channel first",
@@ -134,10 +134,12 @@ async function openPlan(workflow = false) {
   modal(workflow ? "Create workflow" : "Plan a task", body, workflow ? "Create workflow" : "Save plan", async (fd) => {
     const args = {
       channel: fd.get("channel"),
+      channel_id: channels.find((c) => c.name === fd.get("channel"))?.id,
       description: fd.get("description"),
       priority: Number(fd.get("priority")),
       dependencies: fd.getAll("dependencies"),
     }
+    if (!args.channel_id) return formError("Choose an active channel before planning.")
     for (const key of ["required_role", "required_model"]) if (fd.get(key)?.trim()) args[key] = fd.get(key).trim()
     for (const key of ["acceptance_criteria", "ownership", "required_capabilities", "preferred_agents"])
       args[key] = lines(fd.get(key))
@@ -155,6 +157,7 @@ async function openPlan(workflow = false) {
     }
     closeModal()
     toast(r.message)
+    resetBoard()
     renderRoute(workflow ? "workflows" : "tasks")
   })
   if (workflow) {
@@ -179,7 +182,7 @@ function runSchedule(entry, agents) {
       (entry
         ? '<label class="field">Agent<select name="agent" required><option value="">Choose an eligible worker</option>' +
           agents
-            .filter((a) => entry.eligible_agents.includes(a.id) || !entry.eligible_agents.length)
+            .filter((a) => entry.manual_agents?.includes(a.id) && a.identity_revision)
             .map(
               (a) =>
                 '<option value="' +
@@ -198,10 +201,20 @@ function runSchedule(entry, agents) {
       '<p class="form-error" role="alert"></p>',
     entry ? "Assign" : "Run now",
     async (fd) => {
+      const worker = entry ? agents.find((a) => a.id === fd.get("agent")) : null
+      if (entry && !worker?.identity_revision)
+        return formError("Choose a current worker. Refresh the roster if no worker is available.")
       const result = await api("/api/orchestrator/tasks/schedule", {
         method: "POST",
         body: JSON.stringify(
-          entry ? { task_id: entry.task_id, expected_revision: entry.revision, agent_id: fd.get("agent") } : {},
+          entry
+            ? {
+                task_id: entry.task_id,
+                expected_revision: entry.revision,
+                agent_id: worker.id,
+                expected_agent: worker.identity_revision,
+              }
+            : {},
         ),
       })
       if (!result.ok) return formError(result.message)
@@ -229,6 +242,7 @@ async function renderPlanning() {
     agents = roster.data?.agents || []
   const active = s.enabled && !s.paused && !s.emergency_stopped
   const entries = s.ready.concat(s.blocked)
+  const blocked = new Set(s.blocked.map((entry) => entry.task_id))
   let h =
     '<div class="toolbar"><div><h2>Scheduling</h2><p>Plan work and release stages after verification.</p></div><div class="detail-actions"><button id="queuePlan">Plan a task</button><button id="newWorkflow" class="primary">' +
     icon("add") +
@@ -297,7 +311,13 @@ async function renderPlanning() {
                 '"><span>' +
                 esc(stage.name) +
                 "</span>" +
-                statePill(stage.execution_state) +
+                statePill(
+                  stage.execution_state === "ready"
+                    ? blocked.has(stage.task_id)
+                      ? "Blocked"
+                      : "Planned"
+                    : stage.execution_state,
+                ) +
                 "</button>",
             )
             .join("") +
@@ -322,7 +342,9 @@ async function renderPlanning() {
           " · " +
           esc(entry.reason || plural(entry.eligible_agents.length, "eligible worker")) +
           "</div></div>" +
-          (active && agents.length ? '<button data-override="' + i + '">Select worker</button>' : "") +
+          (active && agents.some((a) => a.identity_revision && entry.manual_agents?.includes(a.id))
+            ? '<button data-override="' + i + '">Select worker</button>'
+            : "") +
           "</div>",
       )
       .join("") || '<p class="muted">No tasks waiting for dispatch.</p>'

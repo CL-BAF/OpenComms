@@ -11,6 +11,11 @@ function taskGroup(t) {
     return "blocked"
   return ["assigned", "ready"].includes(t.execution_state) ? "queued" : t.execution_state
 }
+function taskStateLabel(t) {
+  if (t.execution_state === "ready")
+    return taskGroup(t) === "blocked" ? "Blocked" : t.dispatch_state === "planned" ? "Planned" : "Awaiting dispatch"
+  return t.execution_state === "verified_complete" ? "Verified" : words(t.execution_state)
+}
 const taskColors = { review: "review", blocked: "warning", running: "info", verified_complete: "good", failed: "error" }
 function statusTag(state, label = words(state)) {
   return (

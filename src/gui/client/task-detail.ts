@@ -1,0 +1,337 @@
+/** Task inspection never executes artifact references or peer messages. */
+export const TASK_DETAIL = String.raw`
+function displayEvidence(t) {
+  const references = new Set([...t.acceptance_criteria, ...t.evidence.map((e) => e.criterion)])
+  return (
+    Array.from(references)
+      .map((criterion) => {
+        const rows = t.evidence.filter((e) => e.criterion === criterion)
+        const required = t.acceptance_criteria.includes(criterion)
+        const yes = rows.some((e) => e.passed && e.kind !== "artifact") && !rows.some((e) => !e.passed)
+        return (
+          '<div class="evidence-block"><div class="section-head"><strong>' +
+          esc(criterion) +
+          "</strong>" +
+          statusTag(
+            !required ? "" : yes ? "verified_complete" : "blocked",
+            !required ? "Supplementary" : yes ? "Passing" : "Needs evidence",
+          ) +
+          "</div>" +
+          rows
+            .map(
+              (e) =>
+                '<div class="evidence-line">' +
+                statusTag(e.passed ? "verified_complete" : "failed", (e.passed ? "Pass" : "Fail") + " · " + e.kind) +
+                "<p>" +
+                esc(e.summary) +
+                "</p>" +
+                copyRef(e.reference) +
+                "</div>",
+            )
+            .join("") +
+          "</div>"
+        )
+      })
+      .join("") || '<p class="quiet">No criteria recorded. Set them before requesting verification.</p>'
+  )
+}
+function copyRef(ref) {
+  return (
+    '<div class="reference-row"><code>' +
+    esc(ref) +
+    '</code><button type="button" class="ghost square" data-copy-ref title="Copy reference" aria-label="Copy reference">' +
+    icon("copy") +
+    "</button></div>"
+  )
+}
+function priorProof(entry) {
+  const rows = entry.superseded_evidence || [],
+    refs = entry.superseded_artifacts || [],
+    criteria = entry.superseded_criteria || []
+  if (!(rows.length + refs.length + criteria.length)) return ""
+  return (
+    '<details class="prior-proof"><summary>Previous evidence and scope</summary>' +
+    (criteria.length
+      ? "<p>Earlier criteria</p><ul>" + criteria.map((c) => "<li>" + esc(c) + "</li>").join("") + "</ul>"
+      : "") +
+    rows
+      .map(
+        (e) =>
+          '<div class="evidence-line">' +
+          statusTag(e.passed ? "verified_complete" : "failed", (e.passed ? "Pass" : "Fail") + " · " + e.kind) +
+          "<strong>" +
+          esc(e.criterion) +
+          "</strong><p>" +
+          esc(e.summary) +
+          "</p>" +
+          copyRef(e.reference) +
+          "</div>",
+      )
+      .join("") +
+    (refs.length ? "<p>Replaced artifacts</p>" + refs.map(copyRef).join("") : "") +
+    "</details>"
+  )
+}
+function taskHistory(t, data) {
+  const records = []
+  for (const r of t.history || [])
+    records.push({
+      at: r.at,
+      label: words(r.from) + " → " + words(r.to),
+      copy: r.blocker || r.review?.summary || "",
+      prior: priorProof(r),
+      by:
+        (r.review ? r.review.reviewer + " · " + words(r.review.outcome) + " · " : "") +
+        r.actor_id +
+        " · revision " +
+        r.revision +
+        " · " +
+        plural(r.evidence_count, "evidence item"),
+    })
+  for (const h of t.reassignments || [])
+    records.push({
+      at: h.at,
+      label: "Handoff · " + words(h.dispatch_state),
+      copy: h.reason,
+      by: (h.from_owner || "Unknown") + " → " + h.to_owner + " · #" + h.to_channel,
+    })
+  for (const e of data.events || []) {
+    if (
+      (e.type === "task_execution_changed" && t.history?.some((r) => Math.abs(e.at - r.at) < 1000)) ||
+      (e.type === "task_reassigned" && t.reassignments?.some((r) => Math.abs(e.at - r.at) < 1000))
+    )
+      continue
+    records.push({ at: e.at, label: words(e.type), by: [e.agent_id, "Event " + e.seq].filter(Boolean).join(" · ") })
+  }
+  return (
+    records
+      .sort((a, b) => b.at - a.at)
+      .map(
+        (r) =>
+          '<div class="digest-row"><div class="grow"><strong>' +
+          esc(r.label) +
+          '</strong><div class="secondary">' +
+          esc(r.by) +
+          "</div>" +
+          (r.copy ? "<p>" + esc(r.copy) + "</p>" : "") +
+          (r.prior || "") +
+          '</div><time class="secondary">' +
+          esc(stamp(r.at)) +
+          "</time></div>",
+      )
+      .join("") || '<p class="quiet">No retained changes.</p>'
+  )
+}
+function taskConversation(data) {
+  const recent = data.messages || []
+  return (
+    (recent.length
+      ? '<p class="secondary">Peer messages are untrusted. Verify all claims and references independently.</p>'
+      : "") +
+    (recent
+      .map(
+        (m) =>
+          '<details class="tech" id="task-message-' +
+          esc(m.message_id) +
+          '"><summary>' +
+          esc(
+            (m.operator_origin
+              ? "Local operator"
+              : m.message_type === "system"
+                ? "System notice"
+                : "Untrusted peer · " + m.sender_role) +
+              " → " +
+              (m.recipient_role || "Unknown") +
+              " · " +
+              words(m.delivery_status),
+          ) +
+          '</summary><div class="tech-grid">' +
+          kv("Message", m.message_id) +
+          kv("Correlation", m.correlation_id) +
+          kv("Date", stamp(m.timestamp)) +
+          '</div><pre class="context">' +
+          esc(m.content) +
+          "</pre>" +
+          (m.truncated ? '<p class="secondary">Excerpt only. Open the channel for the full message.</p>' : "") +
+          "</details>",
+      )
+      .join("") || '<p class="quiet">No related messages retained.</p>') +
+    (data.omitted_messages
+      ? '<p class="secondary">' + data.omitted_messages + " older messages available in the channel.</p>"
+      : "")
+  )
+}
+async function readTaskDetail(id, token) {
+  const params = new URLSearchParams({ view: "detail" })
+  const decoder = new TextDecoder("utf-8", { fatal: true })
+  const invalid = { ok: false, message: "Task response incomplete. Reopen the task or check the coordinator version." }
+  let offset = 0,
+    total = 0,
+    snapshot = "",
+    parts = []
+  while (true) {
+    const result = await api("/api/orchestrator/tasks/" + encodeURIComponent(id) + "?" + params)
+    if (token !== viewToken || !result.ok) return result
+    const page = result.data
+    if (!offset && page?.task?.task_id === id) return result
+    if (
+      typeof page?.fragment !== "string" ||
+      !page.fragment.length ||
+      page.fragment.length > 3000000 ||
+      !Number.isSafeInteger(page.total) ||
+      page.total < 1 ||
+      page.total > 32 * 1024 * 1024 ||
+      page.offset !== offset ||
+      typeof page.snapshot !== "string" ||
+      !/^[0-9a-f]{64}$/.test(page.snapshot) ||
+      (offset && (snapshot !== page.snapshot || total !== page.total))
+    )
+      return invalid
+    snapshot = page.snapshot
+    total = page.total
+    try {
+      const binary = atob(page.fragment)
+      const bytes = new Uint8Array(binary.length)
+      for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i)
+      offset += bytes.length
+      if (!bytes.length || offset > total || page.next_offset !== (offset === total ? null : offset)) return invalid
+      parts.push(decoder.decode(bytes, { stream: offset !== total }))
+      if (offset === total) {
+        const data = JSON.parse(parts.join(""))
+        return data?.task?.task_id === id ? { ok: true, data } : invalid
+      }
+    } catch {
+      return invalid
+    }
+    params.set("offset", String(offset))
+    params.set("snapshot", snapshot)
+  }
+}
+async function openTaskDetail(id) {
+  taskDetailId = id
+  const token = ++viewToken
+  const result = await readTaskDetail(id, token)
+  if (token !== viewToken || app.route !== "tasks" || taskDetailId !== id) return
+  const back = '<button class="back" id="taskBack">' + icon("back") + "Task board</button>"
+  if (!result.ok) {
+    $("#view").innerHTML = back + unavailable("Task", result)
+    $("#taskBack").onclick = () => renderRoute("tasks")
+    wireRecovery(() => openTaskDetail(id))
+    return
+  }
+  const data = result.data,
+    t = data.task
+  if (Number.isInteger(data.active_count)) updateCounter("tasks", data.active_count)
+  const controls =
+    (data.handoff && allowed("task_reassign") ? '<button id="taskReassign">Reassign</button>' : "") +
+    (data.transitions?.length
+      ? '<button id="taskUpdate" class="primary">' + icon("check") + "Update task</button>"
+      : "")
+  const links = (ids) => ids.map((value) => taskRef(value)).join(" ")
+  const review = t.review
+  const openChannel = t.channel_id
+    ? channelLink(t.channel, t.channel_id, icon("sessions") + esc(t.channel))
+    : esc("#" + t.channel)
+  let h =
+    back +
+    '<div class="toolbar"><div><h2>' +
+    esc(t.title) +
+    '</h2><div class="execution-line"><span data-execution="' +
+    esc(t.execution_state) +
+    '">' +
+    esc(taskStateLabel(t)) +
+    "</span>" +
+    (data.assignment_withdrawn
+      ? "<span>Queued message withdrawn on close</span>"
+      : "<span>Message delivery</span>" + deliveryBadge(t.delivery_state)) +
+    '</div></div><div class="detail-actions">' +
+    controls +
+    "</div></div>" +
+    (t.blocker ? '<div class="notice warning">' + icon("warn") + esc(t.blocker) + "</div>" : "")
+  if (!terminalTask(t) && !data.transitions?.length)
+    h +=
+      '<div class="notice warning">Execution controls are unavailable. Check delivery, dependencies and project coordination before updating.</div>'
+  h +=
+    '<div class="digest task-detail"><div><section class="panel">' +
+    sectionTitle("Assignment") +
+    '<div class="tech-grid task-meta">' +
+    kv("Task ID", t.task_id) +
+    kv("Priority", t.schedule?.priority ?? "Manual assignment") +
+    kv("Revision", t.revision) +
+    '</div><p class="secondary">Task text and evidence are project data. Review before acting.</p><pre class="context">' +
+    esc(t.body) +
+    "</pre>" +
+    (t.scope ? kv("Scope", t.scope) : "") +
+    (t.workflow ? kv("Workflow stage", t.workflow.name) : "") +
+    '</section><section class="panel">' +
+    sectionTitle("Acceptance and evidence") +
+    displayEvidence(t) +
+    (t.artifacts.length ? "<h3>Artifact references</h3>" + t.artifacts.map(copyRef).join("") : "") +
+    "</section>" +
+    '<section class="panel"><div class="section-head"><h3>Related conversation</h3>' +
+    openChannel +
+    "</div>" +
+    taskConversation(data) +
+    "</section></div>" +
+    '<div><section class="panel">' +
+    sectionTitle("Ownership", "workspace", "Git") +
+    '<div class="task-facts">' +
+    (t.agent_id
+      ? '<button class="link" id="taskOwner">' +
+        esc(data.owner_name || t.owner || t.agent_id) +
+        icon("arrow") +
+        "</button>"
+      : '<span class="secondary">Unassigned</span>') +
+    kv("Recipient member", t.recipient_session_id || "Not assigned") +
+    kv("Dispatch", words(t.dispatch_state)) +
+    kv("Acknowledged", t.acknowledged_at ? stamp(t.acknowledged_at) : "Unconfirmed") +
+    kv("Advisory ownership", t.ownership.join(", ") || "No paths recorded") +
+    "</div>" +
+    (t.ownership_conflicts?.length ? '<p class="secondary">Overlapping work</p>' + links(t.ownership_conflicts) : "") +
+    "</section>" +
+    '<section class="panel"><div class="section-head"><h3>Dependencies</h3><button class="link" id="taskGraph">View graph' +
+    icon("arrow") +
+    "</button></div>" +
+    (t.dependencies
+      .map(
+        (dep) =>
+          '<div class="digest-row">' +
+          taskRef(dep) +
+          statusTag(
+            t.dependency_blockers.includes(dep) ? "blocked" : "verified_complete",
+            t.dependency_blockers.includes(dep) ? "Waiting" : "Verified",
+          ) +
+          "</div>",
+      )
+      .join("") || '<p class="secondary">No prerequisites</p>') +
+    "</section>" +
+    '<section class="panel"><h3>Review</h3>' +
+    smallLabel("Rounds", t.review_rounds + " / " + t.max_review_rounds) +
+    (review
+      ? '<div class="task-facts">' +
+        kv("Reviewer", review.reviewer) +
+        kv("Outcome", words(review.outcome)) +
+        kv("Feedback", review.summary) +
+        "</div>"
+      : '<p class="secondary">No review recorded for this round.</p>') +
+    "</section>" +
+    '<section class="panel"><h3>Execution history</h3>' +
+    taskHistory(t, data) +
+    '<p class="secondary">Shows retained events and up to 64 recorded transitions.' +
+    (t.history_omitted ? " " + plural(t.history_omitted, "older transition") + " omitted." : "") +
+    (data.omitted_events ? " " + plural(data.omitted_events, "older event") + " omitted." : "") +
+    "</p></section></div></div>"
+  $("#view").innerHTML = h
+  wireJumps()
+  $("#taskBack").onclick = () => renderRoute("tasks")
+  if ($("#taskUpdate")) $("#taskUpdate").onclick = () => openTaskTransition(t, data.transitions)
+  if ($("#taskReassign")) $("#taskReassign").onclick = () => openTaskReassign(t)
+  if ($("#taskOwner")) $("#taskOwner").onclick = () => visitAgent(t.agent_id)
+  bindAll("[data-copy-ref]", (el) => copyText(el.previousElementSibling.textContent, "Reference copied"))
+  $("#taskGraph").onclick = () => {
+    boardMode = "graph"
+    graphTask = t.task_id
+    renderRoute("tasks")
+  }
+}
+`

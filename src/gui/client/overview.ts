@@ -138,7 +138,7 @@ function overviewTasks(tasks, known) {
               [t.owner || "Unassigned", t.channel && "#" + t.channel, ago(t.updated_at)].filter(Boolean).join(" · "),
           ) +
           "</div></div>" +
-          statusTag(taskGroup(t), taskGroup(t) === "blocked" ? "Blocked" : words(t.execution_state)) +
+          statusTag(taskGroup(t), taskStateLabel(t)) +
           "</div>",
       )
       .join("") ||
@@ -232,7 +232,7 @@ async function renderOverview() {
   const [ag, sessions, list, boot, trust, policy] = await Promise.all([
     api("/api/orchestrator/agents"),
     api("/api/sessions"),
-    api("/api/orchestrator/tasks"),
+    readTaskIndex(),
     api("/api/integrations/bootstrap"),
     api("/api/orchestrator/trust"),
     api(schedulerPath),
@@ -311,8 +311,7 @@ async function renderOverview() {
   $("#view").innerHTML = h
   wireJumps()
   bindAll("[data-total]", (el) => {
-    taskFilter = el.dataset.total
-    renderRoute("tasks")
+    visitTaskGroup(el.dataset.total)
   })
   bindAll("[data-agent-ref]", (el) => visitAgent(el.dataset.agentRef))
   bindAll("[data-pair]", (el) => {

@@ -262,18 +262,15 @@ var openTemplateApply = function (t) {
   )
 }
 var openTaskReassign = async function (t) {
-  var x = await api("/api/orchestrator/agents")
-  if (!x.ok) {
-    toast(x.message)
-    return
-  }
-  var agents = (x.data.agents || []).filter(function (a) {
-    return a.id !== t.agent_id && ["idle", "running"].includes(a.status) && (a.channel_ids || []).length
-  })
-  if (!agents.length) {
+  const token = viewToken
+  const [agents, channels] = await Promise.all([api("/api/orchestrator/agents"), api("/api/sessions")])
+  if (token !== viewToken || taskDetailId !== t.task_id) return
+  if (!agents.ok || !channels.ok) return toast((!agents.ok ? agents : channels).message)
+  const workers = taskWorkers(agents.data.agents, channels.data.live, t.agent_id)
+  if (!workers.length) {
     modal(
       "Reassign work",
-      "<p>No linked, active replacement worker is available. Create or resume one and link it to the matching worktree first.</p>",
+      "<p>No replacement worker has a live link to an active, unpaused channel. Inspect Agents and the target workspace before handing off.</p>",
       "Reassign",
       null,
     )
@@ -281,36 +278,28 @@ var openTaskReassign = async function (t) {
   }
   modal(
     "Explicit task handoff",
-    '<p>Preserve task evidence, history and acceptance criteria. Inspect the old host before handoff; running or uncertain in-flight work cannot be replayed automatically.</p><div class="field"><label>Replacement worker<select name="agent_id">' +
-      agents
-        .map(function (a) {
-          return '<option value="' + esc(a.id) + '">' + esc(a.name) + "</option>"
-        })
-        .join("") +
-      '</select></label></div><div class="field"><label>Channel<input name="channel" required value="' +
-      esc(t.channel) +
-      '" /></label></div><div class="field"><label>Reason and handoff context<textarea name="reason" required maxlength="2000"></textarea></label></div><label><input type="checkbox" name="handoff_confirmed" /> I confirmed the previous owner stopped this work and authorize this handoff</label><label><input type="checkbox" name="allow_ownership_conflict" /> Explicitly accept reported advisory file-ownership conflicts</label><p class="form-error"></p>',
+    "<p>Inspect the old host before handoff. Reassignment preserves evidence, history and review criteria. Uncertain delivery must be resolved first.</p>" +
+      workerPicker(workers) +
+      '<label class="field">Reason and handoff context<textarea name="reason" required maxlength="4000"></textarea></label>' +
+      '<label class="check"><input type="checkbox" name="handoff_confirmed" required> I confirmed the previous owner stopped this work and authorize this handoff.</label>' +
+      '<label class="check"><input type="checkbox" name="allow_ownership_conflict"> I have reviewed and accept any overlapping file ownership.</label><p class="form-error" role="alert"></p>',
     "Reassign with context",
-    async function (fd) {
-      var r = await api("/api/orchestrator/tasks/" + encodeURIComponent(t.task_id) + "/reassign", {
-        method: "POST",
-        body: JSON.stringify({
-          agent_id: String(fd.get("agent_id")),
-          channel: String(fd.get("channel")),
-          expected_revision: t.revision,
-          reason: String(fd.get("reason")),
-          handoff_confirmed: fd.get("handoff_confirmed") === "on",
-          allow_ownership_conflict: fd.get("allow_ownership_conflict") === "on",
-        }),
+    async (fd) => {
+      const destination = workerTarget(fd, workers)
+      if (!destination) return formError("Choose a worker with a matching channel.")
+      const r = await postJson("/api/orchestrator/tasks/" + encodeURIComponent(t.task_id) + "/reassign", {
+        ...destination,
+        expected_revision: t.revision,
+        reason: String(fd.get("reason")).trim(),
+        handoff_confirmed: fd.has("handoff_confirmed"),
+        allow_ownership_conflict: fd.has("allow_ownership_conflict"),
       })
-      if (!r.ok) {
-        formError(r.message)
-        return
-      }
+      if (!r.ok) return formError(r.message)
       closeModal()
       toast(r.message)
       openTaskDetail(t.task_id)
     },
   )
+  bindWorkerPicker(workers, t.channel)
 }
 `

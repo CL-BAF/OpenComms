@@ -247,7 +247,7 @@ async function renderTeam() {
   const [ag, sessions, list] = await Promise.all([
     api("/api/orchestrator/agents"),
     api("/api/sessions"),
-    api("/api/orchestrator/tasks"),
+    readTaskIndex(),
     loadCapabilities(),
   ])
   if (token !== viewToken || app.route !== "team") return
