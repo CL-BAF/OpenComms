@@ -61,6 +61,7 @@ export const BRIDGE_COMMANDS = [
   "task_assign",
   "task_transition",
   "task_reassign",
+  "task_recover",
   "team_template_save",
   "team_template_delete",
   "context_add",
@@ -226,9 +227,15 @@ export async function dispatchBridgeCommand(
     const normalized = deps.normalizeResult?.(result) ?? result
     if (req.cmd === "task_get" && req.args.view === "detail") return taskDetailPage(normalized, req.args)
     if (
-      ["task_assign", "task_transition", "task_reassign", "task_plan", "task_schedule", "workflow_create"].includes(
-        req.cmd,
-      )
+      [
+        "task_assign",
+        "task_transition",
+        "task_reassign",
+        "task_recover",
+        "task_plan",
+        "task_schedule",
+        "workflow_create",
+      ].includes(req.cmd)
     )
       return taskReceipt(normalized)
     return normalized
@@ -400,6 +407,12 @@ async function dispatchResolvedCommand(deps: BridgeCoreDeps, req: BridgeRequest)
           message: "An operator command cannot report execution on behalf of an agent.",
         }
       return taskId ? api.transitionTask(taskId, req.args) : invalid("task_transition requires args.task_id")
+    }
+    case "task_recover": {
+      // The server requires explicit operator confirmation even under an emergency stop.
+      // The operator's decision never resumes coordination or publishes an envelope.
+      const taskId = stringArg(req.args, "task_id")
+      return taskId ? api.recoverTask(taskId, req.args) : invalid("task_recover requires args.task_id")
     }
     case "task_reassign": {
       const taskId = stringArg(req.args, "task_id")

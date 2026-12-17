@@ -840,7 +840,8 @@ export function runCli(argv: string[]): CliResult {
           `  opencomms mcp-profile <${MCP_PROFILE_HOSTS.join("|")}> --id <member> [--project <dir>] [--server <bundle>] [--node <executable>]  # read-only config export`,
           "  opencomms session create <name> [--max-members <n>] [--rate-limit <n>] [--max-hops <n>] [--project <dir>]",
           "  opencomms session <list|get|save|delete|resume|pause|unpause> [name] [--summary ...] [--as name] [--confirm]",
-          "  opencomms task <list|show|assign|transition|reassign|context> [...] [--project <dir>] [--json]",
+          "  opencomms task <list|show|assign|transition|reassign|recover|context> [...] [--project <dir>] [--json]",
+          "  opencomms task recover <task_id> --handoff-request <id> --revision <n> --decision <restore_previous|confirm_queued> --confirm",
           "  opencomms task plan --record-file <plan.json> [--request-id <id>]",
           "  opencomms workflow list | workflow create --record-file <workflow.json>",
           "  opencomms scheduler <status|enable|pause|resume|disable|run> [--json]",
@@ -966,7 +967,8 @@ async function dispatchEntry(): Promise<void> {
     const { runAgentCommand } = await import("./agent.js")
     emit(await runAgentCommand(argv.slice(1), projectDirFromFlag(argv, "--project")))
   } else if (argv[0] === "task") {
-    const { taskList, taskAssign, taskShow, taskTransition, taskReassign, taskContext } = await import("./tasks.js")
+    const { taskList, taskAssign, taskShow, taskTransition, taskReassign, taskRecover, taskContext } =
+      await import("./tasks.js")
     const sub = (argv[1] ?? "").toLowerCase()
     if (sub === "list") {
       emit(await taskList(argv.slice(2)))
@@ -976,12 +978,17 @@ async function dispatchEntry(): Promise<void> {
       emit(await taskShow(argv.slice(2)))
     } else if (sub === "transition") {
       emit(await taskTransition(argv.slice(2)))
+    } else if (sub === "recover") {
+      emit(await taskRecover(argv.slice(2)))
     } else if (sub === "reassign") {
       emit(await taskReassign(argv.slice(2)))
     } else if (sub === "context") {
       emit(await taskContext(argv.slice(2)))
     } else {
-      emit({ code: 2, output: "Usage: opencomms task <list|assign|show|transition|reassign|context> [--json] [...]" })
+      emit({
+        code: 2,
+        output: "Usage: opencomms task <list|assign|show|transition|reassign|recover|context> [--json] [...]",
+      })
     }
   } else if (argv[0] === "members" && argv[1] === "remove") {
     const { membersRemove } = await import("./tasks.js")

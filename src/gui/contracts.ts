@@ -29,6 +29,7 @@ export const ACTION_ROUTES = [
   { method: "GET", path: "/api/orchestrator/tasks/:task_id", command: "task_get" },
   { method: "POST", path: "/api/orchestrator/tasks/:task_id/transition", command: "task_transition" },
   { method: "POST", path: "/api/orchestrator/tasks/:task_id/reassign", command: "task_reassign" },
+  { method: "POST", path: "/api/orchestrator/tasks/:task_id/recover", command: "task_recover" },
   { method: "GET", path: "/api/orchestrator/team-templates", command: "team_template_list" },
   { method: "POST", path: "/api/orchestrator/team-templates", command: "team_template_save" },
   { method: "DELETE", path: "/api/orchestrator/team-templates/:template_id", command: "team_template_delete" },

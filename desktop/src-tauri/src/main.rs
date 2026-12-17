@@ -59,6 +59,7 @@ const ALLOWED_COMMANDS: &[&str] = &[
     "task_assign",
     "task_transition",
     "task_reassign",
+    "task_recover",
     "team_template_save",
     "team_template_delete",
     "context_add",

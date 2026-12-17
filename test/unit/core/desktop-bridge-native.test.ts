@@ -54,6 +54,7 @@ test("desktop packages and Rust operations must match the public TypeScript rele
     "delivery_resolve",
     "scheduler_configure",
     "task_plan",
+    "task_recover",
     "task_schedule",
     "workflow_create",
     "member_role",

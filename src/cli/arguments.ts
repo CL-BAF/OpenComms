@@ -40,6 +40,12 @@ const taskOptions: Record<string, Options> = {
     minArguments: 0,
     values: "id state revision blocker evidence-file review-file criteria-file artifacts-file",
   },
+  recover: {
+    arguments: 1,
+    minArguments: 0,
+    values: "id revision handoff-request decision",
+    switches: "confirm",
+  },
   reassign: {
     arguments: 1,
     minArguments: 0,
@@ -170,7 +176,7 @@ export function invalidArguments(argv: string[]): string | undefined {
     return "Choose one channel name. Use opencomms session create <name>."
   if (
     command === "task" &&
-    ["show", "transition", "reassign"].includes(sub) &&
+    ["show", "transition", "reassign", "recover"].includes(sub) &&
     positional.length + Number(seen.has("id")) !== 1
   )
     return "Specify one task ID."

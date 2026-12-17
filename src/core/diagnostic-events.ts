@@ -45,6 +45,7 @@ export const eventKinds = {
   task_updated: ["task", "info", "Task changed"],
   task_assigned: ["task", "info", "Task assigned"],
   task_reassigned: ["task", "info", "Task reassigned"],
+  task_handoff_recovered: ["task", "info", "Operator reconciled a task handoff"],
   task_planned: ["task", "info", "Task planned"],
   task_schedule_refused: ["task", "warn", "Scheduling refused. Check the task blocker."],
   scheduler_configured: ["task", "info", "Scheduler settings changed"],

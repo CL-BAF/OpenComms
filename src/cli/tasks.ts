@@ -179,6 +179,66 @@ export async function taskTransition(argv: string[]): Promise<TaskCliResult> {
   }
 }
 
+/** Reconcile only a reviewed, interrupted handoff, never send a new assignment. */
+export async function taskRecover(argv: string[]): Promise<TaskCliResult> {
+  const syntax = invalidArguments(["task", "recover", ...argv])
+  if (syntax) return invalid(argv, syntax)
+  const id = flagValue(argv, "--id") ?? taskPositionals("recover", argv)[0]
+  const revision = positiveDecimal(flagValue(argv, "--revision"))
+  const decision = flagValue(argv, "--decision")
+  const handoff = flagValue(argv, "--handoff-request")
+  if (
+    !id ||
+    !/^tsk_[a-f0-9]{24}$/.test(id) ||
+    !revision ||
+    !handoff ||
+    requestIdIssue(handoff) ||
+    !["restore_previous", "confirm_queued"].includes(decision ?? "") ||
+    !argv.includes("--confirm")
+  )
+    return invalid(
+      argv,
+      "Inspect task show first. Usage: opencomms task recover <task_id> --handoff-request <id> --revision <n> --decision <restore_previous|confirm_queued> --confirm [--project <dir>] [--json]",
+    )
+  const { status, payload } = await fetchJson(argv, `/api/orchestrator/tasks/${encodeURIComponent(id)}/recover`, {
+    method: "POST",
+    body: { actor_id: "operator", expected_revision: revision, handoff_request_id: handoff, decision, confirm: true },
+  })
+  const data = payload.data as
+    | {
+        task_id?: string
+        resolution?: string
+        reassignment?: { request_id?: string }
+        handoff_request_id?: string
+        replayed?: boolean
+      }
+    | undefined
+  const resolved = decision === "restore_previous" ? "restored" : "confirmed_queued"
+  if (
+    payload.ok &&
+    (data?.task_id !== id ||
+      (data.reassignment?.request_id ?? data.handoff_request_id) !== handoff ||
+      data.resolution !== resolved ||
+      typeof data.replayed !== "boolean")
+  ) {
+    const message =
+      "Unconfirmed handoff recovery. Inspect the same task and request ID before retrying the identical decision."
+    return fail(
+      1,
+      argv.includes("--json")
+        ? JSON.stringify({ ok: false, outcome: "uncertain", message, request_id: payload.request_id })
+        : message,
+    )
+  }
+  return {
+    code: payload.ok && status === 200 ? 0 : exitCodeForStatus(status),
+    output: argv.includes("--json")
+      ? JSON.stringify(payload)
+      : (payload.message || (payload.ok ? "Handoff recovery recorded." : "Handoff recovery failed.")) +
+        (payload.ok ? "\nhandoff_request_id=" + handoff + "  resolution=" + resolved : ""),
+  }
+}
+
 export async function taskReassign(argv: string[]): Promise<TaskCliResult> {
   const target = destination("reassign", argv)
   if ("code" in target) return target

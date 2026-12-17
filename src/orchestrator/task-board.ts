@@ -157,6 +157,8 @@ export function taskReceipt(result: ApiResult): ApiResult {
     replayed?: boolean
     workflow_id?: string
     request_id?: string
+    resolution?: "restored" | "confirmed_queued"
+    reassignment?: { request_id: string }
   }
   const summary = (t: TaskRecord) => ({
     task_id: t.task_id,
@@ -176,6 +178,7 @@ export function taskReceipt(result: ApiResult): ApiResult {
       request_id: data.request_id,
       workflow_id: data.workflow_id,
       replayed: data.replayed,
+      ...(data.resolution ? { resolution: data.resolution, handoff_request_id: data.reassignment?.request_id } : {}),
     },
   }
 }

@@ -104,6 +104,7 @@ function bridgeFixture(
       assignTask: (args: Record<string, unknown>) => call("task_assign", args),
       getTask: (task_id: string) => call("task_get", { task_id }),
       transitionTask: (task_id: string, args: Record<string, unknown>) => call("task_transition", { ...args, task_id }),
+      recoverTask: (task_id: string, args: Record<string, unknown>) => call("task_recover", { ...args, task_id }),
       reassignTask: (task_id: string, args: Record<string, unknown>) => call("task_reassign", { ...args, task_id }),
       listTeamTemplates: () => call("team_template_list"),
       saveTeamTemplate: (args: Record<string, unknown>) => call("team_template_save", args),
@@ -161,6 +162,18 @@ test("native action contract: visible mutations dispatch to the advertised opera
     ["/api/sessions/feature/join-command?host=codex", "GET", {}, "session_join_command"],
     ["/api/orchestrator/tasks/task-1/transition", "POST", { state: "review", expected_revision: 2 }, "task_transition"],
     ["/api/orchestrator/tasks/task-1/reassign", "POST", { agent_id: "worker", expected_revision: 2 }, "task_reassign"],
+    [
+      "/api/orchestrator/tasks/task-1/recover",
+      "POST",
+      {
+        actor_id: "operator",
+        handoff_request_id: "handoff-1",
+        decision: "restore_previous",
+        expected_revision: 3,
+        confirm: true,
+      },
+      "task_recover",
+    ],
     ["/api/orchestrator/team-templates", "GET", {}, "team_template_list"],
     ["/api/orchestrator/team-templates", "POST", { name: "Team" }, "team_template_save"],
     ["/api/orchestrator/team-templates/team-1", "DELETE", { expected_revision: 1 }, "team_template_delete"],
@@ -184,6 +197,17 @@ test("native action contract: visible mutations dispatch to the advertised opera
     request_id: "contract",
     operation_id: "contract",
   })
+  assert.deepEqual(calls.find((entry) => entry.name === "task_recover")?.args, {
+    actor_id: "operator",
+    task_id: "task-1",
+    handoff_request_id: "handoff-1",
+    decision: "restore_previous",
+    expected_revision: 3,
+    confirm: true,
+    request_id: "contract",
+    operation_id: "contract",
+  })
+  assert.equal(resolveAction("/api/orchestrator/tasks/task-1/recover", "GET", {}), null)
   assert.equal(resolveAction("/api/sessions/feature/members/remove/extra", "POST", {}), null)
   assert.equal(resolveAction("/api/sessions/feature/members", "POST", {}), null)
   assert.equal(

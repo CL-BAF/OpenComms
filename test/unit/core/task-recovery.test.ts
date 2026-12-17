@@ -22,6 +22,11 @@ import {
 } from "../../../src/orchestrator/state.js"
 import { OrchestratorApi, type ApiResult, type OrchestratorApiDeps } from "../../../src/orchestrator/api.js"
 import type { TaskRecord, TaskReassignment } from "../../../src/orchestrator/tasks.js"
+import { taskReceipt } from "../../../src/orchestrator/task-board.js"
+import { dispatchBridgeCommand } from "../../../src/orchestrator/bridge.js"
+import { taskRecover, taskShow, setTaskDeps } from "../../../src/cli/tasks.js"
+import { exposeConsoleKey } from "../../../src/gui/access.js"
+import { startGuiServer } from "../../../src/gui/server.js"
 import type { handoffRecovery } from "../../../src/orchestrator/task-recovery.js"
 
 function ok<T>(result: ApiResult): T {
@@ -233,6 +238,154 @@ async function interrupted(
     unchanged,
   }
 }
+
+test("CLI recovery validates one reviewed task and handoff before contacting the console", async (t) => {
+  let calls = 0
+  setTaskDeps({
+    fetch: async (url, init) => {
+      calls++
+      assert.match(String(url), /\/tasks\/tsk_[0-9a-f]{24}\/recover$/)
+      assert.equal(init?.method, "POST")
+      assert.deepEqual(JSON.parse(String(init?.body)), {
+        actor_id: "operator",
+        decision: "restore_previous",
+        expected_revision: 4,
+        handoff_request_id: "transfer",
+        confirm: true,
+      })
+      return new Response(
+        JSON.stringify({
+          ok: true,
+          data: { task_id: id, resolution: "restored", replayed: false, reassignment: { request_id: "unrelated" } },
+        }),
+      )
+    },
+  })
+  t.after(() => setTaskDeps(null))
+  const id = "tsk_" + "a".repeat(24)
+  const valid = [id, "--revision", "4", "--decision", "restore_previous", "--handoff-request", "transfer", "--confirm"]
+  for (const args of [
+    valid.slice(0, -1),
+    [...valid, "--confirm"],
+    [...valid, "--id", id],
+    [...valid, "--handoff-request", "different"],
+    [...valid, "--actor-id", "operator"],
+    [...valid, "--unexpected"],
+    [".", ...valid.slice(1)],
+    ["bad", ...valid.slice(1)],
+    valid.map((s) => (s === "4" ? "4.00000000000000001" : s)),
+    valid.map((s) => (s === "transfer" ? "sk-privateSyntheticValue" : s)),
+    valid.map((s) => (s === "restore_previous" ? "retry" : s)),
+  ]) {
+    const denied = await taskRecover([...args, "--json"])
+    assert.equal(denied.code, 2)
+    assert.equal(JSON.parse(denied.output).ok, false)
+    assert.doesNotMatch(denied.output, /privateSyntheticValue/)
+  }
+  assert.equal(calls, 0)
+  const foreign = await taskRecover([...valid, "--json"])
+  assert.equal(calls, 1)
+  assert.notEqual(foreign.code, 0)
+  assert.equal(JSON.parse(foreign.output).outcome, "uncertain")
+})
+
+for (const phase of ["before", "published"] as const) {
+  test("loopback CLI and native recovery share a single durable receipt for " + phase + " publication", async (t) => {
+    const f = await interrupted(t, phase)
+    ok(await setCoordination(f.channels, f.journal, false))
+    const engine = f.channels.load()
+    const previousPort = process.env.OPENCOMMS_ORCH_API_PORT
+    const previousDir = process.env.OPENCOMMS_CONFIG_DIR
+    process.env.OPENCOMMS_CONFIG_DIR = join(f.projectDir, "console-profile")
+    t.after(() => {
+      for (const [name, value] of [
+        ["OPENCOMMS_CONFIG_DIR", previousDir],
+        ["OPENCOMMS_ORCH_API_PORT", previousPort],
+      ] as const) {
+        if (value === undefined) delete process.env[name]
+        else process.env[name] = value
+      }
+    })
+    const server = await startGuiServer({ projectDir: f.projectDir, hostname: "127.0.0.1", port: 0 })
+    let key: ReturnType<typeof exposeConsoleKey> | undefined
+    try {
+      process.env.OPENCOMMS_ORCH_API_PORT = String(server.port)
+      key = exposeConsoleKey(server.port, server.token)
+      const deps = server.bridgeDeps()!
+      const surface = { ...deps, getCoreDeps: server.bridgeDeps, write() {}, error() {} }
+      const native = (args: Record<string, unknown>) =>
+        dispatchBridgeCommand(surface, { id: "test-native", cmd: "task_recover", args: { task_id: f.id, ...args } })
+      const flags = ["--project", f.projectDir, "--json"]
+      const show = async () => {
+        const result = await taskShow([f.id, ...flags])
+        assert.equal(result.code, 0, result.output)
+        return JSON.parse(result.output).data as Inspection
+      }
+      const reviewed = (await show()).recovery!
+      assert.equal(reviewed.handoff_request_id, f.receipt.request_id)
+      assert.equal(reviewed.expected_revision, f.staged.revision)
+      const decision = phase === "before" ? "restore_previous" : "confirm_queued"
+      assert.equal(reviewed[decision].allowed, true)
+      assert.equal((await native({ ...f.body, actor_id: "peer" })).ok, false)
+      assert.equal((await native({ ...f.body, confirm: false })).ok, false)
+      const args = [
+        "--handoff-request",
+        reviewed.handoff_request_id,
+        "--id",
+        f.id,
+        "--decision",
+        decision,
+        "--confirm",
+        ...flags,
+      ]
+      const stale = await taskRecover([...args, "--revision", String(reviewed.expected_revision + 1)])
+      assert.notEqual(stale.code, 0)
+      assert.equal(f.read().revision, f.staged.revision)
+      const execute = () => taskRecover([...args, "--revision", String(reviewed.expected_revision)])
+      const a = phase === "before" ? await execute() : await native(f.body)
+      const b = phase === "before" ? await native(f.body) : await execute()
+      const unpack = (r: Awaited<ReturnType<typeof execute>> | ApiResult) => {
+        if ("code" in r && "output" in r) {
+          assert.equal(r.code, 0, r.output)
+          return ok<Recovery>(JSON.parse(r.output))
+        }
+        return ok<Recovery>(r)
+      }
+      const first = unpack(a),
+        repeated = unpack(b)
+      assert.equal(first.replayed, false)
+      assert.equal(repeated.replayed, true)
+      assert.deepEqual(first.reassignment, repeated.reassignment)
+      assert.equal(first.resolution, phase === "before" ? "restored" : "confirmed_queued")
+      assert.equal((await show()).recovery, null)
+      assert.equal(f.journal.load().events.filter((e) => e.type === "task_handoff_recovered").length, 1)
+      assert.equal(f.journal.load().coordination?.stopped, true)
+      assert.deepEqual(f.channels.load(), engine)
+    } finally {
+      key?.close()
+      await server.close()
+    }
+  })
+}
+test("large recovery receipts keep the reviewed task and decision without duplicating the evidence", () => {
+  const item = taskReceipt({
+    ok: true,
+    message: "ok",
+    data: {
+      task_id: "tsk_test",
+      task: { task_id: "tsk_test", revision: 5, body: "x".repeat(2600000) },
+      resolution: "confirmed_queued",
+      replayed: false,
+      reassignment: { request_id: "transfer" },
+    },
+  })
+  const data = item.data as Record<string, unknown>
+  assert.equal(data.truncated, true)
+  assert.equal(data.resolution, "confirmed_queued")
+  assert.equal(data.handoff_request_id, "transfer")
+  assert.equal(data.replayed, false)
+  assert.ok(JSON.stringify(item).length < 500)
+})
 
 test("an operator restores the exact prior owner, evidence and original receipt once under concurrent retries", async (t) => {
   const f = await interrupted(t, "before", "history")
