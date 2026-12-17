@@ -859,6 +859,163 @@ async function rosterWorkflow(page, fixture, prefix, orchestrator) {
   await page.getByRole("button", { name: "View join instructions", exact: true }).click()
   await page.locator("#hostSel").waitFor()
 }
+async function lifecycleWorkflow(page, store, orchestrator, fixture, prefix) {
+  // This process exits without touching a host. Its PID allows the real
+  // coordinator to distinguish an interrupted booking from a live one.
+  const exited = spawnSync(process.execPath, ["-e", ""], {
+    cwd: project,
+    env: {},
+    stdio: "ignore",
+    windowsHide: true,
+    timeout: 5000,
+  })
+  assert.equal(exited.status, 0)
+  const initial = orchestrator.load()
+  const worker = initial.agents.find((a) => a.id === fixture.id)
+  assert.ok(worker && initial.coordination.stopped)
+  const before = store.load()
+  const create = (tag, kind, pid) => ({
+    ...worker,
+    id: newAgentId(),
+    name: "Fixture " + tag,
+    runtime: "acp",
+    host: "acp",
+    status: kind === "create" ? "starting" : "idle",
+    host_session_id: kind === "create" ? null : prefix + "-recorded-" + tag,
+    member_id: prefix + "-member-" + tag,
+    channel_ids: [],
+    operation_id: prefix + "-created-" + tag,
+    lifecycle_owner_pid: pid,
+    lifecycle_operation: kind === "create" ? undefined : { kind, id: prefix + "-" + tag, at: Date.now() },
+  })
+  const unknown = create("legacy", "restart")
+  const active = create("owned", "stop", process.pid)
+  const interrupted = create("interrupted", "stop", exited.pid)
+  const launch = create("launch", "create", exited.pid)
+  const records = [interrupted, active, unknown, launch]
+  await orchestrator.update((s) => s.agents.unshift(...records))
+  const current = (a) => orchestrator.load().agents.find((x) => x.id === a.id)
+  const row = (a) => page.locator('details[data-agent="' + a.id + '"]')
+  const inspect = async (a) => {
+    const summary = row(a).locator("summary").first()
+    if ((await row(a).getAttribute("open")) === null) await summary.press("Enter")
+    await row(a).locator(".agent-detail").waitFor()
+    assert.equal(await row(a).locator("[data-stop],[data-restart],[data-link-agent]").count(), 0)
+    const details = await row(a).innerText()
+    assert.ok(details.includes(a.lifecycle_operation?.id ?? a.operation_id))
+    return details
+  }
+  const review = (a) => row(a).locator("[data-recover-agent]")
+  const modal = page.getByRole("dialog")
+  const agree = modal.getByRole("checkbox")
+  const submit = modal.getByRole("button", { name: "Mark agent failed" })
+  const open = async (a) => {
+    await inspect(a)
+    await review(a).press("Enter")
+    await agree.waitFor()
+    assert.equal(await agree.isChecked(), false)
+    assert.ok((await modal.innerText()).includes(a.id))
+    assert.equal(await agree.evaluate((el) => document.activeElement === el), true)
+  }
+  try {
+    await page.evaluate(() => {
+      const original = api
+      api = async (...args) => {
+        const r = await original(...args)
+        if (args[0] === "/api/capabilities" && r.ok)
+          r.data.actions.agent_recover = { state: "unsupported", reason: "Recovery disabled in this fixture" }
+        return r
+      }
+      window.restoreRecoveryCapability = () => {
+        api = original
+      }
+    })
+    await page.locator('[data-nav="team"]').click()
+    assert.match(await inspect(interrupted), /Recovery disabled in this fixture/)
+    assert.equal(await review(interrupted).isDisabled(), true)
+    assert.match(await inspect(active), /active or its exit cannot be verified/i)
+    assert.match(await inspect(unknown), /No coordinator process was recorded/i)
+    assert.equal((await review(active).count()) + (await review(unknown).count()), 0)
+    await page.evaluate(() => {
+      window.restoreRecoveryCapability()
+      delete window.restoreRecoveryCapability
+    })
+    await page.locator('[data-nav="team"]').click()
+    await inspect(interrupted)
+    await row(interrupted).scrollIntoViewIfNeeded()
+    await page.screenshot({ path: ".verification/" + prefix + "-lifecycle-review.png" })
+    await open(interrupted)
+    await submit.click()
+    assert.ok(current(interrupted).lifecycle_operation)
+    await agree.check()
+    // The managed ID, operation ID and host session remain the same. A
+    // changed reservation timestamp alone invalidates the reviewed action.
+    await orchestrator.update((s) => {
+      s.agents.find((a) => a.id === interrupted.id).lifecycle_operation.at++
+    })
+    await submit.click()
+    await modal
+      .getByRole("alert")
+      .filter({ hasText: /operation changed/ })
+      .waitFor()
+    assert.equal(await submit.isDisabled(), true)
+    assert.equal(current(interrupted).status, "idle")
+    await page.locator("#modalCancel").click()
+    await page.locator('[data-nav="team"]').click()
+    await open(interrupted)
+    await page.setViewportSize({ width: 382, height: 800 })
+    await noPageOverflow(page, "interrupted operation")
+    await page.screenshot({ path: ".verification/" + prefix + "-lifecycle-mobile.png" })
+    await agree.press("Space")
+    await submit.press("Enter")
+    await modal.waitFor({ state: "detached" })
+    await row(interrupted)
+      .getByText(/Interrupted stop marked failed/)
+      .waitFor()
+    assert.equal(current(interrupted).status, "failed")
+    assert.equal(current(interrupted).lifecycle_operation, undefined)
+    assert.equal(current(interrupted).host_session_id, interrupted.host_session_id)
+    assert.equal(await review(interrupted).count(), 0)
+    assert.equal(
+      await row(interrupted)
+        .locator("summary")
+        .first()
+        .evaluate((el) => document.activeElement === el),
+      true,
+    )
+    await page.keyboard.press("Escape")
+    await page.setViewportSize({ width: 1400, height: 900 })
+    await row(interrupted).scrollIntoViewIfNeeded()
+    await page.screenshot({ path: ".verification/" + prefix + "-lifecycle.png" })
+    await open(launch)
+    await page.evaluate(() => {
+      const original = postJson
+      postJson = async (...args) => {
+        postJson = original
+        const result = await original(...args)
+        return { ...result, data: { ...result.data, operation_id: "unrelated" } }
+      }
+    })
+    await agree.check()
+    await submit.click()
+    await modal
+      .getByRole("alert")
+      .filter({ hasText: /receipt could not be verified/ })
+      .waitFor()
+    assert.equal(await submit.isDisabled(), true)
+    await page.locator("#modalCancel").click()
+    assert.equal(current(launch).status, "failed")
+    assert.equal(current(launch).host_session_id, null)
+    assert.equal(orchestrator.load().coordination.stopped, true)
+    assert.deepEqual(store.load().queues, before.queues)
+    assert.deepEqual(store.load().messages, before.messages)
+    assert.deepEqual(orchestrator.load().tasks, initial.tasks)
+  } finally {
+    await orchestrator.update((s) => {
+      s.agents = s.agents.filter((a) => !records.some((r) => r.id === a.id))
+    })
+  }
+}
 async function diagnosticsWorkflow(page, orchestrator, prefix, fixture) {
   await page.locator("#logPause").click()
   assert.equal(await page.locator("#logPause").getAttribute("aria-pressed"), "true")
@@ -2174,6 +2331,7 @@ try {
       true,
     )
     await page.screenshot({ path: `.verification/${prefix}-emergency-stop.png`, fullPage: true })
+    await lifecycleWorkflow(page, store, orchestrator, fixture, prefix)
     await orphanWorkflow(page, store, prefix)
     if (native) {
       // A different coordinator has its own project epoch. Keep the same
@@ -2260,6 +2418,11 @@ try {
         "roster lookup, identity and managed controls remain separate",
         "saved idle records never imply observed dispatch availability",
         "managed resume cancelled and linked setup opens join instructions",
+        "live and unverified managed owners withhold lifecycle recovery",
+        "unsupported recovery controls remain disabled with a visible explanation",
+        "interrupted operation review rejects a changed booking and requires explicit confirmation",
+        "keyboard recovery during emergency stop preserves identity, queues, messages and tasks",
+        "mismatched lifecycle receipt disables further decisions after creation recovery",
         "redacted or incomplete permission requests cannot be allowed",
         "permission decision checks original revision and supports explicit deny and one-time allow",
         "request changes and retain multiple proofs across review rounds",

@@ -1,5 +1,6 @@
 /** Declarative operator forms. There is no shell or free-form bridge dispatch in the palette. */
 import { MCP_PROFILE_HOSTS } from "../integrations/mcp-profiles.js"
+import { lifecycleChoice } from "../gui/lifecycle-receipt.js"
 import { dispatchAvailability } from "../gui/contracts.js"
 import { dispatchView } from "../gui/dispatch-view.js"
 import { handoffView } from "../gui/handoff-view.js"
@@ -7,6 +8,7 @@ import { cleanDisplayLine } from "../core/display.js"
 import type { BridgeCommand } from "../orchestrator/bridge.js"
 import type { Fields, Preferences } from "./backend.js"
 import {
+  date,
   entries,
   object,
   pageInfo,
@@ -306,7 +308,32 @@ function agentActions(scope: Scope, channel: Field | undefined, join: Action): A
   }
   if (agent?.id) {
     const agent_id = agent.id
-    if (channel && ["running", "idle"].includes(text(agent.status)) && agent.host_session_id)
+    const pending = !!agent.lifecycle_operation || agent.status === "starting"
+    const op = object(agent.lifecycle_recovery)
+    const choice = lifecycleChoice(agent)
+    if (choice)
+      actions.push({
+        title: "Resolve interrupted operation",
+        command: "agent_recover",
+        confirm: "recover",
+        warning:
+          "Inspect the original coordinator and host first. This marks the agent failed. It leaves the session, routes and work untouched.",
+        review: [
+          "Agent · " + text(agent_id),
+          "Host · " + text(agent.host) + " / " + text(agent.host_session_id),
+          "Operation · " + text(op.kind) + " / " + text(op.operation_id),
+          "Started · " + date(op.at),
+          text(op.reason),
+        ],
+        args: () => ({ ...choice }),
+      })
+    if (
+      !pending &&
+      !agent.control_issue &&
+      channel &&
+      ["running", "idle"].includes(text(agent.status)) &&
+      agent.host_session_id
+    )
       actions.push({
         title: "Link managed agent to a channel",
         key: "l",
@@ -314,7 +341,7 @@ function agentActions(scope: Scope, channel: Field | undefined, join: Action): A
         fields: [channel],
         args: (v) => ({ agent_id, ...v }),
       })
-    if (object(agent.permission_capability).state === "supported") {
+    if (!pending && !agent.control_issue && object(agent.permission_capability).state === "supported") {
       actions.push({
         title: "Inspect host permission requests",
         command: "permissions_list",
@@ -333,7 +360,7 @@ function agentActions(scope: Scope, channel: Field | undefined, join: Action): A
           args: (v) => ({ agent_id, ...v }),
         })
     }
-    if (agent.designated !== "lead" && !agent.lifecycle_operation && agent.status !== "starting") {
+    if (agent.designated !== "lead" && !pending && !agent.control_issue) {
       if (agent.status !== "stopped")
         actions.push({
           title: "Stop managed agent",

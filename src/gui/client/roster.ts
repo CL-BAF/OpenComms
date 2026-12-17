@@ -35,6 +35,8 @@ function statePill(state, label = words(state)) {
   return '<span class="pill ' + className + '">' + esc(label) + "</span>"
 }
 function availabilityPill(row) {
+  if (row.managed && (row.a.lifecycle_operation || row.status === "starting"))
+    return statePill("starting", row.a.lifecycle_recovery?.eligible ? "Review required" : "Operation pending")
   if (!row.managed || ["stale", "failed", "stopped"].includes(row.status)) return statePill(row.status)
   return statePill(row.dispatch, "Dispatch " + row.dispatch)
 }
@@ -87,6 +89,80 @@ function agentUsage(a) {
   ]
     .map((key) => kv(words(key), displayCount(u[key])))
     .join("")
+}
+function lifecycleFacts(op) {
+  return (
+    '<div class="tech-grid">' +
+    kv("Operation", words(op.kind)) +
+    kv("Operation ID", op.operation_id) +
+    kv("Started", stamp(op.at)) +
+    "</div>"
+  )
+}
+function reviewLifecycle(a, button, token) {
+  const choice = lifecycleChoice(a)
+  if (!choice || !allowed("agent_recover")) return
+  const op = a.lifecycle_recovery
+  const project = projectEpoch
+  const { form } = modal(
+    "Review interrupted " + op.kind,
+    "<p>" +
+      esc(op.reason) +
+      "</p>" +
+      '<div class="tech-grid">' +
+      kv("Managed agent", a.name) +
+      kv("Managed ID", a.id) +
+      kv("Host session", a.host_session_id || "Unknown") +
+      kv("Workspace", a.worktree) +
+      "</div>" +
+      lifecycleFacts(op) +
+      "<p>Marking this agent failed preserves the recorded session ID and queued work. It cannot undo external work.</p>" +
+      '<label class="check"><input type="checkbox" required name="confirm"> I checked the original coordinator and host. The operation ended and no runtime is still active.</label>',
+    "Mark agent failed",
+    async (fd) => {
+      if (!fd.has("confirm") || form.dataset.requiresRefresh) return
+      form.dataset.requiresRefresh = "true"
+      const current = () =>
+        button.isConnected &&
+        form.isConnected &&
+        app.route === "team" &&
+        projectEpoch === project &&
+        viewToken === token &&
+        allowed("agent_recover")
+      // Re-read the reviewed identity. The coordinator still checks the
+      // exact reservation and owner under its write lock.
+      const latest = current() ? await api("/api/orchestrator/agents") : null
+      if (!form.isConnected) return
+      const matches =
+        latest?.ok && Array.isArray(latest.data?.agents) ? latest.data.agents.filter((item) => item.id === a.id) : []
+      const fresh = matches.length === 1 ? matches[0] : null
+      if (
+        !current() ||
+        !fresh ||
+        fresh.name !== a.name ||
+        fresh.status !== a.status ||
+        fresh.host_session_id !== a.host_session_id ||
+        fresh.worktree !== a.worktree ||
+        fresh.lifecycle_recovery?.operation_id !== op.operation_id ||
+        fresh.lifecycle_recovery.kind !== op.kind ||
+        fresh.lifecycle_recovery.at !== op.at ||
+        JSON.stringify(lifecycleChoice(fresh)) !== JSON.stringify(choice)
+      )
+        return formError(
+          "The managed agent or operation changed or could not be verified. Close and refresh Agents before deciding.",
+        )
+      const result = await postJson("/api/orchestrator/agents/recover", choice)
+      if (!form.isConnected) return
+      if (!result.ok) return formError(result.message + " Close and refresh Agents before another decision.")
+      if (!current() || !matchesLifecycleReceipt(a.id, op, result.data))
+        return formError(
+          "The recovery receipt could not be verified. Inspect Agents and Diagnostics before continuing.",
+        )
+      closeModal()
+      toast(result.message)
+      await visitAgent(a.id)
+    },
+  )
 }
 function agentControls(row, i, channels) {
   const a = row.a
@@ -142,10 +218,17 @@ function agentControls(row, i, channels) {
     }
   }
   if (a.control_issue) reasons.add(a.control_issue)
-  if (blocked) reasons.add("A lifecycle operation is unresolved. Inspect the recorded session before taking action.")
+  const op = blocked && a.lifecycle_recovery
+  if (blocked) {
+    if (op?.reason) reasons.add(op.reason)
+    if (lifecycleChoice(a)) button("recover-agent", "Review operation", "agent_recover")
+    else if (!op || op.eligible)
+      reasons.add("The interrupted operation could not be verified. Inspect the original coordinator and host.")
+  }
   if (lead) reasons.add("The designated lead is protected from individual stop and restart actions.")
   if (!a.host_session_id) reasons.add("Host session unknown. Explicit replacement requires operator approval.")
   return (
+    (op ? lifecycleFacts(op) : "") +
     '<div class="detail-actions">' +
     buttons.join("") +
     "</div>" +
@@ -158,7 +241,7 @@ function agentDetails(row, i, channels) {
   const a = row.a,
     managed = row.managed
   const worktree = managed ? a.worktree : row.memberships[0].channel.worktree
-  const connection = managed ? a.health?.detail || a.status_detail : null
+  const connection = managed ? (a.status === "failed" && a.status_detail) || a.health?.detail || a.status_detail : null
   const work = row.active
     .map(
       (t) =>
@@ -203,7 +286,7 @@ function agentDetails(row, i, channels) {
         '"><summary>Technical details</summary><div class="tech-grid">' +
         kv("Runtime", hostName(a.runtime)) +
         kv("Required capabilities", (a.required_capabilities || []).map(words).join(", ") || "None") +
-        kv("Lifecycle", a.lifecycle_operation?.kind || "No pending change") +
+        kv("Lifecycle", a.lifecycle_operation?.kind || (a.status === "starting" ? "create" : "No pending change")) +
         '</div><div class="command">' +
         esc(a.spawn_cmd_redacted || "Launch command unavailable") +
         "</div></details>"
@@ -332,6 +415,7 @@ async function renderTeam() {
           r.a.id,
           r.a.host_session_id,
           r.a.member_id,
+          r.a.lifecycle_recovery?.operation_id,
           ...r.memberships.flatMap((m) => [m.channel.name, m.member.session_id, m.member.role]),
         ]
           .join(" ")
@@ -355,6 +439,11 @@ async function renderTeam() {
       bindAll("[data-" + key + "]", (el) => fn(filtered[Number(el.getAttribute("data-" + key))].a), panel)
     rowButton("stop", (a) => confirmLifecycle(a, "stop"))
     rowButton("restart", (a) => confirmLifecycle(a, "restart"))
+    bindAll(
+      "[data-recover-agent]",
+      (el) => reviewLifecycle(filtered[Number(el.dataset.recoverAgent)].a, el, token),
+      panel,
+    )
     rowButton("host-permissions", (a) => openPermissions(a.id, a.identity_revision, a.name))
     rowButton("link-agent", (a) => openAgentLinkModal(a, channels))
     if (agentFocus) {

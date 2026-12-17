@@ -152,6 +152,88 @@ test("TUI displays actual managed capabilities and usage and gates lifecycle and
   assert.deepEqual(requests("agent_restart"), [{ agent_id: managed.id, allow_replacement: false }])
 })
 
+function interrupted() {
+  const id = "agt_" + "1".repeat(24)
+  const marker = { kind: "stop", id: "stop_1", at: 1700000000000 }
+  const pending = {
+    ...managed,
+    id,
+    identity_revision: "a".repeat(64),
+    lifecycle_operation: marker,
+    lifecycle_recovery: {
+      kind: marker.kind,
+      operation_id: marker.id,
+      at: marker.at,
+      eligible: true,
+      reason: "Inspect the original host.",
+      revision: "b".repeat(64),
+    },
+  }
+  const receipt = { agent_id: id, kind: "stop", operation_id: marker.id, status: "failed", recovered: true }
+  return { pending, receipt }
+}
+
+test("TUI verifies an interrupted managed operation, typed decision and exact receipt even while paused", async (t) => {
+  const { pending, receipt } = interrupted()
+  const { model, press, requests, show, action } = keyboard(t, {
+    capabilities: { coordination_stopped: true, project_epoch: "first", actions: {} },
+    agents_list: { agents: [pending] },
+    agent_recover: receipt,
+  })
+  await press("2")
+  assert.match(show(), /stop_1/)
+  assert.match(show(), /Inspect the original host/)
+  assert.ok(
+    !model.palette.some((a) =>
+      ["agent_link", "permissions_list", "agent_restart", "agent_stop"].includes(a.command ?? ""),
+    ),
+  )
+  await action("resolve interrupted")
+  assert.match(show(), /Type recover/)
+  assert.match(show(), /stop_1/)
+  await press("@yes", "return")
+  assert.equal(requests("agent_recover").length, 0)
+  await model.key({ character: "recover", paste: true })
+  await press("return")
+  assert.equal(requests("agent_recover").length, 0)
+  await press("@recover", "return")
+  assert.deepEqual(requests("agent_recover"), [
+    {
+      agent_id: pending.id,
+      expected_agent: pending.identity_revision,
+      expected_operation: pending.lifecycle_recovery.revision,
+      confirm: true,
+      __workspace_epoch: "first",
+    },
+  ])
+  assert.equal(model.modal, undefined)
+  assert.equal(requests("agent_restart").length, 0)
+  receipt.operation_id = "other"
+  await action("resolve interrupted")
+  await press("@recover", "return")
+  assert.match(show(), /Recovery unconfirmed/i)
+})
+
+test("TUI hides managed recovery for missing or inconsistent operation proof and refuses retargeting", async (t) => {
+  const { pending } = interrupted()
+  const { model, press, action, requests } = keyboard(t, { agents_list: { agents: [pending] } })
+  pending.lifecycle_recovery.eligible = false
+  await press("2")
+  const available = () => model.palette.some((a) => a.command === "agent_recover")
+  assert.equal(available(), false)
+  pending.lifecycle_recovery.eligible = true
+  pending.lifecycle_operation.at++
+  await model.refresh()
+  assert.equal(available(), false)
+  pending.lifecycle_recovery.at++
+  await model.refresh()
+  assert.equal(available(), true)
+  await action("resolve interrupted")
+  pending.lifecycle_recovery.revision = "c".repeat(64)
+  await press("@recover", "return")
+  assert.equal(requests("agent_recover").length, 0)
+})
+
 test("TUI actions respect unavailable capability states and integration stages", async (t) => {
   const { model, press, requests, show } = keyboard(t, {
     capabilities: {

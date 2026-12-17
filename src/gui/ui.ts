@@ -4,6 +4,7 @@
 import { JOIN_HOSTS } from "../cli/join-command.js"
 import { gitView } from "./git-view.js"
 import { handoffView } from "./handoff-view.js"
+import { lifecycleChoice, matchesLifecycleReceipt } from "./lifecycle-receipt.js"
 import { matchesQueueReceipt } from "./message-receipt.js"
 import { dispatchView, matchesDispatchReceipt } from "./dispatch-view.js"
 import { permissionView } from "./permission-view.js"
@@ -107,6 +108,8 @@ const client = [
   "var gitView=" + gitView.toString(),
   "var handoffView=" + handoffView.toString(),
   "var dispatchView=" + dispatchView.toString(),
+  "var lifecycleChoice=" + lifecycleChoice.toString(),
+  "var matchesLifecycleReceipt=" + matchesLifecycleReceipt.toString(),
   "var matchesQueueReceipt=" + matchesQueueReceipt.toString(),
   "var matchesDispatchReceipt=" + matchesDispatchReceipt.toString(),
   "var cleanDisplayLine=" + cleanDisplayLine.toString(),

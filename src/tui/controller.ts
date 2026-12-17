@@ -32,6 +32,7 @@ import { readTask } from "./task-pages.js"
 import { TaskReader } from "./task-reader.js"
 import { TaskEvidence, type RecordEdit } from "./task-evidence.js"
 import { messageDraft, messageReview, reselectRecipients, sameChannel, type MessageDraft } from "./message-draft.js"
+import { lifecycleChoice, matchesLifecycleReceipt } from "../gui/lifecycle-receipt.js"
 import { matchesQueueReceipt } from "../gui/message-receipt.js"
 import { matchesDispatchReceipt } from "../gui/dispatch-view.js"
 import { matchesDeliveryReceipt, unresolved } from "./recovery.js"
@@ -461,6 +462,7 @@ export class TuiController {
       await this.refilter()
       return
     }
+    if (action.command === "agent_recover" && typeof epoch === "string") args.__workspace_epoch = epoch
     if (action.command === "workspace_select") args.path = existingProject(String(args.path))
     if (action.command && ["task_reassign", "task_assign", "task_plan", "workflow_create"].includes(action.command)) {
       const channel = action.command === "task_assign" ? object(args.task).channel : args.channel
@@ -574,6 +576,15 @@ export class TuiController {
     )
   }
 
+  private interruptedRecovery() {
+    this.lastRevision = undefined
+    this.info("Recovery unconfirmed", [
+      "The response was missing or did not match the reviewed managed operation.",
+      "The change may have been saved. Refresh Agents and inspect the original host before proceeding.",
+    ])
+    this.inform("Recovery unconfirmed. Inspect the agent.", true)
+  }
+
   private async execute(modal: Extract<Modal, { kind: "confirm" }>) {
     const { action, args } = modal
     this.modal = undefined
@@ -622,13 +633,38 @@ export class TuiController {
         throw new Error("The permission request changed or expired. Inspect the current requests again.")
       }
     }
+    let recovery: Fields | undefined
+    if (action.command === "agent_recover") {
+      const current = await this.backend.call(
+        "agents_list",
+        args.__workspace_epoch ? { __workspace_epoch: args.__workspace_epoch } : {},
+      )
+      const matches = entries(object(current.data).agents).filter((a) => a.id === args.agent_id)
+      const agent = matches[0]
+      const checked = lifecycleChoice(agent)
+      if (
+        !current.ok ||
+        matches.length !== 1 ||
+        !agent ||
+        !checked ||
+        checked.expected_agent !== args.expected_agent ||
+        checked.expected_operation !== args.expected_operation
+      ) {
+        await this.refresh()
+        throw new Error("Operation changed or unavailable. Inspect the current agent and original host.")
+      }
+      recovery = structuredClone(object(agent.lifecycle_recovery))
+    }
     let response: Awaited<ReturnType<Coordinator["call"]>>
     try {
       response = await this.backend.call(action.command, args)
     } catch (error) {
+      if (action.command === "agent_recover") return this.interruptedRecovery()
       if (action.command !== "message_send") throw error
       response = { ok: false, message: "Message operation interrupted." }
     }
+    if (recovery && response.ok && !matchesLifecycleReceipt(args.agent_id, recovery, response.data))
+      return this.interruptedRecovery()
     // Warn before refreshing. Losing a queue receipt can also prevent the
     // next read, and a failed read must never hide an uncertain send.
     const refused = action.command === "message_send" && response.ok === false && response.messageNotQueued === true

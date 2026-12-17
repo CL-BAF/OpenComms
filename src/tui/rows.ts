@@ -157,11 +157,25 @@ function agentRows(data: Snapshot) {
       "runtime/" + key(agent, "id"),
       text(agent.name),
       [text(agent.host), text(agent.role), "managed"].join(" · "),
-      "dispatch " + dispatchAvailability(agent, data.scheduler_status),
+      agent.lifecycle_recovery
+        ? object(agent.lifecycle_recovery).eligible === true
+          ? "review required"
+          : "operation pending"
+        : "dispatch " + dispatchAvailability(agent, data.scheduler_status),
       agent,
       () => [
         "MANAGED · " + text(agent.host) + " / " + text(agent.runtime),
         "Recorded status · " + text(agent.status),
+        ...(agent.lifecycle_recovery
+          ? [
+              "Operation · " +
+                text(object(agent.lifecycle_recovery).kind) +
+                " / " +
+                text(object(agent.lifecycle_recovery).operation_id),
+              "Started · " + date(object(agent.lifecycle_recovery).at),
+              "Recovery · " + text(object(agent.lifecycle_recovery).reason),
+            ]
+          : []),
         "Dispatch availability · " + dispatchAvailability(agent, data.scheduler_status),
         "Last heartbeat · " + date(agent.last_heartbeat),
         ...(agent.status_detail ? ["Host report · " + text(agent.status_detail)] : []),
@@ -174,7 +188,7 @@ function agentRows(data: Snapshot) {
         "Channels · " + join(agent.channel_ids),
         "Permissions · " + text(object(agent.permission_capability).state),
         "Required capabilities · " + join(agent.required_capabilities),
-        ...(agent.lifecycle_operation
+        ...(agent.lifecycle_operation && !agent.lifecycle_recovery
           ? ["Unresolved lifecycle operation · " + text(object(agent.lifecycle_operation).kind)]
           : []),
         ...runtimeDetails(agent),
