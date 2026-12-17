@@ -1,7 +1,8 @@
 /** Loopback clients for task, member and session operations. */
 
-import { consoleRequest } from "./console-client.js"
-import { readFileSync } from "node:fs"
+import { consoleRequest, exitCodeForStatus } from "./console-client.js"
+import { taskPositionals } from "./arguments.js"
+import { readTaskInput } from "./input.js"
 import { randomUUID } from "node:crypto"
 
 export interface TaskCliResult {
@@ -21,13 +22,8 @@ function flagValue(tokens: string[], name: string): string | undefined {
   return idx >= 0 ? tokens[idx + 1] : undefined
 }
 
-function exitCodeForStatus(status: number): number {
-  if (status === 400 || status === 422) return 2
-  if (status === 403) return 4
-  if (status === 404) return 5
-  if (status === 409) return 3
-  if (status >= 500) return 6
-  return 1
+function invalid(argv: string[], message: string) {
+  return fail(2, argv.includes("--json") ? JSON.stringify({ ok: false, message }) : message)
 }
 
 export interface TaskDeps {
@@ -54,6 +50,8 @@ export async function taskList(argv: string[]): Promise<TaskCliResult> {
     return fail(exitCodeForStatus(status), payload.message ?? `task list failed (HTTP ${status})`)
   }
   const tasks = (payload.data as { tasks?: Array<Record<string, unknown>> })?.tasks ?? []
+  if (!Array.isArray(tasks) || tasks.some((t) => !t || typeof t !== "object"))
+    return fail(1, "Invalid task list from the coordinator.")
   if (tasks.length === 0) return ok("No tasks.")
   const lines = tasks.map(
     (t) =>
@@ -73,8 +71,8 @@ export async function taskAssign(argv: string[]): Promise<TaskCliResult> {
   if (!body) missing.push("--body <text>")
   if (!channel) missing.push("--channel <channel>")
   if (missing.length > 0) {
-    return fail(
-      2,
+    return invalid(
+      argv,
       `task assign requires: ${missing.join(", ")}\nUsage: opencomms task assign --agent <id> --title <t> --body <text> --channel <ch> [--json]`,
     )
   }
@@ -112,8 +110,8 @@ export async function taskAssign(argv: string[]): Promise<TaskCliResult> {
 }
 
 export async function taskShow(argv: string[]): Promise<TaskCliResult> {
-  const id = flagValue(argv, "--id") ?? argv.find((t) => t.startsWith("tsk_"))
-  if (!id) return fail(2, "Usage: opencomms task show <task_id> [--json]")
+  const id = flagValue(argv, "--id") ?? taskPositionals("show", argv)[0]
+  if (!id) return invalid(argv, "Usage: opencomms task show <task_id> [--json]")
   const { status, payload } = await fetchJson(argv, `/api/orchestrator/tasks/${encodeURIComponent(id)}`)
   return {
     code: payload.ok && status === 200 ? 0 : exitCodeForStatus(status),
@@ -123,12 +121,12 @@ export async function taskShow(argv: string[]): Promise<TaskCliResult> {
 
 /** Human operator transition; evidence/review JSON files avoid shell quoting. */
 export async function taskTransition(argv: string[]): Promise<TaskCliResult> {
-  const id = flagValue(argv, "--id") ?? argv.find((t) => t.startsWith("tsk_"))
+  const id = flagValue(argv, "--id") ?? taskPositionals("transition", argv)[0]
   const state = flagValue(argv, "--state")
   const revision = Number(flagValue(argv, "--revision"))
   if (!id || !state || !Number.isInteger(revision) || revision < 1)
-    return fail(
-      2,
+    return invalid(
+      argv,
       "Usage: opencomms task transition <task_id> --state <state> --revision <n> [--blocker <reason>] [--evidence-file <json>] [--review-file <json>] [--json]",
     )
   const body: Record<string, unknown> = {
@@ -145,10 +143,10 @@ export async function taskTransition(argv: string[]): Promise<TaskCliResult> {
       ["--artifacts-file", "artifacts"],
     ]) {
       const file = flagValue(argv, flag!)
-      if (file) body[key!] = JSON.parse(readFileSync(file, "utf8"))
+      if (file) body[key!] = readTaskInput(file)
     }
-  } catch (error) {
-    return fail(2, `Cannot read transition JSON: ${(error as Error).message}`)
+  } catch {
+    return invalid(argv, "Cannot read transition JSON. Use a UTF-8 object or array with unique keys up to 512 KiB.")
   }
   const { status, payload } = await fetchJson(argv, `/api/orchestrator/tasks/${encodeURIComponent(id)}/transition`, {
     method: "POST",
@@ -163,13 +161,13 @@ export async function taskTransition(argv: string[]): Promise<TaskCliResult> {
 }
 
 export async function taskReassign(argv: string[]): Promise<TaskCliResult> {
-  const id = flagValue(argv, "--id") ?? argv.find((t) => t.startsWith("tsk_"))
+  const id = flagValue(argv, "--id") ?? taskPositionals("reassign", argv)[0]
   const agent = flagValue(argv, "--agent"),
     reason = flagValue(argv, "--reason")
   const revision = Number(flagValue(argv, "--revision"))
   if (!id || !agent || !reason || !Number.isInteger(revision) || revision < 1)
-    return fail(
-      2,
+    return invalid(
+      argv,
       "Usage: opencomms task reassign <task_id> --agent <id> --reason <context> --revision <n> [--channel <existing>] [--handoff-confirmed] [--allow-ownership-conflict] [--request-id <id>] [--json]",
     )
   const requestId = flagValue(argv, "--request-id") ?? randomUUID()
@@ -195,7 +193,7 @@ export async function taskReassign(argv: string[]): Promise<TaskCliResult> {
 }
 
 export async function taskContext(argv: string[]): Promise<TaskCliResult> {
-  const sub = argv[0] ?? "list"
+  const sub = taskPositionals("context", argv)[0] ?? "list"
   let path = "/api/orchestrator/context"
   let init: { method?: string; body?: unknown } | undefined
   if (sub === "handoff" || sub === "list") {
@@ -220,14 +218,19 @@ export async function taskContext(argv: string[]): Promise<TaskCliResult> {
     if (params.size) path += "?" + params
   } else if (sub === "add") {
     const file = flagValue(argv, "--record-file")
-    if (!file) return fail(2, "Usage: opencomms task context add --record-file <context.json>")
+    if (!file) return invalid(argv, "Usage: opencomms task context add --record-file <context.json>")
     try {
-      init = { method: "POST", body: JSON.parse(readFileSync(file, "utf8")) }
-    } catch (error) {
-      return fail(2, `Cannot read context JSON: ${(error as Error).message}`)
+      const record = readTaskInput(file)
+      if (Array.isArray(record)) throw new Error()
+      init = { method: "POST", body: record }
+    } catch {
+      return invalid(argv, "Cannot read context JSON. Use one UTF-8 object with unique keys up to 512 KiB.")
     }
   } else
-    return fail(2, "Usage: opencomms task context <list|add|handoff> [--search <text>] [--record-file <json>] [--json]")
+    return invalid(
+      argv,
+      "Usage: opencomms task context <list|add|handoff> [--search <text>] [--record-file <json>] [--json]",
+    )
   const { status, payload } = await fetchJson(argv, path, init)
   return {
     code: payload.ok && status === 200 ? 0 : exitCodeForStatus(status),
@@ -240,7 +243,7 @@ export async function membersRemove(argv: string[]): Promise<TaskCliResult> {
   const channel = positional[0]
   const sessionId = positional[1]
   if (!channel || !sessionId || !argv.includes("--confirm")) {
-    return fail(2, "Usage: opencomms members remove <channel> <session_id> --confirm [--json]")
+    return invalid(argv, "Usage: opencomms members remove <channel> <session_id> --confirm [--json]")
   }
   const asJson = argv.includes("--json")
   const { status, payload } = await fetchJson(argv, `/api/sessions/${encodeURIComponent(channel)}/members/remove`, {

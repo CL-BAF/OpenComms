@@ -76,6 +76,20 @@ export function projectArguments(original: string[]): string[] {
 }
 
 const wordSet = (list?: string) => new Set((list ?? "").split(" ").filter(Boolean))
+/** Use the same option schema for dispatch as for validation. A value such
+ * as a blocker, reason or path can be indistinguishable from a task ID. */
+export function taskPositionals(action: string, tokens: string[]): string[] {
+  const options = Object.hasOwn(taskOptions, action) ? taskOptions[action] : undefined
+  const values = wordSet("project " + (options?.values ?? "") + " " + (options?.repeated ?? ""))
+  const positional: string[] = []
+  for (let i = 0; i < tokens.length; i++) {
+    const token = tokens[i]!
+    if (!token.startsWith("--")) positional.push(token)
+    else if (values.has(token.slice(2))) i++
+  }
+  return positional
+}
+
 export function invalidArguments(argv: string[]): string | undefined {
   const [command = "", sub = ""] = argv
   // These commands have their own validated argument schemas and JSON errors.

@@ -1,9 +1,8 @@
 /** Scriptable operator actions share the authenticated console and its project checks. */
 import { randomUUID } from "node:crypto"
-import { readFileSync } from "node:fs"
-import { documentRevision } from "../core/atomic-file.js"
+import { readCliText } from "./input.js"
 import { parseJsonDocument } from "../core/json-document.js"
-import { consoleRequest } from "./console-client.js"
+import { consoleRequest, exitCodeForStatus } from "./console-client.js"
 
 const routes = {
   "task plan": ["/api/orchestrator/tasks/plan", "record-file request-id"],
@@ -23,14 +22,6 @@ const routes = {
 
 type Command = keyof typeof routes
 export const supportsOperation = (argv: string[]) => Object.hasOwn(routes, argv.slice(0, 2).join(" "))
-const read = (file: string) => {
-  const before = documentRevision(file, 512 * 1024)
-  if (!before) throw new Error()
-  const result = new TextDecoder("utf-8", { fatal: true }).decode(readFileSync(file))
-  if (documentRevision(file, 512 * 1024) !== before) throw new Error()
-  return result
-}
-
 export async function runOperation(argv: string[]) {
   const json = argv.includes("--json")
   const invalid = (message: string) => ({ code: 2, output: json ? JSON.stringify({ ok: false, message }) : message })
@@ -58,7 +49,7 @@ export async function runOperation(argv: string[]) {
     case "workflow create": {
       if (!args["record-file"]) return invalid("Provide --record-file with a local planning JSON object.")
       try {
-        body = parseJsonDocument(read(args["record-file"]), "plan").parsed
+        body = parseJsonDocument(readCliText(args["record-file"]), "plan").parsed
       } catch {
         return invalid("Use a single UTF-8 JSON object up to 512 KiB with unique keys.")
       }
@@ -111,7 +102,7 @@ export async function runOperation(argv: string[]) {
           return invalid("Choose --to <member> or --broadcast, and --text or --file.")
         let content = args.text
         try {
-          if (args.file) content = read(args.file)
+          if (args.file) content = readCliText(args.file)
         } catch {
           return invalid("Provide a local UTF-8 message file.")
         }
@@ -137,7 +128,7 @@ export async function runOperation(argv: string[]) {
   const { payload, status } = await consoleRequest(path, body ? { method: "POST", body } : undefined, args.project)
   const output = body?.request_id ? { ...payload, operation_id: body.request_id } : payload
   return {
-    code: payload.ok && status === 200 ? 0 : status === 409 ? 3 : status === 403 ? 4 : 1,
+    code: payload.ok && status === 200 ? 0 : exitCodeForStatus(status),
     output: JSON.stringify(output, null, json ? undefined : 2),
   }
 }

@@ -936,7 +936,7 @@ export function startGuiServer(deps: GuiDeps): Promise<GuiServerHandle> {
   const server: Server = createServer({ requestTimeout: 15000, headersTimeout: 10000 }, (req, res) => {
     const header = req.headers["x-opencomms-operation-id"]
     const requestId =
-      typeof header === "string" && !header.includes(token) && /^[A-Za-z0-9_-]{1,100}$/.test(header)
+      typeof header === "string" && !header.includes(token) && /^[A-Za-z0-9_-]{1,128}$/.test(header)
         ? header
         : randomUUID()
     res.setHeader("X-OpenComms-Request-Id", requestId)
@@ -1070,7 +1070,8 @@ export function startGuiServer(deps: GuiDeps): Promise<GuiServerHandle> {
     // forwarding to the native webview.
     const agent = path.match(/^\/api\/orchestrator\/agents\/([A-Za-z0-9_-]+)$/)
     if (method === "GET" && agent) {
-      json(res, 200, core.api.getAgent(agent[1]!))
+      const found = core.api.getAgent(agent[1]!)
+      json(res, found.ok ? 200 : 404, found)
       return
     }
     if (

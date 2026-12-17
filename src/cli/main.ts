@@ -521,7 +521,10 @@ async function runSession(tokens: string[], projectDir: string): Promise<CliResu
 }
 
 function runJoinCommand(sessionName: string | undefined, host: string | undefined): CliResult {
-  if (!sessionName) return fail("Usage: opencomms join-command <session> [--host <opencode|claude-code|codex>]")
+  if (!sessionName)
+    return fail(
+      "Usage: opencomms join-command <session> [--host <opencode|claude-code|codex|gemini-cli|claude-desktop|chatgpt>]",
+    )
   const result = joinCommandFor(sessionName, host ?? "opencode")
   if ("error" in result) return fail(result.error)
   return ok(`Run ${result.where}:\n  ${result.command}`)
@@ -786,7 +789,7 @@ export function runCli(argv: string[]): CliResult {
           "  opencomms bridge [--project <dir>]  # native GUI stdio sidecar",
           "  opencomms install-wizard             # Windows setup wizard (also launched by double-clicking the exe)",
           "  opencomms uninstall-self --confirm   # remove only files tracked by the Windows wizard",
-          "  opencomms join-command <session> [--host <opencode|claude-code|codex|claude-desktop|chatgpt>]",
+          "  opencomms join-command <session> [--host <opencode|claude-code|codex|gemini-cli|claude-desktop|chatgpt>]",
           "  opencomms update [--check] [--json]  # self-update (Linux; Windows prints the installer pointer)",
           "  opencomms agent <list|create|stop|restart|status> [...]  # orchestrator CLI (console must be running)",
           "  opencomms uninstall <host> [--project <dir>]",

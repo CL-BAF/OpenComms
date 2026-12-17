@@ -1,12 +1,26 @@
 /** Loopback-only operator client shared by task and managed agent commands. */
-import { randomBytes, timingSafeEqual } from "node:crypto"
+import { randomBytes, randomUUID, timingSafeEqual } from "node:crypto"
 import { lstatSync, opendirSync, readFileSync, realpathSync } from "node:fs"
 import { join, relative, resolve } from "node:path"
 import { checkPrivateDirectory, documentRevision } from "../core/atomic-file.js"
 import { consoleProof } from "../gui/access.js"
 import { workspaceConfigDir } from "../gui/workspace.js"
 
-type Payload = { ok: boolean; data?: unknown; message?: string }
+export function exitCodeForStatus(status: number): number {
+  if ([400, 413, 422].includes(status)) return 2
+  if (status === 401 || status === 403) return 4
+  if (status === 404) return 5
+  if (status === 409) return 3
+  if (status >= 500) return 6
+  return 1
+}
+
+type Payload = { ok: boolean; data?: unknown; message?: string; request_id?: string; outcome?: string }
+function isPayload(value: unknown): value is Payload {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false
+  const payload = value as Partial<Payload>
+  return typeof payload.ok === "boolean" && (payload.message === undefined || typeof payload.message === "string")
+}
 type Request = { method?: string; body?: unknown }
 export type TestClient = {
   base?: string
@@ -95,8 +109,15 @@ export async function consoleRequest(
         redirect: "error",
       })
       if (!workspace.ok) return failure(unavailable, workspace.status)
-      const { data } = (await workspace.json()) as { data?: { current_project?: string; project_epoch?: string } }
-      if (!data?.current_project || !data.project_epoch)
+      const target: unknown = await workspace.json()
+      if (workspace.status !== 200 || !isPayload(target) || !target.ok) return failure(unavailable)
+      const data = target.data as { current_project?: string; project_epoch?: string } | undefined
+      if (
+        typeof data?.current_project !== "string" ||
+        !data.current_project ||
+        typeof data.project_epoch !== "string" ||
+        !data.project_epoch
+      )
         return failure("Select a project in the running console first.", 409)
       if (project && relative(realpathSync.native(resolve(project)), data.current_project) !== "")
         return failure(
@@ -108,6 +129,29 @@ export async function consoleRequest(
   } catch {
     return failure(unavailable)
   }
+  const mutation = !!init?.method && init.method !== "GET"
+  const ids = init?.body as { operation_id?: unknown; request_id?: unknown } | undefined
+  const supplied = ids?.operation_id ?? ids?.request_id
+  const operationId =
+    typeof supplied === "string" &&
+    /^[a-zA-Z0-9_-]{1,128}$/.test(supplied) &&
+    (!headers.Authorization || !supplied.includes(headers.Authorization.slice("Bearer ".length)))
+      ? supplied
+      : randomUUID()
+  if (mutation) headers["X-OpenComms-Operation-Id"] = operationId
+  const ambiguous = (message: string, status = 0) => {
+    if (!mutation) return failure(message, status)
+    return {
+      status,
+      payload: {
+        ok: false,
+        request_id: operationId,
+        outcome: "uncertain",
+        message:
+          message + " The result is uncertain. Inspect the original operation before retrying. Request " + operationId,
+      },
+    }
+  }
   try {
     const response = await fetchFn(base + path, {
       method: init?.method ?? "GET",
@@ -116,19 +160,24 @@ export async function consoleRequest(
       body: init?.body === undefined ? undefined : JSON.stringify(init.body),
       signal: AbortSignal.timeout(30000),
     })
-    let payload: Payload
+    const malformed = "Invalid console response (HTTP " + response.status + ")."
+    let payload: unknown
     try {
-      payload = (await response.json()) as Payload
+      payload = await response.json()
     } catch {
-      return failure("console returned non-JSON (HTTP " + response.status + ")", response.status)
+      return ambiguous(malformed, response.status)
     }
+    if (!isPayload(payload) || (response.status !== 200 && payload.ok) || (mutation && response.status >= 500))
+      return ambiguous(malformed, response.status)
     return { status: response.status, payload }
   } catch (error) {
     const detail = test?.fetch ? " (" + (error as Error).message + ")" : ""
-    const guidance =
-      init?.method === "POST"
-        ? "The result is uncertain. Inspect the original operation before retrying."
-        : "Is opencomms gui --server running?"
-    return failure("cannot reach the OpenComms console at " + base + detail + ". " + guidance)
+    return ambiguous(
+      "Cannot reach the OpenComms console at " +
+        base +
+        detail +
+        "." +
+        (mutation ? "" : " Is opencomms gui --server running?"),
+    )
   }
 }
