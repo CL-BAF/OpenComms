@@ -1,16 +1,132 @@
-# Local measurements
+# Local coordination benchmarks
 
-Run `node scripts/benchmark.mjs [dist-directory]` after building. The optional directory permits comparison against a frozen build. The workload uses generated fixtures with no vendor calls. Every team sends 320 distinct direct messages in ten batches of 32. Each batch writes state under the lock, drains and commits under a second lock. Cooldown is zero and rate cap is 1,000. P95 latency runs from enqueue start through persistent local commit. It excludes model time. Each run then loads the document 24 times and submits 16 concurrent task assignments using the shared API and a no-op event sink. Recovery is a fresh two-document reopen with count checks. GUI startup stops at listen, API latency measures 11 warm sessions requests and idle CPU covers approximately 1.5 s. Memory is process RSS in one sequential run. Five separate processes measure CLI status startup.
+PERF-01 compares the public v1.5.0 engine at `8a6d8de` with a v1.6.0 development snapshot at `176b64c`. Both use disposable projects and generated member records. No AI model, provider process, prompt, remote service or existing user workspace participates. These results measure local OpenComms operations. They cannot establish model latency, observed provider availability or end-to-end agent productivity.
 
-## Baseline v1.5.0
+## Reproduce
 
-Windows 10.0.26200 x64, AMD Ryzen 9 9950X3D2 16-Core Processor, 32 logical CPUs, 61.64 GiB RAM, Node 22.14.0. Single run, local filesystem, ambient system load uncontrolled. CPU accounting is coarse. A zero CPU sample means below observed resolution. Results should be compared with repeated runs on this machine.
+Use Node 22.14.0 and the checkout's installed dependencies. Keep a frozen TypeScript build of v1.5.0 in a separate directory with its matching package.json above dist. The harness checks the resolved package version against each build's static version. The commands below create a separate candidate output from a checkout with the candidate package.json at its root. Use a fresh output directory for each snapshot so deleted modules cannot survive.
+
+```sh
+node node_modules/typescript/bin/tsc -p tsconfig.build.json --outDir test/output/perf-candidate/dist
+node scripts/benchmark.mjs test/output/perf-candidate/dist --smoke
+node scripts/benchmark-compare.mjs test/output/baseline/dist test/output/perf-candidate/dist 4
+```
+
+[benchmark.mjs](../../../scripts/benchmark.mjs) accepts a single build directory, defaulting to dist. Smoke mode checks the two-member path and shortens idle sampling. Exclude smoke timings from comparisons. [benchmark-compare.mjs](../../../scripts/benchmark-compare.mjs) runs an even number of pairs from two to ten. It writes progress to stderr and JSON containing per-run samples, compiled module digests and medians to stdout. A changed build, failed child, missing record, duplicate dispatch or incorrect recovery outcome aborts the comparison.
+
+## Method
+
+- Four baseline–candidate pairs alternate order, AB BA AB BA. Each run uses a fresh Node process, private profile and temporary project per team. Team sizes are always 2, 4, 8 and 16, in sequence. Later teams benefit from warm code. Compare the same team across versions. Results are medians of four run-level samples unless stated. The historical single-run snapshot at the end predates this matched comparison.
+- Each team sends 320 unique direct messages around a ring, ten batches of 32. Payloads contain a sequence label and 128 padding characters. A locked load, enqueue and save is followed by a second locked load, drain for all members, commit as pull and save. Cooldown is zero, with a cap of 1,000 sends/minute. The test verifies all 320 deliveries and a single attempt per message. Throughput covers both lock scopes. P95 measures the time from each enqueue call to the end of its batch's commit. Drain time includes the second lock and persistence. These are batched commits.
+- The next 24 reads instantiate a fresh store per read and verify all 320 envelopes. The 16 concurrent single-process assignments use Promise.all, the real API and both persistent documents with a no-op event sink for historical comparability. The reopen sample reads both documents through fresh stores and verifies 16 tasks and 336 envelopes. Timed reads and writes count application store calls. Their durations include serialization or parsing, validation and filesystem activity inside the call.
+- GUI startup ends at loopback listen. The sessions API sample is the median of 11 requests after one warm-up. It includes response parsing and the build's normal local authorization. CLI startup uses five independent Node processes executing status on the two-member project with 336 envelopes and checks the expected channel in stdout. API timings exclude browser rendering.
+- RSS is the resident process snapshot after each team's 1.5-second idle interval. It includes application modules, stores, benchmark allocations and the loopback HTTP client. A separate 6.1-second idle sample reopens the 16-member GUI coordinator with no client traffic, spanning four 1.5-second polling intervals. CPU means process user plus system time. Windows CPU counters are coarse. A zero sample means below observed resolution. Event loop active time is a separate utilization measure.
+- [benchmark-writers.mjs](../../../scripts/benchmark-writers.mjs) opens another project per team. Four independent Node processes wait at a start barrier. Each submits four tasks and awaits completion of its locked orchestration event writes. Wall time ends at the final completion report, excluding process startup. CPU sums the four workers' measured intervals. Reopen checks 16 unique task IDs, requests, envelopes and corresponding task-assigned events. Resubmitting the first request with a fresh API must replay its original result without another dispatch.
+- A separate Node process drains those 16 envelopes, saves them in flight, releases the lock and exits deliberately before acknowledgement. Recovery covers a fresh store, lock, read, sweep and save. It excludes process startup, fault setup and verification reads. v1.5.0 restores the queue. v1.6.0 records uncertainty for explicit reconciliation. The policies differ. This test covers interrupted handover, with no physical power failure or disk corruption.
+
+## Paired measurements
+
+The system ran Windows 10.0.26200 x64, Node v22.14.0 and an AMD Ryzen 9 9950X3D2 16-Core Processor with 32 logical CPUs and 61.644 GiB RAM. Both builds used the same machine, filesystem, runtime and installed dependencies. Other planned builds and browser checks paused for the paired window. Background OS activity, filesystem caches, frequency scaling and garbage collection were uncontrolled. The harness ran 32 team workloads across eight fresh processes.
+
+| Build           | SHA-256 of the sorted compiled JS modules used to identify the build |
+| --------------- | -------------------------------------------------------------------- |
+| v1.5.0          | `e97cc48d0b945fbf1a74da04fb5fe7c41ebd1d04068e67ef46d218d6ad3cbcab`   |
+| v1.6.0 snapshot | `9db17b0682c33485de6247642d2a4b7ed5c8083b5f9840a870c0b64b726e1b21`   |
+
+The digest covers names and content under the build directory, excluding the bundled plugin. It identifies a local measurement input. Installer and release checksums are separate.
+
+### Messaging and state
+
+| Members | Version | Messages/s | P95 ms | Drain ms | Load ms | CPU ms | State bytes |
+| ------: | :------ | ---------: | -----: | -------: | ------: | -----: | ----------: |
+|       2 | 1.5.0   |       6650 |  4.720 |    2.021 |   0.972 |   47.0 |      322260 |
+|       2 | 1.6.0   |       4841 |  6.648 |    2.870 |   1.267 |   78.5 |      329345 |
+|       4 | 1.5.0   |       7700 |  4.338 |    1.794 |   0.913 |   47.0 |      323742 |
+|       4 | 1.6.0   |       5375 |  6.134 |    2.699 |   1.166 |   62.5 |      330207 |
+|       8 | 1.5.0   |       7692 |  4.337 |    1.732 |   0.830 |   47.0 |      326706 |
+|       8 | 1.6.0   |       5609 |  6.270 |    2.545 |   1.118 |   62.5 |      331931 |
+|      16 | 1.5.0   |       7664 |  4.297 |    1.756 |   0.797 |   46.5 |      333392 |
+|      16 | 1.6.0   |       5413 |  7.008 |    2.775 |   1.148 |   62.5 |      336137 |
+
+### Assignment, reopening and interruption
+
+| Members | Version | 16 API calls ms | API CPU ms | Four writers ms | Writers CPU ms | Reopen ms | Sweep ms |
+| ------: | :------ | --------------: | ---------: | --------------: | -------------: | --------: | -------: |
+|       2 | 1.5.0   |         117.589 |      141.0 |         109.535 |          101.0 |     1.179 |    1.367 |
+|       2 | 1.6.0   |         148.545 |      179.5 |         142.959 |          125.5 |     1.642 |    1.938 |
+|       4 | 1.5.0   |         106.584 |      109.5 |         113.434 |          123.5 |     1.011 |    1.293 |
+|       4 | 1.6.0   |         139.199 |      156.5 |         138.780 |          140.0 |     1.829 |    1.759 |
+|       8 | 1.5.0   |         103.038 |      109.5 |         115.280 |          116.0 |     1.031 |    1.201 |
+|       8 | 1.6.0   |         135.390 |      149.0 |         138.855 |          125.0 |     1.523 |    1.648 |
+|      16 | 1.5.0   |         101.282 |      101.5 |         114.560 |           92.5 |     0.988 |    1.238 |
+|      16 | 1.6.0   |         137.307 |      133.0 |         139.196 |          133.5 |     2.134 |    1.724 |
+
+### Console
+
+| Members | Version | Listen ms | Sessions API ms | RSS MiB | Short idle CPU ms |
+| ------: | :------ | --------: | --------------: | ------: | ----------------: |
+|       2 | 1.5.0   |    11.392 |           2.297 |    68.3 |               7.5 |
+|       2 | 1.6.0   |    10.895 |           2.616 |    86.1 |               0.0 |
+|       4 | 1.5.0   |     2.171 |           1.733 |    70.4 |               0.0 |
+|       4 | 1.6.0   |     2.391 |           2.047 |    97.3 |               0.0 |
+|       8 | 1.5.0   |     1.585 |           1.652 |    77.3 |               0.0 |
+|       8 | 1.6.0   |     1.822 |           2.087 |   100.2 |               0.0 |
+|      16 | 1.5.0   |     1.621 |           1.638 |    89.6 |               0.0 |
+|      16 | 1.6.0   |     1.847 |           2.158 |    98.8 |               7.5 |
+
+### Time inside the stores
+
+| Members | Version | Batch reads ms | Batch saves ms | Other batch time ms | API reads ms | API saves ms |
+| ------: | :------ | -------------: | -------------: | ------------------: | -----------: | -----------: |
+|       2 | 1.5.0   |         14.168 |         19.611 |              14.136 |       56.454 |       45.057 |
+|       2 | 1.6.0   |         15.308 |         28.411 |              22.241 |       63.381 |       65.357 |
+|       4 | 1.5.0   |         11.209 |         18.434 |              11.927 |       51.358 |       42.721 |
+|       4 | 1.6.0   |         13.788 |         26.071 |              19.936 |       59.275 |       62.345 |
+|       8 | 1.5.0   |         11.614 |         17.873 |              12.070 |       48.939 |       41.841 |
+|       8 | 1.6.0   |         12.823 |         25.609 |              18.761 |       58.308 |       61.618 |
+|      16 | 1.5.0   |         11.427 |         17.746 |              12.443 |       48.838 |       41.252 |
+|      16 | 1.6.0   |         14.028 |         25.559 |              19.534 |       59.034 |       63.140 |
+
+The store samples sum all calls per workload. Other batch time covers lock handling, engine work and harness bookkeeping. Each displayed figure is a separate median, so components can differ slightly from their displayed total.
+
+### Startup and idle
+
+| Version | CLI status P50 ms | Range of per-run CLI medians ms | Extended idle CPU ms summed | Extended idle wall s summed | Event loop active median ms per interval |
+| ------- | ----------------: | ------------------------------: | --------------------------: | --------------------------: | ---------------------------------------: |
+| 1.5.0   |            78.394 |                   77.288–78.606 |                          63 |                      24.413 |                                    5.284 |
+| 1.6.0   |           128.125 |                 126.890–128.524 |                          92 |                      24.422 |                                    6.521 |
+
+The extended idle intervals consumed about 0.26% and 0.38% of one logical CPU respectively. CPU observations per interval ranged from 0 to 47 ms on the baseline and 0 to 62 ms on the candidate. The coarse clock and short intervals limit the meaning of small differences. RSS snapshots include heap growth across the four teams. They cannot establish a leak.
+
+## Costs and engineering follow-up
+
+1. Across matched team sizes the candidate handled 27.1–30.2% fewer messages per second. It took 1.8–2.7 ms longer at P95 to persist local handovers. At eight members the four throughput readings ranged from 7,621 to 7,797 messages/s on v1.5 and 5,502 to 5,637 on the candidate. The slower saves account for roughly 8 ms of additional work per 320 messages. [Document checks](../../../src/core/document.ts), [atomic file writes](../../../src/core/atomic-file.ts) and [lease ownership checks](../../../src/core/project-lock.ts) now validate revisions, flush state and verify lock ownership. Profile these costs before changing persistence. Keep the durability and endpoint checks.
+2. The single-process task workload took 26.3–35.6% longer. Both builds issued 80 document reads. Writes increased from 48 to 64, reflecting an additional journal stage in [commitTaskDispatch](../../../src/orchestrator/tasks.ts) that preserves the intended envelope identity across interruption. Store saves took about 20–22 ms longer for the 16 assignments. Investigate redundant preflight reads while retaining the locked recheck and idempotency. The independent four-writer workload took 20.5–30.5% longer. Every run retained exactly 16 tasks, events and queued assignment envelopes after reopening and replay.
+3. Every interrupted candidate run held all 16 envelopes for explicit reconciliation with zero automatic requeues. The baseline returned all 16 to pending. The measured candidate sweep remained below 2 ms at the run medians. This policy change matters when the receiving host may have accepted a message.
+4. CLI startup increased by 49.731 ms. A separate attribution run suggests most of the increase comes from loading modules. A small status and version entry point with deferred interactive UI imports is worth measuring. Warm sessions API calls increased by 0.31–0.52 ms. Browser responsiveness needs separate interactive tests.
+
+### Attribution checks
+
+Run `node scripts/benchmark.mjs <dist-directory> --profile` separately on each build. Each module is imported in seven new Node processes with the clock inside each child. The empty critical section uses seven groups of 100 uncontended lock acquisitions. The table gives medians. This secondary check ran outside the paired quiet window.
+
+| Version | CLI module import ms | GUI server import ms | Core store import ms | Empty lock ms |
+| ------- | -------------------: | -------------------: | -------------------: | ------------: |
+| 1.5.0   |               43.596 |               37.388 |                7.805 |         0.288 |
+| 1.6.0   |               88.180 |               64.277 |                9.936 |         0.403 |
+
+The CLI module import increased by 44.584 ms. The dependency graphs overlap, so individual import medians cannot be added. The extra 0.115 ms per empty lock would account for about 2.3 ms over 20 uncontended locks if the same difference held for a loaded project. These measurements guide investigation. They do not isolate a single cause.
+
+The candidate measurements apply only to this development snapshot. Repeat the comparison after startup, persistence or assignment changes and on each release platform. These fixtures leave sustained per-envelope flush rates, large retained histories, physical crash durability and long-running memory behavior unmeasured.
+
+## Historical v1.5.0 single-run reference
+
+Windows 10.0.26200 x64, AMD Ryzen 9 9950X3D2 16-Core Processor, 32 logical CPUs, 61.64 GiB RAM, Node 22.14.0. Single run, local filesystem, ambient system load uncontrolled. CPU accounting is coarse. A zero CPU sample means below observed resolution.
 
 | Members | Messages/s | P95 ms | Batch drain median ms | Load median ms | CPU ms | 16 tasks ms | Reopen ms | GUI ms | API median ms | Idle CPU ms | RSS MiB |
-|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| 2 | 6238 | 5.293 | 2.079 | 1.070 | 47 | 132.535 | 1.322 | 12.025 | 2.476 | 16 | 67.086 |
-| 4 | 7048 | 4.550 | 2.059 | 0.973 | 46 | 111.862 | 1.005 | 2.157 | 1.761 | 0 | 70.180 |
-| 8 | 6790 | 4.646 | 2.116 | 0.861 | 47 | 106.385 | 1.021 | 1.512 | 1.584 | 0 | 77.457 |
-| 16 | 7226 | 4.703 | 1.897 | 0.853 | 47 | 105.887 | 0.998 | 1.637 | 1.717 | 0 | 89.078 |
+| ------: | ---------: | -----: | --------------------: | -------------: | -----: | ----------: | --------: | -----: | ------------: | ----------: | ------: |
+|       2 |       6238 |  5.293 |                 2.079 |          1.070 |     47 |     132.535 |     1.322 | 12.025 |         2.476 |          16 |  67.086 |
+|       4 |       7048 |  4.550 |                 2.059 |          0.973 |     46 |     111.862 |     1.005 |  2.157 |         1.761 |           0 |  70.180 |
+|       8 |       6790 |  4.646 |                 2.116 |          0.861 |     47 |     106.385 |     1.021 |  1.512 |         1.584 |           0 |  77.457 |
+|      16 |       7226 |  4.703 |                 1.897 |          0.853 |     47 |     105.887 |     0.998 |  1.637 |         1.717 |           0 |  89.078 |
 
 CLI status median 83.412 ms. Serialized state ranged from 322,260 to 333,392 bytes. Later teams benefit from process warm-up. The workload does not demonstrate sustained per-envelope fsync throughput, production scalability or physical machine crash recovery.
