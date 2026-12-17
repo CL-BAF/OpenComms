@@ -5,8 +5,15 @@ import { join, resolve, relative as pathRelative } from "node:path"
 import { StateStore } from "../core/store.js"
 import { withProjectLockSync } from "../core/project-lock.js"
 import { normalizeRole } from "../core/engine.js"
-import { safeKey } from "../core/identity.js"
-import { isValidMemberId, listMemberPins, loadMemberPin, loadProjectPin, pinPayload } from "../mcp/identity.js"
+import { safeKey, validNativeSession } from "../core/identity.js"
+import {
+  isValidMemberId,
+  projectPinRegistry,
+  reservedByAnother,
+  hasNativeMcpIdentity,
+  loadMemberPin,
+  pinPayload,
+} from "../mcp/identity.js"
 import { prepareClaudePin } from "../adapters/claude-code/config.js"
 import { prepareCodexPin } from "../adapters/codex/install.js"
 import { prepareGeminiPin } from "./adapters/gemini-cli.js"
@@ -38,8 +45,11 @@ export function registerProjectMember(projectDir: string, opts: MemberRegistrati
     return rejected(
       "Invalid member id. Use 1–64 letters, digits, dash or underscore with an alphanumeric first character.",
     )
-  if (native !== undefined && (!safeKey(native) || native.startsWith("-") || native.trim() !== native))
-    return rejected("Invalid native session ID.")
+  if (native !== undefined && !hasNativeMcpIdentity(host))
+    return rejected(
+      "This host cannot report its native session to MCP. Register a member without --session. Hook identity remains separate.",
+    )
+  if (native !== undefined && !validNativeSession(native)) return rejected("Invalid native session ID.")
   if (opts.previousSessionId !== undefined && (!native || !opts.memberId || opts.confirm !== true))
     return rejected("Changing a binding requires --id, --session, --previous-session and --confirm.")
   try {
@@ -47,13 +57,19 @@ export function registerProjectMember(projectDir: string, opts: MemberRegistrati
     return withProjectLockSync(store.dir, () => {
       const state = store.load()
       if (state.recovery_required) return rejected("Restore a verified state backup before registering a member.")
-      const pins = listMemberPins(target)
-      const legacy = loadProjectPin(target)
+      const registry = projectPinRegistry(target)
+      const { pins, legacy } = registry
       if (!opts.memberId && (pins.some((p) => p.host === host) || (legacy && (!legacy.host || legacy.host === host))))
         return rejected(
           "A pin already exists for this host. Pass --id <member> to select an existing or additional member.",
         )
       const memberId = opts.memberId ?? "sess_" + randomBytes(12).toString("hex")
+      if (
+        [...pins, legacy].some(
+          (p) => p && p.member_id !== memberId && p.member_id.toLowerCase() === memberId.toLowerCase(),
+        )
+      )
+        return rejected("This member ID differs only in case from another pin. Use its exact spelling.")
       const relative = ".opencomms/pins/" + memberId + ".json"
       const before = readProjectFile(target, relative)
       const prior = loadMemberPin(target, memberId)
@@ -81,13 +97,23 @@ export function registerProjectMember(projectDir: string, opts: MemberRegistrati
       )
       if (existing.size > 1)
         return rejected("Conflicting native session IDs. Inspect every membership before changing this pin.")
-      const old = [...existing][0]
+      const old = hasNativeMcpIdentity(host) ? [...existing][0] : undefined
+      const intended = native ?? old
       if (
-        native &&
-        (all.some((m) => m.host === host && m.session_id !== memberId && m.host_session_id === native) ||
-          pins.some((p) => p.host === host && p.member_id !== memberId && p.host_session_id === native))
+        intended &&
+        (all.some((m) => m.host === host && m.session_id !== memberId && m.host_session_id === intended) ||
+          reservedByAnother(registry, memberId, host, intended))
       )
         return rejected("This native session already has an OpenComms member.")
+      if (
+        !hasNativeMcpIdentity(host) &&
+        (prior?.host_session_id || (legacy?.member_id === memberId && legacy.host_session_id))
+      )
+        return rejected(
+          "An existing native pin cannot be verified by this MCP host. Inspect it before changing the registration.",
+        )
+      if (opts.previousSessionId !== undefined && opts.previousSessionId !== old)
+        return rejected("The previous session does not match this member's current binding.")
       if (native && old && old !== native) {
         if (opts.previousSessionId !== old || opts.confirm !== true || rows.some((m) => !m.stale))
           return rejected(
@@ -129,13 +155,20 @@ export function registerProjectMember(projectDir: string, opts: MemberRegistrati
           }
           store.save(state)
         } catch (error) {
-          applyProjectChanges(
-            target,
-            changes
-              .filter((c) => changed.includes(c.path))
-              .reverse()
-              .map((c) => ({ path: c.path, before: c.after, after: c.before })),
-          )
+          const conflicts: string[] = []
+          for (const change of changes.slice().reverse()) {
+            if (!changed.includes(change.path)) continue
+            try {
+              applyProjectChanges(target, [{ path: change.path, before: change.after, after: change.before }])
+            } catch {
+              conflicts.push(change.path)
+            }
+          }
+          if (conflicts.length)
+            throw new Error(
+              "Binding failed. Other edits were preserved. Inspect these files before retrying — " +
+                conflicts.join(", "),
+            )
           throw error
         }
       }

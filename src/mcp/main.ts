@@ -5,7 +5,13 @@ import { pathToFileURL } from "node:url"
 import { McpStdioServer } from "./server.js"
 import { buildMcpToolDefs } from "./opencomms-tools.js"
 import { orchestratorTools } from "./orchestrator-tools.js"
-import { authorizeMember, pinnedMember, matchesProjectPin, hostSessionId } from "./identity.js"
+import {
+  authorizeMember,
+  pinnedMember,
+  matchesProjectPin,
+  hostSessionId,
+  invalidSessionEnvironment,
+} from "./identity.js"
 import { FALLBACK_VERSION } from "../version-constants.js"
 import { StateStore } from "../core/store.js"
 import { ArchiveStore } from "../core/archive.js"
@@ -17,7 +23,10 @@ export function serve(opts: { projectDir: string; host: string; admin: boolean }
   const store = new StateStore(resolve(opts.projectDir))
   const projectId = process.env["OPENCOMMS_PROJECT_ID"] ?? "local-project"
   const pin = pinnedMember()
-  const trusted = () => !!pin && matchesProjectPin(opts.projectDir, pin.member_id, opts.host, hostSessionId(opts.host))
+  const trusted = () =>
+    !!pin &&
+    !invalidSessionEnvironment(opts.host) &&
+    matchesProjectPin(opts.projectDir, pin.member_id, opts.host, hostSessionId(opts.host))
   const admin = opts.admin && trusted() && !["claude-desktop", "chatgpt"].includes(opts.host)
   const spawnDelivery =
     !["claude-code", "codex"].includes(opts.host) ||

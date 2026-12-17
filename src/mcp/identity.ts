@@ -1,9 +1,10 @@
 /** An MCP process serves a single explicit member. A pin is a project-local
  * routing constraint, not proof of provider authentication. */
-import { readdirSync, readFileSync } from "node:fs"
+import { lstatSync, opendirSync, readdirSync, readFileSync } from "node:fs"
 import { join, relative } from "node:path"
 import { isMember } from "../core/engine.js"
-import { safeKey, validMemberId } from "../core/identity.js"
+import { parseJsonDocument } from "../core/json-document.js"
+import { safeKey, validMemberId, validNativeSession } from "../core/identity.js"
 import {
   checkPrivateDirectory,
   ensurePrivateDirectory,
@@ -39,10 +40,24 @@ export function pinnedMember(env: NodeJS.ProcessEnv = process.env): PinnedMember
   return id && isValidMemberId(id) ? { member_id: id } : null
 }
 
+export function hasNativeMcpIdentity(host: string): boolean {
+  return host === "claude-code" || host === "codex"
+}
+
+function reportedSession(host: string, env: NodeJS.ProcessEnv) {
+  return host === "claude-code" ? env.CLAUDE_CODE_SESSION_ID : host === "codex" ? env.CODEX_THREAD_ID : undefined
+}
+
+/** Missing may indicate member-only transport. Invalid must never downgrade to missing. */
+export function invalidSessionEnvironment(host: string, env: NodeJS.ProcessEnv = process.env): boolean {
+  const raw = reportedSession(host, env)
+  return raw !== undefined && !validNativeSession(raw)
+}
+
 /** Only host-provided identifiers. Never accept a native ID from a peer's tool arguments. */
 export function hostSessionId(host: string, env: NodeJS.ProcessEnv = process.env): string | null {
-  const id = host === "claude-code" ? env.CLAUDE_CODE_SESSION_ID : host === "codex" ? env.CODEX_THREAD_ID : undefined
-  return safeKey(id) && id === id.trim() ? id : null
+  const id = reportedSession(host, env)
+  return validNativeSession(id) ? id : null
 }
 
 function pinsDir(projectDir: string) {
@@ -54,7 +69,7 @@ export function pinPayload(projectDir: string, memberId: string, host: string, s
     !isValidMemberId(memberId) ||
     !safeKey(host) ||
     !/^[a-z0-9][a-z0-9_-]{0,63}$/.test(host) ||
-    (sessionId !== undefined && !safeKey(sessionId))
+    (sessionId !== undefined && !validNativeSession(sessionId))
   )
     throw new Error("Invalid member, host or session ID.")
   return (
@@ -91,16 +106,19 @@ function readPin(projectDir: string, expected?: string): PinnedMember | null {
     if (expected !== undefined) checkPrivateDirectory(pinsDir(projectDir))
     const path =
       expected === undefined ? join(base, LEGACY_MEMBER_PIN_FILE) : join(pinsDir(projectDir), expected + ".json")
-    if (documentRevision(path, 16_384) === null) return null
-    const parsed = JSON.parse(readFileSync(path, "utf8")) as Record<string, unknown>
+    const before = documentRevision(path, 16_384)
+    if (before === null || lstatSync(path).nlink !== 1) return null
+    const text = new TextDecoder("utf-8", { fatal: true }).decode(readFileSync(path))
+    const { parsed } = parseJsonDocument(text, "OpenComms pin")
+    if (documentRevision(path, 16_384) !== before || lstatSync(path).nlink !== 1) return null
     const id = parsed.member_id
     if (
       typeof id !== "string" ||
       !isValidMemberId(id) ||
       (expected !== undefined && id !== expected) ||
       (parsed.project_binding !== undefined && parsed.project_binding !== projectBinding(projectDir)) ||
-      (parsed.host !== undefined && !safeKey(parsed.host)) ||
-      (parsed.host_session_id !== undefined && !safeKey(parsed.host_session_id))
+      (parsed.host !== undefined && (!safeKey(parsed.host) || !/^[a-z0-9][a-z0-9_-]{0,63}$/.test(parsed.host))) ||
+      (parsed.host_session_id !== undefined && !validNativeSession(parsed.host_session_id))
     )
       return null
     return {
@@ -118,24 +136,67 @@ export function loadMemberPin(projectDir: string, memberId: string): PinnedMembe
   return isValidMemberId(memberId) ? readPin(projectDir, memberId) : null
 }
 
-/** Return false for a missing or invalid host binding when an on-disk
- * constraint exists. Environment-only installations remain supported. */
-export function matchesProjectPin(projectDir: string, member: string, host: string, native: string | null): boolean {
-  if (!isValidMemberId(member)) return false
-  try {
-    checkPrivateDirectory(join(projectDir, ".opencomms"))
-    checkPrivateDirectory(pinsDir(projectDir))
-    if (documentRevision(join(pinsDir(projectDir), member + ".json"), 16_384) === null) {
-      if (documentRevision(join(projectDir, ".opencomms", LEGACY_MEMBER_PIN_FILE), 16_384) === null) return true
-      const legacy = loadProjectPin(projectDir)
-      return (
-        !!legacy &&
-        (legacy.member_id !== member ||
-          ((!legacy.host || legacy.host === host) && (!legacy.host_session_id || legacy.host_session_id === native)))
-      )
+/** Inspect the complete project registry while holding the shared lock on
+ * writes. An unreadable reservation must not look like a free native ID. */
+export function projectPinRegistry(projectDir: string): { pins: PinnedMember[]; legacy: PinnedMember | null } {
+  const base = join(projectDir, ".opencomms")
+  const dir = pinsDir(projectDir)
+  checkPrivateDirectory(base)
+  checkPrivateDirectory(dir)
+  const invalid = () =>
+    new Error("The pin registry is invalid or ambiguous. Inspect per-member and legacy pins before continuing.")
+  const legacy = loadProjectPin(projectDir)
+  if (!legacy && documentRevision(join(base, LEGACY_MEMBER_PIN_FILE), 16384) !== null) throw invalid()
+  const pins: PinnedMember[] = []
+  if (lstatSync(dir, { throwIfNoEntry: false })) {
+    const stream = opendirSync(dir)
+    const names = new Set<string>()
+    try {
+      let entry
+      while ((entry = stream.readSync())) {
+        if (!/\.json$/i.test(entry.name)) continue
+        const id = entry.name.slice(0, -5)
+        const normalized = id.toLowerCase()
+        if (pins.length >= 2048 || !entry.isFile() || names.has(normalized) || !entry.name.endsWith(".json"))
+          throw invalid()
+        const pin = loadMemberPin(projectDir, id)
+        if (!pin || !pin.host) throw invalid()
+        names.add(normalized)
+        pins.push(pin)
+      }
+    } finally {
+      stream.closeSync()
     }
-    const pin = loadMemberPin(projectDir, member)
-    return !!pin && pin.host === host && (!pin.host_session_id || pin.host_session_id === native)
+  }
+  return { pins, legacy }
+}
+
+/** Native IDs are host scoped. A legacy pin without a host reserves the
+ * native ID across hosts until the owner migrates it. */
+export function reservedByAnother(
+  registry: ReturnType<typeof projectPinRegistry>,
+  member: string,
+  host: string,
+  native: string,
+): boolean {
+  return [...registry.pins, registry.legacy].some(
+    (pin) => !!pin && pin.member_id !== member && (!pin.host || pin.host === host) && pin.host_session_id === native,
+  )
+}
+
+export function matchesProjectPin(projectDir: string, member: string, host: string, native: string | null): boolean {
+  if (!isValidMemberId(member) || !safeKey(host) || (native !== null && !validNativeSession(native))) return false
+  try {
+    const registry = projectPinRegistry(projectDir)
+    if (native !== null && reservedByAnother(registry, member, host, native)) return false
+    const selected = registry.pins.find((p) => p.member_id.toLowerCase() === member.toLowerCase())
+    const legacy = registry.legacy?.member_id.toLowerCase() === member.toLowerCase() ? registry.legacy : null
+    const pin = selected ?? legacy
+    if (!pin) return true // environment-only installation
+    if (pin.member_id !== member || (pin.host && pin.host !== host) || (legacy?.host && legacy.host !== host))
+      return false
+    const bound = pin.host_session_id ?? legacy?.host_session_id
+    return !bound || bound === native
   } catch {
     return false
   }
@@ -185,6 +246,11 @@ export function authorizeMember(
   if (host) {
     const native = hostSessionId(host, env)
     if (
+      invalidSessionEnvironment(host, env) ||
+      (native !== null &&
+        Object.values(state.channels).some((c) =>
+          c.members.some((m) => m.host === host && m.session_id !== pin.member_id && m.host_session_id === native),
+        )) ||
       (projectDir &&
         (!matchesProjectPin(projectDir, pin.member_id, host, native) ||
           Object.values(state.channels).some(

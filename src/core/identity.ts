@@ -13,3 +13,8 @@ export function safeKey(value: unknown): value is string {
 export function validMemberId(value: unknown): value is string {
   return safeKey(value) && value === value.trim() && !/^operator(?:$|-node_)/i.test(value)
 }
+
+/** Use identical native routing syntax on all identity boundaries. */
+export function validNativeSession(value: unknown): value is string {
+  return safeKey(value) && value === value.trim() && !value.startsWith("-") && !/[\uD800-\uDFFF]/u.test(value)
+}

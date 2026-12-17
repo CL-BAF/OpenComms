@@ -26,7 +26,13 @@ import {
 } from "../core/engine.js"
 import type { DeliveryMode, SenderMessageType, State, ToolResult } from "../core/types.js"
 import { recoverAbandonedDeliveries } from "../core/store.js"
-import { authorizeMember, pinnedMember, matchesProjectPin, hostSessionId } from "./identity.js"
+import {
+  authorizeMember,
+  pinnedMember,
+  matchesProjectPin,
+  hostSessionId,
+  invalidSessionEnvironment,
+} from "./identity.js"
 import type { McpStore } from "./store-types.js"
 import type { McpToolDef, ToolPayload } from "./server.js"
 import { ArchiveStore, buildArchiveContext, type SessionArchive } from "../core/archive.js"
@@ -87,7 +93,11 @@ export function buildMcpToolDefs(_store: McpStore, cfg: McpToolConfig, io: McpIo
   const auth = (state: State) => authorizeMember(state, cfg.env, cfg.host, cfg.worktree)
   const projectPin = () => {
     const pin = pinnedMember(cfg.env)
-    return pin && matchesProjectPin(cfg.worktree, pin.member_id, cfg.host, native()) ? pin : null
+    return pin &&
+      !invalidSessionEnvironment(cfg.host, cfg.env) &&
+      matchesProjectPin(cfg.worktree, pin.member_id, cfg.host, native())
+      ? pin
+      : null
   }
   const archiveMember = (archive: SessionArchive, member: string) =>
     archive.members.some(

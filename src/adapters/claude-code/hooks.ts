@@ -3,9 +3,15 @@
 import { realpathSync } from "node:fs"
 import { isAbsolute, relative, resolve } from "node:path"
 import { StateStore, recoverAbandonedDeliveries } from "../../core/store.js"
-import { safeKey } from "../../core/identity.js"
+import { validNativeSession } from "../../core/identity.js"
 import { readBoundedInput, writeFrame } from "../../core/transport.js"
-import { matchesProjectPin, listMemberPins, loadProjectPin, pinnedMember, hostSessionId } from "../../mcp/identity.js"
+import {
+  matchesProjectPin,
+  projectPinRegistry,
+  pinnedMember,
+  hostSessionId,
+  invalidSessionEnvironment,
+} from "../../mcp/identity.js"
 import {
   clearStale,
   commitDelivery,
@@ -74,9 +80,16 @@ function locateMember(
   if (bound.length > 1 || (bound.length === 1 && explicit && explicit !== bound[0])) return { guidance: invalid }
   let id = bound[0]
   if (!id && canBind) {
-    const pins = listMemberPins(dir, host)
-    const legacy = pins.length === 0 ? loadProjectPin(dir) : null
-    if (legacy && (!legacy.host || legacy.host === host)) pins.push(legacy)
+    let registry
+    try {
+      registry = projectPinRegistry(dir)
+    } catch {
+      return { guidance: invalid }
+    }
+    const pins = registry.pins.filter((p) => p.host === host)
+    const legacy = registry.legacy
+    if (legacy && (!legacy.host || legacy.host === host) && !pins.some((p) => p.member_id === legacy.member_id))
+      pins.push(legacy)
     const candidates = pins.filter(
       (pin) =>
         (!explicit || pin.member_id === explicit) &&
@@ -123,7 +136,8 @@ export async function hookFromInput(
   if (
     !input ||
     typeof input !== "object" ||
-    !safeKey(input.session_id) ||
+    !validNativeSession(input.session_id) ||
+    invalidSessionEnvironment(host) ||
     input.agent_id ||
     input.agent_type ||
     typeof input.cwd !== "string" ||
