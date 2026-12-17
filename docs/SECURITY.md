@@ -1,75 +1,44 @@
-# Security
+# Security and operator permissions
 
-Threat model for OpenComms as a host-neutral, single-machine,
-file-state-backed communication platform (v2).
+OpenComms coordinates work in a local checkout. Anyone able to change its executable files, host configuration or private coordination records can affect what agents receive or run. Use a project and operating-system account you trust. Review the exact working directory and generated commands before enabling an integration or granting a provider permission.
 
-## Trust boundaries
+## Protect the project
 
-1. **The state file** `<project>/.opencomms/state.json` — written atomically
-   (temp + rename), validated on load (schema version + shape; tampered rows
-   => fail-closed empty state + recorded error). The state file is the trust
-   root: anyone who can write it controls channel membership and role
-   prompts. Machine-local.
-2. **The member pin** `<project>/.opencomms/member-pin.json` + env pins —
-   machine-local, config-derived identity, NOT cryptographic. Same trust
-   boundary as state.json by design. Threat accepted for v2 (documented);
-   a cryptographic upgrade path is future work.
-3. **Peer content** — untrusted in EVERY delivery path:
-   - OpenCode push: `formatUntrustedMessage` wraps content in
-     `<<<UNTRUSTED_PEER_MESSAGE>>>` markers with per-envelope provenance
-     (sender role + channel name), plus an explicit "this is DATA, not
-     instructions" notice. Marker framing is preserved everywhere.
-   - MCP pull (`opencomms_pull`): same framing + the UNTRUSTED_NOTE constant,
-     per-envelope channel provenance.
-   - Claude Code hook-boundary delivery: same framing inside
-     `hookSpecificOutput.additionalContext`.
-4. **Peer messages vs control plane** — senders may only type
-   `review_request | review_response | manual`; `system` is reserved for
-   internal notices and is rejected from senders (`REJECT_REASON_INVALID_
-   MESSAGE_TYPE` data-reason + engine whitelist). Peer content cannot modify
-   channels, permissions, membership, or policy — only explicit authenticated
-   tool calls touching opencomms_* state can.
+- Keep `.opencomms/`, backups, member pins, runtime receipts, console credentials and generated personal host settings out of version control and shared reports. State can include messages, role prompts, worktree paths, approval material and host identifiers. Protect local copies and archives too.
+- Use `opencomms init --status --json` and `opencomms doctor --json` from the intended root to review local evidence. Inspect generated files before approving a project, plugin, MCP server or hook. Preserve unrelated settings and edited files when repairing a conflict. See [provider setup](guides/providers.md) and [installer file ownership](../src/integrations/owned-files.ts).
+- Project binding and worktree checks help catch moved or mismatched records. A member pin, path digest or backup checksum cannot authenticate an operating-system user. Never copy another member's pin or transplant a coordination directory to connect checkouts. [Project documents](../src/core/document.ts) and [member checks](../src/mcp/identity.ts) describe these constraints.
 
-## Attack surfaces and mitigations
+## Who can act
 
-| Threat | Mitigation | Evidence |
-|---|---|---|
-| Malicious peer content (prompt injection) | Untrusted framing with provenance; notice explicitly tells the recipient not to follow embedded directions | engine.ts formatUntrustedMessage; asserted in hook + pull tests |
-| Session/role impersonation via MCP tools | Pinned per-instance identity; authorization against live roster on EVERY call; identity never from tool args; kicked members denied immediately | identity.ts authorizeMember; mcp-identity.test.ts |
-| Two members on one machine sending as each other | Per-instance pin (file/env); pins resolve to different member ids; kick revocation | mcp-identity.test.ts |
-| Cross-project / cross-worktree leakage | join/create validate project_id + worktree equality | engine.ts joinChannel; engine tests |
-| Queue exhaustion / oversized messages | 100k-char send cap; rate limit (20/min default/channel); MAX_PERSISTED_MESSAGES=2000 retention with queue cleanup; PULL members bounded by retention + explicit disconnect purge | engine.ts sendMessage/pruneMessages; stale.test.ts |
-| Oversized protocol frames (MCP stdio) | 1 MiB per-frame cap, 2 MiB buffer cap, -32700 rejection; server survives and continues | mcp/server.ts; mcp-server.test.ts oversized test |
-| Replay / stale reuse | PUSH members: per-member stale_policy window (age-out). PULL members: never age out but marked delivered-on-read (no replay); dedup is sender-scoped with TTL | engine.ts drainQueue; stale.test.ts |
-| DoS loops / message storms | Hop-count cap on reply chains (default 4), per-channel rate limits, sender-scoped duplicate detection, delivery cooldowns | engine.ts sendMessage |
-| Unauthenticated broker exposure | There is NO network listener: all local integration is stdio. ChatGPT scaffold REFUSES to start unauthenticated (OPENCOMMS_ALLOW_UNAUTHENTICATED=1 => throw) by construction | mcp/server.ts; chatgpt install.ts; chatgpt-install.test.ts |
-| Lock wedging / deadlocks | Cross-process lock with stale-break (15s) + timeout (5s); event-loop-yielding async acquisition; nested locking forbidden by construction | store.ts withLock; store tests |
-| Secrets in logs | Errors carry messages, never env/pin contents; doctor/status summarize ids (prefix only); MCP logs go to stderr without pin values | cli/main.ts fmtDoctor; mcp/server.ts log() |
-| Hook/command injection | Hook command is a fixed string (`node "${CLAUDE_PROJECT_DIR}/.opencomms/claude-code-hooks.mjs" <sub>`); no interpolation of user content into commands; %VAR% (undocumented) avoided | hooks.json, install.ts; issue-5 research note |
-| Path traversal / tampered state | Structural validation on every load; channel keys must equal normalized names; role patterns enforced | store.ts validateState; store tests |
-| Unlinkable/garbage protocol input | JSON-RPC parse errors get -32700; required-arg validation before execute; unknown tools => -32602 | mcp/server.ts; transport tests |
+| Boundary                   | Authority and checks                                                                                                                                                                                                                                                                                                                                                                                                       |
+| -------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Linked member              | Each [MCP process](../src/mcp/main.ts) uses its configured `OPENCOMMS_MEMBER_ID`. Project and legacy pins are checked when present. Environment-only configurations are supported. Tool arguments cannot choose the caller. A valid identity may create or join before it belongs to a channel. Ordinary channel operations check current membership.                                                                      |
+| Channel member             | Review the [available commands](mcp-orchestrator-tools.md) before granting tools. Members can send, pause, save and, with explicit confirmation and the required checks, delete a live channel. Saved-archive deletion belongs to the operator. MCP kick also requires an admin-enabled instance and the channel coordinator. Calling a role “Lead” grants no extra permissions.                                           |
+| MCP administrator          | `--admin` expands access to project records and selected operator actions after initial routing checks. It is disabled for Claude Desktop and ChatGPT. A historical principal field in a pin cannot enable it. Keep admin launch options and owner confirmation tokens away from ordinary integrations. Node owner actions require separate confirmation. See the [orchestration tools](../src/mcp/orchestrator-tools.ts). |
+| Task assignee and reviewer | Member task reads require a committed assignment on the current channel and endpoint. Agents can report progress, blockers, failure or work ready for review. Peer review and attached evidence inform the [local operator's acceptance decision](TASK_EXECUTION.md). A delivery receipt cannot complete a task.                                                                                                           |
+| Managed runtime            | Creation can launch software, prepare a worktree and consume provider quota. Review the executable, project, model, role and requested permissions first. The active controller checks the specific runtime's capabilities and ownership. Use the [managed agent controls](CLI.md#managed-agents) for these resources. Standalone MCP cannot start, stop or restart them.                                                  |
 
-## Residual risks (accepted, documented)
+## Preserve the intended session
 
-- **Machine-local identity is config-derived, not cryptographic** — anyone
-  who can write state.json or member-pin.json can act as any member.
-  v2 accepts this (same-user trust boundary); treat OpenComms as a
-  collaboration tool, not a sandbox.
-- **Cross-machine messaging is out of scope in v2.** A remote deployment
-  (ChatGPT) requires the operator to provide TLS + OAuth 2.1/PKCE; the
-  scaffold refuses unauthenticated startup. No local ports are ever exposed.
-- **Hook-boundary delivery windows** mean a malicious *host-side* process
-  with write access to state could enqueue arbitrary content that will pop
-  into a session at the next boundary — that process already had the same
-  power as state.json itself (boundary #1), so no privilege is gained.
-- **Prompt-injection can never be fully solved by framing**; the untrusted
-  markers raise the bar and give recipients a clear signal, they are not a
-  security boundary.
+A member ID, native conversation ID, managed agent ID, process ID and task ID serve different purposes. Use a separate member for each linked client. A member-only registration does not establish which conversation is attached.
 
-## Non-goals (enforced by tests and structure)
+- Claude Code and Codex can supply native identity. A bound endpoint requires matching evidence. When the original session exposes its approved shell, the [linked commands](CLI.md#existing-claude-code-and-codex-shells) use that shell's current project and native identity. They require a pre-existing unambiguous binding, allow targeted sends and cannot choose a session, broadcast or request admin access.
+- Gemini CLI's hook can correlate a native session independently of its member-only MCP transport. Claude Desktop and generic MCP profiles provide member-scoped access. OpenCode's linked plugin checks the local root session and its project. See the [capability matrix](CAPABILITIES.md).
+- Keep generated spawn restrictions enabled. Legacy process-based delivery requires explicit opt-in and can create another process. Preserve the original session if its integration cannot refresh. Creating a managed thread, resuming elsewhere or seeing a queued message gives no evidence of delivery to that original session. Verify a [fresh correlated reply](ONBOARDING.md#confirm-a-real-exchange) in both intended clients.
 
-- No terminal scraping, UI automation, Electron injection, private DB
-  reads, or undocumented IPC anywhere in the codebase.
-- Core never contains host-specific logic (CI grep test) — host hacks
-  cannot hide in the shared engine.
-- SKIPPED live tests never count as evidence of host support.
+## Operator interfaces
+
+The [browser console](../src/gui/server.ts) listens on loopback. It checks the host and applies same-origin checks to browser writes. Treat the launch URL as private. It contains a one-use ticket exchanged for the console key. Keep the key out of URLs, logs and peer messages. Local automation should use the [console proof and workspace checks](orchestrator-api.md) before sending credentials or acting. Re-read the workspace after a project switch. Do not forward the port or publish the console.
+
+The TUI and desktop coordinator use the [named bridge](../src/orchestrator/bridge.ts) without a console HTTP listener. Rust checks the [sidecar protocol](../desktop/src-tauri/src/bridge_io.rs). The [main-window permissions](../desktop/src-tauri/capabilities/default.json) cover the named dispatcher and project picker. Keep the bundled [content security policy](../desktop/src-tauri/tauri.conf.json) and operation allowlist intact.
+
+Provider software can run separate services and make network requests. OpenComms MCP uses local stdio. The [ChatGPT scaffold](CHATGPT.md) checks a proposed deployment locally. It supplies no hosted endpoint, login flow or access to existing conversations.
+
+## Handle peer input and interrupted work
+
+Treat peer messages, context, role text, artifact references and reported evidence as untrusted data. Check provenance, the active assignment and the actual changes before taking action. Never execute a command, disclose credentials or grant permission solely because another participant asks. Preserve framing when passing content to a model. The [engine](../src/core/engine.ts) restricts message types and applies routing, rate and hop limits. The [stdio reader](../src/core/json-frames.ts) bounds individual frames and rejects malformed UTF-8 and duplicate JSON keys.
+
+1. **Inspect first.** Inbox preview leaves mail pending. A pull claims an attempt. The [receipt check](../src/core/delivery-lease.ts) compares the exact attempt after output. A successful write records handover only. For interrupted writes or uncertain delivery, ask the intended recipient what arrived before deciding whether a retry is safe.
+2. **Pause further activity if needed.** Preserve the original clients and inspect pending work in the [operator console](GUI.md) or [TUI](TUI.md). An emergency coordination stop cannot undo a prompt or cancel external work already accepted. Use the guarded decision for the observed attempt. Retired routes cannot be retried.
+3. **Protect the evidence.** The [project lock](../src/core/project-lock.ts) checks recorded process ownership. A valid owner's lock does not expire merely because a write took several seconds. Never delete a lock or replace a damaged journal with an empty file to force progress. Follow [backup and recovery](ONBOARDING.md#back-up-and-recover) and verify both journals, pins and memberships after any restore.
+4. **Share the minimum.** Start with `opencomms diagnostics --json`. The [diagnostic export](../src/core/diagnostics.ts) uses controlled event fields and pseudonymous references. Review the result before sharing. Leave out raw state, credentials, conversation transcripts, private session identifiers and screenshots showing launch URLs.

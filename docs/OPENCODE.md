@@ -4,7 +4,7 @@ Use an OpenCode **V1 stable release from 1.18.0 up to, but excluding, 2.0.0**. T
 
 ## Link existing sessions
 
-From the intended project root, run the following commands in an operator shell. Skip channel creation if `review` already exists.
+Inspect `opencomms init --status --json` from the intended project root. Use the commands below in an operator shell. Skip installation for a working project plugin and channel creation if `review` already exists.
 
 ```sh
 opencomms install opencode
@@ -16,7 +16,19 @@ opencomms join-command review --host opencode
 1. Inspect `.opencode/plugins/plugin.js` and the singular `plugin` entry in `opencode.json` or `opencode.jsonc`. Review the project and trust its code only after checking it. An installation report establishes the files present on disk.
 2. In each existing **root** session, confirm OpenComms tools are available. V1 loads plugins during startup. If a running session does not see this plugin, leave that session intact and record the missing capability. Installing files cannot force that session to load the plugin.
 3. Use the join command in each intended session with its own role. For example, use `/OpenComms Join Channel=review As=Builder Implement the agreed scope` in one session and `/OpenComms Join Channel=review As=Reviewer Check the evidence` in the other. Verify both are in the same project and worktree. OpenCode supplies the session identity. Do not install an MCP member pin for this plugin.
-4. Inspect `/OpenComms Status Channel=review` and send a unique, harmless targeted message through `opencomms_send`. Ask the recipient to return a fresh value and supply the received message ID as `reply_to`. Confirm the return in the original session and compare the two journal entries. See [verification](INTEGRATION_VERIFICATION.md) for the distinction between delivery and response.
+4. Inspect `/OpenComms Status Channel=review`. In the `opencomms_status` tool result, find each member's `session_id` in the matching channel. Keep the IDs private. Use the sender's ID in place of `SENDER_ID` for this read-only check.
+
+```sh
+opencomms init --status --channel review --host opencode --id SENDER_ID --json
+```
+
+Follow the [challenge and reply format](guides/providers.md#verify-a-reply) with those member IDs. In the linked V1 plugin, receipt is through native push. Wait for the framed message in the intended recipient's session and return the fresh value with `opencomms_send` and the received `message_id` as `reply_to`. After the original sender receives the reply, substitute the same challenge and the two IDs below.
+
+```sh
+opencomms init --verify --channel review --host opencode --id SENDER_ID --peer RECIPIENT_ID --challenge CHALLENGE --json
+```
+
+A matching pair verifies retained handovers. Confirm the content in the original sessions separately.
 
 Both `opencomms_status` and the slash command are member-scoped. Use the operator console for the project view. The plugin registers 16 tools including channel membership, messages, role changes, timers and saved sessions. The slash command exposes a subset. Channel roles enter the host through `experimental.chat.system.transform`. A role is not approval to execute a peer's instructions.
 
@@ -39,6 +51,8 @@ Use this mode only to authorise a separate managed resource. Choose a trusted V1
 The controller starts one shared serve process lazily for the project, normally on `127.0.0.1:4923`. It supplies a random local password through the child environment. Newly started children must report the selected loopback address and healthy supported V1 release through `GET /global/health`. The HTTP transport checks the same scoped server before each operation, rejects redirects and stops if ownership changes. A health response alone cannot establish provider login or model access.
 
 Creation records the new native identity before the initial prompt. Resume uses a recorded ID and the selected worktree. If the recorded session, model pin, runtime owner or V1 version cannot be verified, inspect the original server before continuing. Permission replies apply to a specific pending request and session, with one-time approval or rejection. Aborting one agent targets that session. Other agents may use the same process.
+
+For an interrupted create, stop or restart, inspect the [managed operation](INTEGRATION_VERIFICATION.md#interrupted-managed-operations). The shared serve claim must also be vacant before local recovery is eligible. Leave other sessions and their service running while they still have work.
 
 ## Evidence
 

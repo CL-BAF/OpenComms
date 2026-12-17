@@ -41,6 +41,24 @@ Passive detection only locates the command. Explicit creation starts a managed p
 
 [Permission requests](https://agentclientprotocol.com/protocol/v1/tool-calls) require a current operator decision. Allowance is once only. Cancellation resolves outstanding requests as cancelled. Loading an earlier managed session requires advertised `loadSession` support and the original managed agent, session, role and worktree. If the host cannot load it, preserve the record and inspect the old session before deciding on replacement.
 
+## Interrupted managed operations
+
+Use this procedure for a managed OpenCode, Codex or ACP agent with an interrupted create, stop or restart. Linked sessions retain their original host lifecycle. From the intended checkout, use the [authenticated operator console](CLI.md#connect-to-the-operator-console). Replace `AGENT_ID` with the OpenComms managed record ID.
+
+```sh
+opencomms agent status AGENT_ID --project . --json
+```
+
+1. Check the project, agent and original provider session. Inspect the original host, outstanding assignments, queue and any uncertain delivery. A missing response cannot establish whether work started.
+2. Inspect `data.lifecycle_recovery`. A null value means there is no recorded interruption to clear. If `eligible` is false, use the reported reason. The coordinator must have recorded the previous process and confirmed it exited. The runtime must have no remaining owner. OpenCode also requires the project-wide service claim to be free. A live owner, unavailable ownership evidence or a protected lead blocks recovery.
+3. Only if you have reviewed the exact operation and intend to mark the record failed, replace `AGENT_REVISION` with `data.identity_revision` and `OPERATION_REVISION` with `data.lifecycle_recovery.revision`. The operation ID and these revisions have different purposes.
+
+```sh
+opencomms agent recover AGENT_ID --project . --expected-agent AGENT_REVISION --expected-operation OPERATION_REVISION --confirm
+```
+
+The [recovery check](../src/orchestrator/lifecycle-recovery.ts) revalidates the operation and records failure locally. Recorded identities, tasks and queued work remain in place. No host starts, stops or resumes. If the record changed or the result is uncertain, inspect status and project events again before deciding on any further action. [Restart and delivery decisions](orchestrator-api.md#interrupted-managed-operations) require separate review.
+
 ## Opt-in live verification
 
 These commands are for a **separately authorised disposable project and account**. They can create sessions, spend provider quota and leave history. Never point them at a user's running conversation. Supply credentials privately in the test environment. Keep opt-in flags scoped to that run. Without the respective flag the suites skip. `npm run test:all` also includes both guarded suites. A skipped run is unverified.

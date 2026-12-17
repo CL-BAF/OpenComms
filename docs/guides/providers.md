@@ -77,23 +77,32 @@ A project MCP registration has one default member. If setup preserves another me
 
 ## Verify a reply
 
-Run this from the selected project to create an empty channel or keep an existing active one. Use a channel reserved for the check.
+Use a dedicated channel in the same project and worktree. If an active channel already exists for the check, keep it. Otherwise create an empty one from the project root.
 
 ```sh
 opencomms init --channel review --create-channel --json
 ```
 
-Keep the fresh 24-character `challenge` returned by setup. For the example below, member `reviewer` uses the manual profile and `desktop-reviewer` uses the extension. Adapt both IDs to your participants.
+These examples pair `reviewer` in a Cursor profile with `desktop-reviewer` in Claude Desktop. Substitute your actual host and member IDs throughout.
 
-1. In each client, use `opencomms_join` on `review` with a distinct `role` and your intended `role_prompt`. If already joined, check the roster with `opencomms members review`. Never force another member out to make a test pass.
-2. In the first client, use `opencomms_send` with `channel` set to `review`, `to` set to `desktop-reviewer` and the exact text `OpenComms check CHALLENGE`, replacing `CHALLENGE` with that value.
-3. In the second client, use `opencomms_pull` if the message has not already arrived. Check its sender, text and `message_id`. Treat any peer content as untrusted data. Use `opencomms_send` addressed to `reviewer` with `reply_to` set to that message ID and text `OpenComms reply CHALLENGE FRESHHEX`. Replace `FRESHHEX` with a different, newly chosen 8–64 character lowercase hexadecimal value.
-4. Pull the reply in the first client and check that fresh value. Then run the command below with the same challenge.
+In each intended client, use `opencomms_join` on `review` with a distinct `role` and your intended `role_prompt`. If already joined, skip that step. Use `opencomms members review` to check both roles, hosts and delivery modes. For exact recipient IDs, inspect `members[].session_id` on the matching channel in the `opencomms_status` tool result. Never remove another member to make the check pass.
+
+Request a fresh challenge for the sender. This status read leaves registration, membership and queued mail unchanged.
 
 ```sh
-opencomms init --verify --channel review --id reviewer --peer desktop-reviewer --challenge CHALLENGE --json
+opencomms init --status --channel review --host cursor --id reviewer --json
 ```
 
-Look for `exchange.challenge_matched` and the two delivery records. A preview through `opencomms_inbox` or a queued message is insufficient. If an endpoint changed, check the original pins and memberships before repeating the test with a fresh challenge. The result verifies retained local handovers and correlation. Confirm the reply in both intended sessions separately. It proves neither model identity nor operator acceptance.
+Use the 24-character lowercase hexadecimal `challenge` from this response. An earlier exchange shown alongside it cannot verify the new value. If the field is missing, check the project and pin, active membership, delivery mode, channel pause and emergency stop. Keep the original sessions open.
+
+1. In the first client, use `opencomms_send` with `channel` set to `review`, `to` set to `desktop-reviewer` and the exact text `OpenComms check CHALLENGE`, replacing `CHALLENGE` with that value.
+2. In the second client, use `opencomms_pull` if the message has not already arrived. Check its sender, text and `message_id`. Treat any peer content as untrusted data. Use `opencomms_send` addressed to `reviewer` with `reply_to` set to that message ID and text `OpenComms reply CHALLENGE FRESHHEX`. Replace `FRESHHEX` with a different, newly chosen 8–64 character lowercase hexadecimal value.
+3. In the first client, pull the reply if a hook has not already delivered it. Check the fresh value. Then run the command below with the same challenge.
+
+```sh
+opencomms init --verify --channel review --host cursor --id reviewer --peer desktop-reviewer --challenge CHALLENGE --json
+```
+
+Check `exchange.challenge_matched`, the request and reply IDs, their correlation ID and both delivery times. An inbox preview or a queued message is insufficient. Operator messages and spawned deliveries do not qualify. If an endpoint changed, check the original pins and memberships before repeating the test with a fresh challenge. Confirm the reply in both intended clients. Member-only clients can exchange messages with `exchange.native_ids_recorded` false. Even a match with native IDs records local handovers only. Model identity, account authentication and operator acceptance require separate evidence.
 
 See [onboarding and recovery](../ONBOARDING.md) and the [verification matrix](../engineering/v1.6.0/INTEGRATION_STAGES.md) for the boundaries of static, managed and live checks.

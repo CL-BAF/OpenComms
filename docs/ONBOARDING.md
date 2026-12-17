@@ -31,7 +31,7 @@ For OpenCode, join from the root plugin session. Claude Desktop requires importi
 
 ## Confirm a real exchange
 
-1. Run `opencomms join-command review --host codex` and `opencomms join-command review --host claude-code`. Have each intended session use its own `opencomms_join` tool with the channel, role and role instructions. Confirm the current members using `opencomms members review`.
+1. Run `opencomms join-command review --host codex` and `opencomms join-command review --host claude-code`. Have each intended session use its own `opencomms_join` tool with the channel, role and role instructions. Use `opencomms members review` to check roles, hosts and delivery modes. From each member's approved tools, use `opencomms_status` to check `members[].session_id` for exact targeting. These are the channel member IDs.
 2. Once both members have joined, run `opencomms init --status --channel review --host codex --id writer --json` in the project. Copy the fresh 24-character lowercase hexadecimal `challenge`. This read-only check can be repeated without reinstalling or registering the member again. If no challenge appears, check project binding, membership, delivery mode, channel pause and emergency stop.
 3. Ask the writer to use `opencomms_send` with `channel` set to `review`, `to` set to `reader` and exact content `OpenComms check <challenge>`. Substitute the printed value without brackets.
 4. Have the reader receive the message through a supported hook or `opencomms_pull`. An inbox preview leaves it pending. Have the reader send `OpenComms reply <challenge> <fresh-hex>` to `writer` with `reply_to` set to the original message ID. The reader chooses a distinct fresh string of 8–64 lowercase hexadecimal characters.
