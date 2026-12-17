@@ -7,6 +7,13 @@ const hostNames = {
   "gemini-cli": "Gemini CLI",
   "claude-desktop": "Claude Desktop",
   chatgpt: "ChatGPT",
+  goose: "Goose",
+  cursor: "Cursor",
+  cline: "Cline",
+  roo: "Roo Code",
+  continue: "Continue",
+  "vscode-copilot": "VS Code / Copilot",
+  "windsurf-cascade": "Windsurf / legacy Cascade",
   acp: "ACP",
 }
 function hostName(h) {

@@ -1,7 +1,17 @@
 /** Host-specific join commands shared by the CLI and GUI. */
 import { normalizeChannelName } from "../core/engine.js"
+import { isMcpProfileHost, MCP_PROFILE_HOSTS } from "../integrations/mcp-profiles.js"
 
-export type JoinHost = "opencode" | "claude-code" | "codex" | "gemini-cli" | "claude-desktop" | "chatgpt"
+export const JOIN_HOSTS = [
+  "opencode",
+  "claude-code",
+  "codex",
+  "gemini-cli",
+  "claude-desktop",
+  "chatgpt",
+  ...MCP_PROFILE_HOSTS,
+] as const
+export type JoinHost = (typeof JOIN_HOSTS)[number]
 
 export interface JoinCommandResult {
   host: string
@@ -17,6 +27,15 @@ export function joinCommandFor(sessionName: string, host: string = "opencode"): 
   if (!/^[a-z0-9][a-z0-9_-]{0,63}$/.test(name) || name === "constructor" || name === "prototype")
     return { error: "Invalid session name." }
   const hostId = host.toLowerCase()
+  if (isMcpProfileHost(hostId))
+    return {
+      host: hostId,
+      where:
+        "Inside the intended " +
+        hostId +
+        " client after importing and approving this project's MCP profile with a distinct member ID. Confirm the tool is available and pull the inbox explicitly.",
+      command: `opencomms_join(channel="${name}", role="<role>", role_prompt="...")`,
+    }
   switch (hostId) {
     case "opencode":
       return {
@@ -57,7 +76,7 @@ export function joinCommandFor(sessionName: string, host: string = "opencode"): 
       }
     default:
       return {
-        error: `Unknown host "${host}". Supported: opencode, claude-code, codex, gemini-cli, claude-desktop, chatgpt.`,
+        error: `Unknown host "${host}". Supported hosts include ${JOIN_HOSTS.join(", ")}.`,
       }
   }
 }

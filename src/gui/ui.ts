@@ -1,6 +1,7 @@
 /** One offline document for the authenticated loopback tab and the isolated native webview.
  * The scripts below run in the same lexical scope. Each view delegates to the shared commands.
  * Keep script source static. Untrusted project data is always fetched after startup. */
+import { JOIN_HOSTS } from "../cli/join-command.js"
 import { gitView } from "./git-view.js"
 import { handoffView } from "./handoff-view.js"
 import { dispatchView, matchesDispatchReceipt } from "./dispatch-view.js"
@@ -109,6 +110,7 @@ const client = [
   "var cleanDisplayLine=" + cleanDisplayLine.toString(),
   "var iconPaths=" + JSON.stringify(paths) + ", drawIcon=" + drawIcon.toString(),
   "var icon=function(key){return drawIcon(key,iconPaths)}",
+  "var hosts=" + JSON.stringify(JOIN_HOSTS),
   REQUESTS,
   ACCESS_SCRIPT,
   DIALOGS,

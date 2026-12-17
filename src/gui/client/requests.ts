@@ -7,7 +7,6 @@ var projectEpoch = 0
 var workspaceRead = 0,
   capabilityRead = 0
 var projectModalPending = false
-var hosts = ["opencode", "claude-code", "codex", "gemini-cli", "claude-desktop", "chatgpt"]
 var $ = function (sel) {
   return document.querySelector(sel)
 }

@@ -1,4 +1,5 @@
 /** Declarative operator forms. There is no shell or free-form bridge dispatch in the palette. */
+import { MCP_PROFILE_HOSTS } from "../integrations/mcp-profiles.js"
 import { dispatchAvailability } from "../gui/contracts.js"
 import { dispatchView } from "../gui/dispatch-view.js"
 import { handoffView } from "../gui/handoff-view.js"
@@ -111,7 +112,15 @@ export function formValues(action: Action, raw: string[]): Fields {
 const managedWarning =
   "Authorizes this managed runtime operation. Provider charges may apply. Linked sessions are separate."
 const reviewWarning = "Record the actual independent review. The local operator alone accepts completion."
-const hostOptions = ["codex", "claude-code", "gemini-cli", "opencode", "claude-desktop", "chatgpt"]
+const hostOptions = [
+  "codex",
+  "claude-code",
+  "gemini-cli",
+  "opencode",
+  "claude-desktop",
+  "chatgpt",
+  ...MCP_PROFILE_HOSTS,
+]
 
 interface Scope {
   selection: Selection

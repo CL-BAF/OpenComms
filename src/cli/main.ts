@@ -18,7 +18,8 @@ import { supportsOperation, runOperation } from "./operations.js"
 import { projectArguments, invalidArguments } from "./arguments.js"
 import { initialWorkspaceProject, workspaceConfigDir } from "../gui/workspace.js"
 import { SCHEMA_VERSION, type ChannelSummary, type StatusReport } from "../core/types.js"
-import { joinCommandFor } from "./join-command.js"
+import { hasNativeMcpIdentity } from "../mcp/identity.js"
+import { JOIN_HOSTS, joinCommandFor } from "./join-command.js"
 import { launchWindowsWizard } from "./wizard.js"
 import { readAdapterResource } from "./adapter-resources.js"
 import { VERSION } from "../version.js"
@@ -285,18 +286,14 @@ function runInstallMember(projectDir: string, tokens: string[]): CliResult {
       result.memberId +
       " (pin file " +
       result.pinFile.replace(/\\/g, "/") +
-      "). Native session " +
-      result.binding +
-      ". " +
+      "). " +
+      (hasNativeMcpIdentity(host) ? "Native session " + result.binding + ". " : "Member-only MCP identity. ") +
       guidance,
   )
 }
 
 function runJoinCommand(sessionName: string | undefined, host: string | undefined): CliResult {
-  if (!sessionName)
-    return fail(
-      "Usage: opencomms join-command <session> [--host <opencode|claude-code|codex|gemini-cli|claude-desktop|chatgpt>]",
-    )
+  if (!sessionName) return fail(`Usage: opencomms join-command <session> [--host <${JOIN_HOSTS.join("|")}>]`)
   const result = joinCommandFor(sessionName, host ?? "opencode")
   if ("error" in result) return fail(result.error)
   return ok(`Run ${result.where}:\n  ${result.command}`)
@@ -628,7 +625,7 @@ export function runCli(argv: string[]): CliResult {
           "  opencomms bridge [--project <dir>]  # native GUI stdio sidecar",
           "  opencomms install-wizard             # Windows setup wizard (also launched by double-clicking the exe)",
           "  opencomms uninstall-self --confirm   # remove only files tracked by the Windows wizard",
-          "  opencomms join-command <session> [--host <opencode|claude-code|codex|gemini-cli|claude-desktop|chatgpt>]",
+          `  opencomms join-command <session> [--host <${JOIN_HOSTS.join("|")}>]`,
           "  opencomms update [--check] [--json]  # GitHub release check, in-place update for Linux x86_64 standalone only",
           "  opencomms agent <list|create|stop|restart|status> [...]  # orchestrator CLI (console must be running)",
           "  opencomms uninstall <host> [--project <dir>]",
