@@ -17,6 +17,7 @@ import {
   MAX_CONTEXT_RECORDS,
   validTask,
   validContext,
+  validContextHistory,
   type TaskRecord,
   type ProjectContextRecord,
 } from "./tasks.js"
@@ -464,6 +465,14 @@ export function validateOrchestratorState(
     new Set(parsed["tasks"].map((t) => (t as TaskRecord).task_id)).size !== parsed["tasks"].length
   )
     return { ok: false, reason: "duplicate task ids" }
+  if (
+    Array.isArray(parsed.project_context) &&
+    !validContextHistory(
+      parsed.project_context as ProjectContextRecord[],
+      Array.isArray(parsed.tasks) ? (parsed.tasks as TaskRecord[]) : [],
+    )
+  )
+    return { ok: false, reason: "invalid project context references" }
   if (Array.isArray(parsed.tasks) && !validWorkflowGraph(parsed.tasks as TaskRecord[]))
     return { ok: false, reason: "invalid workflow sequence" }
   return { ok: true, state: parsed as unknown as OrchestratorState }
@@ -541,40 +550,50 @@ export class OrchestratorStore {
     return result
   }
 
+  private read(mode: "load" | "inspect"): OrchestratorState | null {
+    return loadDocument(
+      this.file,
+      this.validate,
+      (reason, kind) => {
+        const base = emptyOrchestratorState(this.projectDir)
+        base.recovery_required = true
+        base.coordination = { stopped: true, emergency_paused_channels: [] }
+        pushEvent(base, {
+          kind: "orchestration",
+          type: "state_" + kind,
+          message:
+            "Orchestrator document " +
+            kind +
+            " (" +
+            reason +
+            "). Original preserved. Restore a verified backup to resume.",
+          agent_id: null,
+          node_id: null,
+          task_id: null,
+        })
+        return base
+      },
+      (state) => state.task_schema_version === undefined,
+      mode,
+    )
+  }
+
+  /** Validate existing state without issuing an owner token on disk or writing recovery files. */
+  inspect(): OrchestratorState | null {
+    const state = this.read("inspect")
+    if (state) backfillOrchestratorState(state)
+    return state
+  }
+
   load(): OrchestratorState {
-    const read = () =>
-      loadDocument(
-        this.file,
-        this.validate,
-        (reason, kind) => {
-          const base = emptyOrchestratorState(this.projectDir)
-          base.recovery_required = true
-          base.coordination = { stopped: true, emergency_paused_channels: [] }
-          pushEvent(base, {
-            kind: "orchestration",
-            type: "state_" + kind,
-            message:
-              "Orchestrator document " +
-              kind +
-              " (" +
-              reason +
-              "). Original preserved. Restore a verified backup to resume.",
-            agent_id: null,
-            node_id: null,
-            task_id: null,
-          })
-          return base
-        },
-        (state) => state.task_schema_version === undefined,
-      )
-    let state = read()
+    let state = this.read("load")
     if (!state) {
       ensurePrivateDirectory(this.dir)
       const fresh = emptyOrchestratorState(this.projectDir)
       fresh.project_binding = this.binding
       // Never replace another process's newly issued owner token.
       createPrivateFile(this.file, JSON.stringify(fresh))
-      state = read()
+      state = this.read("load")
       if (!state) throw new Error("Could not initialise orchestration state. Check project permissions.")
     }
     backfillOrchestratorState(state)

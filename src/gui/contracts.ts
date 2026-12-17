@@ -116,11 +116,28 @@ export function resolveAction(
       }
     }
     if (!match) continue
-    for (const key of ["host", "role", "query", "search", "before_id", "channel_id", "agent_id", "managed_threads"]) {
+    for (const key of [
+      "host",
+      "role",
+      "query",
+      "search",
+      "id",
+      "task_id",
+      "kind",
+      "status",
+      "category",
+      "tag",
+      "include_history",
+      "decision_key",
+      "before_id",
+      "channel_id",
+      "agent_id",
+      "managed_threads",
+    ]) {
       if (method === "GET" && !(key in args) && url.searchParams.has(key)) args[key] = url.searchParams.get(key)
     }
     if (method === "GET")
-      for (const key of ["since", "limit", "before"])
+      for (const key of ["since", "limit", "before", "offset"])
         if (url.searchParams.has(key)) args[key] = Number(url.searchParams.get(key))
     return { command: route.command, args }
   }

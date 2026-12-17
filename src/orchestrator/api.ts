@@ -32,6 +32,7 @@ import { createOpencodeRuntime, parseModel, resolveOpencodeBinary } from "./runt
 import { createCodexRuntime, type CodexRuntime } from "./runtimes/codex.js"
 import { identifier as codexIdentifier } from "./runtimes/codex-transport.js"
 import { assignmentIssue, createScheduler } from "./scheduling.js"
+import { appendContext, browseContext, type ContextScope } from "./context.js"
 import { createAcpRuntime } from "./runtimes/acp.js"
 import { createManagedWorktree } from "./worktrees.js"
 import { managedCapabilities, requiredCapabilityIssue } from "./managed-capabilities.js"
@@ -50,14 +51,10 @@ import {
   dependencyBlockers,
   ownershipConflicts,
   stringList,
-  validContext,
-  newContextId,
   MAX_TASKS,
-  MAX_CONTEXT_RECORDS,
   MAX_TASK_REASSIGNMENTS,
   type TaskRecord,
   type TaskReassignment,
-  type ProjectContextRecord,
 } from "./tasks.js"
 import { MAX_TEAM_TEMPLATES, newTeamTemplateId, validTeamTemplate, type TeamTemplate } from "./team-templates.js"
 
@@ -513,7 +510,11 @@ export class OrchestratorApi {
   }
 
   listAgents(): ApiResult {
-    const state = this.deps.loadOrchestrator()
+    return this.projectAgents(this.deps.loadOrchestrator())
+  }
+
+  /** Use a validated read-only snapshot when no owner state should be created. */
+  projectAgents(state: OrchestratorState): ApiResult {
     const secrets = [this.deps.servePassword()]
     return pass("ok", {
       agents: state.agents.map((a) => ({
@@ -1950,14 +1951,9 @@ export class OrchestratorApi {
     return result
   }
 
-  listContext(query = ""): ApiResult {
-    const q = query.trim().toLowerCase().slice(0, 200)
-    const records = (this.deps.loadOrchestrator().project_context ?? []).filter(
-      (r) => !q || `${r.title} ${r.body} ${r.kind} ${r.status}`.toLowerCase().includes(q),
-    )
-    return pass("ok", { records, project: this.deps.projectDir })
+  listContext(query = "", filters: Record<string, unknown> = {}, scope?: ContextScope): ApiResult {
+    return browseContext(this.deps, query === "" ? filters : { ...filters, query }, false, scope)
   }
-
   /** Saved intent does not claim host availability or authorize launching agents. */
   listTeamTemplates(): ApiResult {
     return pass("ok", { templates: this.deps.loadOrchestrator().team_templates ?? [] })
@@ -2028,66 +2024,24 @@ export class OrchestratorApi {
   }
 
   async addContext(body: Record<string, unknown>): Promise<ApiResult> {
-    if (containsCredential(body, this.deps.servePassword()))
-      return fail("Project context must not contain the coordinator credential.")
-    const entry: unknown = {
-      id: newContextId(),
-      kind: body["kind"],
-      status: body["status"],
-      title: body["title"],
-      body: body["body"],
-      created_at: Date.now(),
-      references: body["references"] ?? [],
-    }
-    if (!validContext(entry))
-      return fail(
-        "Context requires a supported kind/status, title, body and bounded references; verified findings require evidence references.",
-      )
     const result = await this.deps.withLock(() => {
       const state = this.deps.loadOrchestrator()
-      if (containsCredential(body, state.trust.owner_confirm_token))
-        return fail("Remove the owner credential from project context.")
-      state.project_context ??= []
-      if (state.project_context.length >= MAX_CONTEXT_RECORDS)
-        return fail(`Project context limit reached (${MAX_CONTEXT_RECORDS}).`)
-      state.project_context.push(entry as ProjectContextRecord)
-      this.deps.saveOrchestrator(state)
-      return pass("Project context recorded.", { record: entry })
+      if (
+        containsCredential(body, this.deps.servePassword()) ||
+        containsCredential(body, state.trust.owner_confirm_token)
+      )
+        return fail("Remove coordinator credentials from project context.")
+      const saved = appendContext(state, body)
+      if (saved.ok && !(saved.data as { replayed: boolean }).replayed) this.deps.saveOrchestrator(state)
+      return saved
     })
-    if (result.ok) this.deps.feed.emit({ type: "project_context_changed", message: "Project context recorded." })
+    if (result.ok && !(result.data as { replayed: boolean }).replayed)
+      this.deps.feed.emit({ type: "project_context_changed", message: "Project context recorded." })
     return result
   }
 
-  contextHandoff(): ApiResult {
-    const state = this.deps.loadOrchestrator()
-    const tasks = taskViews(
-      state.tasks ?? [],
-      this.deps.loadChannelEngineState().messages,
-      state.agents,
-      state.local_node_id,
-    )
-    return pass("ok", {
-      project: this.deps.projectDir,
-      context: (state.project_context ?? []).slice(-12).map((r) => ({
-        id: r.id,
-        kind: r.kind,
-        status: r.status,
-        title: r.title,
-        summary: r.body.slice(0, 320),
-        references: r.references.slice(0, 4),
-      })),
-      active_tasks: tasks
-        .filter((t) => !["verified_complete", "failed", "cancelled"].includes(t.execution_state))
-        .slice(0, 12)
-        .map((t) => ({
-          task_id: t.task_id,
-          title: t.title,
-          owner: t.owner,
-          execution_state: t.execution_state,
-          blocker: t.blocker,
-        })),
-      detail_routes: { context: "/api/orchestrator/context", tasks: "/api/orchestrator/tasks" },
-    })
+  contextHandoff(filters: Record<string, unknown> = {}, scope?: ContextScope): ApiResult {
+    return browseContext(this.deps, filters, true, scope)
   }
 }
 

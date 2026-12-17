@@ -71,13 +71,17 @@ export function serve(opts: { projectDir: string; host: string; admin: boolean }
     ...orchestratorTools(buildOrchestratorApi(resolve(opts.projectDir), store), admin, () => {
       const state = store.load()
       const auth = authorizeMember(state, process.env, opts.host, resolve(opts.projectDir))
-      if (!auth.ok) return null
+      if (!auth.ok || state.recovery_required) return null
+      // Pausing suppresses delivery but retains read access. A saved channel
+      // or stale membership cannot authorize task or project-context reads.
+      const channels = Object.values(state.channels)
+        .filter((c) => c.lifecycle === "active" && c.members.some((m) => m.session_id === auth.member_id && !m.stale))
+        .map((c) => ({ name: c.name, id: c.id }))
+      if (!channels.length) return null
       return {
         session_id: auth.member_id,
         host_session_id: hostSessionId(opts.host),
-        channels: Object.values(state.channels)
-          .filter((c) => c.members.some((m) => m.session_id === auth.member_id))
-          .map((c) => ({ name: c.name, id: c.id })),
+        channels,
       }
     }).map((tool) => ({
       ...tool,

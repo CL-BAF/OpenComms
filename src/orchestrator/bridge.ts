@@ -396,11 +396,11 @@ async function dispatchResolvedCommand(deps: BridgeCoreDeps, req: BridgeRequest)
         : invalid("team_template_delete requires args.template_id")
     }
     case "context_list":
-      return api.listContext(stringArg(req.args, "query") || stringArg(req.args, "q"))
+      return api.listContext(stringArg(req.args, "query") || stringArg(req.args, "q"), req.args)
     case "context_add":
       return api.addContext(req.args)
     case "context_handoff":
-      return api.contextHandoff()
+      return api.contextHandoff(req.args)
     case "permissions_list": {
       const agentId = stringArg(req.args, "agent_id")
       return agentId ? api.listPermissions(agentId) : invalid("permissions_list requires args.agent_id")

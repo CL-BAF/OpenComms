@@ -198,9 +198,27 @@ export async function taskContext(argv: string[]): Promise<TaskCliResult> {
   const sub = argv[0] ?? "list"
   let path = "/api/orchestrator/context"
   let init: { method?: string; body?: unknown } | undefined
-  if (sub === "handoff") path += "/handoff"
-  else if (sub === "list") path += `?query=${encodeURIComponent(flagValue(argv, "--search") ?? "")}`
-  else if (sub === "add") {
+  if (sub === "handoff" || sub === "list") {
+    if (sub === "handoff") path += "/handoff"
+    const params = new URLSearchParams()
+    for (const [flag, key] of Object.entries({
+      search: "query",
+      task: "task_id",
+      id: "id",
+      kind: "kind",
+      status: "status",
+      category: "category",
+      tag: "tag",
+      "decision-key": "decision_key",
+      limit: "limit",
+      offset: "offset",
+    })) {
+      const value = flagValue(argv, "--" + flag)
+      if (value) params.set(key, value)
+    }
+    if (argv.includes("--history")) params.set("include_history", "true")
+    if (params.size) path += "?" + params
+  } else if (sub === "add") {
     const file = flagValue(argv, "--record-file")
     if (!file) return fail(2, "Usage: opencomms task context add --record-file <context.json>")
     try {

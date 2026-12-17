@@ -47,6 +47,7 @@ export function loadDocument<T extends object>(
   validate: (value: unknown) => Validation<T>,
   rejected: (reason: string, kind: "unreadable" | "rejected") => T,
   needsMigration?: (state: T) => boolean,
+  mode: "load" | "inspect" = "load",
 ): T | null {
   const dir = dirname(file)
   checkPrivateDirectory(dir)
@@ -60,7 +61,7 @@ export function loadDocument<T extends object>(
     const result = parse(raw, validate)
     if (!result.ok) {
       const kind = result.reason === "invalid JSON or encoding" ? "unreadable" : "rejected"
-      preserveDocument(dir, basename(file, ".json") + "." + kind, raw)
+      if (mode === "load") preserveDocument(dir, basename(file, ".json") + "." + kind, raw)
       return rejected(result.reason, kind)
     }
     return rememberRevision(result.state, file, version, needsMigration?.(result.state))

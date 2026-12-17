@@ -140,6 +140,16 @@ export interface ProjectContextRecord {
   body: string
   references: string[]
   created_at: number
+  /** An omitted task_id retains the original project-wide visibility. */
+  task_id?: string
+  category?: string
+  tags?: string[]
+  /** Optional explicit topic for comparing concurrent accepted records. */
+  decision_key?: string
+  supersedes?: string[]
+  related_context?: string[]
+  /** Hash of an operator request ID for idempotent retries. Never displayed. */
+  operation_digest?: string
 }
 
 function record(value: unknown): value is Record<string, unknown> {
@@ -319,13 +329,37 @@ const contextStatuses: Record<ProjectContextRecord["kind"], ProjectContextRecord
   question: ["open"],
   rejected: ["rejected"],
 }
+export const contextId = (value: unknown): value is string =>
+  typeof value === "string" && /^ctx_[a-f0-9]{24}$/.test(value)
+export const contextTaskId = (value: unknown): value is string =>
+  typeof value === "string" && /^tsk_[a-f0-9]{24}$/.test(value)
+export const contextLabel = (value: unknown, max: number): value is string =>
+  text(value, max) &&
+  value === value.trim() &&
+  !/[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u2028-\u202e\u2060-\u2069\ufeff]/.test(value)
+export const contextKey = (value: string) => value.normalize("NFKC").toLowerCase().replace(/\s+/g, " ").trim()
+function contextLinks(value: unknown, max: number): value is string[] {
+  return Array.isArray(value) && value.length <= max && value.every(contextId) && new Set(value).size === value.length
+}
 export function validContext(value: unknown): value is ProjectContextRecord {
   if (!record(value)) return false
+  if (typeof value.kind !== "string" || !Object.hasOwn(contextStatuses, value.kind)) return false
   const statuses = contextStatuses[value["kind"] as ProjectContextRecord["kind"]]
   return (
-    typeof value["id"] === "string" &&
-    /^ctx_[0-9a-f]{24}$/.test(value["id"]) &&
-    typeof value["kind"] === "string" &&
+    contextId(value.id) &&
+    (value.task_id === undefined || contextTaskId(value.task_id)) &&
+    (value.category === undefined || contextLabel(value.category, 48)) &&
+    (value.tags === undefined ||
+      (Array.isArray(value.tags) &&
+        value.tags.length <= 12 &&
+        value.tags.every((tag) => contextLabel(tag, 32)) &&
+        new Set(value.tags.map(contextKey)).size === value.tags.length)) &&
+    (value.decision_key === undefined ||
+      ((value.kind === "decision" || value.kind === "constraint") && contextLabel(value.decision_key, 100))) &&
+    (value.supersedes === undefined || contextLinks(value.supersedes, 8)) &&
+    (value.related_context === undefined || contextLinks(value.related_context, 16)) &&
+    (value.operation_digest === undefined ||
+      (typeof value.operation_digest === "string" && /^[a-f0-9]{64}$/.test(value.operation_digest))) &&
     Array.isArray(statuses) &&
     statuses.includes(value["status"] as ProjectContextRecord["status"]) &&
     text(value["title"], 200) &&
@@ -334,6 +368,31 @@ export function validContext(value: unknown): value is ProjectContextRecord {
     (value["status"] !== "verified" || (value["references"] as string[]).length > 0) &&
     Number.isFinite(value["created_at"])
   )
+}
+
+/** Append-only order is authoritative, including when two records share a timestamp.
+ * An earlier-only edge cannot produce a cycle or expose a private task in a project record. */
+export function validContextHistory(records: readonly ProjectContextRecord[], tasks: readonly TaskRecord[]): boolean {
+  const taskIds = new Set(tasks.map((task) => task.task_id))
+  const seen = new Map<string, ProjectContextRecord>()
+  const operations = new Set<string>()
+  for (const current of records) {
+    if (seen.has(current.id) || (current.task_id && !taskIds.has(current.task_id))) return false
+    if (current.operation_digest) {
+      if (operations.has(current.operation_digest)) return false
+      operations.add(current.operation_digest)
+    }
+    for (const id of current.supersedes ?? []) {
+      const prior = seen.get(id)
+      if (!prior || prior.kind !== current.kind || prior.task_id !== current.task_id) return false
+    }
+    for (const id of current.related_context ?? []) {
+      const prior = seen.get(id)
+      if (!prior || (prior.task_id && prior.task_id !== current.task_id)) return false
+    }
+    seen.set(current.id, current)
+  }
+  return true
 }
 export function newContextId(): string {
   return `ctx_${randomBytes(12).toString("hex")}`

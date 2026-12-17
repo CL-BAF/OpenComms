@@ -43,7 +43,12 @@ const taskOptions: Record<string, Options> = {
     values: "id agent revision reason request-id channel",
     switches: "allow-ownership-conflict handoff-confirmed",
   },
-  context: { arguments: 1, minArguments: 0, values: "search record-file" },
+  context: {
+    arguments: 1,
+    minArguments: 0,
+    values: "search record-file task id kind status category tag decision-key limit offset",
+    switches: "history",
+  },
 }
 const baseOptions: Record<string, Options> = {
   "install-member": { values: "host id name role session previous-session", switches: "bind-current confirm" },
