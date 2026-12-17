@@ -1,5 +1,5 @@
 import { realpathSync } from "node:fs"
-import { isAbsolute, relative } from "node:path"
+import { isAbsoluteProjectPath, sameWorktree } from "../core/project-path.js"
 import { hostSessionId } from "../mcp/identity.js"
 
 export const CURRENT_SHELL_HELP =
@@ -19,9 +19,12 @@ export function currentShell(project: string, host: string) {
       return null
   } else return null
   try {
-    if (relative(project, realpathSync.native(process.cwd())) !== "") return null
+    if (!sameWorktree(project, realpathSync.native(process.cwd()))) return null
     const reported = env.CLAUDE_PROJECT_DIR
-    if (reported !== undefined && (!isAbsolute(reported) || relative(project, realpathSync.native(reported)) !== ""))
+    if (
+      reported !== undefined &&
+      (!isAbsoluteProjectPath(reported) || !sameWorktree(project, realpathSync.native(reported)))
+    )
       return null
   } catch {
     return null

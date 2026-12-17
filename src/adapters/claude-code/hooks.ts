@@ -1,7 +1,7 @@
 /** Lifecycle hooks serve the project that installed this runner. Hook input
  * identifies an existing native session. It never selects another project. */
 import { realpathSync } from "node:fs"
-import { isAbsolute, relative, resolve } from "node:path"
+import { isAbsoluteProjectPath, sameWorktree } from "../../core/project-path.js"
 import { StateStore, recoverAbandonedDeliveries } from "../../core/store.js"
 import { capturePullReceipt, settlePullReceipt, type PullReceipt } from "../../core/delivery-lease.js"
 import { validNativeSession } from "../../core/identity.js"
@@ -119,7 +119,7 @@ function locateMember(
         !["pull", "spawn_push"].includes(m.delivery_mode) ||
         (m.host_session_id && m.host_session_id !== native),
     ) ||
-    all.some((c) => c.members.some((m) => m.session_id === id) && relative(dir, c.worktree) !== "")
+    all.some((c) => c.members.some((m) => m.session_id === id) && !sameWorktree(dir, c.worktree))
   )
     return { guidance: invalid }
   const changed = rows.some((m) => !m.host_session_id)
@@ -140,8 +140,8 @@ export async function hookFromInput(
     invalidSessionEnvironment(host) ||
     input.agent_id ||
     input.agent_type ||
-    typeof input.cwd !== "string" ||
-    !isAbsolute(input.cwd)
+    !isAbsoluteProjectPath(projectDir) ||
+    !isAbsoluteProjectPath(input.cwd)
   )
     return {}
   const event = input.hook_event_name
@@ -153,12 +153,13 @@ export async function hookFromInput(
     if (event === "Stop" && input.stop_hook_active === true) return {}
   } else if (host !== "gemini-cli" || !["SessionStart", "BeforeAgent", "SessionEnd"].includes(event ?? "")) return {}
   try {
-    const dir = realpathSync.native(resolve(projectDir))
-    if (relative(dir, realpathSync.native(input.cwd)) !== "") return {}
+    const dir = realpathSync.native(projectDir)
+    if (!sameWorktree(dir, realpathSync.native(input.cwd))) return {}
     if (
       host === "claude-code" &&
-      process.env.CLAUDE_PROJECT_DIR &&
-      relative(dir, realpathSync.native(process.env.CLAUDE_PROJECT_DIR)) !== ""
+      process.env.CLAUDE_PROJECT_DIR !== undefined &&
+      (!isAbsoluteProjectPath(process.env.CLAUDE_PROJECT_DIR) ||
+        !sameWorktree(dir, realpathSync.native(process.env.CLAUDE_PROJECT_DIR)))
     )
       return {}
     const store = new StateStore(dir)

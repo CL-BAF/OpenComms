@@ -1,7 +1,8 @@
 /** An MCP process serves a single explicit member. A pin is a project-local
  * routing constraint, not proof of provider authentication. */
 import { lstatSync, opendirSync, readdirSync, readFileSync } from "node:fs"
-import { join, relative } from "node:path"
+import { join } from "node:path"
+import { sameWorktree } from "../core/project-path.js"
 import { isMember } from "../core/engine.js"
 import { parseJsonDocument } from "../core/json-document.js"
 import { safeKey, validMemberId, validNativeSession } from "../core/identity.js"
@@ -254,7 +255,7 @@ export function authorizeMember(
       (projectDir &&
         (!matchesProjectPin(projectDir, pin.member_id, host, native) ||
           Object.values(state.channels).some(
-            (c) => c.members.some((m) => m.session_id === pin.member_id) && relative(projectDir, c.worktree) !== "",
+            (c) => c.members.some((m) => m.session_id === pin.member_id) && !sameWorktree(projectDir, c.worktree),
           ))) ||
       rows.some(
         (m) =>

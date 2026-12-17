@@ -1,7 +1,8 @@
 /** Same-session shell fallback for an existing native-bound, project-local
  * member. The four operations and their receipts are the actual MCP tools. */
 import { realpathSync } from "node:fs"
-import { isAbsolute, join, relative } from "node:path"
+import { join } from "node:path"
+import { sameWorktree } from "../core/project-path.js"
 import { documentRevision } from "../core/atomic-file.js"
 import { REVIEW_PROJECT } from "./join-command.js"
 import { projectBinding } from "../core/document.js"
@@ -153,8 +154,7 @@ function eligibleMemberships(project: string, state: State, host: Request["host"
         linked.delivery_mode !== "pull" ||
         linked.host_session_id !== actor.native ||
         linked.stale ||
-        !isAbsolute(row.worktree) ||
-        relative(project, row.worktree) !== ""
+        !sameWorktree(project, row.worktree)
       )
         return false
     }
@@ -186,12 +186,7 @@ function checkedState(store: StateStore, request: Request, actor: ReturnType<typ
   // MCP checks each attempt and membership separately, including retirement.
   if (settling && action === "pull") return state
   const channel = state.channels[name]
-  if (
-    !channel ||
-    channel.lifecycle !== "active" ||
-    !isAbsolute(channel.worktree) ||
-    relative(store.projectDir, channel.worktree) !== ""
-  )
+  if (!channel || channel.lifecycle !== "active" || !sameWorktree(store.projectDir, channel.worktree))
     throw unavailable()
   if (action !== "inbox" && (channel.paused || state.coordination_stopped))
     throw new Refusal(

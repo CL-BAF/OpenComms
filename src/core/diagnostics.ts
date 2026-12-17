@@ -3,7 +3,8 @@
  * filesystem paths, credentials, or free-form text supplied by a peer or adapter. */
 import { createHmac } from "node:crypto"
 import { closeSync, constants, fstatSync, lstatSync, openSync, readSync, renameSync, writeFileSync } from "node:fs"
-import { basename, isAbsolute, join, parse, relative, resolve } from "node:path"
+import { basename, join, parse, resolve } from "node:path"
+import { isAbsoluteProjectPath, sameWorktree } from "./project-path.js"
 import { VERSION } from "../version.js"
 import { localNodeIdFor, ORCHESTRATOR_FILE, validateOrchestratorState } from "../orchestrator/state.js"
 import { checkPrivateDirectory, documentRevision, ensurePrivateDirectory, MAX_DOCUMENT_BYTES } from "./atomic-file.js"
@@ -296,7 +297,7 @@ export function inspectProjectDocuments(projectDir: string) {
     // Treat it as metadata only. Never follow a stored path while checking a project.
     const managed =
       orchestration.value?.agents.filter(
-        (agent) => agent.node_id === orchestration.value?.local_node_id && isAbsolute(agent.worktree),
+        (agent) => agent.node_id === orchestration.value?.local_node_id && isAbsoluteProjectPath(agent.worktree),
       ) ?? []
     const state = inspect(
       join(dir, STATE_FILE),
@@ -305,10 +306,8 @@ export function inspectProjectDocuments(projectDir: string) {
         (s.project_binding === undefined || s.project_binding === binding) &&
         Object.values(s.channels).every(
           (channel) =>
-            relative(root, channel.worktree) === "" ||
-            (s.project_binding === binding &&
-              isAbsolute(channel.worktree) &&
-              managed.some((agent) => relative(agent.worktree, channel.worktree) === "")),
+            sameWorktree(root, channel.worktree) ||
+            (s.project_binding === binding && managed.some((agent) => sameWorktree(agent.worktree, channel.worktree))),
         ),
     )
     return { state, orchestration, dir, binding }

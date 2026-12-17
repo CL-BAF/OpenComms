@@ -2,6 +2,7 @@
 
 import { dirname, relative, resolve } from "node:path"
 import { realpathSync } from "node:fs"
+import { isAbsoluteProjectPath, sameWorktree } from "../../core/project-path.js"
 import {
   flushHookOutput,
   type ClaudeHookOutput,
@@ -37,7 +38,11 @@ if (/(?:^|\/)(?:claude-code-hooks|claude-code\/hook-cli)\.(mjs|js|ts)$/.test(inv
     if (installed && relative(resolve(root, ".opencomms/claude-code-hooks.mjs"), realpathSync.native(invoked)) !== "")
       return flushHookOutput({})
     const supplied = process.argv[3]
-    if (supplied && relative(root, realpathSync.native(supplied)) !== "") return flushHookOutput({})
+    if (
+      supplied !== undefined &&
+      (!isAbsoluteProjectPath(supplied) || !sameWorktree(root, realpathSync.native(supplied)))
+    )
+      return flushHookOutput({})
     const output = await runHook(process.argv[2] ?? "auto", root)
     await flushHookOutput(output)
   }

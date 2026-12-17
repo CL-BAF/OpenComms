@@ -1,7 +1,7 @@
 /** Project memory stays in the existing orchestrator journal. Index only the caller's visible records. */
 import { createHash } from "node:crypto"
 import { handoverRecipient } from "../core/engine.js"
-import { relative } from "node:path"
+import { sameWorktree } from "../core/project-path.js"
 import type { ApiResult, OrchestratorApiDeps } from "./api.js"
 import type { OrchestratorState } from "./state.js"
 import {
@@ -210,7 +210,7 @@ function visibleChannels(scope: ContextScope, engine: TaskEngineSnapshot, projec
       channel.id !== link.id ||
       channel.name !== link.name ||
       channel.lifecycle !== "active" ||
-      relative(projectDir, channel.worktree) !== ""
+      !sameWorktree(projectDir, channel.worktree)
     )
       continue
     const matches = channel.members.filter((m) => m.session_id === scope.session_id)

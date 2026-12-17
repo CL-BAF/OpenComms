@@ -1,7 +1,8 @@
 /** The CLI can prepare project configuration, a pin and an empty channel.
  * Only the actual host sessions may join it and exchange peer messages. */
 import { randomBytes } from "node:crypto"
-import { isAbsolute, parse, relative, resolve } from "node:path"
+import { resolve } from "node:path"
+import { sameWorktree } from "../core/project-path.js"
 import { createInterface } from "node:readline/promises"
 import { diagnosticVersion, inspectProjectDocuments, logDiagnostic } from "../core/diagnostics.js"
 import { createSessionAsOperator, handoverRecipient, normalizeChannelName, normalizeRole } from "../core/engine.js"
@@ -30,16 +31,6 @@ import { bindProject } from "./project-binding.js"
 import { REVIEW_PROJECT, joinCommandFor } from "./join-command.js"
 
 const pinnable = new Set(["claude-code", "codex", "gemini-cli"])
-
-/** Never let the caller's cwd or current Windows drive supply a missing
- * worktree root. Compare equivalent absolute spellings using host semantics. */
-function sameProject(worktree: string, projectDir: string) {
-  return (
-    isAbsolute(worktree) &&
-    (process.platform !== "win32" || parse(worktree).root.length > 1) &&
-    relative(worktree, projectDir) === ""
-  )
-}
 
 async function discover(projectDir: string) {
   const { hosts, connectors } = await inspectIntegrations(projectDir)
@@ -318,7 +309,7 @@ async function initialize(projectDir: string, args: Options): Promise<CommandRes
   const incomplete = (message: string) => result(json, 1, { ok: false, completed, message }, [...completed, message])
   let registration: { binding: string; configuration: string } | null = null
   const previous = channel ? docs.state.value?.channels[channel] : undefined
-  if (previous && !sameProject(previous.worktree, projectDir))
+  if (previous && !sameWorktree(projectDir, previous.worktree))
     return incomplete("Select the original worktree for this channel before configuring any integration.")
   if (register && id && host) {
     const prior = loadMemberPin(projectDir, id)
@@ -371,7 +362,7 @@ async function initialize(projectDir: string, args: Options): Promise<CommandRes
       if (state.recovery_required) return "unavailable"
       const existing = state.channels[channel]
       if (existing)
-        return existing.lifecycle === "active" && sameProject(existing.worktree, projectDir)
+        return existing.lifecycle === "active" && sameWorktree(projectDir, existing.worktree)
           ? "existing"
           : "unavailable"
       if (!createSessionAsOperator(state, { channel, project_id: "cli-local-project", worktree: projectDir }).ok)
@@ -390,7 +381,7 @@ async function initialize(projectDir: string, args: Options): Promise<CommandRes
   const state = current.state.value
   const binding = state ? (state.project_binding === current.binding ? "bound" : "review_required") : "absent"
   const selected = channel ? state?.channels[channel] : undefined
-  if (selected && !sameProject(selected.worktree, projectDir))
+  if (selected && !sameWorktree(projectDir, selected.worktree))
     return incomplete("This channel belongs to a different worktree. Keep the original host in its project.")
   const pin = id ? loadMemberPin(projectDir, id) : null
   const member = selected?.members.find((m) => m.session_id === id)

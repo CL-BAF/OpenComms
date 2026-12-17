@@ -1,7 +1,8 @@
 /** Loopback-only operator client shared by task and managed agent commands. */
 import { randomBytes, randomUUID, timingSafeEqual } from "node:crypto"
 import { lstatSync, opendirSync, readFileSync, realpathSync, statSync } from "node:fs"
-import { join, relative, resolve } from "node:path"
+import { join, resolve } from "node:path"
+import { sameWorktree } from "../core/project-path.js"
 import { checkPrivateDirectory, documentRevision } from "../core/atomic-file.js"
 import { consoleProof } from "../gui/access.js"
 import { workspaceConfigDir } from "../gui/workspace.js"
@@ -131,7 +132,7 @@ export async function consoleRequest(
         !data.project_epoch
       )
         return failure("Select a project in the running console first.", 409)
-      if (relative(requested, data.current_project) !== "")
+      if (!sameWorktree(requested, data.current_project))
         return failure(
           "The running console is on a different project. Select the intended project in the console, then run from its root or pass --project.",
           409,

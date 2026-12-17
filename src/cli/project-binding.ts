@@ -1,7 +1,8 @@
 /** Explicit, local-only review of legacy schema 2 documents. No host or
  * integration receives authority to approve or adopt a different worktree. */
 import { createHash } from "node:crypto"
-import { isAbsolute, join, relative } from "node:path"
+import { join } from "node:path"
+import { sameWorktree } from "../core/project-path.js"
 import { checkPrivateDirectory, documentRevision } from "../core/atomic-file.js"
 import { inspectProjectDocuments } from "../core/diagnostics.js"
 import { backupDocument, loadDocument, projectBinding, snapshotDigest } from "../core/document.js"
@@ -32,9 +33,7 @@ function inspectBinding(store: StateStore): BindingReview {
     }
   const channels = Object.keys(state.channels).length
   if (state.project_binding === docs.binding) return { bound: true, channels }
-  if (
-    Object.values(state.channels).some((c) => !isAbsolute(c.worktree) || relative(store.projectDir, c.worktree) !== "")
-  )
+  if (Object.values(state.channels).some((c) => !sameWorktree(store.projectDir, c.worktree)))
     return { error: "Verify the original absolute worktree for every channel. No project identity was changed." }
   const legacy = join(store.projectDir, LEGACY_STATE_DIR)
   checkPrivateDirectory(legacy)
