@@ -333,6 +333,7 @@ interface QueueEntry {
   fallback: boolean
   reason?: string
 }
+const awaitingDependencies = "Awaiting verified dependencies "
 const queueEntry = (task: TaskRecord, fallback = false): QueueEntry => ({
   task_id: task.task_id,
   title: task.title,
@@ -625,7 +626,7 @@ function inspect(
       }
       const parents = dependencyBlockers(task, tasks, constraints)
       if (parents.length) {
-        hold(entry, "Awaiting verified dependencies " + parents.join(", "))
+        hold(entry, awaitingDependencies + parents.join(", "))
         continue
       }
       const conflicts = ownershipConflicts(task.ownership, tasks, task.task_id, constraints)
@@ -805,6 +806,92 @@ function performDispatch(
   return commitTaskDispatch(dispatch, state, engine, task, agent, refused)
 }
 
+// The native response has a 4,000,000-byte frame including two escaped request
+// IDs. Account for JSON escaping, not character counts. Size the rows one at a
+// time so a large collection of workflow bodies cannot exhaust a single string.
+const summaryBytes = 3_990_000
+const encodedSize = (value: unknown) => Buffer.byteLength(JSON.stringify(value))
+function fits(base: object, ...lists: readonly object[][]) {
+  let left = summaryBytes - encodedSize(base)
+  for (const list of lists) {
+    for (const row of list) {
+      left -= encodedSize(row) + 1
+      if (left < 0) return false
+    }
+  }
+  return left >= 0
+}
+
+function preview(text: string, bytes: number) {
+  if (text.length <= bytes && encodedSize(text) <= bytes) return text
+  let end = 0
+  let left = bytes - encodedSize("…")
+  for (const scalar of text) {
+    left -= encodedSize(scalar) - 2 // exclude the quotes
+    if (left < 0) break
+    end += scalar.length
+  }
+  return text.slice(0, end) + "…"
+}
+
+const unavailable = () =>
+  fail(
+    "The scheduler summary cannot fit without omitting identities. Inspect individual tasks in the task board.",
+    "response_unavailable",
+  )
+
+/** Preserve the complete manual choices and a lossless ranking via workers[].
+ * Only status reads use this projection. Dispatch always uses inspect directly. */
+function schedulerStatus(view: ReturnType<typeof inspect>) {
+  const base = { ...view, ready: [], blocked: [] }
+  if (fits(base, view.ready, view.blocked)) return pass("Scheduler status.", view)
+  const workers = new Map(view.workers.map((worker, index) => [worker.agent_id, index]))
+  const compact = (row: QueueEntry) => {
+    const title = preview(row.title, 128)
+    const entry = title === row.title ? row : { ...row, title, title_preview: true }
+    if (row.reason?.startsWith(awaitingDependencies)) {
+      const ids = row.reason.slice(awaitingDependencies.length).split(", ")
+      if (ids.length > 4)
+        return {
+          ...entry,
+          reason_preview: true,
+          reason: awaitingDependencies + ids.slice(0, 4).join(", ") + " (+" + (ids.length - 4) + " more)",
+        }
+    }
+    const total = row.eligible_agents.length
+    if (!row.manual_agents?.length || total <= 4) return entry
+    return {
+      ...entry,
+      eligible_agents: row.eligible_agents.slice(0, 4),
+      eligible_agents_total: total,
+      eligible_agents_preview: true,
+      eligible_agent_order: row.eligible_agents.map((id) => workers.get(id)!),
+      reason: total + " eligible workers (first 4 listed)",
+    }
+  }
+  const ready = view.ready.map(compact),
+    blocked = view.blocked.map(compact)
+  const header = { ...base, compact: true }
+  if (!fits(header, ready, blocked)) return unavailable()
+  return pass("Scheduler status with previews.", { ...header, ready, blocked })
+}
+
+function workflowList(tasks: TaskRecord[]) {
+  const header = { templates: structuredClone(WORKFLOW_TEMPLATES), workflows: [] }
+  const full = workflowSummaries(tasks)
+  if (fits(header, full)) return pass("Workflow templates and stages.", { ...header, workflows: full })
+  const workflows = full.map((row) => {
+    const description = preview(row.description, 256)
+    return description === row.description ? row : { ...row, description, description_preview: true }
+  })
+  const compact = { ...header, compact: true }
+  if (!fits(compact, workflows)) return unavailable()
+  return pass("Workflow descriptions include previews. Open the first task for the full text.", {
+    ...compact,
+    workflows,
+  })
+}
+
 export function createScheduler(deps: SchedulerDeps) {
   const clock = deps.now ?? Date.now
   function snapshot(state = deps.loadOrchestrator()) {
@@ -887,16 +974,13 @@ export function createScheduler(deps: SchedulerDeps) {
       const { state, engine } = snapshot()
       if (state.recovery_required || engine.recovery_required)
         return fail("Recover the project before checking scheduler status.")
-      return pass("Scheduler status.", inspect(state, engine, deps.projectDir, clock(), deps.schedulerController))
+      return schedulerStatus(inspect(state, engine, deps.projectDir, clock(), deps.schedulerController))
     },
     workflows(): ApiResult {
       const { state, engine } = snapshot()
       if (state.recovery_required || engine.recovery_required)
         return fail("Recover the project before inspecting workflows.")
-      return pass("Workflow templates and stages.", {
-        templates: structuredClone(WORKFLOW_TEMPLATES),
-        workflows: workflowSummaries(state.tasks),
-      })
+      return workflowList(state.tasks)
     },
     configure(body: Args): Promise<ApiResult> {
       return write(() => {
