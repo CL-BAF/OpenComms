@@ -10,6 +10,7 @@ interface Approval {
   turn: string
   item: string
   request: Row
+  preview?: Patch
   timer: ReturnType<typeof setTimeout>
 }
 const command = "item/commandExecution/requestApproval"
@@ -114,13 +115,30 @@ export class CodexApprovals {
   observe(method: string, params: Row): void {
     if (method === "serverRequest/resolved" && rpcId(params.requestId)) {
       for (const [ref, entry] of this.pending) if (entry.native === params.requestId) this.forget(ref)
+      return
+    }
+    if (method === "item/fileChange/patchUpdated") {
+      const item = params.itemId
+      if (!identifier(item)) {
+        // The caller already matched the turn. No file preview can be trusted
+        // when the host omits which one it revised.
+        this.patches.clear()
+        for (const [ref, entry] of [...this.pending]) if (entry.preview) this.forget(ref, true)
+        return
+      }
+      if (!this.patches.get(item)) return
+      // A revised patch is a new preview. Never transfer a decision handle to it,
+      // even when every path and file timestamp is unchanged.
+      this.patches.set(item, patchPreview(this.worktree, params.changes))
+      for (const [ref, entry] of [...this.pending]) if (entry.item === item) this.forget(ref, true)
+      return
     }
     if (!row(params.item) || !identifier(params.item.id)) return
     const item = params.item.id
     if (method === "item/started" && this.patches.has(item)) {
       // A reused item cannot keep the operator's prior diff or decision.
       this.patches.set(item, null)
-      for (const [ref, entry] of this.pending) if (entry.item === item) this.forget(ref)
+      for (const [ref, entry] of this.pending) if (entry.item === item) this.forget(ref, true)
     } else if (method === "item/started" && params.item.type === "fileChange" && this.patches.size < 16) {
       this.patches.set(item, patchPreview(this.worktree, params.item.changes))
     }
@@ -144,6 +162,7 @@ export class CodexApprovals {
       }
     if (this.pending.size >= 16) return decline()
     let request: Row
+    let preview: Patch | undefined
     if (method === command) {
       if (
         (params.kind != null && params.kind !== "command") ||
@@ -164,35 +183,36 @@ export class CodexApprovals {
     } else {
       const patch = this.patches.get(params.itemId)
       if (params.grantRoot != null || !patch?.valid()) return decline()
+      preview = patch
       request = { type: "fileChange", changes: patch.changes, scope: "once" }
     }
     // Host request IDs can repeat on reconnect. Expose only fresh local handles.
     const ref = "codex_" + randomBytes(12).toString("hex")
-    const timer = setTimeout(() => {
-      if (!this.pending.has(ref)) return
-      this.forget(ref)
-      try {
-        decline()
-      } catch {
-        void this.rpc.close().catch(() => {})
-      }
-    }, 120_000)
+    const timer = setTimeout(() => this.forget(ref, true), 120_000)
     timer.unref()
-    this.pending.set(ref, { native: id, turn: params.turnId, item: params.itemId, request, timer })
+    this.pending.set(ref, { native: id, turn: params.turnId, item: params.itemId, request, preview, timer })
     this.notify("permission_requested")
   }
 
-  private forget(ref: string) {
+  private forget(ref: string, decline = false) {
     const entry = this.pending.get(ref)
     if (!entry) return
     clearTimeout(entry.timer)
     this.pending.delete(ref)
+    if (decline && this.rpc.alive) {
+      try {
+        this.rpc.answer(entry.native, { decision: "decline" })
+      } catch {
+        void this.rpc.close().catch(() => {})
+      }
+    }
     this.notify("permission_resolved")
   }
 
-  clear(): void {
+  /** The host clears requests on completion. Local expiry or cancellation needs a reply. */
+  clear(mode: "resolved" | "decline" = "resolved"): void {
     this.patches.clear()
-    for (const ref of this.pending.keys()) this.forget(ref)
+    for (const ref of this.pending.keys()) this.forget(ref, mode === "decline")
   }
 
   list(): PendingPermission[] {
@@ -208,9 +228,13 @@ export class CodexApprovals {
       return { ok: false, message: "This Codex permission request is unavailable. Refresh the managed turn." }
     try {
       // Never expose an observer callback between the authority check and the reply.
-      if (decision === "allow" && entry.request.type === "fileChange" && !this.patches.get(entry.item)?.valid()) {
+      if (
+        decision === "allow" &&
+        entry.request.type === "fileChange" &&
+        (entry.preview !== this.patches.get(entry.item) || !entry.preview?.valid())
+      ) {
         this.rpc.answer(entry.native, { decision: "decline" })
-        return { ok: false, message: "Patch targets changed after preview. Request a new patch for review." }
+        return { ok: false, message: "Patch or targets changed after preview. Request a new patch for review." }
       }
       this.rpc.answer(entry.native, { decision: decision === "allow" ? "accept" : "decline" })
       return { ok: true, message: "One Codex permission decision sent. Check the host for the operation outcome." }

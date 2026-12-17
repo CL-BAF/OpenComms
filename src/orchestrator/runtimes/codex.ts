@@ -196,8 +196,13 @@ function usageFrom(value: unknown): CodexUsage | null {
 const hasAnswer = (item: unknown) =>
   row(item) && item.type === "agentMessage" && typeof item.text === "string" && !!item.text.trim()
 
+const authFailure = (turn: Row) =>
+  turn.status === "failed" && row(turn.error) && turn.error.codexErrorInfo === "unauthorized"
+
 /** A fixed-size summary keeps early notifications out of the approval and verification paths. */
 interface EarlyEvidence {
+  activity?: true
+  authFailure?: true
   turn?: string
   terminal?: string
   answer?: true
@@ -213,6 +218,8 @@ class ManagedThread implements AgentHandle {
   created?: SpawnResult
   private readonly approvals: CodexApprovals
   private ready = false
+  private readonly openingActivity = new Set<string>()
+  private trackingAccount = false
   private starting = false
   private early?: EarlyEvidence
   private closed = false
@@ -230,6 +237,7 @@ class ManagedThread implements AgentHandle {
   private usage: CodexUsage | null = null
   private deadline?: ReturnType<typeof setTimeout>
   private interrupted?: { resolve: (ok: boolean) => void }
+  private cancelling = false
 
   constructor(
     private readonly opts: CodexRuntimeOptions,
@@ -264,7 +272,12 @@ class ManagedThread implements AgentHandle {
     this.approvals = new CodexApprovals(
       this.rpc,
       agent.worktree,
-      (turn) => this.policy === "on-request" && this.state === "running" && turn === this.turnId && this.authorized(),
+      (turn) =>
+        this.policy === "on-request" &&
+        !this.cancelling &&
+        this.state === "running" &&
+        turn === this.turnId &&
+        this.authorized(),
       (kind) => this.emit(kind),
     )
   }
@@ -310,6 +323,15 @@ class ManagedThread implements AgentHandle {
     }
   }
 
+  private checkOpening(id?: string): void {
+    if (this.state !== "starting" || this.closed || !this.rpc.alive)
+      throw new RuntimeUnavailable(this.detail ?? "Codex became unavailable during setup. Inspect the managed thread.")
+    if (this.openingActivity.size > 16 || (id && this.openingActivity.has(id)))
+      throw new RuntimeUnavailable(
+        "Codex reported conflicting thread activity during setup. Inspect the managed thread before resuming.",
+      )
+  }
+
   async open(request: SpawnRequest | undefined, stillReserved: () => void): Promise<SpawnResult> {
     const initialized = await this.rpc.request("initialize", {
       clientInfo: { name: "opencomms", title: "OpenComms", version: VERSION },
@@ -319,7 +341,9 @@ class ManagedThread implements AgentHandle {
     this.rpc.initialized()
     this.emit("connected")
     stillReserved()
+    this.trackingAccount = true
     const account = await this.rpc.request("account/read", { refreshToken: false })
+    this.checkOpening()
     this.account =
       row(account.account) &&
       typeof account.account.type === "string" &&
@@ -334,6 +358,7 @@ class ManagedThread implements AgentHandle {
         includeTurns: false,
       })
       const prior = verifyThread(result.thread, this.agent, this.receipt)
+      this.checkOpening(prior.thread_id)
       if (prior.status === "active" || prior.status === "systemError")
         throw new RuntimeUnavailable("Codex thread is busy or unavailable. Inspect it before resuming.")
     }
@@ -394,6 +419,8 @@ class ManagedThread implements AgentHandle {
       }
     }
     const current = scopedAgent(this.opts, this.agent.id)
+    // Preserve the exact receipt above even when the host changed during the journal callback.
+    this.checkOpening(thread.thread_id)
     if (
       current.state.coordination?.stopped ||
       this.opts.canSubmit?.() === false ||
@@ -407,6 +434,7 @@ class ManagedThread implements AgentHandle {
       throw new RuntimeUnavailable(
         "The recorded Codex session changed or coordination stopped during launch. Inspect the managed thread.",
       )
+    this.openingActivity.clear()
     this.ready = true
     this.state = "idle"
     this.emit(request ? "thread_started" : "thread_resumed")
@@ -414,11 +442,14 @@ class ManagedThread implements AgentHandle {
   }
 
   health(): Partial<CodexHealth> {
+    // An owned process may still be needed for cleanup after a thread goes
+    // stale. Do not count that handle as a currently reachable managed thread.
+    const reachable = this.ready && this.rpc.alive && this.state !== "stale" && this.state !== "stopped"
     return {
-      runtime_reachable: this.ready && this.rpc.alive,
-      account_reported: this.account,
-      authentication_verified: this.account && this.modelVerified,
-      model_communication_verified: this.modelVerified,
+      runtime_reachable: reachable,
+      account_reported: reachable && this.account,
+      authentication_verified: reachable && this.account && this.modelVerified,
+      model_communication_verified: reachable && this.modelVerified,
       model: this.model,
       usage: this.usage ? { ...this.usage } : null,
       active_turn_id: this.turnId ?? null,
@@ -435,7 +466,8 @@ class ManagedThread implements AgentHandle {
   private stale(detail: string): void {
     this.state = "stale"
     this.detail = detail
-    this.approvals.clear()
+    if (this.early) this.early.invalid = true
+    this.approvals.clear("decline")
     clearTimeout(this.deadline)
     this.emit("error")
   }
@@ -457,13 +489,14 @@ class ManagedThread implements AgentHandle {
     this.deadline.unref()
   }
 
-  private complete(turn: Row): void {
+  private complete(turn: Row, earlyAuthFailure = false): void {
     if (!this.turnId || turn.id !== this.turnId) return
     const id = this.turnId
     clearTimeout(this.deadline)
     this.approvals.clear()
     this.lastTurn = id
     this.turnId = undefined
+    this.cancelling = false
     this.interrupted?.resolve(turn.status === "interrupted")
     if (this.state === "stale") return
     if (turn.status === "completed") {
@@ -478,12 +511,16 @@ class ManagedThread implements AgentHandle {
       this.emit("turn_interrupted", id)
     } else if (turn.status === "failed") {
       this.state = "failed"
-      this.detail = summaries.turn_failed
+      if (earlyAuthFailure || authFailure(turn)) {
+        this.account = false
+        this.modelVerified = false
+        this.detail = "Codex rejected authentication. Verify sign-in before explicitly restarting the managed agent."
+      } else this.detail = summaries.turn_failed
       this.emit("turn_failed", id)
     } else this.stale("Unknown Codex turn outcome. Inspect the managed thread.")
   }
 
-  private beforeAcknowledgement(summary: EarlyEvidence, method: string, params: Row) {
+  private beforeAcknowledgement(summary: EarlyEvidence, method: string | undefined, params: Row) {
     const turnEvent = method === "turn/started" || method === "turn/completed"
     const turn = turnEvent && row(params.turn) ? params.turn : undefined
     const id = turnEvent ? turn?.id : params.turnId
@@ -505,6 +542,7 @@ class ManagedThread implements AgentHandle {
       )
         summary.invalid = true
       else summary.terminal = turn.status
+      if (authFailure(turn)) summary.authFailure = true
       if (Array.isArray(turn.items) && turn.items.some(hasAnswer)) summary.answer = true
     } else if (method === "item/completed" && hasAnswer(params.item)) summary.answer = true
     else if (method === "thread/tokenUsage/updated") summary.usage = usageFrom(params.tokenUsage) ?? summary.usage
@@ -513,16 +551,51 @@ class ManagedThread implements AgentHandle {
   }
 
   private receive(method: string, params: Row, id?: RpcId): void {
+    // Account notifications apply to the App Server connection and have no thread ID.
+    if (id === undefined && method === "account/updated" && this.trackingAccount && !this.closed) {
+      // This reason explicitly indicates initial routing discovery for the same owner.
+      if (params.reason === "workspaceRoutingReady" && identifier(params.authMode)) return
+      this.account = false
+      this.modelVerified = false
+      return this.stale(
+        "Codex account changed. Verify sign-in and inspect ongoing work before explicitly restarting the managed agent.",
+      )
+    }
+    if (
+      this.state === "starting" &&
+      identifier(params.threadId) &&
+      this.openingActivity.size <= 16 &&
+      (id !== undefined ||
+        method === "thread/closed" ||
+        method === "thread/archived" ||
+        method === "turn/started" ||
+        method === "turn/completed" ||
+        (method === "thread/status/changed" && row(params.status) && params.status.type !== "idle"))
+    ) {
+      // The thread ID may still be in transit. Retain only a bounded set of IDs.
+      this.openingActivity.add(params.threadId)
+    }
     const scope = !!this.threadId && params.threadId === this.threadId
-    if (id !== undefined) return this.approvals.receive(method, params, id, scope && !this.early)
+    if (id !== undefined) {
+      if (scope && this.early) {
+        this.early.activity = true
+        // A server request can identify activity. Only a notification may
+        // contribute a completion, a model response or usage evidence.
+        this.beforeAcknowledgement(this.early, undefined, params)
+      }
+      return this.approvals.receive(method, params, id, scope && !this.early)
+    }
     if (!scope || !this.ready) return
     if (method === "thread/closed" || method === "thread/archived")
       return this.stale("Codex closed this managed thread. Verify availability before resuming.")
     if (method === "thread/status/changed" && row(params.status)) {
       if (["systemError", "notLoaded"].includes(String(params.status.type)))
         this.stale("Codex reports this managed thread unavailable. Inspect it before resuming.")
-      if (params.status.type === "active" && !this.starting && !this.turnId)
-        this.stale("Codex reports activity outside this managed turn. Verify ownership before proceeding.")
+      if (params.status.type === "active") {
+        if (this.early) this.early.activity = true
+        else if (!this.turnId)
+          this.stale("Codex reports activity outside this managed turn. Verify ownership before proceeding.")
+      }
       return
     }
     if (this.early) return this.beforeAcknowledgement(this.early, method, params)
@@ -546,14 +619,22 @@ class ManagedThread implements AgentHandle {
         this.emit("usage")
       }
     } else if (method === "model/rerouted" && identifier(params.toModel)) this.model = params.toModel
-    else if (method === "item/started" || method === "item/completed") {
+    else if (method === "item/started" || method === "item/completed" || method === "item/fileChange/patchUpdated") {
       this.approvals.observe(method, params)
       if (method === "item/completed" && hasAnswer(params.item)) this.answer = true
     } else if (method === "error") this.emit("error")
   }
 
   async deliver(framed: string): Promise<"delivered" | "failed" | "uncertain"> {
-    if (!this.authorized() || this.state !== "idle" || this.turnId || this.starting || !framed.trim()) return "failed"
+    if (
+      !this.authorized() ||
+      this.state !== "idle" ||
+      this.turnId ||
+      this.starting ||
+      this.interrupted ||
+      !framed.trim()
+    )
+      return "failed"
     const text = `OpenComms role ${this.agent.role}: ${this.agent.role_prompt}\n\n${framed}`
     if (Buffer.byteLength(JSON.stringify(text)) > 900_000) return "failed"
     const previous = this.lastTurn
@@ -602,12 +683,14 @@ class ManagedThread implements AgentHandle {
       }
       if (early.error) this.emit("error")
       if (early.terminal || result.turn.status !== "inProgress")
-        this.complete({ ...result.turn, status: early.terminal ?? result.turn.status })
+        this.complete({ ...result.turn, status: early.terminal ?? result.turn.status }, early.authFailure)
       return "delivered"
     } catch (error) {
       if (
         error instanceof CodexRpcError &&
         error.beforeExecution &&
+        this.state === "running" &&
+        !early.activity &&
         !early.turn &&
         !early.invalid &&
         !this.turnId &&
@@ -619,7 +702,7 @@ class ManagedThread implements AgentHandle {
         this.emit("error")
         return "failed"
       }
-      this.stale("Codex turn acceptance is uncertain. Inspect the managed thread before retrying.")
+      this.stale(this.detail ?? "Codex turn acceptance is uncertain. Inspect the managed thread before retrying.")
       return "uncertain"
     } finally {
       this.early = undefined
@@ -647,8 +730,13 @@ class ManagedThread implements AgentHandle {
     const ended = new Promise<boolean>((resolve) => {
       this.interrupted = { resolve }
     })
+    // Keep permissions suspended until an actual terminal event, including
+    // when the interrupt times out or the host only acknowledges the request.
+    this.cancelling = true
     try {
-      await this.rpc.request("turn/interrupt", { threadId: this.threadId, turnId: this.turnId })
+      const interrupted = this.rpc.request("turn/interrupt", { threadId: this.threadId, turnId: this.turnId })
+      this.approvals.clear("decline")
+      await interrupted
       const confirmed = await Promise.race([
         ended,
         new Promise<boolean>((resolve) => {
@@ -698,10 +786,11 @@ export function createCodexRuntime(options: CodexRuntimeOptions): CodexRuntime {
       }
     }
     const selected = agentId ? matching(agentId) : undefined
+    const resident = !agentId && [...connections.keys()].some((id) => matching(id)?.health().runtime_reachable)
     return {
       configuration_detected: configured,
       configuration_validated: validated,
-      runtime_reachable: !agentId && [...connections.keys()].some((id) => !!matching(id)),
+      runtime_reachable: resident,
       authentication_verified: false,
       account_reported: false,
       model_communication_verified: false,
@@ -709,9 +798,11 @@ export function createCodexRuntime(options: CodexRuntimeOptions): CodexRuntime {
       usage: null,
       active_turn_id: null,
       pending_approvals: null,
-      detail: validated
-        ? "Native executable validated. Launch or resume a managed agent to test connectivity."
-        : "Set OPENCOMMS_CODEX_APP_SERVER_BIN to the absolute native Codex executable. Shell wrappers are unsupported.",
+      detail: resident
+        ? "A managed Codex thread is resident. Inspect the individual agent for authentication and model evidence."
+        : validated
+          ? "Native executable validated. Launch or resume a managed agent to test connectivity."
+          : "Set OPENCOMMS_CODEX_APP_SERVER_BIN to the absolute native Codex executable. Shell wrappers are unsupported.",
       ...selected?.health(),
     }
   }
