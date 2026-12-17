@@ -14,10 +14,10 @@ opencomms doctor --json
 
 This creates two files under `opencomms-claude-desktop/` and stores the pin separately in the project's private `.opencomms/` folder. Keep that private folder outside the archive.
 
-| Generated file | What to check |
-| --- | --- |
-| `manifest.json` | MCPB manifest version `0.3`. The server runs Node with the bundled script, your selected project and `--host claude-desktop`. The environment carries your member ID and `OPENCOMMS_NO_SPAWN=1`. |
-| `server/main.mjs` | A standalone OpenComms server for stdio. It needs a compatible Node.js runtime, currently 22.14 or newer. |
+| Generated file    | What to check                                                                                                                                                                                    |
+| ----------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `manifest.json`   | MCPB manifest version `0.3`. The server runs Node with the bundled script, your selected project and `--host claude-desktop`. The environment carries your member ID and `OPENCOMMS_NO_SPAWN=1`. |
+| `server/main.mjs` | A standalone OpenComms server for stdio. It needs a compatible Node.js runtime, currently 22.14 or newer.                                                                                        |
 
 The [MCPB manifest specification](https://github.com/modelcontextprotocol/mcpb/blob/main/MANIFEST.md) describes directory selection, runtime constraints and user settings. The manifest marks the member ID as sensitive. Treat it as a routing identifier and keep it private. A member ID cannot prove a person's identity or identify a native conversation.
 
@@ -36,7 +36,7 @@ The [MCPB manifest specification](https://github.com/modelcontextprotocol/mcpb/b
 4. Select your reviewed archive, then select the same absolute project directory and enter `desktop-reviewer`. You can supply a role label. When joining, provide the role and instructions explicitly.
 5. In the intended conversation, approve the required tools and perform the [two-way verification](guides/providers.md#verify-a-reply). Use `opencomms_inbox` to preview and `opencomms_pull` to receive pending messages. Use `opencomms_send` with `to` and `reply_to` to reply. The server cannot interrupt a turn or push into an idle chat.
 
-The [MCPB project](https://github.com/modelcontextprotocol/mcpb) documents Claude Desktop integration on Windows and macOS. A platform entry in the manifest alone cannot establish that a Desktop client is available on Linux. Check the installed client and the organisation's signing requirements. Packaging locally confers no vendor review or trusted signature.
+[Anthropic lists Claude Desktop for macOS, Windows and Linux](https://support.claude.com/en/articles/10065433-installing-claude-desktop). Its Linux app is in beta for Ubuntu 22.04 LTS or Debian 12 and later on x64 and arm64. The [MCPB project](https://github.com/modelcontextprotocol/mcpb) documents Desktop integration on Windows and macOS. Confirm local extension support in the installed client. The OpenComms package has no verified Linux Desktop roundtrip. Check organisational signing requirements before installation. Local packaging confers no vendor review or trusted signature.
 
 ## Repair and uninstall
 

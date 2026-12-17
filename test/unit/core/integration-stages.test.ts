@@ -191,6 +191,21 @@ test("Integration stages only detect actual executables in absolute PATH directo
   assert.deepEqual(readdirSync(project), [])
 })
 
+test("linked OpenCode exposes a non-consuming preview and owner delivery separately from MCP pull", async (t) => {
+  const { project } = fixture(t)
+  const rows = await projectVerification(project)
+  const plugin = get(rows, "opencode")
+  assert.deepEqual(plugin.supported_capabilities, ["send", "inbox_preview", "push", "identity"])
+  assert.match(plugin.guidance.join(" "), /previews pending messages/i)
+  for (const id of ["opencode", "opencode-managed"]) {
+    const host = get(rows, id)
+    assert.match(host.requirements.join(" "), />=1\.18\.0 and <2/)
+    unverified(host)
+  }
+  assert.ok(get(rows, "codex").supported_capabilities.includes("pull"))
+  assert.deepEqual(readdirSync(project), [])
+})
+
 test("Integration stages validate static managed launch settings without running executables", async (t) => {
   const { project } = fixture(t)
   process.env.OPENCOMMS_CODEX_APP_SERVER_BIN = process.execPath

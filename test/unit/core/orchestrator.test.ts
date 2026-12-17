@@ -1700,7 +1700,7 @@ test("ensureServe: fake serve child reports listening -> ok with port; no passwo
     const fakeChild = {
       stdout: {
         on: (_: string, cb: (d: Buffer) => void) =>
-          setTimeout(() => cb(Buffer.from("opencode server listening on http://127.0.0.1:4923")), 20),
+          setTimeout(() => cb(Buffer.from("opencode server listening on http://127.0.0.1:4923\n")), 20),
         off: () => {},
       },
       stderr: { on: () => {}, off: () => {} },
@@ -1713,6 +1713,7 @@ test("ensureServe: fake serve child reports listening -> ok with port; no passwo
     const result = await ensureServe({
       projectDir: dir,
       preferredPort: 4923,
+      healthFetch: async () => Response.json({ healthy: true, version: "1.18.25" }),
       env: {},
       spawnFn: (cmd, args, spOpts) => {
         captured = { cmd, args, env: spOpts.env }
@@ -1734,11 +1735,33 @@ test("ensureServe: fake serve child reports listening -> ok with port; no passwo
 test("ensureServe: idempotent — a live existing child returns the same port without respawning", async () => {
   const dir = tmpProject()
   try {
-    const existing = { kill: () => true, killed: false, exitCode: null } as unknown as ChildProcess
+    const { EventEmitter } = await import("node:events")
+    const { PassThrough } = await import("node:stream")
+    const child = Object.assign(new EventEmitter(), {
+      stdout: new PassThrough(),
+      stderr: new PassThrough(),
+      kill: () => true,
+      killed: false,
+      exitCode: null,
+    })
+    const existing = child as unknown as ChildProcess
+    const healthFetch = async () => Response.json({ healthy: true, version: "1.18.25" })
+    const first = await ensureServe({
+      projectDir: dir,
+      preferredPort: 4924,
+      env: {},
+      healthFetch,
+      spawnFn: () => {
+        queueMicrotask(() => child.stdout.write("opencode server listening on http://127.0.0.1:4924\n"))
+        return existing
+      },
+    })
+    assert.ok(first.ok, first.detail)
     let spawned = 0
     const result = await ensureServe({
       projectDir: dir,
       preferredPort: 4924,
+      healthFetch,
       env: {},
       existing,
       existingPort: 4924,
@@ -1751,6 +1774,7 @@ test("ensureServe: idempotent — a live existing child returns the same port wi
     assert.equal(result.port, 4924)
     assert.equal(result.detail, "serve already running")
     assert.equal(spawned, 0)
+    child.emit("close")
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }
@@ -1775,6 +1799,7 @@ test("ensureServe: startup timeout kills the child and fails cleanly (no open-en
     const result = await ensureServe({
       projectDir: dir,
       preferredPort: 4925,
+      healthFetch: async () => assert.fail("No health check before a listening banner"),
       env: {},
       readyTimeoutMs: 300,
       spawnFn: () => silentChild,
@@ -1794,6 +1819,7 @@ test("ensureServe: a THROWING spawn (ENOENT class) fails cleanly without escapin
     const result = await ensureServe({
       projectDir: dir,
       preferredPort: 4926,
+      healthFetch: async () => assert.fail("No health check after failed startup"),
       env: {},
       spawnFn: () => {
         throw new Error("spawn opencode ENOENT")
@@ -1827,6 +1853,7 @@ test("ensureServe: an 'error'-event child (post-spawn error) settles without han
     const result = await ensureServe({
       projectDir: dir,
       preferredPort: 4927,
+      healthFetch: async () => assert.fail("No health check after failed startup"),
       env: {},
       readyTimeoutMs: 1500,
       spawnFn: () => errorChild,

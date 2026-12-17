@@ -52,8 +52,8 @@ export function joinCommandFor(sessionName: string, host: string = "opencode"): 
       return {
         host: hostId,
         where:
-          "Only after deploying an authenticated, project-scoped HTTPS MCP service and approving its tools in ChatGPT. The scaffold provides no service or conversation control. Use the remote MCP tool for pull delivery.",
-        command: `opencomms_join(channel="${name}", role="<role>", role_prompt="...")`,
+          "Only after deploying an authenticated, project-scoped HTTPS MCP service and approving its tools in ChatGPT. The scaffold provides no service or conversation control. Its scope helper excludes membership changes.",
+        command: `Ask the service operator to provision membership in "${name}". Only if the remote service separately offers and authorises opencomms_join, use that reviewed tool in the intended chat.`,
       }
     default:
       return {

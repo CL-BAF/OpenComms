@@ -294,6 +294,7 @@ test("a host request changed after the API approval check cannot consume the ear
   // Exercise the actual permission response code with all fetches resolved in memory.
   t.mock.method(globalThis, "fetch", async (input: URL, init: RequestInit) => {
     assert.equal(input.searchParams.get("directory"), f.deps.projectDir)
+    if (input.pathname === "/global/health") return Response.json({ healthy: true, version: "1.18.25" })
     if (input.pathname === "/session/" + sessionID)
       return Response.json({ id: sessionID, directory: f.deps.projectDir })
     if (input.pathname === "/permission") {

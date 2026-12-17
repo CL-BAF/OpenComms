@@ -11,6 +11,7 @@ test("managed OpenCode verifies recorded identity, reads busy/idle and commits a
   let aborts = 0
   const server = createServer((req, res) => {
     res.setHeader("Content-Type", "application/json")
+    if (req.url === "/global/health") return void res.end(JSON.stringify({ healthy: true, version: "1.18.23" }))
     if (req.url === "/session/owned") return void res.end(JSON.stringify({ id: "owned" }))
     if (req.url === "/session/status") return void res.end(JSON.stringify(busy ? { owned: { type: "busy" } } : {}))
     if (req.url === "/session/owned/prompt_async" && req.method === "POST") {
@@ -124,6 +125,7 @@ test("managed OpenCode permissions use the official list/reply routes and restri
   const replies: Array<{ path: string; body: unknown }> = []
   const server = createServer((req, res) => {
     res.setHeader("Content-Type", "application/json")
+    if (req.url === "/global/health") return void res.end(JSON.stringify({ healthy: true, version: "1.18.23" }))
     if (req.url === "/session/owned") return void res.end(JSON.stringify({ id: "owned" }))
     if (req.url === "/permission") {
       if (failList) {
@@ -186,6 +188,10 @@ test("managed OpenCode session creation and delivery carry the exact selected wo
   const directories: Array<string | null> = []
   const server = createServer((req, res) => {
     const url = new URL(req.url!, "http://fixture.invalid")
+    if (url.pathname === "/global/health") {
+      assert.equal(url.searchParams.get("directory"), "selected project with spaces/isolated")
+      return void res.end(JSON.stringify({ healthy: true, version: "1.18.23" }))
+    }
     directories.push(url.searchParams.get("directory"))
     res.setHeader("Content-Type", "application/json")
     if (url.pathname === "/session" && req.method === "POST")

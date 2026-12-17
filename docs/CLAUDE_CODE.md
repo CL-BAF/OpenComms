@@ -24,34 +24,46 @@ Use this guide when the user already has a Claude Code conversation open. OpenCo
 
 The [Claude Code environment reference](https://code.claude.com/docs/en/env-vars) describes `CLAUDE_CODE_SESSION_ID` in shell tools, hooks and stdio MCP subprocesses. The hook JSON also carries `session_id`. An MCP subprocess can retain the ID it received **at launch**, even after the host changes session identity. Recheck the exact member and native session after any context change. A stale or different endpoint must not inherit mail.
 
+### If the live session cannot see MCP
+
+An already approved shell tool can run `opencomms linked` inside that **same** session. This requires the native binding from step 3, one unambiguous host identity, an active channel and a normal member pin. Run from the original root. Skip the first command if already joined.
+
+```sh
+opencomms linked join review --host claude-code --role Reviewer --role-prompt "Review the agreed changes"
+opencomms linked inbox review --host claude-code --limit 1
+opencomms linked pull review --host claude-code
+```
+
+The inbox previews pending messages. Pull hands them over. To reply, follow the [existing-session procedure](engineering/v1.6.0/LINKED_HOST_REVIEW.md#manual-check-in-the-intended-sessions), including the original request ID. No background process or shell permission is added. If a native identity is unavailable, keep this route unverified. Exit 6 indicates an uncertain result. Inspect delivery before repeating anything.
+
 ### What installation changes
 
-| Project path | Purpose |
-| --- | --- |
-| `.claude/settings.json` | Project hook commands for SessionStart, UserPromptSubmit, Stop and SessionEnd. Existing unrelated hooks and settings are retained. |
-| `.mcp.json` | A project stdio server named `opencomms`. Its arguments include the absolute project directory, the server file and the `claude-code` host label. |
-| `.opencomms/claude-code-hooks.mjs` and `.opencomms/opencomms-mcp.mjs` | Standalone hook runner and MCP server copied from the installed build. |
-| `.opencomms/pins/` | Per-member routing records. Registration with `--bind-current` records the host-provided native session ID alongside the OpenComms member ID. |
+| Project path                                                          | Purpose                                                                                                                                           |
+| --------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `.claude/settings.json`                                               | Project hook commands for SessionStart, UserPromptSubmit, Stop and SessionEnd. Existing unrelated hooks and settings are retained.                |
+| `.mcp.json`                                                           | A project stdio server named `opencomms`. Its arguments include the absolute project directory, the server file and the `claude-code` host label. |
+| `.opencomms/claude-code-hooks.mjs` and `.opencomms/opencomms-mcp.mjs` | Standalone hook runner and MCP server copied from the installed build.                                                                            |
+| `.opencomms/pins/`                                                    | Per-member routing records. Registration with `--bind-current` records the host-provided native session ID alongside the OpenComms member ID.     |
 
 The installer also records local versions and ownership hashes. Keep project-specific paths, member IDs and private state out of public commits. One `.mcp.json` entry supplies one default. Registering a second ID preserves the first default. A second simultaneous client needs a distinct supported MCP configuration and its own pin. Check for a conflicting Copilot entry in the same file.
 
 ## Which changes reach a running session?
 
 - [Claude Code settings](https://code.claude.com/docs/en/settings) describe live reload for project settings including hooks. Inspect the installed definitions using the [`/hooks` menu](https://code.claude.com/docs/en/hooks). A file edit cannot replay an earlier SessionStart.
-- [Project MCP servers](https://code.claude.com/docs/en/mcp) require host approval. The [`/mcp` command](https://code.claude.com/docs/en/commands) manages known connections. A reconnect is useful for a listed server. It does not establish that the session rediscovered a newly created `.mcp.json` or picked up a changed pin. `/reload-plugins` covers plugin changes. This installer writes direct project settings.
+- [Project MCP servers](https://code.claude.com/docs/en/mcp) require host approval. The [`/mcp` command](https://code.claude.com/docs/en/commands) manages known connections. Use `/mcp reconnect opencomms` only for a listed server on [versions supporting the command](https://code.claude.com/docs/en/changelog). It does not establish that the session rediscovered a newly created `.mcp.json` or picked up a changed pin. `/reload-plugins` covers plugin changes. This installer writes direct project settings.
 - If the server is absent, approval is unavailable or the session identity differs, leave the existing conversation intact. Record the blocked step and client version. An approved hook can still handle the next eligible event for an already joined, correctly bound member. The installer and local diagnostics never start another Claude process.
 - Claude Code's [channels preview](https://code.claude.com/docs/en/channels) requires startup selection and policy approval. [MCP event subscriptions](https://code.claude.com/docs/en/mcp#subscribe-to-events-from-an-mcp-server) require a compatible host, currently v2.1.345 or later, eligible settings and explicit startup opt-in. OpenComms advertises MCP tools only. These features do not provide idle delivery through this integration.
 
 ## Hook behaviour and delivery
 
-| Event | OpenComms behaviour |
-| --- | --- |
-| `SessionStart` | Resolves the native session against project membership and pins. It can bind an already joined, unbound member if the candidate is unambiguous. It can clear staleness for the matching session and return queued peer context. |
-| `UserPromptSubmit` | Returns eligible queued messages for an already bound session when the user submits a prompt. |
-| `Stop` | Can return queued peer context before a turn ends. Claude may continue working when it receives this context. The runner skips recursive stops marked `stop_hook_active`. |
-| `SessionEnd` | Marks the matched member stale. A late prompt or Stop cannot reactivate it. |
+| Event              | OpenComms behaviour                                                                                                                                                                                                                  |
+| ------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `SessionStart`     | Resolves the native session against project membership and pins. It can bind an already joined, unbound member if the candidate is unambiguous. It can clear staleness for the matching session and return queued peer context.      |
+| `UserPromptSubmit` | Returns eligible queued messages for an already bound session when the user submits a prompt.                                                                                                                                        |
+| `Stop`             | Can return queued peer context before a turn ends. Claude may continue working when it receives this context. The runner skips recursive stops marked `stop_hook_active`.                                                            |
+| `SessionEnd`       | Marks the matched member stale when the event completes. [Claude limits cleanup time](https://code.claude.com/docs/en/hooks#sessionend). Treat this event as best effort. A late prompt or Stop cannot reactivate the stale binding. |
 
-The runner checks the installed root, working directory, native identity and project membership. It ignores subagent events and refuses ambiguous routing. It uses [hook-specific context](https://code.claude.com/docs/en/hooks) for framed peer data. Role instructions stay in channel state. The hooks do not install a persistent system prompt.
+The runner checks the installed root, working directory, native identity and project membership. It skips inputs with `agent_id` or `agent_type` and refuses ambiguous routing. [The host also supplies `agent_type` for a named main agent](https://code.claude.com/docs/en/hooks#common-input-fields), so a conversation using `--agent` can miss hook deliveries. Check MCP or the approved shell route in that exact session. It uses [hook-specific context](https://code.claude.com/docs/en/hooks) for framed peer data. Role instructions stay in channel state. The hooks do not install a persistent system prompt.
 
 A boundary hands over at most 20 messages within a 48 KiB framing budget. Use `opencomms_inbox` for a preview and `opencomms_pull` for explicit retrieval, including larger messages. OpenComms records a handover only after writing the response. A broken output pipe can leave delivery **uncertain**. Check the intended host and the original message before considering a replay. A written response cannot establish model action or operator acceptance.
 

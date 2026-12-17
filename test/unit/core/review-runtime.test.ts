@@ -207,6 +207,7 @@ test("Runtime review rejects a matching OpenCode session ID from the wrong proje
   const { projectDir, other } = fixture(t, "opencode")
   t.mock.method(globalThis, "fetch", async (input: URL) => {
     assert.equal(input.searchParams.get("directory"), projectDir)
+    if (input.pathname === "/global/health") return Response.json({ healthy: true, version: "1.18.25" })
     return Response.json({ id: "native-id", directory: other })
   })
   const api = createHttpTransport("http://127.0.0.1:65530", "fixture", "test", projectDir)
@@ -217,7 +218,11 @@ test("Runtime review rejects a matching OpenCode session ID from the wrong proje
 
 test("Runtime review rejects negative OpenCode acknowledgements even on HTTP 200", async (t) => {
   const { projectDir } = fixture(t, "opencode")
-  t.mock.method(globalThis, "fetch", async () => Response.json({ ok: false, error: "fixture" }))
+  t.mock.method(globalThis, "fetch", async (input: URL) =>
+    input.pathname === "/global/health"
+      ? Response.json({ healthy: true, version: "1.18.25" })
+      : Response.json({ ok: false, error: "fixture" }),
+  )
   const api = createHttpTransport("http://127.0.0.1:65530", "fixture", "test", projectDir)
   await assert.rejects(() => api.prompt("native-id", "fixture"))
   await assert.rejects(() => api.abort("native-id"))
@@ -444,6 +449,7 @@ test("Runtime review accepts matching OpenCode directory, identity and explicit 
   const called: string[] = []
   t.mock.method(globalThis, "fetch", async (input: URL) => {
     assert.equal(input.searchParams.get("directory"), projectDir)
+    if (input.pathname === "/global/health") return Response.json({ healthy: true, version: "1.18.25" })
     called.push(input.pathname)
     if (input.pathname.endsWith("/prompt_async")) return new Response(null, { status: 204 })
     if (input.pathname.endsWith("/abort")) return Response.json(true)
@@ -464,6 +470,7 @@ test("Runtime review keeps an explicit OpenCode model pin across creation, deliv
   const models: unknown[] = []
   t.mock.method(globalThis, "fetch", async (input: URL, init: RequestInit) => {
     assert.equal(input.searchParams.get("directory"), projectDir)
+    if (input.pathname === "/global/health") return Response.json({ healthy: true, version: "1.18.25" })
     if (input.pathname.endsWith("/prompt_async")) {
       models.push(JSON.parse(String(init.body)).model)
       return new Response(null, { status: 204 })

@@ -114,6 +114,7 @@ test("OpenCode serve remains exclusively held until close, with no credentials w
       projectDir,
       preferredPort: port,
       readyTimeoutMs: 250,
+      healthFetch: async () => Response.json({ healthy: true, version: "1.18.25" }),
       env: {},
       spawnFn(_file, _args, options) {
         launched++
@@ -162,6 +163,7 @@ test("OpenCode permission answers recheck authority after polling and reject amb
   let posts = 0
   t.mock.method(globalThis, "fetch", async (url: URL, init: RequestInit) => {
     assert.equal(url.searchParams.get("directory"), projectDir)
+    if (url.pathname === "/global/health") return Response.json({ healthy: true, version: "1.18.25" })
     if (init.method === "POST") {
       posts++
       return Response.json({ ok: false })
@@ -183,7 +185,8 @@ test("OpenCode rejects unsupported acknowledgements, oversized JSON, malformed m
   const transport = createHttpTransport("http://127.0.0.1:31981", "fixture", "fixture", projectDir)
   let calls = 0
   let response = () => Response.json({ id: "native" })
-  t.mock.method(globalThis, "fetch", async () => {
+  t.mock.method(globalThis, "fetch", async (url: URL) => {
+    if (url.pathname === "/global/health") return Response.json({ healthy: true, version: "1.18.25" })
     calls++
     return response()
   })

@@ -5,6 +5,7 @@
  */
 
 import { managedEnvironment, runtimeExecutable } from "./executable.js"
+import { checkOpenCodeV1, openCodeOrigin, OpenCodeHealthError } from "./opencode-health.js"
 import { spawn as nodeSpawn, execFileSync, type ChildProcess } from "node:child_process"
 import { existsSync } from "node:fs"
 import { isAbsolute, join, relative } from "node:path"
@@ -121,7 +122,10 @@ class HostRejection extends Error {
   }
 }
 function safeRejection(error: unknown): boolean {
-  return error instanceof HostRejection && [400, 401, 403, 404, 409, 422].includes(error.status)
+  return (
+    error instanceof OpenCodeHealthError ||
+    (error instanceof HostRejection && [400, 401, 403, 404, 409, 422].includes(error.status))
+  )
 }
 function identifier(value: unknown): value is string {
   return (
@@ -139,23 +143,41 @@ export function createHttpTransport(
   password: string,
   username = "orchestrator",
   directory?: string,
+  guard?: { signal: AbortSignal; current: () => boolean },
 ): OpencodeTransport {
-  const origin = new URL(baseUrl)
-  if (
-    !["127.0.0.1", "[::1]", "localhost"].includes(origin.hostname) ||
-    origin.protocol !== "http:" ||
-    origin.username ||
-    origin.password
-  )
-    throw new Error("OpenCode managed transport requires an HTTP loopback origin")
+  const origin = openCodeOrigin(baseUrl)
+  if (!password.trim() || /[\r\n]/.test(password) || !username.trim() || /[:\r\n]/.test(username))
+    throw new OpenCodeHealthError("Configure credentials for the selected loopback OpenCode V1 server.")
+  const authorization = basicAuthHeader(username, password)
   const headers: Record<string, string> = {
-    Authorization: basicAuthHeader(username, password),
+    Authorization: authorization,
     "Content-Type": "application/json",
   }
-  const call = async (path: string, init?: RequestInit): Promise<unknown> => {
-    const endpoint = new URL(path, baseUrl)
+  const current = () => {
+    if (guard && (guard.signal.aborted || !guard.current()))
+      throw new OpenCodeHealthError("OpenCode ownership changed. Inspect the original coordinator before retrying.")
+  }
+  const call = async (
+    path: string,
+    init?: RequestInit,
+    permission?: { latest: () => Promise<unknown>; authorize?: (request: unknown) => boolean },
+  ): Promise<unknown> => {
+    const endpoint = new URL(path, origin)
     if (directory) endpoint.searchParams.set("directory", directory)
-    const res = await fetch(endpoint, { headers, signal: AbortSignal.timeout(30_000), ...init, redirect: "error" })
+    current()
+    await checkOpenCodeV1(origin, authorization, { directory, signal: guard?.signal })
+    current()
+    if (permission) {
+      // Take the final permission snapshot after preflight. A request with
+      // the same ID may have changed while the server check was pending.
+      const latest = await permission.latest()
+      current()
+      if (permission.authorize?.(latest) === false)
+        throw new Error("Managed permission scope changed. Refresh before answering.")
+    }
+    const timeout = AbortSignal.timeout(30_000)
+    const signal = guard ? AbortSignal.any([guard.signal, timeout]) : timeout
+    const res = await fetch(endpoint, { headers, signal, ...init, redirect: "error" })
     if (!res.ok) {
       // Host bodies may contain credentials, prompt contents or tool output.
       await res.body?.cancel().catch(() => {})
@@ -279,28 +301,54 @@ export function createHttpTransport(
       }
     },
     async permissionsRespond(sessionId, permissionId, response, authorize) {
-      const pending = await this.permissionsList(sessionId)
-      if (pending === null) throw new Error("opencode permission API is unsupported by this server")
-      const reviewed = pending.find((row) => row.permission_id === permissionId)
-      if (!reviewed) throw new Error("permission request is not pending for this agent")
-      if (authorize?.(reviewed.request) === false)
-        throw new Error("Managed permission scope changed. Refresh before answering.")
-      const accepted = await call(`/permission/${segment(permissionId)}/reply`, {
-        method: "POST",
-        body: JSON.stringify({ reply: response === "allow" ? "once" : "reject" }),
-      })
+      const accepted = await call(
+        `/permission/${segment(permissionId)}/reply`,
+        {
+          method: "POST",
+          body: JSON.stringify({ reply: response === "allow" ? "once" : "reject" }),
+        },
+        {
+          authorize,
+          latest: async () => {
+            const pending = await this.permissionsList(sessionId)
+            if (pending === null) throw new Error("opencode permission API is unsupported by this server")
+            const reviewed = pending.find((row) => row.permission_id === permissionId)
+            if (!reviewed) throw new Error("permission request is not pending for this agent")
+            return reviewed.request
+          },
+        },
+      )
       if (accepted !== true) throw new Error("opencode did not confirm permission response")
     },
   }
 }
 
 /** Shared serve child; credentials stay in memory and child env only. */
-const serveOwners = new Map<string, { owner: RuntimeClaim; child: ChildProcess; port: number; digest: string }>()
+interface OwnedServe {
+  owner: RuntimeClaim
+  child: ChildProcess
+  port: number
+  digest: string
+  lifetime: AbortController
+  version?: string
+}
+const serveOwners = new Map<string, OwnedServe>()
 const serveDigest = (password: string) => createHash("sha256").update(password).digest("hex")
+
+function liveOwner(key: string, local: OwnedServe) {
+  return (
+    serveOwners.get(key) === local &&
+    !local.lifetime.signal.aborted &&
+    !local.child.killed &&
+    local.child.exitCode === null &&
+    local.owner.ownership() === "local"
+  )
+}
 
 export interface ServeLaunchResult {
   ok: boolean
   port: number
+  version?: string
   detail: string
   child: ChildProcess | null
   /** Memory-only serve auth header; never persist, log or return it through an API. */
@@ -318,6 +366,8 @@ export async function ensureServe(opts: {
   existing?: ChildProcess | null
   existingPort?: number
   readyTimeoutMs?: number
+  /** Local fixtures inject a response without opening a host connection. */
+  healthFetch?: typeof fetch
 }): Promise<ServeLaunchResult> {
   const env = opts.env ?? process.env
   const key = projectBinding(opts.projectDir)
@@ -331,11 +381,18 @@ export async function ensureServe(opts: {
     authHeader: null,
   }
   if (opts.existing && !opts.existing.killed && opts.existing.exitCode === null) {
-    if (local ? local.child !== opts.existing || local.owner.ownership() !== "local" : owner.ownership() !== "vacant")
+    if (
+      !local ||
+      !local.version ||
+      local.child !== opts.existing ||
+      !liveOwner(key, local) ||
+      local.port !== (opts.existingPort ?? opts.preferredPort)
+    )
       return unavailable
     return {
       ok: true,
-      port: opts.existingPort ?? opts.preferredPort,
+      port: local.port,
+      version: local.version,
       detail: "serve already running",
       child: opts.existing,
       authHeader: null,
@@ -343,6 +400,8 @@ export async function ensureServe(opts: {
   }
   if (!Number.isInteger(opts.preferredPort) || opts.preferredPort < 1 || opts.preferredPort > 65535)
     return { ok: false, port: 0, detail: "Select a valid local port.", child: null, authHeader: null }
+  if (opts.readyTimeoutMs !== undefined && (!Number.isFinite(opts.readyTimeoutMs) || opts.readyTimeoutMs <= 0))
+    return { ...unavailable, detail: "Select a positive startup timeout." }
   const name = resolveOpencodeBinary(env)
   const exe = opts.spawnFn ? name : runtimeExecutable(name, env)
   if (!exe)
@@ -385,9 +444,13 @@ export async function ensureServe(opts: {
     }
   }
   // Prevent unhandled child errors; readiness fails on exit or timeout.
-  child.on?.("error", () => {})
-  serveOwners.set(key, { owner, child, port: opts.preferredPort, digest: serveDigest(password) })
+  const lifetime = new AbortController()
+  const launched: OwnedServe = { owner, child, port: opts.preferredPort, digest: serveDigest(password), lifetime }
+  child.on?.("error", () => lifetime.abort())
+  child.on?.("exit", () => lifetime.abort())
+  serveOwners.set(key, launched)
   child.on?.("close", () => {
+    lifetime.abort()
     if (serveOwners.get(key)?.child === child) serveOwners.delete(key)
     void owner.release().catch(() => {})
   })
@@ -402,22 +465,42 @@ export async function ensureServe(opts: {
     return unavailable
   }
 
-  const ready = await pollServeReady(child, opts.preferredPort, opts.readyTimeoutMs ?? SERVE_READY_TIMEOUT_MS)
-  if (!ready.ok || owner.ownership() !== "local" || serveOwners.get(key)?.child !== child) {
+  const timeout = Math.min(opts.readyTimeoutMs ?? SERVE_READY_TIMEOUT_MS, SERVE_READY_TIMEOUT_MS)
+  const deadline = Date.now() + timeout
+  const ready = await pollServeReady(child, opts.preferredPort, timeout)
+  const authHeader = basicAuthHeader(username, password)
+  if (ready.ok && liveOwner(key, launched)) {
+    try {
+      const version = await checkOpenCodeV1("http://127.0.0.1:" + opts.preferredPort, authHeader, {
+        directory: opts.projectDir,
+        signal: lifetime.signal,
+        timeoutMs: deadline - Date.now(),
+        send: opts.healthFetch,
+      })
+      if (liveOwner(key, launched)) {
+        launched.version = version
+        return {
+          ok: true,
+          port: opts.preferredPort,
+          version,
+          detail: "OpenCode " + version + " ready on 127.0.0.1:" + opts.preferredPort,
+          child,
+          authHeader,
+        }
+      }
+    } catch (error) {
+      if (error instanceof OpenCodeHealthError) unavailable.detail = error.message
+    }
+  }
+  // Only the child spawned by this invocation can be retired on startup failure.
+  if (serveOwners.get(key) === launched && !child.killed && child.exitCode === null && !child.signalCode) {
     try {
       child.kill("SIGTERM")
     } catch {
-      /* best effort; nothing to orphan on a failed launch */
+      /* Retain the process claim until the corresponding close event. */
     }
-    return ready.ok ? unavailable : { ok: false, port: 0, detail: ready.detail, child: null, authHeader: null }
   }
-  return {
-    ok: true,
-    port: opts.preferredPort,
-    detail: `serve ready on 127.0.0.1:${opts.preferredPort}`,
-    child,
-    authHeader: basicAuthHeader(username, password),
-  }
+  return ready.ok ? unavailable : { ...unavailable, detail: ready.detail }
 }
 
 function defaultServeSpawn(cmd: string, args: string[], spOpts: { cwd: string; env: NodeJS.ProcessEnv }): ChildProcess {
@@ -430,7 +513,6 @@ async function pollServeReady(
   port: number,
   timeoutMs: number,
 ): Promise<{ ok: true } | { ok: false; detail: string }> {
-  let output = ""
   return new Promise((resolve) => {
     let settled = false
     const settle = (result: { ok: true } | { ok: false; detail: string }): void => {
@@ -446,12 +528,19 @@ async function pollServeReady(
       })
     }, timeoutMs)
     // Keep the timeout referenced: unref could leave the awaited promise unresolved.
-    const onLine = (chunk: Buffer | string): void => {
-      output = (output + chunk.toString()).slice(-4096)
-      if (new RegExp("listening on http://127[.]0[.]0[.]1:" + port + "(?![0-9])", "i").test(output)) {
-        settle({ ok: true })
+    // The V1 serve command prints a complete line. A chunk can end halfway
+    // through a longer port number. Never combine stdout and stderr fragments.
+    const expected = "opencode server listening on http://127.0.0.1:" + port
+    const lineReader = () => {
+      let pending = ""
+      return (chunk: Buffer | string): void => {
+        const lines = (pending + chunk.toString()).split("\n")
+        pending = lines.pop()!.slice(-4096)
+        if (lines.some((line) => line.trim() === expected)) settle({ ok: true })
       }
     }
+    const stdout = lineReader()
+    const stderr = lineReader()
     const onExit = (code: number | null): void => {
       settle({
         ok: false,
@@ -461,16 +550,18 @@ async function pollServeReady(
     const onError = () => settle({ ok: false, detail: "Serve failed to start. Verify the configured executable." })
     const cleanup = (): void => {
       clearTimeout(timer)
-      child.stdout?.off("data", onLine)
-      child.stderr?.off("data", onLine)
+      child.stdout?.off("data", stdout)
+      child.stderr?.off("data", stderr)
       child.off("exit", onExit)
+      child.off("close", onExit)
       child.off("error", onError)
       child.stdout?.resume?.()
       child.stderr?.resume?.()
     }
-    child.stdout?.on("data", onLine)
-    child.stderr?.on("data", onLine)
+    child.stdout?.on("data", stdout)
+    child.stderr?.on("data", stderr)
     child.on("exit", onExit)
+    child.on("close", onExit)
     child.on("error", onError)
   })
 }
@@ -481,13 +572,14 @@ export function createOpencodeRuntime(opts: OpencodeRuntimeOptions): AgentRuntim
   const port = opts.port
   const baseUrl = `http://127.0.0.1:${port}`
   const transports = new Map<string, OpencodeTransport>()
+  const lifetime = new AbortController()
   const root = opts.coordinatorDir ?? opts.projectDir
   const key = projectBinding(root)
   const observer = new RuntimeClaim(root, "opencode", "serve")
   const ownership = (): RuntimeOwnership => {
     const local = serveOwners.get(key)
     if (!local) return observer.ownership()
-    if (local.owner.ownership() !== "local") return "unknown"
+    if (!local.version || !liveOwner(key, local)) return "unknown"
     // The claim covers one shared serve, not each of its independently resumed sessions.
     return local.port === port && local.digest === serveDigest(env["OPENCOMMS_ORCH_SERVE_PASSWORD"] ?? "")
       ? "vacant"
@@ -495,14 +587,19 @@ export function createOpencodeRuntime(opts: OpencodeRuntimeOptions): AgentRuntim
   }
 
   const ensureTransport = (directory = opts.projectDir): OpencodeTransport => {
-    if (ownership() !== "vacant") throw new Error("OpenCode serve belongs to a different or unverified coordinator.")
+    if (lifetime.signal.aborted || ownership() !== "vacant")
+      throw new Error("OpenCode serve belongs to a different or unverified coordinator.")
     if (!env["OPENCOMMS_ORCH_SERVE_PASSWORD"]?.trim()) {
       throw new Error("serve password not configured (OPENCOMMS_ORCH_SERVE_PASSWORD is empty)")
     }
     if (opts.transport) return opts.transport
     let transport = transports.get(directory)
     if (!transport) {
-      transport = createHttpTransport(baseUrl, env["OPENCOMMS_ORCH_SERVE_PASSWORD"] ?? "", "orchestrator", directory)
+      const selected = serveOwners.get(key)
+      transport = createHttpTransport(baseUrl, env["OPENCOMMS_ORCH_SERVE_PASSWORD"] ?? "", "orchestrator", directory, {
+        signal: selected ? AbortSignal.any([lifetime.signal, selected.lifetime.signal]) : lifetime.signal,
+        current: () => serveOwners.get(key) === selected && ownership() === "vacant",
+      })
       transports.set(directory, transport)
     }
     return transport
@@ -567,11 +664,18 @@ export function createOpencodeRuntime(opts: OpencodeRuntimeOptions): AgentRuntim
     ownership,
     detect(): RuntimeDetectResult {
       const binary = runtimeExecutable(exe, env)
+      const selected = serveOwners.get(key)
+      const version = selected && ownership() === "vacant" ? selected.version : undefined
       return {
         available: !!binary,
-        detail: binary
-          ? "OpenCode executable located. Host version, account and response remain unverified."
-          : "Set OPENCOMMS_OPENCODE_BIN to an accessible native OpenCode executable.",
+        ...(version ? { version } : {}),
+        detail: version
+          ? "Owned OpenCode " +
+            version +
+            " reported at startup. Provider authentication and model response remain unverified."
+          : binary
+            ? "OpenCode executable located. Requires V1 >=1.18.0 and <2. Host version, account and response remain unverified."
+            : "Set OPENCOMMS_OPENCODE_BIN to an accessible native OpenCode executable.",
         providers: [],
       }
     },
@@ -631,6 +735,7 @@ export function createOpencodeRuntime(opts: OpencodeRuntimeOptions): AgentRuntim
       }
     },
     async shutdownNode() {
+      lifetime.abort()
       transports.clear()
     },
   }

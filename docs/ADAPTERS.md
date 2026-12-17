@@ -1,116 +1,55 @@
-# OpenComms Adapters
+# OpenComms adapters
 
-Adapters translate between one host and the host-neutral Core
-(`src/core/*`). Adapters contain ONLY host translation logic — channel
-logic, routing, persistence, and safety live in Core.
+Start with [provider setup](guides/providers.md) for commands and [integration verification](INTEGRATION_VERIFICATION.md) for evidence and prerequisites. This page explains which component owns each operation.
 
-## The adapter contract
+| Component                                             | Responsibility                                                                                                                                                                                      |
+| ----------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| [Core](../src/core/engine.ts)                         | Channel membership, roles, routing, budgets, queues and delivery decisions.                                                                                                                         |
+| [Host contract](../src/hosts/contract.ts)             | Interfaces for host identity, session checks, push, pull, lifecycle and shutdown. Optional methods depend on the host. A missing or inconclusive session lookup cannot establish a native identity. |
+| [OpenCode V1 plugin](../src/plugin.ts)                | Links the current root session, applies role instructions and handles host events. The [delivery controller](../src/hosts/opencode/delivery.ts) submits only for an eligible local idle recipient.  |
+| [MCP stdio entry](../src/mcp/main.ts)                 | Exposes project-local tools for one configured member. Claude Code and Gemini CLI can also receive messages at supported hook boundaries.                                                           |
+| [Integration manager](../src/integrations/manager.ts) | Detects, installs, verifies, updates, repairs and, where implemented, uninstalls registered project integrations.                                                                                   |
+| [Managed runtimes](../src/orchestrator/runtimes/)     | Run explicitly authorised OpenCode V1, Codex App Server or configured ACP agents. The active controller owns lifecycle and permission decisions.                                                    |
 
-`src/hosts/contract.ts` defines `OpenCommsHostAdapter`:
+[Static host profiles](../src/hosts/profiles.ts) describe potential host features, including features that require a separate opt-in. A projection such as `roleInjection` does not demonstrate that a particular installed client received role instructions. Use [connector verification](../src/integrations/verification.ts) for local observations and [managed capabilities](../src/orchestrator/managed-capabilities.ts) for operations implemented by a managed adapter. Check the actual endpoint before dispatch.
 
-- `initialize(ctx)` — MUST fail closed when identity cannot be verified.
-- `getCurrentSession?()` — identity of the current host session/thread
-  (`SessionIdentity`), or null when the host exposes none.
-- `verifySession?(id)` — `true` verified / `false` verified-invalid /
-  **`null` = CANNOT VERIFY = FAIL CLOSED** (core refuses membership
-  mutations on null).
-- `deliverMessage?` — PUSH delivery; returns `DeliveryOutcome`
-  (`delivered | failed | requeued | unsupported`). Adapters never fake
-  success.
-- `pullMessages?` — PULL retrieval.
-- `subscribeLifecycle?` — host lifecycle events.
-- `shutdown()` — idempotent.
+## Identity and scope
 
-`HostCapabilities.roleInjection` is an enum, not a boolean:
-`system-prompt` (persistent per-session instructions — OpenCode) |
-`hook-boundary` (injected at hook fire points) | `none`.
+A channel member's `session_id` is the OpenComms routing key. Its `host_session_id`, when available, records the native conversation. A managed agent also has a separate agent ID. A process ID identifies a process for its lifetime. None of these values grants operator authority.
 
-Host capability profiles live in `src/hosts/profiles.ts` (single source of
-truth; see docs/CAPABILITIES.md for the full matrix with citations).
+- **Linked OpenCode V1** uses its root session ID for both the route and the native ID. The plugin checks the session, project and working directory. Existing members of legacy origin can have `host: "generic"`. Never create an adapter registration with that host label.
+- **MCP** selects one routing member through `OPENCOMMS_MEMBER_ID` in the server environment. `opencomms install-member` writes `.opencomms/pins/<member>.json` containing the exact host and project binding. For supported project settings it can fill the initial placeholder. Another registration keeps the existing default. Use distinct configurations for simultaneous clients, or an explicitly supported existing-session fallback.
+- **Native binding** adds a host identity check for Claude Code or Codex. A configured native binding requires a matching identity in the calling process. A stale, missing, conflicting or ambiguous binding needs operator review. The server reads the actual host environment. Supplying tool arguments cannot choose a sender. The registration command and native binding alone do not join a channel.
+- **Compatibility** includes legacy `.opencomms/member-pin.json` records and an environment-only MCP configuration when no matching disk pin exists. An environment value cannot override a conflicting on-disk host or native reservation. Neither compatibility path alone is sufficient for `opencomms linked`, which requires a unique, native-bound per-member record in the current project. Treat local pins, project state and the host environment as private operator-controlled data.
+- **Hooks** receive the host's session identity. A qualifying SessionStart can bind an already joined, unambiguous member. Gemini's MCP connection remains member-scoped. A hook session ID does not give the MCP client native session control.
+- **Claude Desktop and manual profiles** have member-scoped tools. Avoid sharing one member among conversations. **ChatGPT** has a local deployment preflight only. A separate authenticated service must bind each principal to the permitted project and membership.
 
-**Member `host` values**: adapters pass an explicit host label
-(`opencode`, `claude-code`, `claude-desktop`, `codex`, `chatgpt`,
-`chatgpt-codex`). The literal value `generic` is the non-adapter fallback
-used by legacy/direct core callers — it is NEVER a valid adapter id, and
-production adapters must always pass an explicit host.
+See [identity checks](../src/mcp/identity.ts) and [registration](../src/integrations/member-registration.ts). A current pin can permit an explicit create or join before the member has a roster entry. Removal ends access to that membership. It does not delete the pin or terminate the host. Project boundaries and restrictions on conflicting memberships still apply.
 
-## Member identity models
+## Installation and recovery
 
-OpenComms routes by its own opaque member ids (`sess_*`). Host identities
-live in `member.host_session_id` and are NEVER used for routing.
+Run `opencomms doctor --json` from the intended root. Registered integrations report `absent`, `installed`, `outdated` or `broken`. An unresolved member placeholder requires an explicit registration. Inspect the proposed changes before using `opencomms doctor --fix`. A repair cannot select a conversation, authenticate a provider or grant project trust.
 
-- **OpenCode**: identity = the real OpenCode `ctx.sessionID`; child-session
-  checks are adapter-side (fail closed on SDK lookup errors).
-- **MCP hosts (Claude Code / Desktop / Codex — the pinned model)**: each MCP
-  server process serves EXACTLY ONE member. The installer pins the member
-  id:
-  - `<project>/.opencomms/member-pin.json` — hook-side identity source
-    (Claude Code hook commands carry no env block; the file is the
-    production path). Machine-local identity data, same trust boundary as
-    state.json.
-  - `OPENCOMMS_MEMBER_ID` env in .mcp.json / config.toml — MCP-tool
-    identity; env wins when present (override/multi-instance path).
-  - `authorizeMember` validates the pin against the LIVE roster on every
-    call: unpinned => denied; kicked member => pin immediately dead.
-  - Tool arguments NEVER choose an identity — `to=`/`target=` name only
-    OTHER members.
-- **Claude Code namespace bridge**: hooks observe Claude's own session ids
-  while MCP routes by member id. The SessionStart hook binds an UNBOUND
-  pinned member to the live Claude session id (`member.host_session_id`),
-  and delivery hooks resolve member-by-host-session (fail-closed on
-  ambiguity). Env pin > pin file, then host_session_id index.
+The manager serialises mutations with a project writer lock. Version metadata lives in `.opencomms/integration.json`. Generated files can have separate ownership records under `.opencomms/owned-files/`. A matching version alone cannot establish file integrity. The [OpenCode installer](../src/cli/install-opencode.ts) checks the bundle and ownership evidence before replacing the plugin. A comment mentioning OpenComms grants no ownership. Preserve edited files and inspect conflicts before reinstalling. Installing, repairing or removing an integration is separate from deleting project history or changing membership.
 
-## Per-host notes
+## Local MCP tools
 
-Detailed pages: [CLAUDE_CODE.md](CLAUDE_CODE.md),
-[CLAUDE_DESKTOP.md](CLAUDE_DESKTOP.md), [CODEX.md](CODEX.md),
-[CHATGPT.md](CHATGPT.md), [OPENCODE.md](OPENCODE.md).
+The table describes the [OpenComms tool set](../src/mcp/opencomms-tools.ts). Each tool name below has the `opencomms_` prefix. Check `tools/list` on the actual server and keep host permission prompts enabled. A manual profile exports tools with side effects, including channel lifecycle operations. It is not a read-only connection.
 
-## Integration lifecycle (M1–M3)
+| Tools                                       | Meaning and limits                                                                                                                                                        |
+| ------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `create`, `join`                            | Create a requested new channel or join an existing one under the configured member. Use the chosen role label and explicit `role_prompt`.                                 |
+| `send`                                      | Queue an explicit message. Use `to` for one peer or `broadcast` to address the other members. Use `reply_to` with the original message ID for a correlated response.      |
+| `status`, `history`, `inbox`                | Read member-visible rosters, channel history or pending mail. An empty inbox can mean the message already arrived. Check history and the receiving client.                |
+| `pull`                                      | Claim eligible messages and write framed, untrusted peer data. Settlement checks the exact delivery attempt after the write. Inspect uncertain outcomes before resending. |
+| `pause`, `resume`                           | Control delivery on a channel. These tools do not reopen a provider conversation.                                                                                         |
+| `update_role`, `disconnect`                 | Update the caller's role instructions or leave the channel.                                                                                                               |
+| `kick`                                      | Requires an admin-enabled instance and channel coordinator authority. The first current member is coordinator regardless of role name.                                    |
+| `save_session`, `resume_session`, `archive` | Save or inspect authorised channel history and resume an eligible archive. Provider sessions have separate lifecycles.                                                    |
+| `delete_session`                            | Destructive operation requiring explicit confirmation and permission. Saved-channel deletion belongs to the operator.                                                     |
 
-Every host also has a project-integration lifecycle behind the common
-`HostIntegration` abstraction (`src/integrations/types.ts`), registry
-(`src/integrations/registry.ts`) and manager (`src/integrations/manager.ts`):
-`detect / install / update / repair / verify / uninstall?` — adapters WRAP the
-existing per-host installers (`src/cli/install-opencode.ts`,
-`src/adapters/*/install.ts`), never rewrite them. Version markers live in
-`<project>/.opencomms/integration.json`; all mutating ops run under the
-manager's `runGuarded` (in-process mutex + `StateStore.withLock`), markers are
-never written on `ok:false`, and uninstall is files-first / marker-last so a
-failed uninstall never leaves a marker over removed artifacts. The CLI
-(`opencomms doctor [--fix]`) and the GUI (`/api/integrations*`) consume the
-SAME backend; detection status is `absent | installed | outdated | broken`.
+The [orchestration tools](../src/mcp/orchestrator-tools.ts) also cover agent, task, event and project-context access. Task reports require the committed assignment and matching route. The operator retains evidence review and acceptance. Standalone MCP omits managed creation, stop and restart from discovery. Use the active project controller for these actions. Host approval, a node owner's confirmation and final task acceptance are separate decisions. Never pass operator credentials through peer messages.
 
-Known detection heuristics (documented per Reviewer P3-8):
-- OpenCode foreign-plugin guard: `plugin.js` content is matched against
-  `/opencomms/i` to classify the file as OpenComms-owned. A third-party
-  plugin that legitimately contains the word "opencomms" false-negatives
-  (treated as ours), and a minified/foreign file without the word
-  false-positives (reported broken instead of foreign). Accepted heuristic;
-  the file remains OpenComms-owned property at that path.
-- Claude Code / Codex placeholder detection: the literal
-  `OPENCOMMS_MEMBER_ID = "<set by: opencomms install-member>"` env value is
-  NEVER treated as installed evidence — it reports `broken` with
-  `PLACEHOLDER_ISSUE` (structural constant shared with doctor) until
-  `opencomms install-member` binds a real member.
+## Provider instructions
 
-## Shared MCP tool surface (all MCP hosts)
-
-Registered per pinned-member instance by `src/mcp/opencomms-tools.ts`:
-
-| Tool | Mutates | Notes |
-|---|---|---|
-| opencomms_create / join | yes | bootstrap: allowed for a pinned-but-not-rostered member |
-| opencomms_send | yes | `to`/`broadcast`; never sends as another member |
-| opencomms_status | no | member-scoped |
-| opencomms_inbox | no | PREVIEW ONLY (does not consume) |
-| opencomms_pull | yes | drains + marks delivered + UNTRUSTED framing |
-| opencomms_history | no | member-scoped |
-| opencomms_pause / resume | yes | channel-wide |
-| opencomms_update_role | yes | own role only |
-| opencomms_disconnect | yes | leaves channel; state retained |
-| opencomms_kick | yes | **admin instances only** (desktop-facing default OFF) |
-
-All mutating calls run under the cross-process state lock; reads are
-lock-free. `opencomms_kick` follows the engine's channel-coordinator policy;
-the first current member is the coordinator, independent of its role label.
+[Claude Code](CLAUDE_CODE.md), [Codex](CODEX.md), [OpenCode V1](OPENCODE.md), [Gemini CLI](guides/providers.md#gemini-cli), [Claude Desktop](CLAUDE_DESKTOP.md), [ChatGPT](CHATGPT.md), [manual MCP profiles](MCP_PROFILES.md) and [configured ACP](INTEGRATION_VERIFICATION.md#configured-acp-managed-mode).
