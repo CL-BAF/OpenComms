@@ -43,6 +43,7 @@ import {
   taskViews,
   taskRecipient,
   taskDispatchContent,
+  dispatchSizeIssue,
   validTaskChannel,
   commitTaskDispatch,
   commitTaskHandoff,
@@ -107,11 +108,13 @@ const stopped = (): ApiResult => ({
 })
 const unsupported = (message: string): ApiResult => ({ ...fail(message), code: "unsupported" })
 
+const withdrawnReason = "Assignment withdrawn when the task closed."
 function revokePending(engine: TaskEngineSnapshot, recipient: string, messageId: string | null): boolean {
   if (!messageId) return false
   const message = engine.messages[messageId]
   if (!message || message.recipient_session_id !== recipient || message.delivery_status !== "pending") return false
   message.delivery_status = "rejected"
+  message.delivery_error = withdrawnReason
   if (engine.queues) engine.queues[recipient] = (engine.queues[recipient] ?? []).filter((id) => id !== messageId)
   return true
 }
@@ -1611,11 +1614,14 @@ export class OrchestratorApi {
       ownership: [...new Set((task["ownership"] as string[] | undefined) ?? [])],
       max_review_rounds: Number(maxReviewRounds),
     }
-    const requestFingerprint = createHash("sha256").update(JSON.stringify(metadata)).digest("hex")
+    const requestFingerprint = createHash("sha256")
+      .update(JSON.stringify({ ...metadata, channel_id: body.channel_id, expected_agent: body.expected_agent }))
+      .digest("hex")
     if (containsCredential(body, this.deps.servePassword()))
       return fail("Task content must not contain the coordinator credential; remove it before assigning work.")
 
     const state = this.deps.loadOrchestrator()
+    if (state.recovery_required) return fail("Recover project state before assigning tasks.")
     if (requestId !== null) {
       if (state.tasks?.some((t) => t.reassignments?.some((r) => r.request_id === requestId)))
         return fail("request_id was already used for a task handoff; use a distinct assignment operation id.")
@@ -1683,6 +1689,8 @@ export class OrchestratorApi {
     const assigned = await this.deps.withLock(() => {
       const fresh = this.deps.loadOrchestrator()
       const channelState = this.deps.loadChannelEngineState()
+      if (fresh.recovery_required || channelState.recovery_required)
+        return fail("Recover project state before assigning tasks.")
       if (containsCredential(body, fresh.trust.owner_confirm_token))
         return fail("Remove the owner credential from this assignment.")
       fresh.tasks = taskViews(fresh.tasks ?? [], channelState.messages, fresh.agents, fresh.local_node_id)
@@ -1751,6 +1759,8 @@ export class OrchestratorApi {
         request_fingerprint: requestFingerprint,
         legacy: false,
       }
+      const sizeIssue = dispatchSizeIssue(taskDispatchContent(taskRecord))
+      if (sizeIssue) return fail(sizeIssue)
       const blockers = dependencyBlockers(taskRecord, fresh.tasks)
       if (blockers.length)
         return fail(`Dependencies must be verified complete before assignment: ${blockers.join(", ")}.`)
@@ -1792,6 +1802,10 @@ export class OrchestratorApi {
     const constraints = indexTaskConstraints(state.tasks ?? [])
     const tasks = taskViews(state.tasks ?? [], engineState.messages, state.agents, state.local_node_id).map((t) => ({
       ...t,
+      assignment_withdrawn:
+        !!t.message_id &&
+        engineState.messages[t.message_id]?.delivery_status === "rejected" &&
+        engineState.messages[t.message_id]?.delivery_error === withdrawnReason,
       // Backward compatible delivery alias; clients must label it Delivery.
       status: t.delivery_state === "acknowledged" ? "acked" : t.delivery_state,
       dependency_blockers: dependencyBlockers(t, state.tasks ?? [], constraints),
@@ -1864,6 +1878,10 @@ export class OrchestratorApi {
     return pass("ok", {
       task,
       ...history,
+      active_count: tasks.filter((t) => !["verified_complete", "failed", "cancelled"].includes(t.execution_state))
+        .length,
+      owner_name: state.agents.find((a) => a.id === task.agent_id)?.name,
+      assignment_withdrawn: task.assignment_withdrawn,
       transitions,
       handoff,
       messages: recent,
@@ -1961,6 +1979,8 @@ export class OrchestratorApi {
           task_id: taskId,
           agent_id: agentId,
           channel: body["channel"] ?? null,
+          channel_id: body.channel_id,
+          expected_agent: body.expected_agent,
           expected_revision: body["expected_revision"],
           reason,
           handoff_confirmed: body["handoff_confirmed"] === true,
@@ -1971,6 +1991,8 @@ export class OrchestratorApi {
     const result = await this.deps.withLock(() => {
       const state = this.deps.loadOrchestrator()
       const engine = this.deps.loadChannelEngineState()
+      if (state.recovery_required || engine.recovery_required)
+        return fail("Recover project state before handing off work.")
       if (containsCredential(body, state.trust.owner_confirm_token))
         return fail("Remove the owner credential from this task handoff.")
       state.tasks = taskViews(state.tasks ?? [], engine.messages, state.agents, state.local_node_id)
@@ -2051,8 +2073,14 @@ export class OrchestratorApi {
         )
       const channel = typeof body["channel"] === "string" ? body["channel"].trim().toLowerCase() : task.channel
       if (!validTaskChannel(channel)) return fail("Choose an explicit existing channel for the handoff.")
-      if (body.channel_id !== undefined && engine.channels?.[channel]?.id !== body.channel_id)
-        return fail("Channel identity changed. Review the handoff before continuing.")
+      const expected = body.channel_id === undefined && channel === task.channel ? task.channel_id : body.channel_id
+      if (
+        (expected !== undefined && engine.channels?.[channel]?.id !== expected) ||
+        (expected === undefined && channel === task.channel && !task.channel_id)
+      )
+        return fail(
+          "Channel identity changed. Review the handoff and provide the current channel_id before continuing.",
+        )
       const now = Date.now()
       const handoff: TaskReassignment = {
         request_id: requestId,
@@ -2078,6 +2106,8 @@ export class OrchestratorApi {
         task,
         `Operator handoff from ${task.owner ?? "unknown"} to ${agent.id}: ${reason}\nOperation: ${requestId}\nRead prior evidence, ownership, and context using task_get(${taskId}) and project_context.`,
       )
+      const sizeIssue = dispatchSizeIssue(content)
+      if (sizeIssue) return fail(sizeIssue)
       const sent = commitTaskHandoff(this.deps, state, engine, task, agent, handoff, content)
       if (!sent.ok) return fail(`${sent.message} (handoff ${requestId})`)
       return pass(`Task ${taskId} handed to ${agent.name}; existing ownership and evidence retained.`, {

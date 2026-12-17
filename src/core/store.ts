@@ -20,6 +20,7 @@ export { LOCK_TIMEOUT_MS, LOCK_STALE_MS } from "./project-lock.js"
 import {
   DEFAULT_MAX_MEMBERS,
   MAX_MEMBERS_CEILING,
+  MAX_MESSAGE_CHARS,
   LEGACY_HOST_ID,
   LEGACY_STATE_DIR,
   MIGRATION_MARKER,
@@ -138,7 +139,7 @@ export function isValidEnvelope(msg: unknown, id: string): boolean {
     ROLE_PATTERN.test(msg.recipient_role) &&
     Number.isFinite(msg.timestamp) &&
     typeof msg.content === "string" &&
-    msg.content.length <= 100_000 &&
+    msg.content.length <= MAX_MESSAGE_CHARS &&
     typeof msg.message_type === "string" &&
     ["manual", "review_request", "review_response", "system"].includes(msg.message_type) &&
     safeKey(msg.correlation_id) &&

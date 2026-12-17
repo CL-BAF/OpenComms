@@ -3,6 +3,7 @@ import { createHash, randomUUID } from "node:crypto"
 import {
   DEFAULT_MAX_MEMBERS,
   MAX_MEMBERS_CEILING,
+  MAX_MESSAGE_CHARS,
   VALID_SENDER_MESSAGE_TYPES,
   type Channel,
   type ChannelSummary,
@@ -1069,7 +1070,7 @@ function enqueueMessage(state: State, input: SendInput, senderSessionId: string,
   )
     return fail("Invalid target, broadcast, description or reply identifier.")
   if (typeof input.content !== "string" || !input.content.trim()) return fail("Message content is required.")
-  if (input.content.length > 100_000) return fail("Message content is too large (max 100,000 characters).")
+  if (input.content.length > MAX_MESSAGE_CHARS) return fail("Message content is too large (max 100,000 characters).")
 
   // Message-type whitelist. "system" is a reserved internal marker and may
   // never be set by a sender; anything unrecognized is rejected outright

@@ -26,6 +26,7 @@ import {
   commitTaskDispatch,
   commitTaskHandoff,
   taskDispatchContent,
+  dispatchSizeIssue,
   type TaskRecord,
   type TaskSchedule,
   type TaskEngineSnapshot,
@@ -294,6 +295,8 @@ interface QueueEntry {
   revision: number
   retry_at: number | null
   eligible_agents: string[]
+  /** Explicit selection can bypass only preference, retry and confirmation gates. */
+  manual_agents?: string[]
   fallback: boolean
   reason?: string
 }
@@ -418,6 +421,21 @@ export function assignmentIssue(
   )
 }
 
+const fallbackReason = "The previous owner was unavailable before any delivery attempt."
+function fallbackContent(task: TaskRecord, agent: AgentRecord) {
+  return taskDispatchContent(
+    task,
+    "Scheduled handoff from " +
+      task.owner +
+      " to " +
+      agent.id +
+      ". " +
+      fallbackReason +
+      " Review task_get(" +
+      task.task_id +
+      ") before starting.",
+  )
+}
 function inspect(
   state: OrchestratorState,
   engine: TaskEngineSnapshot,
@@ -522,11 +540,14 @@ function inspect(
     else if (!channel || channel.id !== task.channel_id || channel.lifecycle !== "active")
       hold(entry, "The original channel is unavailable. Verify its identity.")
     else if (channel.paused !== false) hold(entry, "The channel is paused or its state is unknown.")
-    else if (!manual && (schedule.requires_confirmation || schedule.attempts >= policy.max_attempts))
-      hold(entry, "Review the previous attempts or restored plan and explicitly select an eligible agent.")
-    else if (!manual && schedule.retry_at !== null && now < schedule.retry_at)
-      hold(entry, "Retry backoff is active after a confirmed dispatch refusal.")
     else {
+      const confirmation = !manual && (schedule.requires_confirmation || schedule.attempts >= policy.max_attempts)
+      const waiting = !manual && schedule.retry_at !== null && now < schedule.retry_at
+      const sizeIssue = dispatchSizeIssue(taskDispatchContent(task))
+      if (sizeIssue) {
+        hold(entry, sizeIssue)
+        continue
+      }
       const parents = dependencyBlockers(task, tasks, constraints)
       if (parents.length) {
         hold(entry, "Awaiting verified dependencies " + parents.join(", "))
@@ -539,7 +560,25 @@ function inspect(
       }
       const linked = perChannel.get(task.channel) ?? idle.filter((a) => taskRecipient(engine, a, task.channel))
       perChannel.set(task.channel, linked)
-      const candidates = linked.filter((a) => {
+      const compatible = linked.filter((a) => !assignmentIssue(task, a, projectDir, byId))
+      if (
+        pending &&
+        !manual &&
+        policy.enabled &&
+        !policy.paused &&
+        !stopped(state, engine) &&
+        live.length < policy.concurrency
+      )
+        entry.manual_agents = rank(compatible, schedule, history, true)
+      if (confirmation) {
+        hold(entry, "Review the previous attempts or restored plan and explicitly select an eligible agent.")
+        continue
+      }
+      if (waiting) {
+        hold(entry, "Retry backoff is active after a confirmed dispatch refusal.")
+        continue
+      }
+      const candidates = compatible.filter((a) => {
         if (manual && a.id !== manual.agent_id) return false
         if (
           !manual &&
@@ -548,9 +587,14 @@ function inspect(
             (schedule.last_agent_id && schedule.last_agent_id !== a.id))
         )
           return false
-        return !assignmentIssue(task, a, projectDir, byId)
+        return true
       })
-      entry.eligible_agents = rank(candidates, schedule, history, policy.fallback)
+      const fits = fallback ? candidates.filter((a) => !dispatchSizeIssue(fallbackContent(task, a))) : candidates
+      if (candidates.length && !fits.length) {
+        hold(entry, "The scheduled handoff exceeds 100,000 characters. Review its scope.")
+        continue
+      }
+      entry.eligible_agents = rank(fits, schedule, history, policy.fallback)
       if (!entry.eligible_agents.length)
         hold(
           entry,
@@ -628,7 +672,7 @@ function performDispatch(
   const recipient = taskRecipient(engine, agent, task.channel)!
   if (fallback) {
     const request_id = "fallback_" + randomBytes(12).toString("hex")
-    const reason = "The previous owner was unavailable before any delivery attempt."
+    const reason = fallbackReason
     const handoff: TaskReassignment = {
       request_id,
       request_fingerprint: fingerprint([request_id, task.task_id, task.revision, agent.id]),
@@ -649,18 +693,7 @@ function performDispatch(
       message_id: null,
       blocker: null,
     }
-    const content = taskDispatchContent(
-      task,
-      "Scheduled handoff from " +
-        task.owner +
-        " to " +
-        agent.id +
-        ". " +
-        reason +
-        " Review task_get(" +
-        task.task_id +
-        ") before starting.",
-    )
+    const content = fallbackContent(task, agent)
     return commitTaskHandoff(deps, state, engine, task, agent, handoff, content, refused)
   }
   task.agent_id = agent.id
@@ -732,6 +765,10 @@ export function createScheduler(deps: SchedulerDeps) {
       )
         return fail("Every preferred agent must belong to this local project.")
       const tasks = planTasks(intent, channel.id)
+      for (const task of tasks) {
+        const sizeIssue = dispatchSizeIssue(taskDispatchContent(task))
+        if (sizeIssue) return fail(sizeIssue)
+      }
       if (state.tasks.length + tasks.length > MAX_TASKS)
         return fail("The task limit would be exceeded. Preserve existing history before creating further work.")
       state.tasks.push(...tasks)
@@ -750,10 +787,14 @@ export function createScheduler(deps: SchedulerDeps) {
   return {
     status(): ApiResult {
       const { state, engine } = snapshot()
+      if (state.recovery_required || engine.recovery_required)
+        return fail("Recover the project before checking scheduler status.")
       return pass("Scheduler status.", inspect(state, engine, deps.projectDir, clock()))
     },
     workflows(): ApiResult {
-      const { state } = snapshot()
+      const { state, engine } = snapshot()
+      if (state.recovery_required || engine.recovery_required)
+        return fail("Recover the project before inspecting workflows.")
       return pass("Workflow templates and stages.", {
         templates: structuredClone(WORKFLOW_TEMPLATES),
         workflows: workflowSummaries(state.tasks),

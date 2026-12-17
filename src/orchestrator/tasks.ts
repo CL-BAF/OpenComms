@@ -1,6 +1,6 @@
 /** Durable task execution and compact project context, held in orchestrator.json. */
 import { randomBytes } from "node:crypto"
-import type { Channel } from "../core/types.js"
+import { MAX_MESSAGE_CHARS, type Channel } from "../core/types.js"
 import type { AgentRecord, OrchestratorState } from "./state.js"
 import { validWorkflowStage, type WorkflowStage } from "./workflows.js"
 
@@ -124,6 +124,7 @@ export interface TaskRecord {
 }
 export interface TaskMessage {
   attempts?: number
+  delivery_error?: string
   message_id: string
   channel_id: string
   sender_session_id: string
@@ -504,6 +505,14 @@ type DispatchResult =
   | { ok: true; message_id: string; channel_id: string; recipient_session_id: string }
   | { ok: false; message: string; uncertain: boolean }
 
+export function dispatchSizeIssue(content: string): string | null {
+  if (content.length <= MAX_MESSAGE_CHARS) return null
+  return (
+    "The framed task exceeds 100,000 characters by " +
+    (content.length - MAX_MESSAGE_CHARS) +
+    ". Shorten its description, criteria, ownership or handoff before dispatch."
+  )
+}
 export function taskDispatchContent(task: TaskRecord, handoff?: string): string {
   const details = [task.title, task.body]
   if (task.workflow)

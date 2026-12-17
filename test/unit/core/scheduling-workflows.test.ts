@@ -27,7 +27,13 @@ import { MAX_TASKS, type TaskRecord } from "../../../src/orchestrator/tasks.js"
 import { workflowStages, workflowSummaries } from "../../../src/orchestrator/workflows.js"
 
 type Args = Record<string, unknown>
-type Entry = { task_id: string; eligible_agents: string[]; reason?: string; retry_at: number | null }
+type Entry = {
+  task_id: string
+  eligible_agents: string[]
+  manual_agents?: string[]
+  reason?: string
+  retry_at: number | null
+}
 type Assignment = { task_id: string; agent_id: string; message_id: string; fallback: boolean; dispatch_state?: string }
 type Summary = SchedulerSettings & {
   active: number
@@ -813,4 +819,34 @@ test("planning binds the selected channel and manual scheduling checks the revie
   assert.equal(f.task(plan.task_id).dispatch_state, "planned")
   const assigned = await f.schedule({ ...manual, expected_agent: managedRevision(f.builder) })
   assert.equal(assigned[0]?.agent_id, f.builder.id)
+})
+
+test("explicit assignment lists only compatible idle workers and respects planning and pause gates", async (t) => {
+  const f = fixture(t)
+  const large = Array.from({ length: 64 }, (_, i) => "long".repeat(490) + i)
+  for (const key of ["acceptance_criteria", "ownership"]) {
+    const input = { channel: "team", description: "Review", [key]: large }
+    const limit = key === "ownership" ? /12,000/ : /60,000/
+    assert.match((await f.scheduler.plan(input)).message, limit)
+    assert.match((await f.scheduler.createWorkflow({ ...input, template: "plan" })).message, limit)
+  }
+  assert.equal(f.store.load().tasks.length, 0)
+  const { task } = await f.plan({ required_role: f.builder.role, preferred_agents: [f.reviewer.id] })
+  const { task_id: dependent } = await f.plan({ dependencies: [task.task_id] })
+  const find = (id: string) => [...f.status().ready, ...f.status().blocked].find((t) => t.task_id === id)!
+  assert.equal(find(task.task_id).manual_agents, undefined)
+  await f.configure()
+  assert.deepEqual(find(task.task_id).eligible_agents, [])
+  assert.deepEqual(find(task.task_id).manual_agents, [f.builder.id])
+  assert.equal(find(dependent).manual_agents, undefined)
+  // A retained legacy plan may predate today's smaller planning input limits.
+  const archived = await f.plan()
+  await f.store.update((s) => {
+    s.tasks.find((t) => t.task_id === archived.task_id)!.acceptance_criteria = large
+  })
+  assert.match(find(archived.task_id).reason!, /100,000/)
+  assert.equal(find(archived.task_id).manual_agents, undefined)
+  assert.equal(f.task(archived.task_id).schedule?.attempts, 0)
+  await f.configure({ paused: true })
+  assert.equal(find(task.task_id).manual_agents, undefined)
 })

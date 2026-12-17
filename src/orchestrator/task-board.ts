@@ -6,6 +6,7 @@ import type { OrchestrationEvent } from "./state.js"
 import type { ApiResult } from "./api.js"
 
 export interface BoardTask extends TaskRecord {
+  assignment_withdrawn?: boolean
   dependency_blockers: string[]
   ownership_conflicts: string[]
 }
@@ -58,6 +59,7 @@ export function taskBoardPage(tasks: BoardTask[], args: Record<string, unknown>)
       channel_id: t.channel_id,
       execution_state: t.execution_state,
       delivery_state: t.delivery_state,
+      assignment_withdrawn: t.assignment_withdrawn,
       dispatch_state: t.dispatch_state,
       updated_at: t.updated_at,
       assigned_at: t.assigned_at,

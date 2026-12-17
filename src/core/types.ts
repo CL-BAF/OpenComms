@@ -20,6 +20,8 @@ export const MIGRATION_MARKER = "MIGRATED_FROM_V1"
 export const DEFAULT_MAX_MEMBERS = 8
 /** Hard membership ceiling; DEFAULT_MAX_MEMBERS remains the default. */
 export const MAX_MEMBERS_CEILING = 32
+/** Limit on the fully framed envelope content, in UTF-16 code units. */
+export const MAX_MESSAGE_CHARS = 100_000
 
 /** Legacy default roles, kept for docs/fallbacks only â€” not a closed set. */
 export const ROLE_BUILDER = "Builder"
