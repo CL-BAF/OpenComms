@@ -21,7 +21,7 @@ import { hasCertificateTable } from "./build-exe.mjs"
 
 const usage = [
   "Usage: node scripts/record-verification.mjs --out .verification/<new-name>.json --artifact <kind> [--artifact <kind> ...]",
-  "Select exact files under dist-release: windows-cli, windows-installer, windows-desktop, linux-cli, linux-tar, npm-package.",
+  "Select exact files under dist-release: windows-cli, windows-installer, windows-desktop, linux-cli, linux-tar, linux-desktop, npm-package, desktop-extension.",
   "Requires a clean Git checkout of the release inputs. No signing, testing, publishing or checksum-file changes.",
 ].join("\n")
 const inputs = [
@@ -55,6 +55,8 @@ const names = (version) => ({
   "windows-desktop": "OpenComms-GUI-Setup-" + version + ".exe",
   "linux-cli": "opencomms",
   "linux-tar": "opencomms-linux-" + version + "-x86_64.tar.gz",
+  "linux-desktop": "OpenComms Tauri Desktop GUI_" + version + "_amd64.deb",
+  "desktop-extension": "opencomms-desktop-" + version + ".mcpb",
   "npm-package": "opencomms-" + version + ".tgz",
 })
 class InventoryError extends Error {}

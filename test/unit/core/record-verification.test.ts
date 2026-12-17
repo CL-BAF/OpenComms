@@ -125,7 +125,17 @@ test("inventory binds explicit filenames to digests, separates source, trust and
   writeFileSync(join(dist, "OpenComms-GUI-Setup-1.6.0.exe"), pe)
   writeFileSync(join(dist, "opencomms-linux-1.6.0-x86_64.tar.gz"), "tar")
   writeFileSync(join(dist, "opencomms-1.6.0.tgz"), "package")
-  const kinds = ["windows-installer", "windows-desktop", "npm-package", "linux-tar", "windows-cli"]
+  writeFileSync(join(dist, "OpenComms Tauri Desktop GUI_1.6.0_amd64.deb"), "deb")
+  writeFileSync(join(dist, "opencomms-desktop-1.6.0.mcpb"), "extension")
+  const kinds = [
+    "linux-desktop",
+    "desktop-extension",
+    "windows-installer",
+    "windows-desktop",
+    "npm-package",
+    "linux-tar",
+    "windows-cli",
+  ]
   const call = [...args, ...kinds.flatMap((kind) => ["--artifact", kind])]
   recordInventory(root, call, source(root))
   const text = readFileSync(join(root, output), "utf8")
