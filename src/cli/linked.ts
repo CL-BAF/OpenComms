@@ -11,11 +11,12 @@ import { parseJsonDocument } from "../core/json-document.js"
 import { withProjectLockSync } from "../core/project-lock.js"
 import { StateStore } from "../core/store.js"
 import { writeFrame } from "../core/transport.js"
-import type { ToolResult } from "../core/types.js"
+import type { State, ToolResult } from "../core/types.js"
 import { readProjectFile } from "../integrations/owned-files.js"
-import { hostSessionId, projectPinRegistry } from "../mcp/identity.js"
+import { projectPinRegistry } from "../mcp/identity.js"
 import { buildMcpToolDefs, UNTRUSTED_NOTE, type McpIo } from "../mcp/opencomms-tools.js"
 import type { ToolPayload } from "../mcp/server.js"
+import { currentShell } from "./current-shell.js"
 
 export const LINKED_USAGE = [
   "opencomms linked join <channel> --host <claude-code|codex> --role <label> --role-prompt <text>",
@@ -101,37 +102,20 @@ function parse(tokens: string[]): Request {
   return { host, action, channel, args }
 }
 
+function identity(project: string, host: Request["host"]) {
+  const shell = currentShell(project, host)
+  if (!shell) throw wrongIdentity()
+  return boundPin(project, host, shell.native, shell.memberHint)
+}
+
 /** Pin lookup for this command is stricter than generic MCP. Never infer a
  * member from the current directory, a role, an environment-only ID, or a
  * legacy registration without the project binding. */
-function identity(project: string, host: Request["host"]) {
-  const native = hostSessionId(host)
-  // Nested host shells may inherit an unrelated session's variables. A marker
-  // can disqualify a shell but can never supply or replace a native identity.
-  const mixed =
-    process.env.GEMINI_CLI === "1" ||
-    (host === "claude-code"
-      ? process.env.CODEX_THREAD_ID !== undefined || process.env.CODEX_SESSION_ID !== undefined
-      : process.env.CLAUDE_CODE_SESSION_ID !== undefined || process.env.CLAUDECODE === "1")
-  if (
-    !native ||
-    mixed ||
-    relative(project, realpathSync.native(process.cwd())) !== "" ||
-    (host === "claude-code" &&
-      process.env.CLAUDE_PROJECT_DIR !== undefined &&
-      (!isAbsolute(process.env.CLAUDE_PROJECT_DIR) ||
-        relative(project, realpathSync.native(process.env.CLAUDE_PROJECT_DIR)) !== ""))
-  )
-    throw wrongIdentity()
+function boundPin(project: string, host: Request["host"], native: string, memberHint?: string) {
   const registry = projectPinRegistry(project)
   const candidates = registry.pins.filter((p) => p.host === host && p.host_session_id === native)
   const id = candidates[0]?.member_id
-  if (
-    !id ||
-    candidates.length !== 1 ||
-    (process.env.OPENCOMMS_MEMBER_ID !== undefined && process.env.OPENCOMMS_MEMBER_ID !== id)
-  )
-    throw wrongIdentity()
+  if (!id || candidates.length !== 1 || (memberHint !== undefined && memberHint !== id)) throw wrongIdentity()
   const legacy = registry.legacy
   if (
     legacy?.member_id.toLowerCase() === id.toLowerCase() &&
@@ -156,6 +140,36 @@ function identity(project: string, host: Request["host"]) {
   )
     throw wrongIdentity()
   return { native, id, revision }
+}
+
+// Joining another channel cannot bypass a stale or differently bound route.
+function eligibleMemberships(project: string, state: State, host: Request["host"], actor: ReturnType<typeof identity>) {
+  for (const row of Object.values(state.channels)) {
+    for (const linked of row.members) {
+      if (linked.session_id !== actor.id) continue
+      if (
+        linked.host !== host ||
+        linked.surface !== "mcp" ||
+        linked.delivery_mode !== "pull" ||
+        linked.host_session_id !== actor.native ||
+        linked.stale ||
+        !isAbsolute(row.worktree) ||
+        relative(project, row.worktree) !== ""
+      )
+        return false
+    }
+  }
+  return true
+}
+
+/** For setup instructions only. A stored pin cannot authorize a command.
+ * Each linked operation still derives the actor from the actual host shell. */
+export function supportsLinkedShell(project: string, state: State, host: Request["host"], id: string, native: string) {
+  try {
+    return eligibleMemberships(project, state, host, boundPin(project, host, native, id))
+  } catch {
+    return false
+  }
 }
 
 function checkedState(store: StateStore, request: Request, actor: ReturnType<typeof identity>, settling: boolean) {
@@ -186,23 +200,7 @@ function checkedState(store: StateStore, request: Request, actor: ReturnType<typ
       3,
     )
   const member = channel.members.find((m) => m.session_id === actor.id)
-  // The MCP join path permits a new membership. It must not use this as a
-  // workaround for a stale or differently bound route on another channel.
-  for (const row of Object.values(state.channels)) {
-    for (const linked of row.members) {
-      if (linked.session_id !== actor.id) continue
-      if (
-        linked.host !== host ||
-        linked.surface !== "mcp" ||
-        linked.delivery_mode !== "pull" ||
-        linked.host_session_id !== actor.native ||
-        linked.stale ||
-        !isAbsolute(row.worktree) ||
-        relative(store.projectDir, row.worktree) !== ""
-      )
-        throw unavailable()
-    }
-  }
+  if (!eligibleMemberships(store.projectDir, state, host, actor)) throw unavailable()
   if (!member && action === "join") return state
   if (!member) throw unavailable()
   const endpoint = handoverRecipient(member)

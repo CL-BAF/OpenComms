@@ -26,7 +26,7 @@ import { consoleLaunchUrl, exposeConsoleKey } from "../gui/access.js"
 import { syncDoctor } from "./doctor-read.js"
 import { createDefaultManager } from "../integrations/registry.js"
 import { uninstallClaudeCode } from "../integrations/adapters/claude-code.js"
-import { hostSessionId } from "../mcp/identity.js"
+import { bindingSession, CURRENT_SHELL_HELP } from "./current-shell.js"
 import {
   createMcpProfile,
   isMcpProfileHost,
@@ -243,11 +243,9 @@ function runUninstall(host: string | undefined, projectDir: string): CliResult {
 function runInstallMember(projectDir: string, tokens: string[]): CliResult {
   const host = flagValue(tokens, "--host") ?? "claude-code"
   const current = tokens.includes("--bind-current")
-  const native = current ? hostSessionId(host) : flagValue(tokens, "--session")
-  if (current && (!native || tokens.includes("--session")))
-    return fail(
-      "Run --bind-current inside the intended host session with its native ID available, or supply --session separately.",
-    )
+  const memberId = flagValue(tokens, "--id") ?? flagValue(tokens, "--name")
+  const native = current ? bindingSession(projectDir, host, memberId) : flagValue(tokens, "--session")
+  if (current && (!native || tokens.includes("--session"))) return fail(CURRENT_SHELL_HELP)
   for (const flag of ["--id", "--host", "--role", "--session", "--previous-session", "--name"]) {
     const value = flagValue(tokens, flag)
     if (tokens.includes(flag) && (!value || value.startsWith("--"))) return fail(flag + " requires a value.")
@@ -255,7 +253,7 @@ function runInstallMember(projectDir: string, tokens: string[]): CliResult {
   const result = registerProjectMember(resolve(projectDir), {
     host,
     withMcp: tokens.includes("--with-mcp"),
-    memberId: flagValue(tokens, "--id") ?? flagValue(tokens, "--name"),
+    memberId,
     role: flagValue(tokens, "--role"),
     nativeSessionId: native ?? undefined,
     previousSessionId: flagValue(tokens, "--previous-session"),
@@ -277,6 +275,10 @@ function runInstallMember(projectDir: string, tokens: string[]): CliResult {
     guidance = "Existing MCP registration preserved. This additional member needs its own host configuration."
   } else if (result.config === "absent") {
     guidance = "No matching project MCP entry. Install the integration, then run install-member again with this --id."
+  }
+  if (current && result.binding === "bound") {
+    guidance +=
+      " For an existing pull channel, this same approved shell can also use opencomms linked --help. Registration alone does not verify delivery."
   }
   return ok(
     "Member registered: " +
@@ -588,6 +590,8 @@ export function runCli(argv: string[]): CliResult {
           "  opencomms channels [--project <dir>]",
           "  opencomms members <channel> [--project <dir>]",
           "  opencomms init [--project <dir>] [--host <host>] [--status|--install] [--json]  # init --help for registration and verification",
+          "  opencomms init --status --channel <name> --host <host> --id <member> [--json]  # fresh challenge for an active linked member",
+          "  opencomms init --verify --channel <name> --host <host> --id <sender> --peer <recipient> --challenge <hex>  # local receipts only",
           "  opencomms init --bind-project --project <original-root> [--revision <reviewed-value> --confirm]",
           "  opencomms tui [--project <dir>] [--refresh-ms <500..60000>] [--no-color]",
           "  opencomms doctor [--project <dir>] [--fix] [--port <number>] [--json]",

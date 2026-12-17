@@ -1,19 +1,21 @@
 /** The CLI can prepare project configuration, a pin and an empty channel.
  * Only the actual host sessions may join it and exchange peer messages. */
 import { randomBytes } from "node:crypto"
-import { relative, resolve } from "node:path"
+import { isAbsolute, parse, relative, resolve } from "node:path"
 import { createInterface } from "node:readline/promises"
 import { diagnosticVersion, inspectProjectDocuments, logDiagnostic } from "../core/diagnostics.js"
 import { createSessionAsOperator, handoverRecipient, normalizeChannelName, normalizeRole } from "../core/engine.js"
 import { validNativeSession } from "../core/identity.js"
 import { StateStore } from "../core/store.js"
 import type { Channel, Member, MessageEnvelope, State } from "../core/types.js"
+import { linkedEndpoint } from "../hosts/opencode/delivery.js"
 import { registerProjectMember } from "../integrations/member-registration.js"
 import { createDefaultManager } from "../integrations/registry.js"
 import { inspectIntegrations } from "../integrations/verification.js"
 import { compareVersions } from "../integrations/versioning.js"
-import { hostSessionId, isValidMemberId, loadMemberPin, matchesProjectPin } from "../mcp/identity.js"
+import { isValidMemberId, loadMemberPin, matchesProjectPin } from "../mcp/identity.js"
 import { VERSION } from "../version.js"
+import { bindingSession, CURRENT_SHELL_HELP } from "./current-shell.js"
 import { diagnosticCommand } from "./diagnostic-command.js"
 import {
   projectRequest,
@@ -28,6 +30,16 @@ import { bindProject } from "./project-binding.js"
 import { REVIEW_PROJECT, joinCommandFor } from "./join-command.js"
 
 const pinnable = new Set(["claude-code", "codex", "gemini-cli"])
+
+/** Never let the caller's cwd or current Windows drive supply a missing
+ * worktree root. Compare equivalent absolute spellings using host semantics. */
+function sameProject(worktree: string, projectDir: string) {
+  return (
+    isAbsolute(worktree) &&
+    (process.platform !== "win32" || parse(worktree).root.length > 1) &&
+    relative(worktree, projectDir) === ""
+  )
+}
 
 async function discover(projectDir: string) {
   const { hosts, connectors } = await inspectIntegrations(projectDir)
@@ -66,6 +78,8 @@ const providerLines = (providers: Providers) => [
 function observedExchange(projectDir: string, state: State, channel: Channel, args: Options) {
   const members = new Map(channel.members.map((m) => [m.session_id, m]))
   const challenge = args.get("challenge")
+  const queued = new Set<string>()
+  for (const queue of Object.values(state.queues)) for (const id of queue) queued.add(id)
   const matched = new Map<string, boolean>()
   const pinned = (member: Member) => {
     if (!matched.has(member.session_id))
@@ -75,24 +89,40 @@ function observedExchange(projectDir: string, state: State, channel: Channel, ar
       )
     return matched.get(member.session_id)
   }
+  // A spawn-enabled MCP member may still consume a pull or hook receipt.
+  // A separate process completing a resume does not establish this exchange.
+  const matchingRoute = (msg: MessageEnvelope, member: Member) =>
+    msg.delivery_method === "push"
+      ? linkedEndpoint(member, member.session_id)
+      : msg.delivery_method === "pull" &&
+        member.surface === "mcp" &&
+        (member.delivery_mode === "pull" || member.delivery_mode === "spawn_push") &&
+        pinned(member)
   const received = (msg: MessageEnvelope, member: Member) =>
     msg.channel_id === channel.id &&
     msg.recipient_session_id === member.session_id &&
     !member.stale &&
-    ["cli", "mcp"].includes(member.surface) &&
-    (member.surface !== "mcp" || pinned(member)) &&
     !msg.operator_origin &&
     msg.sender_session_id !== "operator" &&
     msg.message_type !== "system" &&
     msg.delivery_status === "delivered" &&
-    (msg.delivery_method === "pull" || msg.delivery_method === "push") &&
+    !msg.delivery_retired &&
+    msg.delivery_owner_pid === undefined &&
+    msg.delivery_error === undefined &&
+    !queued.has(msg.message_id) &&
+    matchingRoute(msg, member) &&
     msg.attempts > 0 &&
     msg.delivery_recipient === handoverRecipient(member) &&
     msg.timestamp >= member.joined_at &&
     Number.isSafeInteger(msg.delivered_at) &&
     msg.delivered_at! >= msg.timestamp &&
+    (msg.delivery_started_at === undefined ||
+      (Number.isSafeInteger(msg.delivery_started_at) &&
+        msg.delivery_started_at >= msg.timestamp &&
+        msg.delivery_started_at <= msg.delivered_at!)) &&
     msg.delivered_at! <= Date.now() &&
-    state.delivered_to[msg.message_id]?.includes(member.session_id)
+    state.delivered_to[msg.message_id]?.length === 1 &&
+    state.delivered_to[msg.message_id]?.[0] === member.session_id
   const replies = Object.values(state.messages)
     .filter((m) => m.channel_id === channel.id && m.reply_to && m.delivery_status === "delivered")
     .sort((a, b) => b.timestamp - a.timestamp)
@@ -100,7 +130,9 @@ function observedExchange(projectDir: string, state: State, channel: Channel, ar
     const question = state.messages[reply.reply_to!]
     if (
       !question ||
-      question.reply_to ||
+      question.reply_to !== null ||
+      question.root_message_id !== null ||
+      question.hop_count !== 0 ||
       reply.root_message_id !== question.message_id ||
       reply.correlation_id !== question.correlation_id ||
       reply.hop_count !== 1 ||
@@ -155,6 +187,8 @@ function setupGuidance(
   role: string | undefined,
   challenge: string | undefined,
   canJoin: boolean,
+  id: string | undefined,
+  shell: boolean,
 ) {
   const lines: string[] = []
   if (!host)
@@ -186,16 +220,42 @@ function setupGuidance(
         "Use your exact role and instructions. Each existing host must join under its own identity.",
       )
   }
-  if (channel && challenge) {
+  if (shell && channel && (canJoin || challenge)) {
     lines.push(
-      "Ask the two hosts separately to exchange the following test on channel " + channel + ".",
-      "Have the first host use opencomms_send to target the second member with the exact text OpenComms check " +
+      "If MCP is unavailable, use the approved shell of this exact bound host at the project root. Keep the current session open.",
+    )
+    if (canJoin)
+      lines.push(
+        `opencomms linked join ${channel} --host ${host} --role "${normalizeRole(role ?? "") ?? "YOUR_ROLE"}" --role-prompt "YOUR_INSTRUCTIONS"`,
+      )
+  }
+  if (channel && challenge) {
+    const sender = id ?? "SENDER_ID"
+    lines.push(
+      "After both members join " +
+        channel +
+        ", choose a peer using MCP pull or native OpenCode push. Avoid process-based delivery.",
+      "This fresh challenge requires its own receipts. Previous exchanges cannot verify it.",
+      "Use the actual member IDs for PEER_ID and SENDER_ID. The sender uses opencomms_send to target PEER_ID with the exact text OpenComms check " +
         challenge,
       "Have the second host receive the message and use opencomms_send with reply_to set to its message ID. Send OpenComms reply " +
         challenge +
         " <fresh-hex> using a distinct 8–64 character lowercase hex value.",
       "Use opencomms_pull in each MCP host as needed. A preview cannot confirm delivery.",
-      "From the same project run opencomms init --verify --channel " + channel + " --challenge " + challenge,
+    )
+    if (shell)
+      lines.push(
+        "Use either the MCP tools or the bound shell for each action. Send once and wait for the peer's reply before pulling it.",
+        `opencomms linked send ${channel} --host ${host} --to PEER_ID --content "OpenComms check ${challenge}"`,
+        "If the peer also uses a bound shell, replace PEER_HOST with claude-code or codex in that shell. Pull first. Use the received MESSAGE_ID and replace FRESH_HEX with a new lowercase hex value.",
+        `opencomms linked pull ${channel} --host PEER_HOST`,
+        `opencomms linked send ${channel} --host PEER_HOST --to ${sender} --reply-to MESSAGE_ID --content "OpenComms reply ${challenge} FRESH_HEX"`,
+        "Back in the original sender's shell, receive the reply.",
+        `opencomms linked pull ${channel} --host ${host}`,
+      )
+    lines.push(
+      "Check both receipts from the same project with the sender and peer IDs.",
+      `opencomms init --verify --channel ${channel}${host ? " --host " + host : ""} --id ${sender} --peer PEER_ID --challenge ${challenge}`,
     )
   }
   return lines
@@ -241,7 +301,8 @@ async function initialize(projectDir: string, args: Options): Promise<CommandRes
     return invalid("Choose --id <member> and one native identity source.")
   if ((args.has("session") || args.has("bind-current")) && host !== "codex" && host !== "claude-code")
     return refused(json, "This host supplies member-only MCP access. Omit native binding flags.", 2)
-  const native = args.has("bind-current") ? hostSessionId(host!) : args.get("session")
+  const native = args.has("bind-current") ? bindingSession(projectDir, host!, id) : args.get("session")
+  if (args.has("bind-current") && !native) return invalid(CURRENT_SHELL_HELP)
   if ((args.has("bind-current") || args.has("session")) && !validNativeSession(native))
     return invalid(
       "No valid native session ID was provided. Use the intended host environment or --session <native-id>.",
@@ -257,7 +318,7 @@ async function initialize(projectDir: string, args: Options): Promise<CommandRes
   const incomplete = (message: string) => result(json, 1, { ok: false, completed, message }, [...completed, message])
   let registration: { binding: string; configuration: string } | null = null
   const previous = channel ? docs.state.value?.channels[channel] : undefined
-  if (previous && relative(previous.worktree, projectDir) !== "")
+  if (previous && !sameProject(previous.worktree, projectDir))
     return incomplete("Select the original worktree for this channel before configuring any integration.")
   if (register && id && host) {
     const prior = loadMemberPin(projectDir, id)
@@ -310,7 +371,7 @@ async function initialize(projectDir: string, args: Options): Promise<CommandRes
       if (state.recovery_required) return "unavailable"
       const existing = state.channels[channel]
       if (existing)
-        return existing.lifecycle === "active" && relative(existing.worktree, projectDir) === ""
+        return existing.lifecycle === "active" && sameProject(existing.worktree, projectDir)
           ? "existing"
           : "unavailable"
       if (!createSessionAsOperator(state, { channel, project_id: "cli-local-project", worktree: projectDir }).ok)
@@ -329,7 +390,7 @@ async function initialize(projectDir: string, args: Options): Promise<CommandRes
   const state = current.state.value
   const binding = state ? (state.project_binding === current.binding ? "bound" : "review_required") : "absent"
   const selected = channel ? state?.channels[channel] : undefined
-  if (selected && relative(selected.worktree, projectDir) !== "")
+  if (selected && !sameProject(selected.worktree, projectDir))
     return incomplete("This channel belongs to a different worktree. Keep the original host in its project.")
   const pin = id ? loadMemberPin(projectDir, id) : null
   const member = selected?.members.find((m) => m.session_id === id)
@@ -343,10 +404,29 @@ async function initialize(projectDir: string, args: Options): Promise<CommandRes
       (member.surface === "mcp" || pin) &&
       !matchesProjectPin(projectDir, member.session_id, member.host, member.host_session_id))
   )
-  const exchange = selected && state && !conflict ? observedExchange(projectDir, state, selected, args) : null
+  const exchange =
+    selected && state && binding === "bound" && !conflict ? observedExchange(projectDir, state, selected, args) : null
   const stopped = !!(state?.coordination_stopped || current.orchestration.value?.coordination?.stopped)
+  const active =
+    binding === "bound" &&
+    !conflict &&
+    selected?.lifecycle === "active" &&
+    !selected.paused &&
+    !stopped &&
+    !member?.stale
+  const shell =
+    !verify && active && state && (host === "codex" || host === "claude-code") && id && pin?.host_session_id
+      ? (await import("./linked.js")).supportsLinkedShell(projectDir, state, host, id, pin.host_session_id)
+      : false
+  // A fully scoped status read can start a fresh check without repeating
+  // registration. No nonce or evidence is persisted until the hosts act.
+  const scopedStatus = args.has("status") && !!host && !!id && !!member
+  const existingRoute =
+    !member ||
+    (member.surface === "mcp" && member.delivery_mode === "pull") ||
+    linkedEndpoint(member, member.session_id)
   const challenge =
-    !readOnly && !conflict && host !== "chatgpt" && selected?.lifecycle === "active" && !selected.paused && !stopped
+    (!readOnly || scopedStatus) && active && existingRoute && host !== "chatgpt"
       ? randomBytes(12).toString("hex")
       : undefined
   const channelStatus = selected ? (selected.paused ? "paused" : selected.lifecycle) : channel ? "absent" : null
@@ -356,11 +436,17 @@ async function initialize(projectDir: string, args: Options): Promise<CommandRes
       ]
     : verify
       ? exchange
-        ? ["Confirm the exchange in the intended host sessions."]
+        ? [
+            "Confirm the exchange in the intended sessions. These are local handover receipts. Model authorship, authentication and current reachability remain unverified.",
+          ]
         : [
             "Check the reply link, member IDs and challenge. If either session changed or the messages predate endpoint tracking, exchange a fresh challenge in the intended sessions.",
           ]
-      : setupGuidance(host, channel, role, challenge, !member && !stopped && channelStatus === "active")
+      : setupGuidance(host, channel, role, challenge, !member && active, id, shell)
+  if (verify && !exchange && active && existingRoute && member && id && host && host !== "chatgpt")
+    guidance.push(
+      `Request a new challenge without changing registration using opencomms init --status --channel ${channel} --host ${host} --id ${id}`,
+    )
   if (channelStatus === "absent")
     guidance.unshift("No matching channel. Create it explicitly with --channel " + channel + " --create-channel.")
   if (channelStatus === "paused") guidance.unshift("The channel is paused. Check outstanding work before resuming.")
@@ -371,7 +457,9 @@ async function initialize(projectDir: string, args: Options): Promise<CommandRes
   if (stopped) guidance.unshift("Coordination is stopped. Review the project before resuming.")
   if (binding === "review_required") guidance.unshift(REVIEW_PROJECT)
   const note = exchange
-    ? "Local records confirm a delivered message and a correlated reply."
+    ? challenge
+      ? "Earlier records show a delivered message and a correlated reply. This new challenge is unverified."
+      : "Local records confirm a delivered message and a correlated reply."
     : "No matching two-way delivery recorded."
   const ok = !conflict && (!verify || !!exchange)
   return result(
@@ -432,7 +520,7 @@ export async function guidedInit(
         const role = await ask("Role label (blank to choose at join) ")
         if (role) args.set("role", role)
         if (
-          hostSessionId(host) &&
+          bindingSession(projectDir, host, member) &&
           /^y(es)?$/i.test(await ask("Bind to the native session in this host environment? [y/N] "))
         )
           args.set("bind-current", "1")
