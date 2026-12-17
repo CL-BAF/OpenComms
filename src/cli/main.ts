@@ -840,6 +840,7 @@ export function runCli(argv: string[]): CliResult {
           `  opencomms mcp-profile <${MCP_PROFILE_HOSTS.join("|")}> --id <member> [--project <dir>] [--server <bundle>] [--node <executable>]  # read-only config export`,
           "  opencomms session create <name> [--max-members <n>] [--rate-limit <n>] [--max-hops <n>] [--project <dir>]",
           "  opencomms session <list|get|save|delete|resume|pause|unpause> [name] [--summary ...] [--as name] [--confirm]",
+          "  opencomms linked <join|inbox|pull|send> <channel> --host <claude-code|codex> [...]  # exact bound host shell, linked --help",
           "  opencomms task <list|show|assign|transition|reassign|recover|context> [...] [--project <dir>] [--json]",
           "  opencomms task recover <task_id> --handoff-request <id> --revision <n> --decision <restore_previous|confirm_queued> --confirm",
           "  opencomms task plan --record-file <plan.json> [--request-id <id>]",
@@ -879,6 +880,13 @@ async function dispatchEntry(): Promise<void> {
   const emit = (result: { code: number; output: string }): void => {
     if (result.output) process.stdout.write(result.output + "\n")
     process.exitCode = result.code
+  }
+  // Only the current host shell can act through a linked pin. The command
+  // must see every argument, including any forbidden project override.
+  if (process.argv[2] === "linked") {
+    const { runLinked } = await import("./linked.js")
+    process.exitCode = await runLinked(process.argv.slice(3))
+    return
   }
   const argv = projectArguments(process.argv.slice(2))
   const advice = setupAdvice(argv)

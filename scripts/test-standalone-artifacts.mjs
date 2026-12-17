@@ -15,6 +15,7 @@ import { tmpdir } from "node:os"
 import { createServer } from "node:net"
 import { join, resolve } from "node:path"
 import { fileURLToPath, pathToFileURL } from "node:url"
+import { smokeLinked } from "./smoke-linked.mjs"
 import { smokeConsoleHeaders } from "./console-access.mjs"
 import { createHash } from "node:crypto"
 
@@ -86,6 +87,8 @@ try {
     prefix = [join(install, "node_modules", "opencomms", "dist", "cli", "main.js")]
   }
   assert.equal(execute(["version"]).match(/^opencomms ([^\s]+)/)?.[1], packageVersion)
+  smokeLinked(executable, prefix, root)
+  actions.push({ action: "Linked CLI round trip in two synthetic host environments", verified: true })
   for (const host of ["opencode", "claude-code", "codex", "gemini-cli", "claude-desktop"])
     execute(["install", host, "--project", project])
   // Import exactly the installed file with no host process and no repository
