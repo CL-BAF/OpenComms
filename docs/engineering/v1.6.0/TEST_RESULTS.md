@@ -130,3 +130,17 @@ Live vendor checks are still gated. A connected UI, a passing local fixture, an 
 | `22a025d` | Eight failures in 19 plugin tests against the prior revision. 243/243 checks passed with the changes. | The archive rollover fixture initially carried messages belonging to the original archive into the second archive. Both versions were rerun with a valid, empty second archive before counting the failures. See [review](REVIEW_OPENCODE.md). |
 
 Each count is a separate run. Overlapping suites are not added together.
+
+## Recovery and operator integration
+
+| Scope | Results | Interpretation |
+| --- | --- | --- |
+| Session identity and binding | Four original archive selection regressions, then 148/148 independent checks. Five initial binding failures plus two later adoption paths. The expanded binding suite passed 257/257. | A disposable v1.5.0 upgrade preserved existing queues, bindings and original bytes. Four simultaneous approvals produced one change and one backup. |
+| Dormant legacy queue | Three new failures before `6b4306f`. Corrected isolated run passed 96/96. | Bound and unbound v2 state retained authority through archive and list. A failed marker write prevented the destructive transition. |
+| Archive deletion | 461/462. The old HTTP fixture requested destructive deletion by a name now shared by two lifetimes. Updated it to prove refusal and require exact deletion followed by replay refusal. 462/462 after `fc64be1`. | Both parent readability and independent archive deletion are still asserted. |
+| Retry and recovery | Six of 39 initial cases failed at `abcd7f7`. The integrated suite passed 482/483. The restored-mail test assumed a retry could queue during the restoration stop. | The fixture now asserts refusal during the stop, then resumes explicitly and repeats all marker, error rotation and retry checks. The second-client Chrome probe left zero queued copies after a stop. |
+| TUI context | 504/505. A numeric query term also matched a generated context ID. Explicit overlapping fields and a second unique query passed 35/35 successive runs. | A fresh isolated run at `3a96936` passed 505/505 in 39.14 s including task evaluation and the updated restore fixture. Bridge parity here used an earlier staged Windows sidecar. |
+| Evaluation | 21 initial durable report tests plus 20 scratch probes and 24 plugin checks. Five later comparison failures including a task accepted without handover. Final isolated integration 116/116. | A real disposable project and CLI exercised both handoffs and offline evidence digest checks. These results give no model performance estimate. |
+| Browser and native contracts | After a pending-input race, a delayed-read fixture race and a picker focus regression were addressed, the complete browser suite passed. Both HTTP and simulated native workflow routes passed 71 checks apiece, plus startup, keyboard, layout and Git checks. Shared native release selectors passed separately in Chrome. | Mobile and desktop recovery screenshots inspected. An independent set of 11 Chrome scenarios tested cursor expiry, active and abandoned owners, wrong receipts, lost responses, project switching and emergency-stop review. No installed Windows WebView2 or vendor inference is claimed. |
+
+The Graphify AST refresh at `3a96936` found 5,007 nodes, 14,907 edges and 240 communities. Eleven files had no recognised symbols. The graph and private fixture data are local only.
