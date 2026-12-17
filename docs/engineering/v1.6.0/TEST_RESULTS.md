@@ -144,3 +144,20 @@ Each count is a separate run. Overlapping suites are not added together.
 | Browser and native contracts | After a pending-input race, a delayed-read fixture race and a picker focus regression were addressed, the complete browser suite passed. Both HTTP and simulated native workflow routes passed 71 checks apiece, plus startup, keyboard, layout and Git checks. Shared native release selectors passed separately in Chrome. | Mobile and desktop recovery screenshots inspected. An independent set of 11 Chrome scenarios tested cursor expiry, active and abandoned owners, wrong receipts, lost responses, project switching and emergency-stop review. No installed Windows WebView2 or vendor inference is claimed. |
 
 The Graphify AST refresh at `3a96936` found 5,007 nodes, 14,907 edges and 240 communities. Eleven files had no recognised symbols. The graph and private fixture data are local only.
+
+## Assignment and packaging integration through 58b4296
+
+All counts describe separate, sometimes overlapping runs. Test data used temporary projects and simulated native host identities. No subscriptions or user conversations were involved.
+
+| Check | Observed result | Scope |
+| --- | --- | --- |
+| Passive doctor | 44/44 | Port inputs, sync and async parity, project diagnostics and checks deferred by a synchronous caller. |
+| Scheduler frame size | 4 focused and 103 integrated passes | The 2,000-task, 32-worker response fell from 4,397,180 to 3,095,209 bytes. The 64-parent, 1,936-child fixture fell from 4,203,812 to 782,929. Full choices remain available by indexed order or the shared worker list. |
+| Initial dispatch | 34 focused passes, then 427/432, then 438/438 after fixes | Addressed receipt compatibility and changed scheduler explanations. Seven CLI, TUI and native bridge transport cases passed. Full isolated Windows unit run passed 1,390/1,390 with an earlier 59-command Windows sidecar. Two extra receipt capacity cases were included in a later 190/190 run. See [task recovery](TASK_RECOVERY.md). |
+| Restore | Nine new cases exposed lost checkpoint data. Corrected integrated run passed 193/193. | Both publication boundaries during restore, including a stopped or paused scheduler, and handoff checkpoints. |
+| Masked task editing | Chrome passed 73 workflow checks on each of HTTP and JS desktop transport emulation with zero uncaught exceptions. The direct integration run passed 45/45. | Real coordinator and journals, masked sibling replacement, reorder and stale writes, multiline CRLF, blocker through failure and proof history. The first test compile needed explicit handling of optional history. Chrome emulation uses the real backend and cannot certify a Tauri installation. |
+| Session scoping | 139/139 with task and diagnostic integration | Included conflicting inherited shell markers, registration before a write and fresh challenges. An earlier browser regression checked the original host-session recovery text. Restored the guidance and reran the full browser suite successfully. |
+| Combined targeted run | 125/125 on Windows, no skips | Core, task submission, dispatch, doctor, diagnostics, release and current-shell tests. Both clean npm consumer checks passed. A separate Debian run passed 38, skipped one requiring a signed Windows Node binary and failed zero. Scheduler smoke passed all three modes on Linux and Windows. |
+| Release input checks | YAML loaded 64 workflow steps. Parsed 14 Bash programs including the installer script and 29 PowerShell programs. | Local parsing and release fixtures only. See [release checks](RELEASE_CI.md), [Debian](LINUX_VERIFICATION.md) and [Inno Setup](INNO.md). |
+
+Graphify refreshed the local AST graph at `c234d10` with 5,181 nodes, 15,625 edges and 238 communities. Fourteen files had no recognised symbols. No graph service or remote labeling was used.

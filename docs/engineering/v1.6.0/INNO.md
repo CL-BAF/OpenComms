@@ -39,3 +39,14 @@ The guest used Debian 13's `innoextract 1.9-0.1+b1` from signed archive metadata
 - The CLI is an x64 binary. [Architecture eligibility](https://jrsoftware.org/ishelp/topic_setup_architecturesallowed.htm) and [64-bit installation mode](https://jrsoftware.org/ishelp/topic_setup_architecturesinstallin64bitmode.htm) are separate settings. Both use `x64` in the compiled 6.2.2 branch. The [6.3.0 revision notes](https://jrsoftware.org/files/is6-whatsnew.htm) recommend `x64compatible` for modern compilers. Compile that branch with the intended release toolchain. Windows on Arm compatibility is unverified.
 - User PATH integration is optional. The script distinguishes absent, unreadable and existing values, records ownership before changing PATH and uses [RegWriteStringValue](https://jrsoftware.org/ishelp/topic_isxfunc_regwritestringvalue.htm) to preserve existing string types. Removal checks the marker and exact segment, and deletes a previously absent value only when no other entries remain. Reading again before the edit narrows the window for concurrent changes. Separate registry operations cannot guarantee atomicity. An interruption may leave a marker requiring inspection.
 - Before release, test in disposable standard-user Windows accounts with PATH absent, empty, `REG_SZ`, `REG_EXPAND_SZ`, unreadable, already containing the directory and modified after installation. Check unrelated entries, variable references, value types and existing shortcuts after upgrade and uninstall. Exercise cancellation, linked paths, conflicts with the portable wizard, a folder with spaces, and the launcher's behaviour when Windows Script Host is unavailable. Preserve project data and record any manual recovery steps.
+
+## Four-file notice check
+
+At the `d052a3d` milestone the installer gained a separate MIT notice. Inno Setup 6.2.2 produced an unsigned per-user setup file from the Windows x64 build. The Windows SDK and Node 22.14.0 were used for the standalone executable. The local checks exercised the CLI, copied adapter entry points and 59-command bridge parity. Linux `innoextract` in a separate offline guest matched all four expected payloads by digest. No Windows installer was launched.
+
+| Historical input | SHA-256 |
+| --- | --- |
+| Standalone executable | `41970f5d94d984f5a0c6d0eda6d600032dd993576b356ffe85dd8068a068c1d0` |
+| Inno installer | `1939af41cc2a98cc5920fa41a96dc3947543851a40515c686340c6339b73c01d` |
+
+That local build copied the original working tree notice with CRLF. Subsequent clean builds use the LF content from Git with SHA-256 `69a7117d3209e9927716a2a832d4785eaf6e9f7b4cc731d909aefe9c8888f737`. Verify the exact release inputs again before distribution. The shortcuts, Windows registry, upgrade, PATH repair and uninstall gates above remain open.

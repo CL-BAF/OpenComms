@@ -55,3 +55,13 @@ The installation target was a separate Debian 13.8 minbase root in a throwaway, 
 4. `dpkg --purge open-comms-tauri-desktop-gui` removed the application, coordinator, launcher and icons. `apt-get check` passed and `dpkg -C` reported no outstanding issues. Independent fixture files in the user's project data and settings survived with their original contents.
 
 This exercise used a package database inside a minimal guest. Full desktop menus, a persistent login session, service enablement, signing, AppImage, hosted CI and distribution-specific upgrades still require separate evidence. No binary left the local verification workspace for distribution.
+
+## Notice path and eight installed files
+
+The next package included the MIT licence. The initial Debian check expected a directory based on the binary name. The real archive contained `usr/lib/OpenComms Tauri Desktop GUI/LICENSE`. The [Tauri Debian bundler](https://github.com/tauri-apps/tauri/blob/dev/crates/tauri-bundler/src/bundle/linux/debian.rs) places resources under the configured product name. Commit `6c3814a` uses that exact name and continues to require one unique regular file per expected path. The Linux CLI, copied executable, tar and user installation checks passed independently.
+
+The original amd64 package SHA-256 was `43897c67625c1dd616e6be2c05e44eb1241e0c1b41980df8556be945a52c1519`. An initial install check compared an LF licence to a reference with Windows line endings. We used Git's exact LF bytes as the reference and repeated the exercise on the same package. On a fresh Debian 13.8 minbase installation the eight-file check passed. Both installed launches verified mapped processes, WebKit window, coordinator handshake and graceful exit. Reinstallation and purge passed. User project and preference files survived. The reviewed 1280 × 800 fixture capture had SHA-256 `358b89fae68502495ffdff3c62324b25a91b6282d83a118623b7cecfd8ab4ab2`.
+
+## npm consumer on Linux
+
+For `58b4296`, the disconnected Debian x86_64 guest used Node 22.14.0, npm 10.9.2 and lock-verified cache contents. We checked the cached public toml metadata and tarball against the locked version, URL and SHA-512 before use. A fresh `npm ci` and `npm run test:package` exercised the generated command, its linked target, a named package import, copied adapters and loopback console. The two synthetic shell identities were private fixtures. A separate selection of 39 tests passed 38 and skipped the case requiring a signed Windows Node distribution. All three two-worker scheduler smoke scenarios passed. [Package comparison](RELEASE_CI.md) describes the Windows rerun.
