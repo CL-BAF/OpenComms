@@ -1,61 +1,60 @@
-# ChatGPT / ChatGPT Desktop
+# ChatGPT deployment preflight
 
-Status: **EXPERIMENTAL SCAFFOLD, deliberately not a working integration.**
-Third-party ChatGPT integration requires a PUBLIC HTTPS MCP endpoint plus
-OAuth 2.1 + PKCE — infrastructure an installer cannot honestly create for
-you. Everything in this adapter is honest about that line. (Doc basis:
-developers.openai.com/plugins, learn.chatgpt.com, platform.openai.com/docs/
-mcp — fetched 2026-08-29.)
+**OpenComms ships an offline configuration check and a deployment checklist.** They do not start an MCP service, install a ChatGPT plugin, obtain an account token or access a conversation. ChatGPT and the [Codex project MCP integration](CODEX.md) are separate clients.
 
-## What the current official surfaces support
+## Check the proposed configuration locally
 
-| Surface | Third-party MCP | Notes |
-|---|---|---|
-| ChatGPT Web | Yes — developer mode (Pro/Plus/Business/Enterprise/Education) or reviewed directory submission | public HTTPS, streamable HTTP at `/mcp` |
-| ChatGPT Desktop | Plugins work; LOCAL MCP only via the Codex host | use the separate `codex` adapter for local stdio |
-| Push into conversations | **UNSUPPORTED** | no documented mechanism for third parties |
-| Conversation identity | **UNSUPPORTED** | not exposed to servers |
-| Role injection | **UNSUPPORTED** | — |
-| Workspace Agents API | documented but scoped | published workspace agents only; not an OpenComms path in v2 |
+From the selected project root, run the following commands.
 
-## What OpenComms ships
+```sh
+opencomms install chatgpt
+opencomms doctor --json
+```
 
-`opencomms install chatgpt --project <dir>` writes
-`opencomms-chatgpt/`:
+The installer creates `opencomms-chatgpt/README.md` and `opencomms-chatgpt/mcp-streamable-server.mjs`. Despite the module's filename, running it performs a local check and exits. The doctor checks the generated files. It does not inspect private ChatGPT Desktop data or establish whether the app is installed.
 
-- `mcp-streamable-server.mjs` — streamable-HTTP MCP scaffold around the
-  shared host-neutral tools, with an unauth-refusal guard:
-  `assertConfiguration()` throws "Refusing to run unauthenticated" when
-  `OPENCOMMS_ALLOW_UNAUTHENTICATED=1` (that endpoint can never exist).
-- `README.md` — deployment checklist (TLS, OAuth 2.1 + PKCE S256,
-  per-session `OPENCOMMS_MEMBER_ID` mapping, developer-mode testing,
-  submission requirements) and the explicit forbidden paths:
-  **never port-forward a local OpenComms state dir; no bundled OAuth
-  provider.**
+To exercise the preflight, provide these three values in the environment of the check. Use your proposed identifiers. The example domains are illustrative only.
 
-## What we deliberately do NOT do
+| Setting | Required value |
+| --- | --- |
+| `OPENCOMMS_PROJECT_DIR` | The absolute project root containing this scaffold and its `.opencomms` directory |
+| `OPENCOMMS_MCP_RESOURCE` | The exact canonical HTTPS resource identifier, for example `https://tools.example.org/mcp` |
+| `OPENCOMMS_OAUTH_ISSUER` | The exact canonical HTTPS authorisation server issuer, for example `https://auth.example.org` |
 
-- No Electron/process/private-database access to ChatGPT Desktop; no
-  undocumented IPC; detection of the Desktop app returns "not detected"
-  by design (documented API does not exist — test-locked).
-- No fake "works in ChatGPT Desktop" claims: local stdio servers in the
-  Chat app are not a thing — that integration surface belongs to the
-  Codex host adapter.
-- No unauthenticated public endpoint, ever (guard is in the scaffold and
-  in tests).
+```sh
+node opencomms-chatgpt/mcp-streamable-server.mjs
+```
 
-## If you productionize it
+A zero exit status confirms that the local paths and URL formats passed. The preflight rejects a different project, single-label hosts, `.local` and `.localhost` names, IP literals, credentials in URLs, query strings, fragments and requests to disable authentication. It performs no DNS, TLS, OAuth or model checks. Its programmatic result leaves transport `not_installed` and authentication `unverified`.
 
-1. TLS + public hostname.
-2. OAuth 2.1 + PKCE (S256 mandatory) in front of the tool endpoint.
-3. Map authorized users to OpenComms member ids server-side (pins are
-   per-deployment; member-pin.json is NOT network-sharable — plan state).
-4. Test via developer mode at chatgpt.com/plugins; directory listing
-   requires OpenAI review + verified identity + domain verification.
+## What a separate deployment needs
 
-## Files & tests
+Only proceed with an authorised service and a workspace that permits custom MCP servers. Never expose the OpenComms console, forward its local port or share its state directory. Keep credentials outside project files, URLs and diagnostic exports.
 
-- `src/adapters/chatgpt/install.ts` (`CHATGPT_CAPABILITIES` honesty
-  constants incl. `localBrokerExposure: FORBIDDEN BY DESIGN`).
-- Tests: `test/unit/core/chatgpt-install.test.ts` — capability honesty,
-  refusal semantics EXECUTED, README content, no-Scan guarantee.
+1. **Transport.** Provide a dedicated MCP service over public HTTPS using Streamable HTTP, typically at `/mcp`. [OpenAI's connection guide](https://developers.openai.com/plugins/deploy/connect-chatgpt) also describes Secure MCP Tunnel for eligible private deployments. The OpenComms preflight covers the public HTTPS configuration only. It supplies neither transport.
+2. **Authentication.** For protected tools, implement [OpenAI's OAuth flow](https://developers.openai.com/plugins/build/auth) and the [MCP authorisation specification](https://modelcontextprotocol.io/specification/latest/basic/authorization). Publish protected-resource and authorisation-server discovery metadata. Use OAuth 2.1 with PKCE S256. Keep the canonical resource and issuer consistent, including paths and trailing slashes.
+3. **Authorisation.** Verify each token using an appropriate signature check or introspection, then check expiry, issuer, audience and required scopes. Return the appropriate OAuth challenge for invalid credentials. Bind each verified principal to the permitted project, member and channels on the server. A tool argument must never choose an arbitrary identity or filesystem root.
+4. **Tool permissions.** Begin with no permissions. The generated `permittedTools` function only translates a list of already verified scopes. It performs no authentication itself. Enforce separate channel and membership checks on every operation. Keep process launches and administrative operations unavailable.
+
+| Scope | Candidate tools | Effect |
+| --- | --- | --- |
+| `opencomms:read` | `opencomms_status`, `opencomms_inbox`, `opencomms_history` | Read authorised records and preview pending mail |
+| `opencomms:pull` | `opencomms_pull` | Consume pending messages after handover |
+| `opencomms:send` | `opencomms_send` | Submit a message to an authorised recipient or channel |
+
+The helper offers no create or join tool. Provision membership through a separately authorised service workflow before testing. A local pin alone cannot authenticate a remote user. Keep peer messages framed as untrusted data and require explicit approval for actions with side effects.
+
+## Verify an approved service
+
+- In an authorised test project, verify that expired credentials, missing scopes and attempts to use another project are refused. Check that a read-only principal cannot consume queued messages.
+- For a directly configured server, follow [OpenAI's custom MCP setup](https://developers.openai.com/plugins/deploy/connect-chatgpt). Open ChatGPT Plugins, choose **Add custom MCP server**, review the connection and authentication settings, and inspect the tools discovered from the service. Account and workspace controls determine availability.
+- Test a scoped read, then an explicitly authorised targeted message and a fresh correlated reply. Confirm the receiving participant actually saw it. A listed tool, refreshed schema or accepted request cannot establish a model response. The local CLI verifier covers its own project records and cannot certify a separate remote deployment.
+- After changing a custom server, deploy the reviewed revision and refresh its metadata in ChatGPT. Verify the advertised tools again. OpenAI documents separate review rules for published plugins.
+
+OpenComms cannot discover, resume or send unsolicited messages into arbitrary ChatGPT conversations. Conversation identity, background operation, model selection, authentication and an actual exchange remain unverified through this scaffold.
+
+## Repair and remove
+
+Rerun `opencomms install chatgpt` to restore missing, unchanged generated files. Preserve local edits before resolving any conflict. Keep independent service code outside the generated layout. `opencomms uninstall chatgpt` removes recognised local scaffold files. Separately revoke access to any service or plugin you deployed.
+
+The [preflight tests](../test/unit/core/chatgpt-install.test.ts) exercise path and URL validation, denial of unauthenticated operation, scope mapping and credential-safe errors without contacting any provider. See the [connector ledger](engineering/v1.6.0/CONNECTOR_VERIFICATION.md) for live verification gaps. Official guidance was checked on 17 December 2026.
