@@ -172,3 +172,30 @@ test("MCP negotiates the legacy handshake, stateless discovery and rejects unkno
   assert.equal(replies[3].error.code, -32022)
   assert.equal(state().queues.reader?.length, 2)
 })
+
+for (const interrupted of [false, true]) {
+  test(
+    "MCP keeps the exact " + (interrupted ? "interrupted" : "pending") + " pull receipt through delete attempts",
+    async (t) => {
+      const { state, call, request } = fixture(t)
+      const args = { channel: "beta", confirm: true }
+      const held = await call("opencomms_pull", { channel: "beta" })
+      assert.ok(held.afterWrite)
+      if (interrupted) await held.afterWrite(false)
+      const before = state()
+      const match = Object.values(before.messages).find((m) => m.channel_id === before.channels.beta!.id)
+      assert.equal(match?.delivery_status, interrupted ? "uncertain" : "in_flight")
+      const result = (await request(rpc(2, "tools/call", { name: "opencomms_delete_session", arguments: args })))[0]
+      assert.equal(result.result.isError, true)
+      assert.match(JSON.stringify(result.result), /outstanding handovers/)
+      assert.deepEqual(state(), before)
+      if (!interrupted) {
+        await held.afterWrite(true)
+        assert.equal(state().messages[match!.message_id]?.delivery_status, "delivered")
+        assert.ok(!(await call("opencomms_delete_session", args)).isError)
+        assert.ok(!state().channels.beta)
+      }
+      assert.ok(state().channels.alpha)
+    },
+  )
+}

@@ -307,12 +307,6 @@ export function channelOperations(store: StateStore, archives: ArchiveStore, orc
         if (!decision.ok) return decision
         const { phase, channel_id: id } = decision.data as { phase: string; channel_id: string }
         if (phase === "live") {
-          if (
-            Object.values(state.messages).some(
-              (m) => m.channel_id === id && ["in_flight", "uncertain"].includes(m.delivery_status),
-            )
-          )
-            return fail("Resolve outstanding handovers before deleting this channel.")
           commitSessionSave(state, id)
           return { ok: true, message: "Live session deleted." }
         }

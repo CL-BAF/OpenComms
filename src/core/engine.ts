@@ -336,8 +336,11 @@ function resolveRecipients(
   return { recipients: [others[0]!] }
 }
 
-const protectedStatus = (status: DeliveryStatus) =>
-  status === "pending" || status === "in_flight" || status === "uncertain"
+const outstandingHandover = (status: DeliveryStatus) => status === "in_flight" || status === "uncertain"
+function hasOutstandingHandovers(state: State, channelId: string) {
+  return Object.values(state.messages).some((m) => m.channel_id === channelId && outstandingHandover(m.delivery_status))
+}
+const protectedStatus = (status: DeliveryStatus) => status === "pending" || outstandingHandover(status)
 
 /** Select only terminal history, keeping insertion order for equal timestamps.
  * A single eviction is the common case once the store is full. */
@@ -839,7 +842,7 @@ export function removeMember(state: State, channel: Channel, sessionId: string):
     if (
       message.recipient_session_id === sessionId &&
       message.channel_id === channel.id &&
-      (message.delivery_status === "in_flight" || message.delivery_status === "uncertain")
+      outstandingHandover(message.delivery_status)
     )
       delete message.delivery_recipient
   }
@@ -876,6 +879,12 @@ export function disconnectChannel(state: State, input: DisconnectInput): ToolRes
   removeMember(state, channel, input.session_id)
 
   if (channel.members.length === 0) {
+    // Dropping the channel would hide these receipts from the operator
+    // timeline. Membership still ends immediately and the old route retires.
+    if (hasOutstandingHandovers(state, channel.id))
+      return ok(
+        `Disconnected from "${channel.name}". The empty channel is retained for outstanding handovers. Review delivery outcomes before saving or deleting it.`,
+      )
     delete state.channels[channel.name]
     return ok(
       `Disconnected from channel "${input.channel}". The channel had no remaining members and was removed. No host sessions were deleted.`,
@@ -1547,10 +1556,7 @@ export function drainQueue(
   const messageIds = Object.keys(state.messages)
   for (const id of messageIds) {
     const msg = state.messages[id]!
-    if (
-      msg.recipient_session_id === recipientSessionId &&
-      (msg.delivery_status === "uncertain" || msg.delivery_status === "in_flight")
-    )
+    if (msg.recipient_session_id === recipientSessionId && outstandingHandover(msg.delivery_status))
       blocked.add(msg.channel_id)
   }
   // This synchronous loop changes only delivery fields. An external predicate
@@ -1685,7 +1691,7 @@ export function buildSessionArchive(
     if (!member) return fail(`This session (${input.session_id}) is not a member of "${channel.name}".`)
   }
   const channelMessages = Object.values(state.messages).filter((m) => m.channel_id === channel.id)
-  if (channelMessages.some((m) => m.delivery_status === "uncertain" || m.delivery_status === "in_flight"))
+  if (channelMessages.some((m) => outstandingHandover(m.delivery_status)))
     return fail("Resolve in-flight and uncertain deliveries before saving this session.")
   return ok(`Session "${channel.name}" archive payload ready.`, {
     archive_inputs: {
@@ -1711,11 +1717,14 @@ export function buildSessionArchive(
  * owns everything now.
  */
 export function commitSessionSave(state: State, channelId: string): void {
-  const doomedMessages = new Set(
-    Object.values(state.messages)
-      .filter((m) => m.channel_id === channelId)
-      .map((m) => m.message_id),
-  )
+  // Check the exact envelope set before mutating any index. A stale save
+  // decision must never erase evidence needed for a later receipt.
+  const doomedMessages = new Set<string>()
+  for (const m of Object.values(state.messages)) {
+    if (m.channel_id !== channelId) continue
+    if (outstandingHandover(m.delivery_status)) throw new Error(heldSessionReason)
+    doomedMessages.add(m.message_id)
+  }
   for (const id of doomedMessages) {
     delete state.messages[id]
     delete state.delivered_to[id]
@@ -1819,43 +1828,34 @@ export function resumeSession(
   )
 }
 
+const heldSessionReason =
+  "Resolve outstanding handovers before deleting this channel. Wait for in-flight messages and verify uncertain delivery with the recipient."
+
 /**
- * Delete a session (DESTRUCTIVE): removes the live channel AND its archive
- * (deleted sessions give no future context). Authorization: an ACTIVE
- * session requires a member session_id — UNLESS the caller is the trusted
- * local operator (GUI console / CLI, `operator: true`, the documented
- * destructive-confirmation path). Pure: the caller deletes the archive
- * file (phase: "archive" in the result).
+ * Authorize deletion of one live session or one saved archive. Live deletion
+ * requires membership or the local operator. Only the operator manages saved
+ * archives. The caller persists the decision under the same project lock.
  */
 export function deleteSession(
   state: State,
   input: { channel: string; session_id?: string | null; confirm: boolean; operator?: boolean },
 ): ToolResult {
-  if (!input.confirm) {
-    return fail("Deletion is destructive and permanent (archive included). Pass confirm=true (CLI: --confirm).")
+  if (input.confirm !== true) {
+    return fail("Deletion is destructive and permanent. Pass confirm=true (CLI: --confirm).")
   }
   const channel = findChannel(state, input.channel)
   if (channel) {
     const lifecycle = lifecycleRefusal(channel, "delete a live channel")
     if (lifecycle) return fail(lifecycle)
-    if (input.operator) {
-      // Trusted local operator path: destructive on confirm, membership N/A.
-      return ok(`Session "${channel.name}" marked for deletion (live state).`, {
-        channel_id: channel.id,
-        phase: "live",
-      })
+    if (input.operator !== true) {
+      if (!input.session_id) return fail("Refusing to delete an ACTIVE session without a member session_id.")
+      if (!memberOf(channel, input.session_id))
+        return fail(`This session (${input.session_id}) is not a member of "${channel.name}".`)
     }
-    if (input.session_id) {
-      const member = memberOf(channel, input.session_id)
-      if (!member) return fail(`This session (${input.session_id}) is not a member of "${channel.name}".`)
-    } else if (channel.lifecycle === "active") {
-      return fail(
-        "Refusing to delete an ACTIVE session without a member session_id — operators may delete SAVED sessions via the CLI.",
-      )
-    }
+    if (hasOutstandingHandovers(state, channel.id)) return fail(heldSessionReason)
     return ok(`Session "${channel.name}" marked for deletion (live state).`, { channel_id: channel.id, phase: "live" })
   }
-  if (!input.operator) return fail("Only the local operator may delete a saved archive.")
+  if (input.operator !== true) return fail("Only the local operator may delete a saved archive.")
   // The operator may pass an archive id directly.
   return ok(`Archived session ${input.channel} marked for deletion (archive file).`, {
     channel_id: input.channel,

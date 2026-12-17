@@ -695,3 +695,42 @@ for (const status of ["deleted", "saved"] as const) {
     assert.deepEqual(s, before)
   })
 }
+
+for (const phase of ["in_flight", "uncertain", "pending"] as const) {
+  test("last disconnect leaves an operator timeline only for unresolved handovers during " + phase, async (t) => {
+    const { channel, ops, store, original, history, guard } = await fixture(t)
+    const state = store.load()
+    data(sendMessage(state, { channel, content: "delivery record" }, "first"))
+    const message = Object.values(state.messages)[0]!
+    if (phase !== "pending") {
+      assert.equal(drainQueue(state, "second")[0]?.message_id, message.message_id)
+      if (phase === "uncertain") markDeliveryUncertain(state, "second", [message.message_id], "no receipt")
+    }
+    data(disconnectChannel(state, { channel, session_id: "first" }))
+    const result = disconnectChannel(state, { channel, session_id: "second" })
+    data(result)
+    store.save(state)
+    if (phase === "pending") {
+      assert.equal(store.load().channels[channel], undefined)
+      assert.equal(store.load().messages[message.message_id]?.delivery_status, "rejected")
+      return
+    }
+    assert.match(result.message, /outstanding handovers/i)
+    assert.equal(history().messages[0]?.delivery_status, phase)
+    const live = store.load().channels[channel]!
+    assert.equal(live.id, original.channel_id)
+    assert.deepEqual(live.members, [])
+    assert.equal((await ops.sessionDelete({ ...guard(), confirm: true })).ok, false)
+    if (phase === "in_flight") {
+      const interrupted = store.load()
+      markDeliveryUncertain(interrupted, "second", [message.message_id], "no receipt")
+      store.save(interrupted)
+    }
+    const resolution = { ...guard(), message_id: message.message_id, expected_attempts: 1, confirm: true }
+    assert.ok(history().messages[0]?.retry_blocker)
+    assert.equal((await ops.deliveryResolve({ ...resolution, decision: "retry" })).ok, false)
+    data(await ops.deliveryResolve({ ...resolution, decision: "reject" }))
+    data(await ops.sessionDelete({ ...guard(), confirm: true }))
+    assert.equal(store.load().channels[channel], undefined)
+  })
+}

@@ -3,6 +3,8 @@ import assert from "node:assert/strict"
 import { mkdtempSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
+import { drainQueue, markDeliveryUncertain, sendOperatorMessage } from "../../src/core/engine.js"
+import { StateStore } from "../../src/core/store.js"
 import { OpenCommsPlugin } from "../../src/plugin.js"
 
 const SESSION_A = "sess_wiring_a"
@@ -62,6 +64,31 @@ test("opencomms_status tool scopes the roster to the calling session", async () 
     h.cleanup()
   }
 })
+
+for (const phase of ["in_flight", "uncertain"] as const) {
+  test("OpenCode member cannot erase " + phase + " receipts via session deletion", async (t) => {
+    const h = await makeHarness()
+    t.after(h.cleanup)
+    const channel = "retain"
+    const run = async (name: string, body: Record<string, unknown>) =>
+      JSON.parse(await h.tools[name]!.execute({ channel, ...body } as never, { sessionID: SESSION_A } as never))
+    assert.ok((await run("opencomms_create", { role: "Author", role_prompt: "draft" })).ok)
+    const store = new StateStore(h.dir)
+    const state = store.load()
+    assert.ok(sendOperatorMessage(state, { channel, to: SESSION_A, content: "work" }).ok)
+    const [m] = drainQueue(state, SESSION_A)
+    assert.ok(m)
+    if (phase === "uncertain") markDeliveryUncertain(state, SESSION_A, [m.message_id], "host receipt missing")
+    store.save(state)
+    const before = store.load()
+    assert.equal(before.messages[m.message_id]?.delivery_status, phase)
+    assert.equal((await run("opencomms_save_session", {})).ok, false)
+    const result = await run("opencomms_delete_session", { confirm: true })
+    assert.equal(result.ok, false)
+    assert.match(result.message, /outstanding handovers/)
+    assert.deepEqual(store.load(), before)
+  })
+}
 
 test("a missing, errored, child, cross-project or mismatched SDK row cannot be registered", async () => {
   const dir = mkdtempSync(join(tmpdir(), "oc-plugin-check-"))

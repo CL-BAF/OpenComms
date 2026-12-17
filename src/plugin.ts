@@ -486,7 +486,7 @@ export const OpenCommsPlugin: Plugin = async ({ client, project, directory, work
 
     opencomms_disconnect: tool({
       description:
-        "Disconnect the current session from a channel. The channel remains for other members, or is removed if empty. No OpenCode sessions are ever deleted.",
+        "Disconnect the current session from a channel. An empty channel is removed unless a delivery is in flight or uncertain. No OpenCode sessions are ever deleted.",
       args: {
         channel: tool.schema.string().describe("Channel name (case-insensitive)."),
       },
@@ -665,7 +665,7 @@ export const OpenCommsPlugin: Plugin = async ({ client, project, directory, work
 
     opencomms_delete_session: tool({
       description:
-        "DELETE a session permanently (destructive: live state AND archive; no future context). Active sessions require membership; saved sessions are operator-managed via the CLI. Requires confirm=true.",
+        "Permanently delete a live channel and its messages. Requires membership, confirm=true and no in-flight or uncertain deliveries. Only the local operator can delete saved archives.",
       args: {
         channel: tool.schema.string().describe("Session name (or archive id for saved sessions via CLI only)."),
         confirm: tool.schema.boolean().describe("Must be true — deletion is permanent."),

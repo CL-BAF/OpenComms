@@ -356,7 +356,7 @@ export function buildMcpToolDefs(_store: McpStore, cfg: McpToolConfig, io: McpIo
   const deleteSessionTool = (): McpToolDef => ({
     name: "opencomms_delete_session",
     description:
-      "DELETE a session permanently (destructive: live state AND archive; no future context). Active sessions require membership; SAVED sessions are operator-managed via the CLI. Requires confirm=true.",
+      "Permanently delete a live channel and its messages. Requires membership, confirm=true and no in-flight or uncertain deliveries. Only the local operator can delete saved archives.",
     inputSchema: {
       type: "object",
       properties: {
@@ -646,7 +646,7 @@ export function buildMcpToolDefs(_store: McpStore, cfg: McpToolConfig, io: McpIo
     {
       name: "opencomms_disconnect",
       description:
-        "Disconnect your member from a channel. The channel remains for other members, or is removed if empty.",
+        "Disconnect your member from a channel. An empty channel is removed unless a delivery is in flight or uncertain.",
       inputSchema: {
         type: "object",
         properties: { channel: { type: "string" } },

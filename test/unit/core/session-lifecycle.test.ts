@@ -7,6 +7,9 @@ import {
   createChannel,
   joinChannel,
   sendMessage,
+  drainQueue,
+  markDeliveryUncertain,
+  resolveUncertainDelivery,
   buildSessionArchive,
   commitSessionSave,
   resumeSession,
@@ -298,3 +301,43 @@ test("endpoint capabilities: derived defaults + explicit override + spawn gate h
   assert.equal(downgraded.resume, false)
   assert.equal(downgraded.push, true)
 })
+
+for (const phase of ["in_flight", "uncertain"] as const) {
+  for (const caller of ["member", "operator", "purge"] as const) {
+    test("session deletion preserves " + phase + " evidence for " + caller, () => {
+      const state = emptyState()
+      seedTwo(state, "held")
+      seedTwo(state, "other")
+      assert.ok(sendMessage(state, { channel: "held", content: "review" }, "sess_b").ok)
+      const [m] = drainQueue(state, "sess_r")
+      assert.ok(m)
+      if (phase === "uncertain") markDeliveryUncertain(state, "sess_r", [m.message_id], "receipt missing")
+      assert.equal(m.delivery_status, phase)
+      const req = {
+        channel: "held",
+        confirm: true,
+        ...(caller === "operator" ? { operator: true } : { session_id: "sess_r" }),
+      }
+      const before = structuredClone(state)
+      assert.match(
+        deleteSession(state, { channel: "held", confirm: true, session_id: "outsider" }).message,
+        /not a member/,
+      )
+      assert.equal(deleteSession(state, { ...req, channel: "other" }).ok, true)
+      if (caller === "purge") {
+        assert.throws(() => commitSessionSave(state, m.channel_id), /outstanding handovers/)
+      } else {
+        const outcome = deleteSession(state, req)
+        assert.equal(outcome.ok, false)
+        assert.match(outcome.message, /outstanding handovers/)
+      }
+      assert.deepEqual(state, before)
+      if (phase === "in_flight") markDeliveryUncertain(state, "sess_r", [m.message_id], "no receipt")
+      assert.ok(resolveUncertainDelivery(state, { message_id: m.message_id, decision: "accepted", confirm: true }).ok)
+      assert.ok(deleteSession(state, req).ok)
+      commitSessionSave(state, m.channel_id)
+      assert.equal(state.channels.held, undefined)
+      assert.ok(state.channels.other)
+    })
+  }
+}
