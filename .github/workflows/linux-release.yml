@@ -67,6 +67,8 @@ jobs:
         run: node scripts/test-linux-release.mjs
       - name: Exercise copied standalone adapters and console
         run: node scripts/test-standalone-artifacts.mjs dist-release/opencomms
+      - name: Test CLI and standalone in disposable Linux terminals
+        run: OPENCOMMS_TEST_STANDALONE=1 python3 scripts/test-terminal-linux.py
       - name: Upload release artifacts
         if: github.event_name == 'workflow_dispatch' && inputs.retain_artifacts == true
         uses: actions/upload-artifact@v4.6.2
