@@ -99,7 +99,9 @@ export function preserveDocument(dir: string, prefix: string, bytes: Buffer): st
 export function replaceStateFile(file: string, temporary: string, payload: string): void {
   if (file === temporary || dirname(file) !== dirname(temporary)) throw new Error("Invalid state staging path.")
   if (Buffer.byteLength(payload) > MAX_DOCUMENT_BYTES)
-    throw new Error("OpenComms data exceeds the safe write limit. Archive completed work first.")
+    throw new Error(
+      "OpenComms data exceeds the safe write limit. Run opencomms doctor in the project and reduce the proposed change before retrying.",
+    )
   documentRevision(file)
   let cleanup = true
   try {

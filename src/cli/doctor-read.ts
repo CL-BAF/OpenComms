@@ -5,6 +5,7 @@ import { delimiter, isAbsolute, join, resolve } from "node:path"
 import { isSea } from "node:sea"
 import { checkPrivateDirectory } from "../core/atomic-file.js"
 import { diagnosticVersion, inspectProjectDocuments } from "../core/diagnostics.js"
+import { capacityWarnings, orchestrationCapacity, type OrchestrationCapacity } from "../orchestrator/capacity.js"
 import { LEGACY_STATE_DIR, MIGRATION_MARKER, STATE_DIR, STATE_FILE, type State } from "../core/types.js"
 import {
   LEGACY_MEMBER_PIN_FILE,
@@ -40,6 +41,8 @@ export interface DoctorCheck {
   status: DoctorCheckStatus
   detail: string
   fixable: boolean
+  /** Present only for the persisted journal capacity check. */
+  capacity?: OrchestrationCapacity | null
 }
 
 export interface DoctorReport {
@@ -102,6 +105,26 @@ function documentCheck(id: string, label: string, status: string): DoctorCheck {
     default:
       return failOf(id, label, "Check access, file size and links. Use the original project directory.", false)
   }
+}
+
+function capacityCheck(capacity: OrchestrationCapacity | null): DoctorCheck {
+  const id = "orchestrator_capacity",
+    label = "Orchestration capacity"
+  if (!capacity)
+    return {
+      ...check(id, label, "warn", "Unavailable. Check the project root and orchestration state before retrying."),
+      capacity: null,
+    }
+  const { tasks, context, journal_bytes: bytes } = capacity
+  const warnings = capacityWarnings(capacity)
+  const slots = (n: number) => n + (n === 1 ? " slot left" : " slots left")
+  const detail = [
+    `Stored tasks ${tasks.used}/${tasks.limit} including closed tasks (${slots(tasks.remaining)}).`,
+    `Context ${context.used}/${context.limit} including ${context.superseded} superseded (${slots(context.remaining)}).`,
+    `Journal ${bytes.used}/${bytes.limit} bytes (${bytes.remaining} left).`,
+    ...warnings,
+  ].join(" ")
+  return { ...check(id, label, warnings.length ? "warn" : "ok", detail), capacity }
 }
 
 function pinsCheck(projectDir: string, state?: State): DoctorCheck {
@@ -407,6 +430,7 @@ export function inspectDoctor(projectDir: string) {
       ? check("state", "Project state", "warn", REVIEW_PROJECT)
       : documentCheck("state", "Project state", docs.state.status),
     documentCheck("orchestrator", "Orchestration state", docs.orchestration.status),
+    capacityCheck(orchestrationCapacity(docs.orchestration)),
     pinsCheck(target, state),
     permsCheck(target),
     ...environmentChecks(),

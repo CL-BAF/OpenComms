@@ -254,7 +254,8 @@ export function logDiagnostic(projectDir: string, input: DiagnosticInput): boole
 }
 
 type DocumentStatus = "absent" | "ok" | "invalid" | "unsafe" | "wrong_project" | "busy"
-type Document<T> = { status: "ok"; value: T } | { status: Exclude<DocumentStatus, "ok">; value?: never }
+type Document<T> =
+  { status: "ok"; value: T; size_bytes: number } | { status: Exclude<DocumentStatus, "ok">; value?: never }
 
 /** A check must not trigger store migration, rejected-state backups, locks or automatic repair. */
 function inspect<T>(
@@ -271,7 +272,9 @@ function inspect<T>(
       try {
         const result = validate(JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(raw)))
         if (!result.ok) return { status: "invalid" }
-        return belongs(result.state) ? { status: "ok", value: result.state } : { status: "wrong_project" }
+        return belongs(result.state)
+          ? { status: "ok", value: result.state, size_bytes: raw.length }
+          : { status: "wrong_project" }
       } catch {
         return { status: "invalid" }
       }
