@@ -87,6 +87,18 @@ function latestHandover(message?: MessageEnvelope) {
   }
 }
 
+function operatorStatus(command: string, result: ApiResult): number {
+  if (result.ok) return 200
+  if ((command === "tasks_list" || command === "task_get") && result.code === "response_unavailable") return 413
+  // Board clients map the existing 400 response to CLI exit 2. Keep that
+  // contract separate from stale individual detail and approval decisions.
+  if (result.code === "snapshot_changed" && ["task_get", "scheduler_configure", "agent_recover"].includes(command))
+    return 409
+  if (result.code === "invalid_input") return 400
+  if (result.message.startsWith("Owner approval")) return 403
+  return command === "task_get" ? 404 : 400
+}
+
 export interface GuiDeps {
   /** The native shell and terminal use direct named calls without a loopback listener. */
   listen?: boolean
@@ -1222,19 +1234,7 @@ export function startGuiServer(deps: GuiDeps): Promise<GuiServerHandle> {
       })
       return
     }
-    const status = result.ok
-      ? 200
-      : (route.command === "tasks_list" || route.command === "task_get") && result.code === "response_unavailable"
-        ? 413
-        : (route.command === "scheduler_configure" || route.command === "agent_recover") &&
-            result.code === "snapshot_changed"
-          ? 409
-          : result.message.startsWith("Owner approval")
-            ? 403
-            : route.command === "task_get"
-              ? 404
-              : 400
-    json(res, status, result)
+    json(res, operatorStatus(route.command, result), result)
   }
 
   let closePromise: Promise<void> | undefined
