@@ -180,6 +180,7 @@ export function dispatchAvailability(
 /** Shared scheduler summary for the operator consoles. */
 export function queueState(value: Record<string, unknown>): string {
   if (value.emergency_stopped === true) return "Emergency stop"
+  if (value.dispatch_hold) return "Review required"
   if (value.enabled === false) return "Disabled"
   if (value.enabled !== true || typeof value.paused !== "boolean") return "Unknown"
   if (value.paused) return "Paused"

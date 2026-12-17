@@ -41,6 +41,8 @@ export interface ConnectorVerification {
   application: "detected" | "not_detected" | "unknown"
   /** Local preparation for manual export, separate from all six client stages. */
   project_preparation?: ProfilePreparation
+  /** Operator guidance only. Project files cannot establish a live host identity. */
+  binding_guidance?: string
   stages: VerificationStages
   supported_capabilities: string[]
   verified_capabilities: string[]
@@ -357,6 +359,7 @@ function localVerification(
   id: string,
   result: IntegrationDetection,
   env: NodeJS.ProcessEnv,
+  projectReady: boolean,
 ): ConnectorVerification {
   const source = local[id]
   if (!source) throw new Error("Missing connector verification guide.")
@@ -368,26 +371,50 @@ function localVerification(
   const version = diagnosticVersion(result.installedVersion)
   const mismatch = !!result.installedVersion && (!version || compareVersions(version, VERSION) > 0)
   const placeholder = result.issues.includes(PLACEHOLDER_ISSUE)
+  const awaitingMember = placeholder && status === "broken" && result.issues.length === 1
+  const nativeId = id === "codex" ? "CODEX_THREAD_ID" : id === "claude-code" ? "CLAUDE_CODE_SESSION_ID" : null
+  const current = version && compareVersions(version, VERSION) === 0
+  if (
+    nativeId &&
+    row.mode === "linked" &&
+    projectReady &&
+    current &&
+    presence &&
+    (awaitingMember || (status === "installed" && !result.issues.length))
+  )
+    row.binding_guidance =
+      "Registration alone can leave a member unbound. File checks cannot confirm session identity. " +
+      (awaitingMember
+        ? "To bind this member, add --bind-current to the install-member command. "
+        : "If unbound, repeat the original install-member command with the same member ID and add --bind-current. ") +
+      "Run the binding command only in the intended session’s approved shell at the project root. " +
+      "If the host does not supply " +
+      nativeId +
+      ", stop and check the original session. Never guess an ID. Use opencomms doctor and verify a targeted reply in both sessions."
+  const inconsistent = !!nativeId && status === "installed" && result.issues.length > 0
   row.stages.configuration_detected = presence
   row.stages.configuration_validated =
-    status === "absent" || status === "outdated" || mismatch ? null : status === "installed"
+    status === "absent" || status === "outdated" || mismatch ? null : status === "installed" && !inconsistent
   const scope =
     row.mode === "extension"
       ? "MCPB files only. Desktop installation is unknown."
       : row.mode === "scaffold"
         ? "Local scaffold files only. Deployment and authentication are unknown."
         : "Project files only. Verify host trust and exchange a targeted reply in the existing session."
+  const repair = "Preserve custom files and run opencomms doctor before repairing this integration."
   const next = mismatch
     ? "Inspect the recorded version and use a matching build. Do not downgrade this project."
-    : status === "absent"
-      ? "Run opencomms install " + id + " in the selected project."
-      : placeholder
-        ? "Register a distinct project member with opencomms install-member --host " + id + " --id <member>."
-        : status === "broken"
-          ? "Preserve custom files and run opencomms doctor before repairing this integration."
-          : status === "outdated"
-            ? "Update the project integration and repeat the file checks."
-            : "Local file checks passed."
+    : inconsistent || (placeholder && (!awaitingMember || (nativeId && !row.binding_guidance)))
+      ? repair
+      : status === "absent"
+        ? "Run opencomms install " + id + " in the selected project."
+        : placeholder
+          ? "Register a distinct project member with opencomms install-member --host " + id + " --id <member>."
+          : status === "broken"
+            ? repair
+            : status === "outdated"
+              ? "Update the project integration and repeat the file checks."
+              : "Local file checks passed."
   row.guidance = [next, ...row.guidance]
   row.detail = next + " " + scope
   return row
@@ -564,7 +591,7 @@ export async function inspectConnectorHosts(
   const marker = integrationMetadataIssue(project)
   const hosts = manager.list().map((adapter) => {
     const detection = detections[adapter.id]!
-    const verification = localVerification(project, adapter.id, detection, env)
+    const verification = localVerification(project, adapter.id, detection, env, adapter.scope === "project" && !marker)
     if (marker) {
       verification.stages.configuration_validated = null
       verification.guidance = [marker, ...verification.guidance.slice(1)]

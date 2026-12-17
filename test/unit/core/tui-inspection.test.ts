@@ -1,11 +1,13 @@
 /** Operator browsing through the real in-process bridge. No provider processes. */
 import assert from "node:assert/strict"
-import { mkdtempSync, realpathSync, rmSync } from "node:fs"
+import { mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { test, type TestContext } from "node:test"
 import { createChannel, sendOperatorMessage } from "../../../src/core/engine.js"
 import { StateStore } from "../../../src/core/store.js"
+import { integrationAction } from "../../../src/gui/integrations.js"
+import { registerProjectMember } from "../../../src/integrations/member-registration.js"
 import { appendContext } from "../../../src/orchestrator/context.js"
 import { OrchestratorStore } from "../../../src/orchestrator/state.js"
 import { openCoordinator } from "../../../src/tui/backend.js"
@@ -201,6 +203,39 @@ test("TUI includes managed and manual verification guides without project-file a
     if (connector.id === "codex-managed") assert.match(detail, /Runtime · unknown/)
     if (connector.id === "codex") assert.ok(model.palette.some((a) => a.title === "Install Codex"))
   }
+})
+
+test("TUI explains binding a linked session and withdraws the command if project files need repair", async (t) => {
+  const { project, model, press } = await fixture(t)
+  const host = "codex"
+  assert.ok((await integrationAction(project, host, "install")).ok)
+  const guide = async () => {
+    await press("7")
+    model.index = model.rows.findIndex((row) => row.id === host)
+    await press("return")
+    return model.details.join("\n")
+  }
+  const pending = await guide()
+  assert.equal(pending.match(/opencomms install-member --host codex/g)?.length, 1)
+  assert.match(pending, /--bind-current/)
+  assert.match(pending, /CODEX_THREAD_ID/)
+  assert.doesNotMatch(pending, /CLAUDE_CODE_SESSION_ID|member env placeholder/)
+  const pin = registerProjectMember(project, { host, memberId: "fixture" })
+  assert.ok(pin.ok)
+  assert.equal(pin.binding, "unbound")
+  const registered = await guide()
+  assert.match(registered, /same member ID and add --bind-current/)
+  assert.match(registered, /Never guess an ID/)
+  assert.match(registered, /Runtime · unknown/)
+  assert.match(registered, /Authentication · unknown/)
+  assert.equal(registered.includes(pin.pinFile), false)
+  assert.ok((await integrationAction(project, "claude-code", "install")).ok)
+  writeFileSync(join(project, ".opencomms", "opencomms-mcp.mjs"), "local change")
+  await press("7")
+  model.index = model.rows.findIndex((row) => row.id === "claude-code")
+  const damaged = model.details.join("\n")
+  assert.match(damaged, /opencomms doctor/)
+  assert.doesNotMatch(damaged, /install-member|--bind-current/)
 })
 
 test("TUI separates independently reported runtime, authentication and model outcomes", async (t) => {

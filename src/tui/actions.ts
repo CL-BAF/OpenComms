@@ -492,7 +492,7 @@ function taskActions(scope: Scope, channel?: Field): Action[] {
     const eligible = agents
       .filter((a) => strings(plan?.manual_agents).includes(text(a.id)) && dispatchAvailability(a, policy) === "idle")
       .map((a) => text(a.id))
-    if (eligible.length && policy?.enabled && !policy.paused && !policy.emergency_stopped)
+    if (eligible.length && policy?.enabled && !policy.paused && !policy.emergency_stopped && !policy.dispatch_hold)
       actions.push({
         title: "Dispatch plan to a chosen agent",
         command: "task_schedule",
@@ -641,6 +641,7 @@ function operations(scope: Scope): Action[] {
       const settings = data.scheduler_status ?? {}
       const actions: Action[] = []
       const stages = entries(current?.stages).filter((s) => typeof s.task_id === "string" && s.task_id)
+      const held = object(settings.dispatch_hold).task_id
       if (stages.length) {
         const labels = stages.map((s, i) => i + 1 + ". " + text(s.name) + " · " + text(s.task_id))
         actions.push({
@@ -651,6 +652,13 @@ function operations(scope: Scope): Action[] {
           args: (v) => ({ task_id: stages[labels.indexOf(String(v.stage))]?.task_id }),
         })
       }
+      if (!stages.length && typeof held === "string" && held)
+        actions.push({
+          title: "Review interrupted assignment",
+          local: "stage",
+          key: "o",
+          args: () => ({ task_id: held }),
+        })
       if (channel)
         actions.push({
           title: "Create workflow",
@@ -691,7 +699,13 @@ function operations(scope: Scope): Action[] {
             command: "scheduler_configure",
             args: () => (settings.paused ? { paused: false, expected_policy: revision } : { paused: true }),
           })
-        if (settings.controller_active === true && settings.enabled && !settings.paused && !settings.emergency_stopped)
+        if (
+          settings.controller_active === true &&
+          settings.enabled &&
+          !settings.paused &&
+          !settings.emergency_stopped &&
+          !settings.dispatch_hold
+        )
           actions.push({
             title: "Run one scheduling pass",
             command: "task_schedule",

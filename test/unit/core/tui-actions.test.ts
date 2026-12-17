@@ -371,6 +371,34 @@ test("TUI warns before leaving the last review and can close with failure, findi
   ])
 })
 
+test("TUI shows the protected queue and opens its interrupted assignment instead of offering dispatch", async (t) => {
+  const reason = "Inspect the interrupted assignment before changing the queue."
+  const { model, press, requests } = keyboard(t, {
+    scheduler_status: {
+      controller_active: true,
+      enabled: true,
+      paused: false,
+      concurrency: 2,
+      dispatch_hold: { task_id: review.task_id, reason },
+    },
+    tasks_list: {
+      tasks: [{ ...review, execution_state: "ready", dispatch_state: "dispatching", delivery_state: "unknown" }],
+    },
+  })
+  await press("5")
+  assert.equal(model.rows[0]?.badge, "Review required")
+  assert.ok(model.details.includes(reason))
+  assert.ok(model.details.some((s) => s.includes("Review interrupted assignment " + review.task_id)))
+  assert.equal(
+    model.palette.some((a) => a.command === "task_schedule"),
+    false,
+  )
+  await press("o")
+  assert.equal(model.selection.view, "Tasks")
+  assert.ok(requests("task_get").some((args) => args.task_id === review.task_id))
+  assert.deepEqual(requests("task_schedule"), [])
+})
+
 test("TUI review forms carry the selected revision, keep changes separate from operator acceptance, and preserve handoff choices", async (t) => {
   const { model, press, requests, show, action } = keyboard(t)
   await press("4")

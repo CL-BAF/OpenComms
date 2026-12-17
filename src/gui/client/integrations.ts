@@ -109,23 +109,19 @@ function setupObservations(row) {
   )
 }
 function setupMember(row, host) {
-  const nativeId =
-    row.mode === "linked" && host?.id === row.host && (host.requires_member || host.actions?.verify)
-      ? row.host === "claude-code"
-        ? "CLAUDE_CODE_SESSION_ID"
-        : row.host === "codex"
-          ? "CODEX_THREAD_ID"
-          : ""
+  const guidance =
+    row.mode === "linked" &&
+    host?.id === row.host &&
+    (row.host === "codex" || row.host === "claude-code") &&
+    (host.requires_member || host.actions?.verify) &&
+    row.binding_guidance
+      ? '<p class="setup-trust" id="memberBindingHelp">' +
+        esc(row.binding_guidance).replace(
+          /--bind-current|\b(?:CLAUDE_CODE_SESSION_ID|CODEX_THREAD_ID|opencomms doctor)\b/g,
+          "<code>$&</code>",
+        ) +
+        "</p>"
       : ""
-  const guidance = nativeId
-    ? '<p class="setup-trust" id="memberBindingHelp">Registration alone can leave a member unbound. File checks cannot confirm session identity. ' +
-      (host.requires_member
-        ? "To bind the member, select the option below. "
-        : "If unbound, repeat the original install-member command with the same member ID and add <code>--bind-current</code>. ") +
-      "Run the binding command only in the intended session’s approved shell at the project root. If the host does not supply <code>" +
-      nativeId +
-      "</code>, stop and check the original session. Never guess an ID. Use <code>opencomms doctor</code> and verify a targeted reply in both sessions.</p>"
-    : ""
   if (row.mode !== "profile" && !host?.requires_member) return guidance
   const local = row.project_preparation
   if (local?.status === "review_required")
@@ -142,7 +138,7 @@ function setupMember(row, host) {
     esc(hint) +
     "</p>" +
     guidance +
-    (nativeId
+    (guidance
       ? '<label class="check"><input type="checkbox" id="bindCurrent" aria-describedby="memberBindingHelp"> Bind to this existing session (--bind-current)</label>'
       : "") +
     '<pre id="preparedCommand" tabindex="0">Enter a member ID to prepare the command.</pre><button type="button" class="small" id="copySetup" disabled>Copy command</button></div>'

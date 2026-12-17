@@ -22,8 +22,12 @@ import {
 } from "../../../src/gui/integrations.js"
 import { registerProjectMember } from "../../../src/integrations/member-registration.js"
 import { MCP_PROFILE_HOSTS } from "../../../src/integrations/mcp-profiles.js"
-import { projectVerification, type ConnectorVerification } from "../../../src/integrations/verification.js"
-import { updateIntegrationMarker } from "../../../src/integrations/versioning.js"
+import {
+  inspectConnectorHosts,
+  projectVerification,
+  type ConnectorVerification,
+} from "../../../src/integrations/verification.js"
+import { removeIntegrationMarker, updateIntegrationMarker } from "../../../src/integrations/versioning.js"
 import { OrchestratorStore, newAgentId, type AgentRecord } from "../../../src/orchestrator/state.js"
 import { withProjectLock } from "../../../src/core/project-lock.js"
 import { createDefaultManager } from "../../../src/integrations/registry.js"
@@ -143,6 +147,7 @@ test("Integration stages are read-only and distinguish registered adapters, mana
   assert.equal(new Set(overview.connectors.map((row) => row.id)).size, overview.connectors.length)
   for (const row of overview.connectors) {
     unverified(row)
+    assert.equal(row.binding_guidance, undefined, row.id)
     assert.equal(row.observed_at, null)
     assert.ok(row.requirements.length && row.guidance.length && row.trust && row.transport)
     assert.match(row.documentation, /^https:\/\//)
@@ -271,12 +276,86 @@ for (const id of ["claude-code", "codex", "gemini-cli"]) {
       assert.equal(after.integration, "current")
       const linked = get(after.connectors, id)
       assert.equal(linked.stages.configuration_validated, true)
+      for (const row of [unbound, linked]) {
+        if (id === "gemini-cli") {
+          assert.equal(row.binding_guidance, undefined)
+          continue
+        }
+        const guidance = row.binding_guidance ?? ""
+        assert.match(guidance, /--bind-current/)
+        assert.match(guidance, /File checks cannot confirm session identity/)
+        assert.match(guidance, /approved shell at the project root/)
+        assert.match(guidance, /stop and check the original session\. Never guess an ID/)
+        assert.match(guidance, /opencomms doctor and verify a targeted reply/)
+        assert.equal(guidance.includes("CLAUDE_CODE_SESSION_ID"), id === "claude-code")
+        assert.equal(guidance.includes("CODEX_THREAD_ID"), id === "codex")
+        if (row === linked) assert.match(guidance, /same member ID and add --bind-current/)
+        else assert.match(guidance, /add --bind-current to the install-member command/)
+      }
+      for (const row of after.connectors.filter((row) => row.id !== id))
+        assert.equal(row.binding_guidance, undefined, row.id)
       unverified(linked)
       assert.equal((await integrationAction(project, id, "verify")).ok, true)
       unverified(get(await projectVerification(project), id))
     },
   )
 }
+
+test("Existing-session guidance waits for an intact current installation before suggesting registration", async (t) => {
+  const { project } = fixture(t)
+  const id = "codex"
+  assert.ok((await integrationAction(project, id, "install")).ok)
+  const check = async (reason: RegExp) => {
+    const result = await integrationsOverview(project)
+    const row = get(result.connectors, id)
+    const host = result.hosts.find((entry) => entry.id === id)!
+    assert.equal(row.binding_guidance, undefined)
+    assert.equal(host.requires_member, false)
+    assert.match(row.detail, reason)
+    assert.doesNotMatch([...host.issues, ...row.guidance].join(" "), /install-member|--bind-current/)
+    unverified(row)
+  }
+  removeIntegrationMarker(project, id)
+  await check(/doctor/)
+  for (const [version, reason] of [
+    ["1.0.0", /doctor/],
+    ["999.0.0", /Do not downgrade/],
+    ["invalid", /invalid version/],
+  ] as const) {
+    updateIntegrationMarker(project, id, { version })
+    await check(reason)
+  }
+  updateIntegrationMarker(project, id, { version: VERSION })
+  assert.ok(get(await projectVerification(project), id).binding_guidance)
+  writeFileSync(join(project, ".opencomms", "opencomms-mcp.mjs"), "fixture with local changes")
+  await check(/doctor/)
+  writeFileSync(join(project, ".opencomms", "integration.json"), "{")
+  await check(/malformed/)
+})
+
+test("Existing-session guidance excludes machine scope, outdated files and inconsistent installed reports", async (t) => {
+  const { project } = fixture(t)
+  const manager = createDefaultManager()
+  const original = manager.get("claude-code")!
+  for (const [scope, status, issues] of [
+    ["machine", "installed", []],
+    ["project", "outdated", []],
+    ["project", "installed", ["Host files need attention"]],
+  ] as const) {
+    manager.register({
+      ...original,
+      scope,
+      detect: async () => ({ status, issues: [...issues], installedVersion: VERSION, details: [] }),
+    })
+    const { hosts } = await inspectConnectorHosts(project, undefined, manager)
+    const row = hosts.find((entry) => entry.id === original.id)!.verification
+    assert.equal(row.binding_guidance, undefined)
+    if (issues.length) {
+      assert.equal(row.stages.configuration_validated, false)
+      assert.match(row.detail, /doctor/)
+    }
+  }
+})
 
 test("Integration stages scope a packaged extension and a scaffold to offline artifacts", async (t) => {
   const { project } = fixture(t)

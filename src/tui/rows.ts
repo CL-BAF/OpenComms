@@ -366,6 +366,7 @@ function taskRows(data: Snapshot) {
 function workflowRows(data: Snapshot) {
   const scheduler = data.scheduler_status ?? {}
   const ready = entries(scheduler.ready)
+  const held = object(scheduler.dispatch_hold)
   const blocked = entries(scheduler.blocked)
   return [
     row(
@@ -381,7 +382,9 @@ function workflowRows(data: Snapshot) {
         "Fallback · " + on(scheduler.fallback),
         "Emergency stop · " + on(scheduler.emergency_stopped),
         "Dependency cycles · " + join(scheduler.cycle_blocked),
-        "A scheduling pass can dispatch work to eligible agents.",
+        ...(held.task_id
+          ? [text(held.reason), "O · Review interrupted assignment " + text(held.task_id)]
+          : ["A scheduling pass can dispatch work to eligible agents."]),
         ...[...ready, ...blocked].map(
           (job) => text(job.title) + " · " + text(job.reason, join(job.eligible_agents, "no eligible worker")),
         ),
@@ -424,6 +427,9 @@ function integrationRows(data: Snapshot) {
     const id = key(host ?? guide, "id")
     const local = object(guide.project_preparation)
     const status = (field: string) => text(local[field]).replaceAll("_", " ")
+    const summary = text(guide.detail, text(onboarding.detail, "Confirm project trust and test a targeted reply."))
+    const steps = strings(guide.guidance)
+    const instructions = steps[0] && summary.startsWith(steps[0]) ? steps.slice(1) : steps
     return row(
       id,
       text(host?.name, text(guide.name)),
@@ -452,12 +458,13 @@ function integrationRows(data: Snapshot) {
         "Verified here · " + join(guide.verified_capabilities, "none reported"),
         ...(guide.observed_at ? ["Observed · " + date(guide.observed_at)] : []),
         "",
-        ...strings(host?.issues),
+        ...(host?.requires_member === true ? [] : strings(host?.issues)),
         ...strings(host?.details),
-        text(guide.detail, text(onboarding.detail, "Confirm project trust and test a targeted reply.")),
+        summary,
+        ...(guide.binding_guidance ? [text(guide.binding_guidance)] : []),
         "Requirements · " + join(guide.requirements, "see provider documentation"),
         "Trust · " + text(guide.trust),
-        ...strings(guide.guidance),
+        ...instructions,
         ...(guide.documentation ? [text(guide.documentation)] : []),
         host ? "Use A for available setup and verification actions." : "Read-only guide. No project file actions.",
       ],

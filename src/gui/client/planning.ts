@@ -246,7 +246,7 @@ async function renderPlanning() {
   const s = policy.data,
     w = workflows.data,
     agents = roster.data?.agents || []
-  const active = s.controller_active === true && s.enabled && !s.paused && !s.emergency_stopped
+  const active = s.controller_active === true && s.enabled && !s.paused && !s.emergency_stopped && !s.dispatch_hold
   const idle = agents.filter((a) => dispatchAvailability(a, s) === "idle")
   const entries = s.ready.concat(s.blocked)
   const blocked = new Set(s.blocked.map((entry) => entry.task_id))
@@ -287,7 +287,14 @@ async function renderPlanning() {
     "</b></span><span>Attempt limit <b>" +
     esc(s.max_attempts) +
     "</b></span></div>"
-  if (!roster.ok || s.controller_active !== true)
+  if (s.dispatch_hold)
+    h +=
+      '<p class="notice" id="dispatchHold">' +
+      esc(s.dispatch_hold.reason) +
+      " " +
+      taskRef(s.dispatch_hold.task_id, "Review interrupted assignment") +
+      "</p>"
+  else if (!roster.ok || s.controller_active !== true)
     h +=
       '<p class="notice">Current worker availability could not be verified. Check the project coordinator and refresh.</p>'
   else if (active && !idle.length)

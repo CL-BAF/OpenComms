@@ -119,6 +119,17 @@ export async function integrationsOverview(projectDir: string, managedAgents?: u
   const marker = result.marker
   const hosts = result.hosts.map(({ id, name, scope, detection, verification, uninstall }): IntegrationHostView => {
     const state = projectActionState(detection, marker, scope === "project", uninstall)
+    // The adapter issue doubles as an instruction to register a member.
+    // Keep it out of the operator's next steps until the project is ready.
+    if (
+      state.issues.includes(PLACEHOLDER_ISSUE) &&
+      (!state.requires_member || ((id === "codex" || id === "claude-code") && !verification.binding_guidance))
+    ) {
+      state.requires_member = false
+      state.issues = state.issues.map((issue) =>
+        issue === PLACEHOLDER_ISSUE ? "Member registration pending. Review other integration issues first." : issue,
+      )
+    }
     return {
       id,
       name,
