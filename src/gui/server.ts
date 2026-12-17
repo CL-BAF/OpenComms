@@ -124,7 +124,8 @@ export function startGuiServer(deps: GuiDeps): Promise<GuiServerHandle> {
   const instanceId = randomUUID()
   let activeMutations = 0
   let deliveryController: ReturnType<typeof createManagedDelivery> | null = null
-  const isStopped = () => Boolean(orchestratorStore?.load().coordination?.stopped || store?.load().coordination_stopped)
+  const isStopped = () =>
+    Boolean(orchestratorStore?.inspect()?.coordination?.stopped || store?.load().coordination_stopped)
   let epoch = randomUUID()
   let switched = false
   const token = deps.listen === false ? "" : newConsoleKey()
@@ -308,8 +309,8 @@ export function startGuiServer(deps: GuiDeps): Promise<GuiServerHandle> {
     if (
       normalized !== projectDir &&
       orchestratorStore
-        ?.load()
-        .agents.some((a) => ["acp", "codex"].includes(a.runtime) && ["running", "idle", "starting"].includes(a.status))
+        ?.inspect()
+        ?.agents.some((a) => ["acp", "codex"].includes(a.runtime) && ["running", "idle", "starting"].includes(a.status))
     )
       throw new Error(
         "Stop managed ACP and Codex agents before switching projects. Their processes belong to this coordinator.",
@@ -321,7 +322,7 @@ export function startGuiServer(deps: GuiDeps): Promise<GuiServerHandle> {
     const nextOrchestration = new OrchestratorStore(normalized, nextStore)
     // Verify the next project's paths before releasing the active project.
     nextStore.load()
-    nextOrchestration.load()
+    nextOrchestration.inspect()
     rememberWorkspaceProject(normalized)
     deliveryController?.close()
     deliveryController = null
@@ -349,7 +350,7 @@ export function startGuiServer(deps: GuiDeps): Promise<GuiServerHandle> {
       token,
       servePassword(),
       serveAuthHeader ?? "",
-      orchestratorStore?.load().trust.owner_confirm_token ?? "",
+      orchestratorStore?.inspect()?.trust.owner_confirm_token ?? "",
     ]
     if (serveAuthHeader?.startsWith("Basic "))
       secrets.push(Buffer.from(serveAuthHeader.slice(6), "base64").toString("utf8").split(":").slice(1).join(":"))
@@ -490,7 +491,7 @@ export function startGuiServer(deps: GuiDeps): Promise<GuiServerHandle> {
           recovery:
             "The local owner can read trust.owner_confirm_token in the selected project's .opencomms/orchestrator.json and enter it in this form.",
         }
-    const orchestration = orchestratorStore?.load()
+    const orchestration = orchestratorStore?.inspect()
     const agents = orchestration?.agents ?? []
     const agentCapabilities = Object.fromEntries(
       agents.map((agent) => [
@@ -755,8 +756,8 @@ export function startGuiServer(deps: GuiDeps): Promise<GuiServerHandle> {
     if (!projectDir || !store || !orchestratorStore || !orchestratorApi || closing || polling) return
     const active = orchestratorStore
     const api = orchestratorApi
-    const snapshot = active.load()
-    if (snapshot.coordination?.stopped || snapshot.recovery_required) return
+    const snapshot = active.inspect()
+    if (!snapshot || snapshot.coordination?.stopped || snapshot.recovery_required) return
     const schedule = snapshot.scheduler?.enabled && !snapshot.scheduler.paused
     const poll = snapshot.agents.some(
       (a) =>
@@ -802,7 +803,7 @@ export function startGuiServer(deps: GuiDeps): Promise<GuiServerHandle> {
         archive_directory: archives?.dir ?? null,
         archive_exists: !!archives && existsSync(archives.dir),
         backend:
-          state.recovery_required || orchestratorStore?.load().recovery_required
+          state.recovery_required || orchestratorStore?.inspect()?.recovery_required
             ? "recovery_required"
             : projectDir
               ? "healthy"
@@ -828,12 +829,18 @@ export function startGuiServer(deps: GuiDeps): Promise<GuiServerHandle> {
     const api = orchestratorApi
     const boundStore = store
     const boundOrchestration = orchestratorStore
+    const agentObservations = () => {
+      const snapshot = boundOrchestration.inspect()
+      return snapshot && !snapshot.recovery_required
+        ? (api.projectAgents(snapshot).data as { agents?: unknown } | undefined)?.agents
+        : undefined
+    }
     const channels = channelOperations(boundStore, archives, boundOrchestration)
     return {
       api,
       channels,
       projectEpoch: epoch,
-      workspaceChanges: () => workspaceChanges(boundStore.projectDir, boundOrchestration.load().tasks),
+      workspaceChanges: () => workspaceChanges(boundStore.projectDir, boundOrchestration.inspect()?.tasks ?? []),
       projectDir: projectDir ?? undefined,
       projectSelected: !!projectDir,
       getCoreDeps: sharedBridgeDeps,
@@ -851,7 +858,7 @@ export function startGuiServer(deps: GuiDeps): Promise<GuiServerHandle> {
           token,
           servePassword(),
           serveAuthHeader ?? "",
-          boundOrchestration.load().trust.owner_confirm_token,
+          boundOrchestration.inspect()?.trust.owner_confirm_token ?? "",
         ]
         if (serveAuthHeader?.startsWith("Basic "))
           secrets.push(Buffer.from(serveAuthHeader.slice(6), "base64").toString("utf8").split(":").slice(1).join(":"))
@@ -894,11 +901,11 @@ export function startGuiServer(deps: GuiDeps): Promise<GuiServerHandle> {
         capabilities: capabilityPayload,
         integrationsOverview: async () =>
           projectDir
-            ? { ok: true, message: "ok", data: await integrationsOverview(projectDir) }
+            ? { ok: true, message: "ok", data: await integrationsOverview(projectDir, agentObservations()) }
             : { ok: false, message: "Select a project first." },
         integrationBootstrap: async () =>
           projectDir
-            ? { ok: true, message: "ok", data: await projectBootstrap(projectDir) }
+            ? { ok: true, message: "ok", data: await projectBootstrap(projectDir, agentObservations()) }
             : { ok: false, message: "Select a project first." },
       },
       guiWrites: {

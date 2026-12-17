@@ -1,17 +1,20 @@
-/** Shared HTTP/stdio integration layer. The manager owns mutation locking. */
+/** Shared HTTP/stdio integration layer. Only integrationAction can mutate a project. */
 
-import { existsSync, readFileSync } from "node:fs"
-import { delimiter, join, resolve } from "node:path"
-import { OrchestratorStore } from "../orchestrator/state.js"
+import { existsSync } from "node:fs"
+import { resolve } from "node:path"
+import { diagnosticVersion, inspectProjectDocuments } from "../core/diagnostics.js"
+import { LEGACY_STATE_DIR, MIGRATION_MARKER, STATE_FILE, STATE_DIR } from "../core/types.js"
+import type { IntegrationManager } from "../integrations/manager.js"
+import { projectFile, readProjectFile } from "../integrations/owned-files.js"
 import { createDefaultManager } from "../integrations/registry.js"
 import {
-  CURRENT_INTEGRATION_SCHEMA_VERSION,
-  getInstalledVersion,
-  readIntegrationMarkers,
-} from "../integrations/versioning.js"
-import type { IntegrationManager } from "../integrations/manager.js"
-import type { IntegrationContext, IntegrationDetection, IntegrationReport } from "../integrations/types.js"
-import { LEGACY_STATE_DIR, SCHEMA_VERSION, STATE_FILE, STATE_DIR } from "../core/types.js"
+  PLACEHOLDER_ISSUE,
+  type IntegrationContext,
+  type IntegrationDetection,
+  type IntegrationReport,
+} from "../integrations/types.js"
+import { compareVersions, readIntegrationMarkers } from "../integrations/versioning.js"
+import { inspectIntegrations, type ConnectorVerification } from "../integrations/verification.js"
 import { VERSION } from "../version.js"
 
 export const LIFECYCLE_ACTIONS = ["install", "update", "repair", "verify", "uninstall"] as const
@@ -27,10 +30,12 @@ export interface IntegrationHostView {
   details: string[]
   issues: string[]
   actions: Record<"install" | "update" | "repair" | "verify" | "uninstall", boolean>
+  verification: ConnectorVerification
   onboarding: {
     application: "detected" | "not_detected" | "unknown"
     configuration: "configured" | "needs_attention"
     connection: "runtime_contact_observed" | "unknown"
+    authentication: "unknown"
     round_trip: "unverified"
     detail: string
   }
@@ -40,125 +45,111 @@ export interface IntegrationsOverview {
   project: string
   currentVersion: string
   hosts: IntegrationHostView[]
+  metadata_issue: string | null
+  connectors: ConnectorVerification[]
 }
 
 export interface BootstrapDecision {
+  connectors: ConnectorVerification[]
+  provider: string | null
   integration: "current" | "absent" | "outdated" | "broken" | "migration_required" | "incompatible"
   action: "continue" | "install" | "update" | "repair"
   message: string
 }
 
-const INTEGRATION_FILE = "integration.json"
-
 function ctxFor(projectDir: string): IntegrationContext {
   return { projectDir: resolve(projectDir), currentVersion: VERSION }
 }
 
-export async function integrationsOverview(projectDir: string): Promise<IntegrationsOverview> {
-  const manager = createDefaultManager()
-  const ctx = ctxFor(projectDir)
-  const hosts: IntegrationHostView[] = []
-  const agents = new OrchestratorStore(ctx.projectDir).load().agents
-  for (const adapter of manager.list()) {
-    let detection: IntegrationDetection
-    try {
-      detection = await manager.detect(ctx, adapter.id)
-    } catch (error) {
-      detection = {
-        status: "broken",
-        installedVersion: null,
-        currentVersion: ctx.currentVersion,
-        details: [],
-        issues: [error instanceof Error ? error.message : String(error)],
-      }
-    }
-    const hasUninstall = typeof adapter.uninstall === "function"
-    hosts.push({
-      id: adapter.id,
-      name: adapter.name,
-      scope: adapter.scope,
-      status: detection.status,
-      installedVersion: detection.installedVersion ?? null,
-      currentVersion: ctx.currentVersion,
+// Detection exceptions can include parser excerpts, native paths and untrusted
+// configuration. Keep only controlled descriptions and never echo those values.
+function issuesFor(result: IntegrationDetection): string[] {
+  const issues = new Set<string>()
+  for (const issue of result.issues) {
+    if (issue === PLACEHOLDER_ISSUE) issues.add(PLACEHOLDER_ISSUE)
+    else if (/missing|absent/i.test(issue)) issues.add("A required registration, hook or project file is missing.")
+    else if (/modified|edited|foreign|unrecognized|local changes|conflict/i.test(issue))
+      issues.add("Custom or conflicting files detected. Preserve them before repair.")
+    else if (/unsafe|regular file|symlink/i.test(issue))
+      issues.add("Check for linked paths and non-regular files. Use the original project directory.")
+    else if (/legacy|update/i.test(issue)) issues.add("Check the installed build and update the project files.")
+    else issues.add("Check local configuration syntax and access permissions with opencomms doctor.")
+  }
+  return Array.from(issues)
+}
+
+export async function integrationsOverview(projectDir: string, managedAgents?: unknown): Promise<IntegrationsOverview> {
+  const project = resolve(projectDir)
+  const result = await inspectIntegrations(project, managedAgents)
+  const marker = result.marker
+  const hosts = result.hosts.map(({ id, name, scope, detection, verification, uninstall }): IntegrationHostView => {
+    const { status } = detection
+    const installedVersion = diagnosticVersion(detection.installedVersion)
+    const newer = installedVersion && compareVersions(installedVersion, VERSION) > 0
+    const mutable = !newer && !marker && scope === "project"
+    const issues = issuesFor(detection)
+    if (marker) issues.push(marker)
+    if (newer) issues.push("This integration was installed by a newer build. Use that build to manage it.")
+    const memberOnly = issues.length === 1 && issues.includes(PLACEHOLDER_ISSUE)
+    return {
+      id,
+      name,
+      scope,
+      status,
+      installedVersion,
+      currentVersion: VERSION,
       details: detection.details,
-      issues: detection.issues,
+      issues,
+      verification,
       onboarding: {
-        application: applicationPresence(adapter.id),
-        configuration: detection.status === "installed" ? "configured" : "needs_attention",
-        connection: agents.some(
-          (agent) =>
-            agent.host === adapter.id &&
-            ["running", "idle"].includes(agent.status) &&
-            agent.last_heartbeat !== null &&
-            Date.now() - agent.last_heartbeat < 30_000,
-        )
-          ? "runtime_contact_observed"
-          : "unknown",
+        application: verification.application,
+        configuration: verification.stages.configuration_validated === true ? "configured" : "needs_attention",
+        connection: "unknown",
+        authentication: "unknown",
         round_trip: "unverified",
-        detail:
-          "Configuration checks inspect files. Runtime contact is a recent recorded managed-host observation; it does not establish model execution. Verify a message round trip in the actual host before assigning consequential work.",
+        detail: verification.detail,
       },
       actions: {
-        install: detection.status === "absent",
-        update: detection.status === "outdated",
-        repair: detection.status === "broken",
-        verify: detection.status === "installed",
-        uninstall: hasUninstall && detection.status !== "absent",
+        install: mutable && status === "absent",
+        update: mutable && status === "outdated",
+        repair: mutable && status === "broken" && !memberOnly,
+        verify: status === "installed" && !newer && !marker,
+        uninstall: mutable && uninstall && status !== "absent",
       },
-    })
-  }
-  return { project: ctx.projectDir, currentVersion: ctx.currentVersion, hosts }
+    }
+  })
+  return { project, currentVersion: VERSION, hosts, metadata_issue: marker, connectors: result.connectors }
 }
 
-/** Executable presence is separate from configuration, login and protocol support. */
-function applicationPresence(id: string): "detected" | "not_detected" | "unknown" {
-  const names: Record<string, string> = {
-    opencode: "opencode",
-    "claude-code": "claude",
-    codex: "codex",
-    "gemini-cli": "gemini",
-  }
-  const command = names[id]
-  if (!command) return "unknown"
-  const suffixes = process.platform === "win32" ? [".exe", ".cmd", ".bat", ""] : [""]
-  const found = (process.env["PATH"] ?? "")
-    .split(delimiter)
-    .some((directory) => suffixes.some((suffix) => existsSync(join(directory.replace(/^"|"$/g, ""), command + suffix))))
-  return found ? "detected" : "not_detected"
-}
-
-/** Marker-only synchronous view; use integrationsOverview for full detection. */
-export function integrationsListSync(projectDir: string | null): Array<{
-  id: string
-  name: string
-  status: string
-  installedVersion: string | null
-  currentVersion: string
-  issues: string[]
-}> {
+/** A marker alone cannot verify files, runtime reachability or sign-in. */
+export function integrationsListSync(projectDir: string | null) {
   if (!projectDir) return []
-  const manager = createDefaultManager()
-  const ctx = ctxFor(projectDir)
-  const out: Array<{
-    id: string
-    name: string
-    status: string
-    installedVersion: string | null
-    currentVersion: string
-    issues: string[]
-  }> = []
-  for (const adapter of manager.list()) {
-    const marker = getInstalledVersion(ctx.projectDir, adapter.id)
-    out.push({
-      id: adapter.id,
-      name: adapter.name,
-      status: marker ? "installed" : "unknown",
-      installedVersion: marker,
-      currentVersion: ctx.currentVersion,
-      issues: marker ? [] : ["not detected by the sync bridge — use the Integrations view for full detection"],
+  const project = resolve(projectDir)
+  const markers = readIntegrationMarkers(project)
+  return createDefaultManager()
+    .list()
+    .map((adapter) => {
+      const installedVersion = diagnosticVersion(markers?.integrations[adapter.id]?.version)
+      return {
+        id: adapter.id,
+        name: adapter.name,
+        status: "unknown",
+        installedVersion,
+        currentVersion: VERSION,
+        issues: [
+          installedVersion
+            ? "A version marker exists. Check the files in Integrations."
+            : "Use Integrations for a full configuration check.",
+        ],
+      }
     })
-  }
-  return out
+}
+
+// Keep short option names useful while excluding pasted command lines, paths or credentials.
+function optionLabel(input: string): string {
+  return /^[a-z][a-z-]{0,15}$/.test(input) && !/^(?:sk-|token|secret|password|bearer)/.test(input)
+    ? JSON.stringify(input)
+    : "[invalid]"
 }
 
 /** Validate host and lifecycle action before invoking adapter code. */
@@ -167,7 +158,7 @@ export async function integrationAction(projectDir: string, id: string, action: 
     return {
       ok: false,
       actions: [],
-      warnings: [`Unknown action "${action}" (allowed: ${LIFECYCLE_ACTIONS.join(", ")}).`],
+      warnings: [`Unknown action ${optionLabel(action)}. Choose ${LIFECYCLE_ACTIONS.join(", ")}.`],
       capabilities: {},
       changedFiles: [],
     }
@@ -177,7 +168,7 @@ export async function integrationAction(projectDir: string, id: string, action: 
     return {
       ok: false,
       actions: [],
-      warnings: [`Unknown integration "${id}".`],
+      warnings: [`Unknown integration ${optionLabel(id)}. Select an installable host.`],
       capabilities: {},
       changedFiles: [],
     }
@@ -198,100 +189,86 @@ export async function integrationAction(projectDir: string, id: string, action: 
   throw new Error(`unreachable: action "${action}" passed the whitelist but has no case`)
 }
 
-function readStateSchema(projectDir: string): { v2Present: boolean; legacyPresent: boolean; legacySchemaOne: boolean } {
-  const target = resolve(projectDir)
-  const v2File = join(target, STATE_DIR, STATE_FILE)
-  let v2Present = false
-  if (existsSync(v2File)) {
+type Advice = Omit<BootstrapDecision, "connectors">
+
+function projectAdvice({ project, hosts, metadata_issue: marker }: IntegrationsOverview): Advice {
+  const documents = inspectProjectDocuments(project)
+  if (
+    !documents ||
+    ![documents.state.status, documents.orchestration.status].every((value) => value === "ok" || value === "absent")
+  )
+    return {
+      provider: null,
+      integration: "incompatible",
+      action: "continue",
+      message:
+        "Project state could not be validated. Preserve the original files and run opencomms doctor before changing integrations.",
+    }
+  if (documents.state.status === "absent") {
     try {
-      const parsed = JSON.parse(readFileSync(v2File, "utf8")) as { schema_version?: unknown }
-      v2Present = parsed.schema_version === SCHEMA_VERSION
+      if (!existsSync(projectFile(project, STATE_DIR + "/" + MIGRATION_MARKER))) {
+        const legacy = readProjectFile(project, LEGACY_STATE_DIR + "/" + STATE_FILE)
+        if (legacy !== null) {
+          const parsed: unknown = JSON.parse(legacy)
+          if (!parsed || typeof parsed !== "object" || !("schema_version" in parsed) || parsed.schema_version !== 1)
+            throw new Error("Unsupported legacy schema")
+          return {
+            provider: null,
+            integration: "migration_required",
+            action: "continue",
+            message:
+              "Legacy v1 state detected. Back it up and verify migration eligibility before the next normal coordinator load.",
+          }
+        }
+      }
     } catch {
-      v2Present = false
+      return {
+        provider: null,
+        integration: "incompatible",
+        action: "continue",
+        message:
+          "The legacy state is unreadable, unsafe or incompatible. Preserve the original and inspect it with opencomms doctor.",
+      }
     }
   }
-  const legacyFile = join(target, LEGACY_STATE_DIR, STATE_FILE)
-  const legacyPresent = existsSync(legacyFile)
-  let legacySchemaOne = false
-  if (legacyPresent) {
-    try {
-      const parsed = JSON.parse(readFileSync(legacyFile, "utf8")) as { schema_version?: unknown }
-      legacySchemaOne = parsed.schema_version === 1
-    } catch {
-      legacySchemaOne = false
+  if (marker) return { provider: null, integration: "incompatible", action: "repair", message: marker }
+
+  // Select an existing usable provider before suggesting an optional install.
+  const configured = hosts.find((h) => h.verification.stages.configuration_validated === true)
+  if (configured)
+    return {
+      provider: configured.id,
+      integration: "current",
+      action: "continue",
+      message: configured.name + " project files are current. " + configured.verification.detail,
     }
+  const attention = hosts.find((h) => h.status !== "absent")
+  if (!attention)
+    return {
+      provider: null,
+      integration: "absent",
+      action: "install",
+      message:
+        "Project integrations are not installed. Select the host you use, review project trust and confirm a targeted exchange.",
+    }
+  if (attention.installedVersion && compareVersions(attention.installedVersion, VERSION) > 0)
+    return {
+      provider: attention.id,
+      integration: "incompatible",
+      action: "continue",
+      message: "Use the matching build for the newer " + attention.name + " integration.",
+    }
+  const update = attention.status === "outdated"
+  return {
+    provider: attention.id,
+    integration: update ? "outdated" : "broken",
+    action: update ? "update" : attention.actions.repair ? "repair" : "continue",
+    message: attention.name + " needs attention. " + attention.verification.detail,
   }
-  return { v2Present, legacyPresent, legacySchemaOne }
 }
 
-/** Offer guidance without mutations; valid v2 state takes precedence over legacy state. */
-export async function projectBootstrap(projectDir: string): Promise<BootstrapDecision> {
-  const target = resolve(projectDir)
-  const { v2Present, legacyPresent, legacySchemaOne } = readStateSchema(target)
-
-  if (!v2Present && legacyPresent && legacySchemaOne) {
-    return {
-      integration: "migration_required",
-      action: "continue",
-      message: `Legacy v1 state detected at ${LEGACY_STATE_DIR}/. It migrates automatically to ${STATE_DIR}/ on the next OpenCode plugin load; open the project normally.`,
-    }
-  }
-
-  const markerFile = join(target, STATE_DIR, INTEGRATION_FILE)
-  if (existsSync(markerFile)) {
-    const markers = readIntegrationMarkers(target)
-    if (!markers) {
-      return {
-        integration: "incompatible",
-        action: "repair",
-        message: "Project integration marker is malformed or has an unsupported schema. Repair will rebuild it.",
-      }
-    }
-    if (markers.schema_version !== CURRENT_INTEGRATION_SCHEMA_VERSION) {
-      return {
-        integration: "incompatible",
-        action: "repair",
-        message: `Project integration marker schema (${markers.schema_version}) differs from the supported version (${CURRENT_INTEGRATION_SCHEMA_VERSION}). Repair rebuilds it.`,
-      }
-    }
-  }
-
-  const manager = createDefaultManager()
-  const ctx = ctxFor(target)
-  let detection: IntegrationDetection
-  try {
-    detection = await manager.detect(ctx, "opencode")
-  } catch (error) {
-    return {
-      integration: "broken",
-      action: "repair",
-      message: `OpenCode integration detection failed: ${error instanceof Error ? error.message : String(error)}`,
-    }
-  }
-  switch (detection.status) {
-    case "installed":
-      return {
-        integration: "current",
-        action: "continue",
-        message: `OpenComms project integration is current${detection.installedVersion ? ` (v${detection.installedVersion})` : ""}.`,
-      }
-    case "absent":
-      return {
-        integration: "absent",
-        action: "install",
-        message: "OpenComms is not installed in this project. Install the OpenCode plugin to enable channels here.",
-      }
-    case "outdated":
-      return {
-        integration: "outdated",
-        action: "update",
-        message: `OpenComms project integration is outdated (installed ${detection.installedVersion ?? "unknown"}, current ${VERSION}). Update to the current version.`,
-      }
-    case "broken":
-      return {
-        integration: "broken",
-        action: "repair",
-        message: `OpenComms project integration is broken: ${detection.issues.join("; ") || "partial install"}. Repair restores the missing pieces.`,
-      }
-  }
+/** Offer provider-specific choices without installing, migrating or starting a coordinator. */
+export async function projectBootstrap(projectDir: string, managedAgents?: unknown): Promise<BootstrapDecision> {
+  const overview = await integrationsOverview(projectDir, managedAgents)
+  return { ...projectAdvice(overview), connectors: overview.connectors }
 }
