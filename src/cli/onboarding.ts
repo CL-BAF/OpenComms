@@ -14,64 +14,20 @@ import { inspectIntegrations } from "../integrations/verification.js"
 import { compareVersions } from "../integrations/versioning.js"
 import { hostSessionId, isValidMemberId, loadMemberPin, matchesProjectPin } from "../mcp/identity.js"
 import { VERSION } from "../version.js"
+import { diagnosticCommand } from "./diagnostic-command.js"
 import {
-  diagnosticCommand,
+  projectRequest,
+  projectFailure,
   refused,
   result,
   type CommandResult,
   type Options,
   type ProjectCommand,
-} from "./diagnostic-command.js"
+} from "./project-options.js"
 import { bindProject } from "./project-binding.js"
 import { REVIEW_PROJECT, joinCommandFor } from "./join-command.js"
 
-const usage: Record<ProjectCommand, string> = {
-  init: "init [--non-interactive] [--host <id>] [--install] [--id <member>] [--role <role>] [--session <native> | --bind-current] [--channel <name>] [--create-channel] [--status | --verify [--peer <member>] [--challenge <hex>]]",
-  doctor: "doctor [--fix] [--port <number>]",
-  diagnostics: "diagnostics [--limit <1-500>]",
-  backup: "backup [--store state|orchestrator|both]",
-  restore: "restore --store state|orchestrator --file <backup-name> --confirm",
-}
-const options: Record<ProjectCommand, { flags: string[]; values: string[] }> = {
-  init: {
-    flags: [
-      "install",
-      "bind-current",
-      "bind-project",
-      "confirm",
-      "create-channel",
-      "status",
-      "verify",
-      "non-interactive",
-    ],
-    values: ["host", "id", "role", "session", "channel", "peer", "challenge", "revision"],
-  },
-  doctor: { flags: ["fix"], values: ["port"] },
-  diagnostics: { flags: [], values: ["limit"] },
-  backup: { flags: [], values: ["store"] },
-  restore: { flags: ["confirm"], values: ["store", "file"] },
-}
 const pinnable = new Set(["claude-code", "codex", "gemini-cli"])
-
-/** Reject invalid switches and duplicate arguments before performing any action. */
-function parse(command: ProjectCommand, argv: string[], projectDir: string): Map<string, string> | null {
-  const args = new Map<string, string>()
-  const { flags, values } = options[command]
-  for (let i = 0; i < argv.length; i++) {
-    const token = argv[i]!
-    if (!token.startsWith("--")) return null
-    const name = token.slice(2)
-    if (args.has(name)) return null
-    if (["help", "json", ...flags].includes(name)) args.set(name, "1")
-    else if (name === "project" || values.includes(name)) {
-      const value = argv[++i]
-      if (!value?.trim() || value.startsWith("--") || /[\x00-\x1f\x7f]/.test(value)) return null
-      if (name === "project" && relative(projectDir, resolve(value)) !== "") return null
-      args.set(name, value)
-    } else return null
-  }
-  return args
-}
 
 async function discover(projectDir: string) {
   const { hosts, connectors } = await inspectIntegrations(projectDir)
@@ -518,29 +474,15 @@ export async function onboardingCommand(
   argv: string[],
   projectDir: string,
 ): Promise<CommandResult> {
-  const json = argv.includes("--json")
-  if (!Object.hasOwn(usage, command)) return refused(json, "Unknown project command.", 2)
-  const help =
-    "opencomms " +
-    usage[command] +
-    " [--project <dir>] [--json]" +
-    (command === "init"
-      ? "\nopencomms init --bind-project --project <original-root> [--revision <reviewed-value> --confirm] [--json]"
-      : "")
-  const args = parse(command, argv, projectDir)
-  if (!args) return refused(json, help, 2)
-  if (args.has("help")) return result(json, 0, { usage: help }, [help])
-  if (!projectDir.trim()) return refused(json, "Select an existing project directory.", 2)
-  const target = resolve(projectDir)
+  const request = projectRequest(command, argv, projectDir)
+  if ("code" in request) return request
+  const { args, target, json } = request
   try {
     if (command !== "init") return await diagnosticCommand(command, args, target)
     if (process.stdin.isTTY && process.stdout.isTTY && [...args.keys()].every((key) => key === "project"))
       return await interactive(target, args.has("project"))
     return await initialize(target, args)
   } catch {
-    return refused(
-      json,
-      "Operation interrupted. Inspect the selected project, permissions and existing changes before retrying.",
-    )
+    return projectFailure(json)
   }
 }

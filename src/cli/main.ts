@@ -1,15 +1,15 @@
 #!/usr/bin/env node
 /** Shared CLI entry point. Diagnostics summarize identities and never print secrets. */
 
-import { existsSync, mkdirSync, appendFileSync, realpathSync } from "node:fs"
+import { mkdirSync, appendFileSync, realpathSync } from "node:fs"
 import { join, resolve, dirname } from "node:path"
-import { execFileSync, spawn } from "node:child_process"
+import { spawn } from "node:child_process"
 import { isSea } from "node:sea"
 import { installClaudeCode, registerProjectMember } from "../adapters/claude-code/install.js"
 import { uninstallCodex } from "../integrations/adapters/codex.js"
-import { installCodex, detectCodex } from "../adapters/codex/install.js"
+import { installCodex } from "../adapters/codex/install.js"
 import { buildDesktopBundle, DESKTOP_CAPABILITIES } from "../adapters/claude-desktop/package.js"
-import { scaffoldChatGptIntegration, detectChatGptDesktop } from "../adapters/chatgpt/install.js"
+import { scaffoldChatGptIntegration } from "../adapters/chatgpt/install.js"
 import { StateStore } from "../core/store.js"
 import { normalizeChannelName, status } from "../core/engine.js"
 import { withProjectLockSync } from "../core/project-lock.js"
@@ -18,12 +18,11 @@ import { supportsOperation, runOperation } from "./operations.js"
 import { projectArguments, invalidArguments } from "./arguments.js"
 import { initialWorkspaceProject, workspaceConfigDir } from "../gui/workspace.js"
 import { SCHEMA_VERSION, type ChannelSummary, type StatusReport } from "../core/types.js"
-import { listMemberPins, loadProjectPin } from "../mcp/identity.js"
 import { joinCommandFor } from "./join-command.js"
 import { launchWindowsWizard } from "./wizard.js"
 import { VERSION } from "../version.js"
 import { consoleLaunchUrl, exposeConsoleKey } from "../gui/access.js"
-import { inspectProjectDocuments } from "../core/diagnostics.js"
+import { syncDoctor } from "./doctor-read.js"
 import { createDefaultManager } from "../integrations/registry.js"
 import { uninstallClaudeCode } from "../integrations/adapters/claude-code.js"
 import { hostSessionId } from "../mcp/identity.js"
@@ -134,121 +133,6 @@ function fmtMembers(projectDir: string, channel: string | undefined): CliResult 
   )
   if (found.lifecycle !== "active") lines.unshift(channelLabel(found))
   return ok(lines.join("\n"))
-}
-
-function fmtDoctor(projectDir: string): CliResult {
-  const lines: string[] = []
-  lines.push(`OpenComms doctor (v${VERSION})`)
-  lines.push("")
-
-  const docs = inspectProjectDocuments(projectDir)
-  const state = docs?.state.value
-  lines.push(`State: .opencomms/state.json (schema v${state?.schema_version ?? SCHEMA_VERSION})`)
-  if (!state)
-    lines.push(
-      existsSync(join(resolve(projectDir), ".opencomms", "state.json"))
-        ? "  unavailable, run opencomms doctor --json for details"
-        : "  no state yet (fresh project)",
-    )
-  lines.push("")
-  lines.push("Hosts:")
-  const claudeCode = existsSync(join(resolve(projectDir), ".mcp.json"))
-  lines.push(
-    `  OpenCode: plugin path ${existsSync(join(resolve(projectDir), ".opencode", "plugins", "plugin.js")) ? "installed" : "not installed"} | delivery: PUSH | role injection: system-prompt`,
-  )
-  lines.push(
-    `  Claude Code: .mcp.json ${claudeCode ? "present, registration unverified" : "absent"} | delivery: hook-boundary (PARTIAL) | push: UNSUPPORTED (documented)`,
-  )
-  const codex = detectCodex()
-  lines.push(
-    `  Codex CLI: ${codex.detected ? `detected (${codex.version ?? "?"})` : "not detected"} | config.toml MCP: ${existsSync(join(resolve(projectDir), ".codex", "config.toml")) ? "present, registration unverified" : "absent"} | delivery: PULL`,
-  )
-  lines.push(
-    `  Claude Desktop: extension bundle ${existsSync(join(resolve(projectDir), "opencomms-claude-desktop")) ? "built" : "not built"} | delivery: PULL ONLY | push: UNSUPPORTED`,
-  )
-  const gpt = detectChatGptDesktop()
-  lines.push(
-    `  ChatGPT Desktop: not directly detectable (${gpt.detected ? "?" : "by design; no documented API"}) | remote MCP scaffold: ${existsSync(join(resolve(projectDir), "opencomms-chatgpt")) ? "scaffolded" : "not scaffolded"}`,
-  )
-
-  lines.push("")
-  const pins = listMemberPins(resolve(projectDir))
-  if (pins.length > 0) {
-    lines.push(`Member pins: ${pins.length}`)
-  } else {
-    const legacy = loadProjectPin(resolve(projectDir))
-    lines.push(
-      legacy
-        ? `Member pin: legacy single-member file - re-register members to migrate to per-member pins`
-        : "Member pins: none - run install-member inside a host session",
-    )
-  }
-
-  lines.push("")
-  lines.push("Node readiness (M3 remote-node daemon):")
-  const nodeBinary = resolveDaemonRuntimeNode()
-  lines.push(
-    `  Node runtime: ${nodeBinary.found ? `found (${nodeBinary.source})` : "not found"}${
-      nodeBinary.warning ? ` | ${nodeBinary.warning}` : ""
-    }`,
-  )
-  const wslPresence = detectWsl()
-  lines.push(
-    `  WSL: ${wslPresence.available ? `available (${wslPresence.detail})` : "not available"} — a Linux environment for remote-node testing`,
-  )
-  lines.push(
-    `  Node identity: ${
-      existsSync(join(resolve(projectDir), ".opencomms", "node-identity", "node-keypair.json"))
-        ? "keypair present (enrolled or enrollable)"
-        : "no keypair. Remote daemon enrollment is unavailable in this build."
-    }`,
-  )
-  lines.push(
-    `  Daemon mode: systemd user unit ${existsSync(join(workspaceConfigDir(), "systemd", "user", "opencomms.service")) ? "installed" : "not installed"} (Type=notify + watchdog available on systemd >= 249; Debian 11 = v247 runs Type=simple)`,
-  )
-  return ok(lines.join("\n"))
-}
-
-/** Flag version-manager shims that will not appear on a systemd unit's PATH. */
-function resolveDaemonRuntimeNode(): { found: boolean; source: string; warning?: string } {
-  const isWindows = process.platform === "win32"
-  const envPath = process.env["PATH"] ?? ""
-  for (const dir of envPath.split(isWindows ? ";" : ":")) {
-    if (!dir) continue
-    for (const name of isWindows ? ["node.exe"] : ["node"]) {
-      const candidate = join(dir, name)
-      try {
-        if (existsSync(candidate)) {
-          const normalized = dir.replaceAll("\\", "/")
-          if (normalized.includes("/.nvm/") || normalized.includes("/fnm_multishells/")) {
-            return {
-              found: true,
-              source: candidate,
-              warning:
-                "nvm/fnm-managed node — NOT on a systemd service's PATH by default; use a pinned install for the daemon",
-            }
-          }
-          return { found: true, source: candidate }
-        }
-      } catch {
-        /* skip unreadable PATH entries */
-      }
-    }
-  }
-  return { found: false, source: "not found on PATH" }
-}
-
-/** WSL presence probe (Windows hosts only; informative, never fatal). */
-function detectWsl(): { available: boolean; detail: string } {
-  if (process.platform !== "win32") {
-    return { available: process.platform === "linux", detail: process.platform === "linux" ? "native Linux" : "n/a" }
-  }
-  try {
-    execFileSync("wsl.exe", ["--status"], { encoding: "utf8", timeout: 10_000, stdio: ["ignore", "pipe", "ignore"] })
-    return { available: true, detail: "WSL2 installed" }
-  } catch {
-    return { available: false, detail: "not installed (wsl --install Ubuntu)" }
-  }
 }
 
 function guardedInstall(host: string | undefined, projectDir: string, install: boolean): CliResult {
@@ -619,11 +503,7 @@ export function runCli(argv: string[]): CliResult {
     case "members":
       return fmtMembers(projectDir, positional)
     case "doctor":
-      // doctor --fix needs the async state lock; plain doctor is read-only.
-      if (tokens.includes("--fix")) {
-        return fail("Doctor --fix is async: await doctorCommand(...) (CLI main handles this).")
-      }
-      return fmtDoctor(projectDir)
+      return syncDoctor(tokens.slice(1), projectDir)
     case "--version":
     case "-v":
     case "version":
@@ -703,7 +583,8 @@ export function runCli(argv: string[]): CliResult {
           "  opencomms init --bind-project --project <original-root> [--revision <reviewed-value> --confirm]",
           "  opencomms tui [--project <dir>] [--refresh-ms <500..60000>] [--no-color]",
           "  opencomms doctor [--project <dir>] [--fix] [--port <number>] [--json]",
-          "    Inspect before --fix. Rerun doctor after repairs to verify current status.",
+          "    Inspect the selected project and adapter files. Only --port tests a loopback port.",
+          "    Review before --fix. Rerun doctor after repairs to verify current status.",
           "  opencomms diagnostics [--project <dir>] [--limit <count>] [--json]",
           "  opencomms backup [--store state|orchestrator|both] [--project <dir>] [--json]",
           "  opencomms restore --store state|orchestrator --file <backup-name> --confirm [--project <dir>] [--json]",

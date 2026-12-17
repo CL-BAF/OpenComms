@@ -1,41 +1,36 @@
 import { join } from "node:path"
 import { documentRevision } from "../core/atomic-file.js"
 import { backupDocument } from "../core/document.js"
-import { diagnosticExport, diagnosticVersion, inspectProjectDocuments } from "../core/diagnostics.js"
+import { diagnosticExport, inspectProjectDocuments } from "../core/diagnostics.js"
 import { StateStore, validateState } from "../core/store.js"
 import { OrchestratorStore, validateOrchestratorState } from "../orchestrator/state.js"
-import { VERSION } from "../version.js"
 import { doctorReport } from "./doctor.js"
-
-export interface CommandResult {
-  code: number
-  output: string
-}
-export type ProjectCommand = "init" | "doctor" | "diagnostics" | "backup" | "restore"
-export type Options = ReadonlyMap<string, string>
-export const result = (json: boolean, code: number, data: unknown, lines: string[]): CommandResult => ({
-  code,
-  output: json ? JSON.stringify(data, null, 2) : lines.join("\n"),
-})
-export const refused = (json: boolean, message: string, code = 1): CommandResult =>
-  result(json, code, { ok: false, message }, [message])
+import { formatDoctor } from "./doctor-read.js"
+import {
+  doctorPort,
+  doctorArgumentIssue,
+  projectFailure,
+  refused,
+  result,
+  type CommandResult,
+  type Options,
+  type ProjectCommand,
+} from "./project-options.js"
+export { refused, result, type CommandResult, type Options, type ProjectCommand } from "./project-options.js"
 
 export async function doctorCommand(
   projectDir: string,
-  fix: boolean,
+  fix = false,
   json = false,
   port?: number,
 ): Promise<CommandResult> {
-  const report = await doctorReport(projectDir, { fix, port })
-  const lines = ["OpenComms doctor (v" + (diagnosticVersion(VERSION) ?? "unknown") + ")" + (fix ? " --fix" : "")]
-  for (const item of report.checks) {
-    const mark = item.status === "ok" ? "OK  " : item.status === "warn" ? "WARN" : "FAIL"
-    lines.push("  [" + mark + "] " + item.label + ": " + item.detail)
+  const invalid = doctorArgumentIssue(projectDir, fix, json, port)
+  if (invalid) return refused(json === true, invalid.detail, 2)
+  try {
+    return formatDoctor(await doctorReport(projectDir, { fix, port }), fix, json)
+  } catch {
+    return projectFailure(json)
   }
-  if (report.fixed.length) lines.push("", "Fixed:", ...report.fixed.map((f) => "  + " + f))
-  if (report.unfixable.length) lines.push("", "Needs manual attention:", ...report.unfixable.map((u) => "  ! " + u))
-  lines.push("", report.ok ? "Doctor: no failures." : "Doctor: failures present (see [FAIL] rows above).")
-  return result(json, report.ok ? 0 : 1, report, lines)
 }
 
 function status(projectDir: string, json: boolean, limit?: number): CommandResult {
@@ -204,12 +199,7 @@ export async function diagnosticCommand(
   projectDir: string,
 ): Promise<CommandResult> {
   const json = args.has("json")
-  if (command === "doctor") {
-    const port = args.get("port")
-    if (port !== undefined && (!/^\d{1,5}$/.test(port) || Number(port) < 1 || Number(port) > 65535))
-      return refused(json, "Use a TCP port from 1 to 65535.", 2)
-    return doctorCommand(projectDir, args.has("fix"), json, port ? Number(port) : undefined)
-  }
+  if (command === "doctor") return doctorCommand(projectDir, args.has("fix"), json, doctorPort(args.get("port")))
   if (command === "diagnostics") {
     const limit = args.get("limit")
     if (limit !== undefined && (!/^\d{1,3}$/.test(limit) || Number(limit) < 1 || Number(limit) > 500))
