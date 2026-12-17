@@ -77,7 +77,11 @@ export function serve(opts: { projectDir: string; host: string; admin: boolean }
       // or stale membership cannot authorize task or project-context reads.
       const channels = Object.values(state.channels)
         .filter((c) => c.lifecycle === "active" && c.members.some((m) => m.session_id === auth.member_id && !m.stale))
-        .map((c) => ({ name: c.name, id: c.id }))
+        .map((c) => ({
+          name: c.name,
+          id: c.id,
+          endpoint: handoverRecipient(c.members.find((m) => m.session_id === auth.member_id && !m.stale)!),
+        }))
       if (!channels.length) return null
       return {
         session_id: auth.member_id,
@@ -154,7 +158,7 @@ export function buildOrchestratorApi(projectDir: string, store: StateStore): Orc
   })
 }
 
-import { sendMessageAsOperator } from "../core/engine.js"
+import { sendMessageAsOperator, handoverRecipient } from "../core/engine.js"
 function channelSend(
   state: unknown,
   input: { channel: string; content: string; message_type: "review_request"; to?: string },

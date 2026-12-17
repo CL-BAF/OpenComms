@@ -321,7 +321,7 @@ class AcpConnection {
           connection.status !== "running" ||
           (response !== "allow" && response !== "deny") ||
           !current() ||
-          authorize?.() === false
+          authorize?.(permission.payload) === false
         )
           return { ok: false, message: "ACP permission request is absent or expired" }
         const options = Array.isArray(permission.payload.options) ? permission.payload.options.filter(row) : []

@@ -7,6 +7,7 @@
 import { StringDecoder } from "node:string_decoder"
 import type { channelOperations } from "./channels.js"
 import { diagnosticExport, logDiagnostic } from "../core/diagnostics.js"
+import { taskDetailPage, taskReceipt } from "./task-board.js"
 import { VERSION } from "../version.js"
 import type { OrchestratorApi, ApiResult } from "./api.js"
 
@@ -224,7 +225,15 @@ export async function dispatchBridgeCommand(
     req = { ...req, args: { request_id: req.id, operation_id: req.args["request_id"] ?? req.id, ...req.args } }
   const dispatch = async () => {
     const result = await dispatchResolvedCommand(deps, req)
-    return deps.normalizeResult?.(result) ?? result
+    const normalized = deps.normalizeResult?.(result) ?? result
+    if (req.cmd === "task_get" && req.args.view === "detail") return taskDetailPage(normalized, req.args)
+    if (
+      ["task_assign", "task_transition", "task_reassign", "task_plan", "task_schedule", "workflow_create"].includes(
+        req.cmd,
+      )
+    )
+      return taskReceipt(normalized)
+    return normalized
   }
   if (!MUTATING_COMMANDS.has(req.cmd)) return dispatch()
   const started = performance.now()
@@ -293,7 +302,7 @@ async function dispatchResolvedCommand(deps: BridgeCoreDeps, req: BridgeRequest)
     case "agents_list":
       return api.listAgents()
     case "tasks_list":
-      return api.listTasks()
+      return req.args.view === "board" ? api.listTasks(req.args) : api.listTasks()
     case "events_list": {
       const since = Number(req.args["since"] ?? "0")
       return api.listEvents(Number.isFinite(since) ? since : 0)
@@ -378,10 +387,20 @@ async function dispatchResolvedCommand(deps: BridgeCoreDeps, req: BridgeRequest)
       return deps.guiWrites.taskAssign?.(req.args) ?? api.assignTask(req.args)
     case "task_get": {
       const taskId = stringArg(req.args, "task_id")
-      return taskId ? api.getTask(taskId) : invalid("task_get requires args.task_id")
+      return taskId
+        ? req.args.view === "detail"
+          ? api.getTask(taskId, true)
+          : api.getTask(taskId)
+        : invalid("task_get requires args.task_id")
     }
     case "task_transition": {
       const taskId = stringArg(req.args, "task_id")
+      if (req.args.actor_id !== undefined && req.args.actor_id !== "operator")
+        return {
+          ok: false,
+          code: "permission_denied",
+          message: "An operator command cannot report execution on behalf of an agent.",
+        }
       return taskId ? api.transitionTask(taskId, req.args) : invalid("task_transition requires args.task_id")
     }
     case "task_reassign": {

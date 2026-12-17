@@ -78,7 +78,7 @@ export interface OpencodeTransport {
     sessionId: string,
     permissionId: string,
     response: "allow" | "deny",
-    authorize?: () => boolean,
+    authorize?: (request: unknown) => boolean,
   ): Promise<void>
 }
 
@@ -281,9 +281,10 @@ export function createHttpTransport(
     async permissionsRespond(sessionId, permissionId, response, authorize) {
       const pending = await this.permissionsList(sessionId)
       if (pending === null) throw new Error("opencode permission API is unsupported by this server")
-      if (!pending.some((row) => row.permission_id === permissionId))
-        throw new Error("permission request is not pending for this agent")
-      if (authorize?.() === false) throw new Error("Managed permission scope changed. Refresh before answering.")
+      const reviewed = pending.find((row) => row.permission_id === permissionId)
+      if (!reviewed) throw new Error("permission request is not pending for this agent")
+      if (authorize?.(reviewed.request) === false)
+        throw new Error("Managed permission scope changed. Refresh before answering.")
       const accepted = await call(`/permission/${segment(permissionId)}/reply`, {
         method: "POST",
         body: JSON.stringify({ reply: response === "allow" ? "once" : "reject" }),

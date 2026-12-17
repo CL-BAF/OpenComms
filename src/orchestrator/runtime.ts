@@ -132,7 +132,7 @@ export interface AgentHandle {
   permissionsRespond?(
     permissionId: string,
     response: PermissionResponse,
-    authorize?: () => boolean,
+    authorize?: (request: unknown) => boolean,
   ): Promise<{ ok: boolean; message: string }>
   /** Stop this agent; force behavior depends on the host. */
   stop(force?: boolean): Promise<void>

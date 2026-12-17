@@ -118,6 +118,8 @@ export function resolveAction(
     if (!match) continue
     for (const key of [
       "host",
+      "view",
+      "snapshot",
       "role",
       "query",
       "search",

@@ -193,6 +193,96 @@ test("task assignment targets only its owner on a three-member channel; concurre
   }
 })
 
+test("membership replacement cannot reopen a prior assignment even after envelope pruning", async (t) => {
+  const f = fixture()
+  t.after(f.cleanup)
+  const assigned = await f.api.assignTask(f.assignment())
+  const { task } = assigned.data as { task: TaskRecord }
+  const engine = f.channelStore.load()
+  const channel = engine.channels.team!
+  const scope = {
+    session_id: "worker-session",
+    host_session_id: "worker-session",
+    channels: [{ id: channel.id, name: channel.name }],
+  }
+  const tools = orchestratorTools(f.api, false, () => scope)
+  const read = async (tool: string, args: Record<string, unknown> = {}) =>
+    tools.find((t) => t.name === "opencomms_" + tool)!.execute({ task_id: task.task_id, ...args })
+  assert.equal((await read("task_get")).isError, false)
+  assert.match(task.recipient_endpoint!, /^[a-f0-9]{64}$/)
+  const member = channel.members.find((m) => m.session_id === scope.session_id)!
+  member.membership_id = "e".repeat(32)
+  // Preserve both public and host IDs but simulate the original envelope having expired.
+  delete engine.messages[task.message_id!]
+  engine.queues[scope.session_id] = []
+  f.channelStore.save(engine)
+  const before = f.store.load()
+  assert.ok(!(await read("task_list")).text.includes(task.task_id))
+  assert.ok((await read("task_get")).isError)
+  assert.ok((await read("task_report", { state: "running", expected_revision: 1 })).isError)
+  assert.equal((await change(f.api, task.task_id, "running", { actor_id: task.owner })).ok, false)
+  assert.deepEqual(f.store.load(), before)
+  assert.equal(view(f.api, task.task_id).execution_state, "assigned")
+})
+
+test("transition history preserves prior proof, refuses self review and counts eviction", async (t) => {
+  const f = fixture()
+  t.after(f.cleanup)
+  const assigned = await f.api.assignTask(f.assignment({ acceptance_criteria: ["ack", "old scope"] }))
+  const { task_id: id } = assigned.data as { task_id: string }
+  const failed = {
+    criterion: "ack",
+    kind: "behavior",
+    reference: "first.log",
+    summary: "No acknowledgement",
+    passed: false,
+  }
+  const passing = { ...failed, reference: "second.log", summary: "Observed", passed: true }
+  const accepted = { reviewer: "Independent", outcome: "accepted", summary: "Verified both endpoints." }
+  const update = async (state: string, fields: Record<string, unknown> = {}) => {
+    const result = await change(f.api, id, state, fields)
+    assert.ok(result.ok, result.message)
+  }
+  await update("running", { artifacts: ["initial.patch"] })
+  await update("review", { evidence: [failed], acceptance_criteria: ["ack"] })
+  assert.equal((await change(f.api, id, "verified_complete", { evidence: [passing], review: accepted })).ok, false)
+  await update("running", {
+    review: { ...accepted, outcome: "changes_requested", summary: "Rerun with acknowledgement." },
+  })
+  await update("review", { evidence: [passing], artifacts: ["new.patch"] })
+  const saved = f.store.load().tasks[0]!
+  assert.deepEqual(saved.history?.[1]?.superseded_criteria, ["old scope"])
+  assert.deepEqual(saved.history?.[3]?.superseded_evidence, [failed])
+  assert.deepEqual(saved.history?.[3]?.superseded_artifacts, ["initial.patch"])
+  for (const reviewer of ["worker-session", " woRKER ", f.agentId]) {
+    const result = await change(f.api, id, "verified_complete", { review: { ...accepted, reviewer } })
+    assert.equal(result.ok, false, result.message)
+  }
+  await update("verified_complete", { review: accepted })
+  assert.equal(view(f.api, id).history?.length, 5)
+  const copy = structuredClone(saved)
+  const { transitionTaskRecord, validTask } = await import("../../../src/orchestrator/tasks.js")
+  for (let i = 0; i < 70; i++) {
+    const error = transitionTaskRecord(
+      copy,
+      {
+        state: i % 2 ? "blocked" : "running",
+        actor_id: "operator",
+        blocker: "Change requested",
+        ...(i === 0 ? { review: { ...accepted, outcome: "changes_requested" } } : {}),
+        expected_revision: copy.revision,
+      },
+      [copy],
+    )
+    assert.equal(error, null)
+  }
+  assert.equal(copy.history?.length, 64)
+  assert.equal(copy.history_omitted, 10)
+  assert.ok(validTask(copy))
+  copy.history![1]!.revision = copy.history![0]!.revision
+  assert.equal(validTask(copy), false)
+})
+
 test("invalid task channels, hidden credentials and aliases cannot alter the task journal", async () => {
   const f = fixture()
   try {

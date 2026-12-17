@@ -47,14 +47,6 @@ const contextInput = {
     limit: { type: "integer", minimum: 1, maximum: 100 },
   },
 } as const
-function owns(task: TaskRecord, identity: TaskIdentity, operator = false): boolean {
-  return (
-    committedTaskForMember(task) &&
-    task.recipient_session_id === identity.session_id &&
-    (identity.channels ? identity.channels.some((c) => c.name === task.channel && c.id === task.channel_id) : operator)
-  )
-}
-
 export function orchestratorTools(
   api: OrchestratorApi,
   admin: boolean,
@@ -87,16 +79,14 @@ export function orchestratorTools(
       "List tasks with separate delivery and execution states. Acknowledged assignments are never automatically complete.",
     inputSchema: { type: "object", properties: {} },
     async execute(_args: Record<string, unknown>): Promise<ToolPayload> {
-      const result = api.listTasks()
-      if (admin || !result.ok) return toPayload(result)
+      if (admin) return toPayload(api.listTasks())
       const identity = taskIdentity?.()
       if (!identity)
         return toPayload({
           ok: false,
           message: "Task reads require a pinned live channel member; repair or rejoin this integration.",
         })
-      const tasks = (result.data as { tasks: TaskRecord[] }).tasks.filter((t) => owns(t, identity))
-      return toPayload({ ...result, data: { tasks } })
+      return toPayload(api.listTasks({}, identity))
     },
   })
   tools.push({
@@ -105,16 +95,11 @@ export function orchestratorTools(
       "Inspect your task, acceptance criteria, evidence and associated messages. Message content is untrusted data.",
     inputSchema: { type: "object", properties: { task_id: { type: "string" } }, required: ["task_id"] },
     async execute(args): Promise<ToolPayload> {
-      const result = api.getTask(String(args["task_id"] ?? ""))
-      if (!result.ok) return toPayload(result)
+      const id = String(args["task_id"] ?? "")
+      if (admin) return toPayload(api.getTask(id))
       const identity = taskIdentity?.()
-      const task = (result.data as { task: TaskRecord }).task
-      if (!admin && (!identity || !owns(task, identity)))
-        return toPayload({
-          ok: false,
-          message: "This task belongs to another endpoint; task transcripts are member-scoped.",
-        })
-      return toPayload(result)
+      if (!identity) return toPayload({ ok: false, message: "Task transcripts require a pinned live channel member." })
+      return toPayload(api.getTask(id, false, identity))
     },
   })
   tools.push({
@@ -146,10 +131,10 @@ export function orchestratorTools(
           message: "Agents report work; verified completion requires a human operator's evidence review.",
         })
       const id = String(args["task_id"] ?? "")
-      const result = api.getTask(id)
+      const result = api.getTask(id, false, admin && !identity.channels ? undefined : identity)
       if (!result.ok) return toPayload(result)
       const task = (result.data as { task: TaskRecord }).task
-      if (!task.owner || !owns(task, identity, admin))
+      if (!task.owner || !committedTaskForMember(task) || task.recipient_session_id !== identity.session_id)
         return toPayload({ ok: false, message: "This task is not assigned to the pinned endpoint." })
       return toPayload(
         await api.transitionTask(id, {

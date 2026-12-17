@@ -1,5 +1,6 @@
 /** Project memory stays in the existing orchestrator journal. Index only the caller's visible records. */
 import { createHash } from "node:crypto"
+import { handoverRecipient } from "../core/engine.js"
 import { relative } from "node:path"
 import type { ApiResult, OrchestratorApiDeps } from "./api.js"
 import type { OrchestratorState } from "./state.js"
@@ -22,7 +23,7 @@ import {
 export interface ContextScope {
   session_id: string
   host_session_id: string | null
-  channels?: readonly { id: string; name: string }[]
+  channels?: readonly { id: string; name: string; endpoint?: string }[]
 }
 /**
  * A staged handoff journals its destination before saving the channel envelope.
@@ -184,8 +185,21 @@ function queryFor(filters: Record<string, unknown>, compact: boolean) {
 }
 
 /** Validate the callback's channel incarnation again on the same snapshot used for task resolution. */
+export function memberTaskAccess(scope: ContextScope, engine: TaskEngineSnapshot, projectDir: string) {
+  const allowed = visibleChannels(scope, engine, projectDir)
+  return {
+    hasAccess: allowed.size > 0,
+    owns: (task: TaskRecord) =>
+      committedTaskForMember(task) &&
+      task.recipient_session_id === scope.session_id &&
+      allowed.get(task.channel)?.id === task.channel_id &&
+      !!task.recipient_endpoint &&
+      allowed.get(task.channel)?.endpoint === task.recipient_endpoint,
+  }
+}
+
 function visibleChannels(scope: ContextScope, engine: TaskEngineSnapshot, projectDir: string) {
-  const allowed = new Map<string, string>()
+  const allowed = new Map<string, { id: string; endpoint: string }>()
   if (!scope?.session_id || !Array.isArray(scope.channels)) return allowed
   for (const link of scope.channels) {
     if (!link || typeof link.name !== "string" || !link.id || !Object.hasOwn(engine.channels ?? {}, link.name)) continue
@@ -209,7 +223,9 @@ function visibleChannels(scope: ContextScope, engine: TaskEngineSnapshot, projec
       member.host_session_id !== scope.host_session_id
     )
       continue
-    allowed.set(link.name, link.id)
+    const endpoint = handoverRecipient(member)
+    if (link.endpoint !== undefined && link.endpoint !== endpoint) continue
+    allowed.set(link.name, { id: link.id, endpoint })
   }
   return allowed
 }
@@ -430,17 +446,11 @@ export function browseContext(
   if (state.recovery_required || !validContextHistory(records, state.tasks ?? []))
     return invalid("Context history could not be verified. Inspect and recover the project journal.")
   if (engine?.recovery_required) return invalid("Inspect and recover the channel state before requesting a handoff.")
-  const allowed = scope !== undefined ? visibleChannels(scope, engine!, deps.projectDir) : null
-  if (allowed && !allowed.size) return invalid("Context reads require a current pinned channel member.")
+  const access = scope !== undefined ? memberTaskAccess(scope, engine!, deps.projectDir) : null
+  if (access && !access.hasAccess) return invalid("Context reads require a current pinned channel member.")
   const tasks = (
     engine ? taskViews(state.tasks ?? [], engine.messages, state.agents, state.local_node_id) : (state.tasks ?? [])
-  ).filter(
-    (task) =>
-      !allowed ||
-      (committedTaskForMember(task) &&
-        task.recipient_session_id === scope?.session_id &&
-        allowed.get(task.channel) === task.channel_id),
-  )
+  ).filter((task) => !access || access.owns(task))
   const visible = new Set(tasks.map((t) => t.task_id))
   const selected = select(
     records.filter((r) => !r.task_id || visible.has(r.task_id)),

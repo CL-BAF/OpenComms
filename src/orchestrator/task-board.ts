@@ -1,0 +1,179 @@
+/** Bounded projections for local operator views. Full records stay in the task
+ * journal. A cursor cannot be applied to a changed projection. */
+import { createHash } from "node:crypto"
+import type { TaskRecord } from "./tasks.js"
+import type { OrchestrationEvent } from "./state.js"
+import type { ApiResult } from "./api.js"
+
+export interface BoardTask extends TaskRecord {
+  dependency_blockers: string[]
+  ownership_conflicts: string[]
+}
+const shorten = (s: string, n: number) => (s.length <= n ? s : s.slice(0, n).replace(/[\uD800-\uDBFF]$/, "") + "…")
+const label = (s: string) => shorten(s, 256)
+const bad = (message: string): ApiResult => ({ ok: false, message, code: "invalid_input" })
+
+export function taskBoardPage(tasks: BoardTask[], args: Record<string, unknown>): ApiResult {
+  const { offset = 0, query = "", snapshot } = args
+  if (
+    typeof offset !== "number" ||
+    !Number.isSafeInteger(offset) ||
+    offset < 0 ||
+    typeof query !== "string" ||
+    query.length > 256 ||
+    (offset > 0 && typeof snapshot !== "string")
+  )
+    return bad("Use a valid task board cursor and up to 256 search characters.")
+  const term = query.trim().toLowerCase()
+  const index = createHash("sha256").update(JSON.stringify([term, tasks.length]))
+  let bytes = 0
+  const rows = []
+  const isMatch = (s: string | null | undefined) => !!s && s.toLowerCase().includes(term)
+  for (const [i, t] of tasks.entries()) {
+    const matches =
+      !term ||
+      [
+        t.title,
+        t.task_id,
+        t.channel,
+        t.agent_id,
+        t.owner,
+        t.scope,
+        t.blocker,
+        t.workflow?.name,
+        t.execution_state,
+        t.body,
+      ].some(isMatch) ||
+      t.ownership.some(isMatch) ||
+      t.acceptance_criteria.some(isMatch) ||
+      t.artifacts.some(isMatch)
+    const row = {
+      task_id: t.task_id,
+      revision: t.revision,
+      title: label(t.title),
+      matches,
+      owner: t.owner,
+      agent_id: t.agent_id,
+      channel: t.channel,
+      channel_id: t.channel_id,
+      execution_state: t.execution_state,
+      delivery_state: t.delivery_state,
+      dispatch_state: t.dispatch_state,
+      updated_at: t.updated_at,
+      assigned_at: t.assigned_at,
+      blocker: t.blocker && label(t.blocker),
+      dependencies: t.dependencies,
+      dependency_blockers: t.dependency_blockers,
+      ownership_conflicts: t.ownership_conflicts.slice(0, 8),
+      conflict_count: t.ownership_conflicts.length,
+      ownership: t.ownership.slice(0, 3).map(label),
+      ownership_count: t.ownership.length,
+      criteria_count: t.acceptance_criteria.length,
+      evidence_count: t.evidence.length,
+      review_rounds: t.review_rounds,
+      review_outcome: t.review?.outcome,
+      workflow: t.workflow,
+      schedule: t.schedule
+        ? { priority: t.schedule.priority, requires_confirmation: t.schedule.requires_confirmation }
+        : undefined,
+    }
+    const wire = JSON.stringify(row)
+    index.update(wire)
+    if (i < offset || i !== offset + rows.length) continue
+    const size = Buffer.byteLength(wire) + 1
+    if (bytes + size > 1_500_000) continue
+    rows.push(row)
+    bytes += size
+  }
+  const fingerprint = index.digest("hex")
+  if (snapshot !== undefined && snapshot !== fingerprint)
+    return { ok: false, code: "snapshot_changed", message: "Tasks changed during the read. Refresh the board." }
+  if (offset > tasks.length || (!rows.length && offset < tasks.length))
+    return bad("Task board page unavailable. Inspect the task journal.")
+  const end = offset + rows.length
+  return {
+    ok: true,
+    message: "ok",
+    data: { tasks: rows, total: tasks.length, next_offset: end < tasks.length ? end : null, snapshot: fingerprint },
+  }
+}
+
+/** Never include a second full transcript with a task, or transfer raw event
+ * descriptions that could include sensitive provider output. */
+export function taskActivity(task: TaskRecord, events: OrchestrationEvent[]) {
+  const retained = events.filter((e) => e.task_id === task.task_id)
+  return {
+    events: retained.slice(-100).map((e) => ({ seq: e.seq, at: e.at, type: label(e.type), agent_id: e.agent_id })),
+    omitted_events: Math.max(retained.length - 100, 0),
+  }
+}
+
+// The native host caps each UTF-8 JSON line at four million bytes. Paginate
+// the already redacted projection, so a page boundary cannot split a secret
+// before it is filtered. Hash every byte to prevent mixing revisions.
+const DETAIL_CHUNK = 1_800_000
+const INLINE_BYTES = 2_500_000
+
+export function taskDetailPage(result: ApiResult, args: Record<string, unknown>): ApiResult {
+  if (!result.ok || !result.data) return result
+  const wire = Buffer.from(JSON.stringify(result.data))
+  const { offset = 0, snapshot } = args
+  if (
+    typeof offset !== "number" ||
+    !Number.isSafeInteger(offset) ||
+    offset < 0 ||
+    offset >= wire.length ||
+    offset % DETAIL_CHUNK !== 0 ||
+    (offset !== 0 && typeof snapshot !== "string")
+  )
+    return bad("Invalid task detail cursor. Reopen this task.")
+  if (wire.length <= INLINE_BYTES && offset === 0 && snapshot === undefined) return result
+  const fingerprint = createHash("sha256").update(wire).digest("hex")
+  if (snapshot !== undefined && snapshot !== fingerprint)
+    return { ok: false, code: "snapshot_changed", message: "Task changed during the read. Reopen the latest revision." }
+  const end = Math.min(wire.length, offset + DETAIL_CHUNK)
+  return {
+    ...result,
+    data: {
+      fragment: wire.subarray(offset, end).toString("base64"),
+      snapshot: fingerprint,
+      offset,
+      next_offset: end < wire.length ? end : null,
+      total: wire.length,
+    },
+  }
+}
+
+/** A successful write must not look like a transport failure just because
+ * its accumulated evidence no longer fits in a single response. */
+export function taskReceipt(result: ApiResult): ApiResult {
+  if (!result.ok || !result.data || Buffer.byteLength(JSON.stringify(result)) <= INLINE_BYTES) return result
+  const data = result.data as {
+    task?: TaskRecord
+    task_id?: string
+    tasks?: TaskRecord[]
+    replayed?: boolean
+    workflow_id?: string
+    request_id?: string
+  }
+  const summary = (t: TaskRecord) => ({
+    task_id: t.task_id,
+    revision: t.revision,
+    execution_state: t.execution_state,
+    agent_id: t.agent_id,
+    delivery_state: t.delivery_state,
+    dispatch_state: t.dispatch_state,
+  })
+  return {
+    ...result,
+    data: {
+      truncated: true,
+      task_id: data.task_id ?? data.task?.task_id,
+      task: data.task && summary(data.task),
+      tasks: Array.isArray(data.tasks) ? data.tasks.map(summary) : undefined,
+      request_id: data.request_id,
+      workflow_id: data.workflow_id,
+      replayed: data.replayed,
+    },
+  }
+}

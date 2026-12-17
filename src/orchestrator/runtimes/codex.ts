@@ -630,8 +630,8 @@ class ManagedThread implements AgentHandle {
   async permissionsDrain() {
     return this.authorized() ? this.approvals.list() : []
   }
-  async permissionsRespond(id: string, response: PermissionResponse, authorize?: () => boolean) {
-    if (authorize?.() === false)
+  async permissionsRespond(id: string, response: PermissionResponse, authorize?: (request: unknown) => boolean) {
+    if (authorize?.(this.approvals.list().find((p) => p.permission_id === id)?.request) === false)
       return { ok: false, message: "Permission authority changed. Refresh before answering." }
     return this.approvals.answer(id, response)
   }

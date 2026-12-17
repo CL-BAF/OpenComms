@@ -5,7 +5,7 @@
  */
 
 import { randomBytes, createHash, createPublicKey } from "node:crypto"
-import { removeMember } from "../core/engine.js"
+import { removeMember, handoverRecipient } from "../core/engine.js"
 import type { State } from "../core/types.js"
 import {
   newAgentId,
@@ -33,9 +33,10 @@ import { createOpencodeRuntime, parseModel, resolveOpencodeBinary } from "./runt
 import { createCodexRuntime, type CodexRuntime } from "./runtimes/codex.js"
 import { identifier as codexIdentifier } from "./runtimes/codex-transport.js"
 import { assignmentIssue, createScheduler } from "./scheduling.js"
-import { appendContext, browseContext, type ContextScope } from "./context.js"
+import { appendContext, browseContext, memberTaskAccess, type ContextScope } from "./context.js"
 import { createAcpRuntime } from "./runtimes/acp.js"
 import { createManagedWorktree } from "./worktrees.js"
+import { taskActivity, taskBoardPage } from "./task-board.js"
 import { managedCapabilities, requiredCapabilityIssue } from "./managed-capabilities.js"
 import { NodeCertificateAuthority, fingerprintForPublicKeyPem } from "./node-ca.js"
 import {
@@ -48,6 +49,7 @@ import {
   type TaskEngineSend,
   type TaskEngineSnapshot,
   transitionTaskRecord,
+  taskTransitions,
   indexTaskConstraints,
   dependencyBlockers,
   ownershipConflicts,
@@ -1538,7 +1540,14 @@ export class OrchestratorApi {
       if (changed) return changed
     }
     const result = await resumed.handle
-      .permissionsRespond(permissionId, response, () => !this.permissionIssue(agent))
+      .permissionsRespond(
+        permissionId,
+        response,
+        (request) =>
+          !this.permissionIssue(agent) &&
+          (body.expected_permission === undefined ||
+            body.expected_permission === approvalRevision(agent, { permission_id: permissionId, request })),
+      )
       .catch(() => ({
         ok: false,
         message: "Permission answer outcome is uncertain. Inspect the pending host request before retrying.",
@@ -1777,7 +1786,7 @@ export class OrchestratorApi {
    * Delivery is derived from envelopes; execution comes ONLY from durable
    * backend transitions. Legacy replies never imply successful execution.
    */
-  listTasks(): ApiResult {
+  private taskSnapshot() {
     const state = this.deps.loadOrchestrator()
     const engineState = this.deps.loadChannelEngineState()
     const constraints = indexTaskConstraints(state.tasks ?? [])
@@ -1788,15 +1797,78 @@ export class OrchestratorApi {
       dependency_blockers: dependencyBlockers(t, state.tasks ?? [], constraints),
       ownership_conflicts: ownershipConflicts(t.ownership, state.tasks ?? [], t.task_id, constraints),
     }))
+    return { state, engineState, tasks }
+  }
+  listTasks(args: Record<string, unknown> = {}, scope?: ContextScope): ApiResult {
+    const { tasks, engineState, state } = this.taskSnapshot()
+    if (engineState.recovery_required || state.recovery_required)
+      return fail("Recover the project state before reading tasks.")
+    if (scope)
+      return pass("ok", { tasks: tasks.filter(memberTaskAccess(scope, engineState, this.deps.projectDir).owns) })
+    if (args.view === "board") return taskBoardPage(tasks, args)
     return pass("ok", { tasks })
   }
 
-  getTask(taskId: string): ApiResult {
-    const listed = this.listTasks().data as { tasks: TaskRecord[] }
-    const task = listed.tasks.find((t) => t.task_id === taskId)
+  getTask(taskId: string, detail = false, scope?: ContextScope): ApiResult {
+    const { tasks, engineState, state } = this.taskSnapshot()
+    if (engineState.recovery_required || state.recovery_required)
+      return fail("Recover the project state before inspecting a task.")
+    const task = tasks.find((t) => t.task_id === taskId)
+    if (scope && (!task || !memberTaskAccess(scope, engineState, this.deps.projectDir).owns(task)))
+      return fail("This task is not assigned to the pinned endpoint.")
     if (!task) return fail(`Unknown task "${taskId}".`)
-    const messages = this.deps.loadChannelEngineState().messages
-    return pass("ok", { task, messages: task.related_message_ids.map((id) => messages[id]).filter(Boolean) })
+    const messages = engineState.messages
+    const related = task.related_message_ids.map((id) => messages[id]).filter((m) => !!m)
+    if (scope) {
+      // Handoffs carry task evidence, never another channel's transcript.
+      const visible = related.filter(
+        (m) =>
+          m.channel_id === task.channel_id &&
+          ((m.recipient_session_id === scope.session_id && m.delivery_recipient === task.recipient_endpoint) ||
+            (m.sender_session_id === scope.session_id && m.sender_endpoint === task.recipient_endpoint)),
+      )
+      return pass("ok", { task, messages: visible })
+    }
+    if (!detail) return pass("ok", { task, messages: related })
+    const history = taskActivity(task, state.events)
+    const dispatching =
+      task.dispatch_state === "dispatching" || task.reassignments?.some((r) => r.dispatch_state === "dispatching")
+    const uncertain = uncertainDelivery(task, engineState)
+    const stopped = this.halted(state)
+    const transitions = taskTransitions[task.execution_state].filter((next) => {
+      if (dispatching || (task.dispatch_state === "planned" && next !== "cancelled")) return false
+      if (uncertain && ["cancelled", "failed", "verified_complete"].includes(next)) return false
+      if (task.dependency_blockers.length && ["assigned", "running", "verified_complete"].includes(next)) return false
+      if (next === "review" && task.review_rounds >= task.max_review_rounds) return false
+      return !stopped || !["assigned", "running"].includes(next)
+    })
+    const handoff =
+      (task.reassignments?.length ?? 0) < MAX_TASK_REASSIGNMENTS &&
+      !dispatching &&
+      !uncertain &&
+      !stopped &&
+      ["assigned", "blocked", "review"].includes(task.execution_state) &&
+      !task.dependency_blockers.length
+    const recent = related.slice(-24).map((m) => ({
+      message_id: m.message_id,
+      message_type: m.message_type,
+      delivery_status: m.delivery_status,
+      timestamp: m.timestamp,
+      correlation_id: m.correlation_id,
+      operator_origin: m.operator_origin,
+      sender_role: m.sender_role,
+      recipient_role: m.recipient_role,
+      content: m.content.slice(0, 4096).replace(/[\uD800-\uDBFF]$/, ""),
+      truncated: m.content.length > 4096,
+    }))
+    return pass("ok", {
+      task,
+      ...history,
+      transitions,
+      handoff,
+      messages: recent,
+      omitted_messages: related.length - recent.length,
+    })
   }
 
   async transitionTask(taskId: string, body: Record<string, unknown>): Promise<ApiResult> {
@@ -1805,6 +1877,8 @@ export class OrchestratorApi {
     const result = await this.deps.withLock(() => {
       const state = this.deps.loadOrchestrator()
       const engine = this.deps.loadChannelEngineState()
+      if (state.recovery_required || engine.recovery_required)
+        return fail("Recover the project state before changing a task.")
       if (containsCredential(body, state.trust.owner_confirm_token))
         return fail("Remove the owner credential from this task report.")
       state.tasks = taskViews(state.tasks ?? [], engine.messages, state.agents, state.local_node_id)
@@ -1820,6 +1894,35 @@ export class OrchestratorApi {
       const terminal = ["cancelled", "failed", "verified_complete"].includes(String(body["state"]))
       if (terminal && uncertainDelivery(task, engine))
         return fail("An assignment is in-flight or uncertain. Reconcile host delivery before closing this task.")
+      if (body.actor_id !== "operator" && body.actor_id === task.owner) {
+        const channel = engine.channels?.[task.channel]
+        const matches = channel?.members.filter((m) => m.session_id === task.recipient_session_id)
+        const member = matches?.[0]
+        if (
+          channel?.id !== task.channel_id ||
+          channel?.lifecycle !== "active" ||
+          matches?.length !== 1 ||
+          !member ||
+          member.stale ||
+          !task.recipient_endpoint ||
+          handoverRecipient(member) !== task.recipient_endpoint
+        )
+          return fail("Task membership changed. Ask the operator to inspect the original assignment.")
+      }
+      if (body.state === "verified_complete") {
+        const submitted = body.review as { reviewer?: unknown } | undefined
+        const reviewer = submitted?.reviewer ?? task.review?.reviewer
+        const owner = state.agents.find((a) => a.id === task.owner)
+        if (
+          typeof reviewer === "string" &&
+          [task.owner, task.recipient_session_id, owner?.name, owner?.member_id, owner?.host_session_id].some(
+            (v) => v && v.trim().toLowerCase() === reviewer.trim().toLowerCase(),
+          )
+        )
+          return fail(
+            "Completion requires an independent reviewer. The task owner's name and session aliases cannot review their own work.",
+          )
+      }
       const error = transitionTaskRecord(task, body, state.tasks)
       if (error) return fail(`${error} (task ${taskId})`)
       // Commit queue revocation first. An interruption cannot leave a task
@@ -1948,6 +2051,8 @@ export class OrchestratorApi {
         )
       const channel = typeof body["channel"] === "string" ? body["channel"].trim().toLowerCase() : task.channel
       if (!validTaskChannel(channel)) return fail("Choose an explicit existing channel for the handoff.")
+      if (body.channel_id !== undefined && engine.channels?.[channel]?.id !== body.channel_id)
+        return fail("Channel identity changed. Review the handoff before continuing.")
       const now = Date.now()
       const handoff: TaskReassignment = {
         request_id: requestId,

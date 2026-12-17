@@ -65,7 +65,27 @@ export interface TaskSchedule {
   last_agent_id: string | null
   requires_confirmation: boolean
 }
+export interface TaskTransitionEntry {
+  revision: number
+  at: number
+  actor_id: string
+  from: ExecutionState
+  to: ExecutionState
+  blocker: string | null
+  review: TaskReview | null
+  evidence_count: number
+  superseded_evidence?: VerificationEvidence[]
+  superseded_criteria?: string[]
+  superseded_artifacts?: string[]
+}
+export const MAX_TRANSITION_HISTORY = 64
+const HISTORY_BYTES = 12_000_000
 export interface TaskRecord {
+  /** Optional on earlier v1 journals. Handoffs have their own immutable records. */
+  history?: TaskTransitionEntry[]
+  history_omitted?: number
+  /** Immutable routing evidence. Absent on historical tasks without a known binding. */
+  recipient_endpoint?: string
   task_id: string
   agent_id: string | null
   owner: string | null
@@ -107,7 +127,10 @@ export interface TaskMessage {
   message_id: string
   channel_id: string
   sender_session_id: string
+  sender_endpoint?: string
+  delivery_recipient?: string
   sender_role?: string
+  recipient_role?: string
   operator_origin?: true
   recipient_session_id: string
   timestamp: number
@@ -232,6 +255,39 @@ export function validTaskSchedule(value: unknown): value is TaskSchedule {
     typeof value.requires_confirmation === "boolean"
   )
 }
+function validHistory(value: unknown, revision: number) {
+  if (value === undefined) return true
+  if (!Array.isArray(value) || value.length > MAX_TRANSITION_HISTORY) return false
+  let previous = 0
+  return value.every((entry) => {
+    if (
+      !record(entry) ||
+      !Number.isSafeInteger(entry.revision) ||
+      Number(entry.revision) <= previous ||
+      Number(entry.revision) > revision
+    )
+      return false
+    previous = Number(entry.revision)
+    return (
+      Number.isFinite(entry.at) &&
+      text(entry.actor_id, 100) &&
+      EXECUTION_STATES.includes(entry.from as ExecutionState) &&
+      taskTransitions[entry.from as ExecutionState].includes(entry.to as ExecutionState) &&
+      (entry.blocker === null || text(entry.blocker, 4000)) &&
+      (entry.review === null || validReview(entry.review)) &&
+      (entry.superseded_artifacts === undefined || stringList(entry.superseded_artifacts, 64, 4000)) &&
+      (entry.superseded_criteria === undefined || stringList(entry.superseded_criteria)) &&
+      (entry.superseded_evidence === undefined ||
+        (Array.isArray(entry.superseded_evidence) &&
+          entry.superseded_evidence.length <= 128 &&
+          entry.superseded_evidence.every(validEvidence))) &&
+      Number.isSafeInteger(entry.evidence_count) &&
+      Number(entry.evidence_count) >= 0 &&
+      Number(entry.evidence_count) <= 128
+    )
+  })
+}
+
 export function validTask(value: unknown): value is TaskRecord {
   if (!record(value)) return false
   const shape =
@@ -271,6 +327,13 @@ export function validTask(value: unknown): value is TaskRecord {
     (value["review"] === null || validReview(value["review"])) &&
     Number.isInteger(value["revision"]) &&
     Number(value["revision"]) >= 1 &&
+    validHistory(value.history, Number(value.revision)) &&
+    (value.history_omitted === undefined ||
+      (Number.isSafeInteger(value.history_omitted) &&
+        Number(value.history_omitted) >= 0 &&
+        Number(value.history_omitted) <= Number(value.revision))) &&
+    (value.recipient_endpoint === undefined ||
+      (typeof value.recipient_endpoint === "string" && /^[0-9a-f]{64}$/.test(value.recipient_endpoint))) &&
     Number.isInteger(value["review_rounds"]) &&
     Number(value["review_rounds"]) >= 0 &&
     Number.isInteger(value["max_review_rounds"]) &&
@@ -565,6 +628,9 @@ export function commitTaskDispatch(
       return { ...sent, message }
     }
     task.message_id = sent.message_id
+    const endpoint = engine.messages[sent.message_id]?.delivery_recipient
+    if (endpoint) task.recipient_endpoint = endpoint
+    else delete task.recipient_endpoint
     task.channel_id = sent.channel_id
     task.related_message_ids = [...new Set([...task.related_message_ids, sent.message_id])].slice(-256)
     deps.saveOrchestrator(state)
@@ -616,6 +682,9 @@ export function commitTaskHandoff(
     task.channel = handoff.to_channel
     task.channel_id = sent.channel_id
     task.message_id = sent.message_id
+    const endpoint = engine.messages[sent.message_id]?.delivery_recipient
+    if (endpoint) task.recipient_endpoint = endpoint
+    else delete task.recipient_endpoint
     task.related_message_ids = [...new Set([...task.related_message_ids, sent.message_id])].slice(-256)
     task.execution_state = "ready"
     task.delivery_state = "unknown"
@@ -726,6 +795,8 @@ export function taskViews(
     if (task.recipient_session_id !== msg.recipient_session_id || task.message_id !== msg.message_id) continue
     if (task.channel_id !== undefined && task.channel_id !== msg.channel_id) continue
     if (task.dispatch_state === "dispatching" && (!task.channel_id || !trustedOperator)) continue
+    if (task.recipient_endpoint && task.recipient_endpoint !== msg.delivery_recipient) continue
+    if (msg.delivery_recipient) task.recipient_endpoint = msg.delivery_recipient
     task.channel_id ??= msg.channel_id
     if (task.dispatch_state === "dispatching") {
       task.dispatch_state = "sent"
@@ -742,6 +813,8 @@ export function taskViews(
       (m) =>
         m.channel_id === msg.channel_id &&
         m.sender_session_id === msg.recipient_session_id &&
+        !!msg.delivery_recipient &&
+        m.sender_endpoint === msg.delivery_recipient &&
         m.timestamp >= msg.timestamp,
     )
     task.related_message_ids = [
@@ -770,7 +843,7 @@ export function taskViews(
   )
 }
 
-const transitions: Record<ExecutionState, readonly ExecutionState[]> = {
+export const taskTransitions: Readonly<Record<ExecutionState, readonly ExecutionState[]>> = {
   ready: ["assigned", "cancelled"],
   assigned: ["running", "blocked", "failed", "cancelled"],
   running: ["blocked", "review", "failed", "cancelled"],
@@ -872,6 +945,37 @@ export function ownershipConflicts(
     .map((position) => tasks[position]!.task_id)
     .filter((id) => id !== exceptId)
 }
+// Retain only displaced information. Unchanged proof does not multiply on
+// each transition. Bound the audit ring by count and encoded bytes, and
+// report eviction so a handoff cannot mistake a partial log for a full one.
+function displaced<T>(before: T[], after: T[], key: (value: T) => string): T[] {
+  if (before === after) return []
+  const current = new Map<string, number>()
+  for (const item of after) {
+    const k = key(item)
+    current.set(k, (current.get(k) ?? 0) + 1)
+  }
+  return before.filter((item) => {
+    const k = key(item),
+      n = current.get(k) ?? 0
+    if (!n) return true
+    current.set(k, n - 1)
+    return false
+  })
+}
+const evidenceKey = (e: VerificationEvidence) => JSON.stringify([e.criterion, e.kind, e.reference, e.summary, e.passed])
+function retainTransition(task: TaskRecord, entry: TaskTransitionEntry) {
+  const history = [...(task.history ?? []), entry]
+  let bytes = 0,
+    first = history.length
+  while (first > 0 && history.length - first < MAX_TRANSITION_HISTORY) {
+    bytes += Buffer.byteLength(JSON.stringify(history[first - 1]))
+    if (bytes > HISTORY_BYTES && first < history.length) break
+    first--
+  }
+  task.history = history.slice(first)
+  if (first) task.history_omitted = (task.history_omitted ?? 0) + first
+}
 export function transitionTaskRecord(
   task: TaskRecord,
   body: Record<string, unknown>,
@@ -890,7 +994,7 @@ export function transitionTaskRecord(
     return "Task dispatch is uncertain. Reconcile the exact queue entry before changing execution."
   if (actor !== "operator" && body["review"] !== undefined)
     return "Workers can submit evidence. Only the local operator records independent review outcomes."
-  if (!transitions[task.execution_state].includes(next))
+  if (!taskTransitions[task.execution_state].includes(next))
     return `Invalid task transition ${task.execution_state} → ${next}.`
   if (body["acceptance_criteria"] !== undefined && (actor !== "operator" || !stringList(body["acceptance_criteria"])))
     return "Only the local operator can set a bounded list of acceptance criteria."
@@ -919,6 +1023,10 @@ export function transitionTaskRecord(
   if (next === "verified_complete") {
     if (actor !== "operator") return "Only the local operator accepts verified completion."
     if (!acceptanceCriteria.length) return "Acceptance criteria are required before verified completion."
+    if (task.acceptance_criteria.some((item) => !acceptanceCriteria.includes(item)))
+      return "A completion cannot remove acceptance criteria. Update the scope and request a new review."
+    if (task.evidence.some((e) => !e.passed && task.acceptance_criteria.includes(e.criterion)))
+      return "Resolve failing acceptance evidence in a new review round before completion."
     if (!review || review.outcome !== "accepted") return "Verified completion requires an accepted review."
     if (review.reviewer.trim().toLowerCase() === task.owner?.toLowerCase())
       return "Completion requires review by someone other than the task owner."
@@ -931,6 +1039,11 @@ export function transitionTaskRecord(
     if (evidence.some((e) => !e.passed && acceptanceCriteria.includes(e.criterion)))
       return "Resolve failing acceptance evidence before completion."
   }
+  const artifacts = (body["artifacts"] as string[] | undefined) ?? task.artifacts
+  const priorEvidence = displaced(task.evidence, evidence, evidenceKey)
+  const priorCriteria = displaced(task.acceptance_criteria, acceptanceCriteria, String)
+  const priorArtifacts = displaced(task.artifacts, artifacts, String)
+  const previous = task.execution_state
   task.execution_state = next
   // A host-bound worker report acknowledges receipt; it still says nothing
   // about whether acceptance criteria have been verified.
@@ -941,10 +1054,23 @@ export function transitionTaskRecord(
   task.acceptance_criteria = [...new Set(acceptanceCriteria)]
   task.blocker = ["blocked", "failed"].includes(next) ? String(body["blocker"]) : null
   task.evidence = structuredClone(evidence)
-  task.artifacts = structuredClone((body["artifacts"] as string[] | undefined) ?? task.artifacts)
+  task.artifacts = structuredClone(artifacts)
   task.review = next === "review" ? null : structuredClone(review)
   if (next === "review") task.review_rounds += 1
   task.revision += 1
   task.updated_at = Date.now()
+  retainTransition(task, {
+    revision: task.revision,
+    at: task.updated_at,
+    actor_id: actor,
+    from: previous,
+    to: next,
+    blocker: task.blocker,
+    review: body.review ? structuredClone(body.review as TaskReview) : null,
+    evidence_count: task.evidence.length,
+    ...(priorEvidence.length ? { superseded_evidence: priorEvidence } : {}),
+    ...(priorCriteria.length ? { superseded_criteria: priorCriteria } : {}),
+    ...(priorArtifacts.length ? { superseded_artifacts: priorArtifacts } : {}),
+  })
   return null
 }
