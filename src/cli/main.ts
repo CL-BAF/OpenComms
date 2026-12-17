@@ -277,6 +277,14 @@ function runInstallMember(projectDir: string, tokens: string[]): CliResult {
   } else if (result.config === "absent") {
     guidance = "No matching project MCP entry. Install the integration, then run install-member again with this --id."
   }
+  if (hasNativeMcpIdentity(host) && result.binding === "unbound") {
+    guidance +=
+      " Review this member and its session binding with opencomms init --status --host " +
+      host +
+      " --id " +
+      result.memberId +
+      "."
+  }
   if (current && result.binding === "bound") {
     guidance +=
       " For an existing pull channel, this same approved shell can also use opencomms linked --help. Registration alone does not verify delivery."

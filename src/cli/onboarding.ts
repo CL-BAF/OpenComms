@@ -414,8 +414,13 @@ async function initialize(projectDir: string, args: Options): Promise<CommandRes
       registration = { binding: "member_only", configuration: "manual" }
       completed.push("Saved the member-only project pin. Configure the extension manually in Claude Desktop.")
     } else {
-      registration = { binding: registered.binding, configuration: registered.config }
-      completed.push("Member pin saved. Native binding " + registered.binding + ".")
+      const memberOnly = !hasNativeMcpIdentity(host)
+      registration = { binding: memberOnly ? "member_only" : registered.binding, configuration: registered.config }
+      completed.push(
+        memberOnly
+          ? "Saved the member-only MCP pin. Gemini hook session correlation is separate."
+          : "Member pin saved. Native binding " + registered.binding + ".",
+      )
       if (registered.config === "other-member")
         completed.push("An existing default was preserved. This member needs separate host configuration.")
       if (registered.config === "absent")
@@ -512,6 +517,34 @@ async function initialize(projectDir: string, args: Options): Promise<CommandRes
       `Request a new challenge without changing registration using opencomms init --status --channel ${channel} --host ${host} --id ${id}`,
     )
   if (host === "claude-desktop" && !conflict && !verify) guidance.unshift(...desktopSteps(providers, id, !!pin))
+  // Only the selected project and host can supply binding instructions.
+  // Absence of a native pin does not prove the current shell is that host.
+  if (
+    host &&
+    hasNativeMcpIdentity(host) &&
+    !conflict &&
+    !verify &&
+    !stopped &&
+    binding !== "review_required" &&
+    !pin?.host_session_id &&
+    !member?.stale &&
+    !member?.host_session_id
+  ) {
+    const link = connectors.find((row) => row.mode === "linked" && row.id === host)
+    if (id && !matchesProjectPin(projectDir, id, host, null)) {
+      guidance.unshift("Review the original member identity with opencomms doctor before changing the registration.")
+    } else if (link?.binding_guidance) {
+      if (pin && link.stages.configuration_validated) guidance.unshift(link.binding_guidance)
+      else if (id || !link.stages.configuration_validated) {
+        guidance.unshift(
+          id
+            ? "Review the project and member ID before using opencomms install-member --host " + host + " --id " + id
+            : link.guidance[0]!,
+          link.binding_guidance,
+        )
+      }
+    }
+  }
   if (preparation && !conflict && !verify) {
     const memberNote = id
       ? pin

@@ -229,3 +229,49 @@ test("operator messages are never accepted as host exchange evidence", async (t)
   store.save(state)
   assert.equal((await init("--channel", "sample", "--verify")).code, 1)
 })
+
+for (const [host, variable] of [
+  ["codex", "CODEX_THREAD_ID"],
+  ["claude-code", "CLAUDE_CODE_SESSION_ID"],
+] as const) {
+  test(
+    "init guides unbound " + host + " registration only after the local checks and before an explicit binding",
+    async (t) => {
+      const { dir, init } = setup(t)
+      const chosen = ["--host", host, "--id", "reviewer"]
+      const status = async () => JSON.parse((await init("--status", ...chosen)).output)
+      assert.doesNotMatch((await status()).guidance.join(" "), /--bind-current/)
+      const installed = await init("--host", host, "--install")
+      assert.equal(installed.code, 0, installed.output)
+      const first = (await status()).guidance.join(" ")
+      assert.ok(first.includes("opencomms install-member --host " + host))
+      assert.match(first, /--bind-current/)
+      assert.ok(first.includes(variable))
+      assert.equal(loadMemberPin(dir, "reviewer"), null)
+      const registered = await init(...chosen)
+      assert.equal(registered.code, 0, registered.output)
+      const unbound = await status()
+      assert.equal(unbound.pin, "unbound")
+      assert.match(unbound.guidance.join(" "), /same member ID and add --bind-current/)
+      assert.match(unbound.guidance.join(" "), /Never guess an ID/)
+      const plain = await onboardingCommand("init", ["--status", ...chosen], dir)
+      assert.equal(plain.code, 0)
+      assert.ok(plain.output.includes(variable))
+      assert.equal(loadMemberPin(dir, "reviewer")?.host_session_id, undefined)
+      const bound = await init(...chosen, "--session", "synthetic-host-session")
+      assert.equal(bound.code, 0, bound.output)
+      assert.equal((await status()).pin, "bound")
+      assert.doesNotMatch((await status()).guidance.join(" "), /--bind-current|synthetic-host-session/)
+    },
+  )
+}
+test("init acknowledges member-only Gemini MCP registration and keeps hook correlation separate", async (t) => {
+  const { init } = setup(t)
+  const result = await init("--host", "gemini-cli", "--install", "--id", "reviewer")
+  assert.equal(result.code, 0, result.output)
+  const data = JSON.parse(result.output)
+  assert.equal(data.pin, "member_only")
+  assert.equal(data.registration.binding, data.pin)
+  assert.match(data.completed.join(" "), /hook/i)
+  assert.doesNotMatch(data.guidance.join(" "), /--bind-current|Native binding/)
+})

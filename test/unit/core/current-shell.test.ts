@@ -456,3 +456,14 @@ test("an accepted OpenCode push and a Codex pull prove a local exchange only", a
   assert.equal((await verify()).exchange.challenge_matched, true)
   assert.equal((await verify((s) => (s.messages[request]!.delivery_method = "pull"))).code, 1)
 })
+
+test("unbound install-member results lead back to the selected identity check without guessing a host ID", (t) => {
+  const { project, run } = fixture(t)
+  for (const host of ["codex", "claude-code"]) {
+    const dir = project()
+    const response = run(dir, {}, "install-member", "--host", host, "--id", "case-kept")
+    assert.equal(response.code, 0, response.output)
+    assert.ok(response.output.includes("opencomms init --status --host " + host + " --id case-kept"))
+    assert.equal(loadMemberPin(dir, "case-kept")?.host_session_id, undefined)
+  }
+})
