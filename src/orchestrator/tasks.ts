@@ -624,8 +624,8 @@ export function taskDispatchContent(task: TaskRecord, handoff?: string): string 
         task.workflow.count +
         ".",
     )
-  if (task.schedule && task.ownership.length) details.push("Advisory file ownership\n" + task.ownership.join("\n"))
-  if (task.schedule && task.dependencies.length)
+  if (task.ownership.length) details.push("Advisory file ownership\n" + task.ownership.join("\n"))
+  if (task.dependencies.length)
     details.push(
       "Inspect prior evidence with task_get for " +
         task.dependencies.join(", ") +
@@ -1174,7 +1174,34 @@ export const taskTransitions: Readonly<Record<ExecutionState, readonly Execution
   failed: [],
   cancelled: [],
 }
-const ownershipPath = (path: string): string => path.replace(/\\/g, "/").replace(/\/$/, "").toLowerCase()
+/** The same project-relative claims apply to immediate and scheduled work.
+ * These are literal advisory paths, never filesystem operations or globs. */
+export function parseOwnership(items: readonly string[]): string[] | string {
+  const paths = new Set<string>()
+  for (const raw of items) {
+    const path = raw.trim().replace(/\\/g, "/").replace(/\/$/, "")
+    if (/[:\u0000-\u001f\u007f]/.test(raw) || path.split("/").some((p) => !p || p === "." || p === ".."))
+      return "Ownership must use project-relative file or directory paths without traversal."
+    paths.add(path)
+  }
+  const result = [...paths]
+  return result.join("\n").length > 12_000 ? "The combined file ownership paths exceed 12,000 characters." : result
+}
+
+// Earlier manual assignments accepted '.', repeated separators and ambiguous
+// absolute or traversal paths. Keep the record intact. Collapse benign aliases
+// for comparison. A root or unresolvable claim conservatively overlaps any
+// nonempty ownership request until the original owner releases it.
+function ownershipPath(raw: string): string {
+  const path = raw.trim().replace(/\\/g, "/")
+  if (/^(?:\/|[a-z]:)/i.test(path)) return ""
+  const parts = path.split("/")
+  if (parts.includes("..")) return ""
+  return parts
+    .filter((p) => p && p !== ".")
+    .join("/")
+    .toLowerCase()
+}
 
 /** Build one lookup per snapshot. No state or authorization survives a reload. */
 export function indexTaskConstraints(tasks: readonly TaskRecord[]) {
@@ -1247,8 +1274,13 @@ export function ownershipConflicts(
   const collect = (path: string) => {
     for (const position of index.held.get(path) ?? []) matches.add(position)
   }
+  if (ownership.length) collect("")
   for (const raw of ownership) {
     const path = ownershipPath(raw)
+    if (!path) {
+      for (const key of index.sorted) collect(key)
+      break
+    }
     collect(path)
     for (let slash = path.indexOf("/"); slash >= 0; slash = path.indexOf("/", slash + 1)) collect(path.slice(0, slash))
     const prefix = path + "/"

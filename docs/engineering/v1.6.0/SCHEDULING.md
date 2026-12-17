@@ -106,3 +106,11 @@ node --test --test-concurrency=1 dist-test/test/unit/core/scheduling-workflows.t
 ```
 
 These tests use real disposable state stores with deterministic clocks and local channel operations. Host status and failures are controlled fixtures. The suite covers concurrent scheduling, interrupted queue publication, known refusals, ambiguous handoffs, stale workers, dependency cycles, workflow validation, selection, fallback and backup recovery. Vendor availability and paid model behaviour require separate, authorised verification.
+
+## File claims on manual and scheduled work
+
+A file ownership entry is a literal project-relative file or directory. Paths accept a single trailing slash and either slash style. Use `src/gui` to cover the directory. Avoid globs. Both assignment paths reject absolute or drive-qualified paths, alternate streams, control characters, current and parent directory components and empty components. The limit is 64 entries of up to 2,000 characters each and a combined 12,000 characters including line separators after normalization.
+
+The task envelope includes these advisory claims and dependency references for manual assignments and scheduled work. A file claim does not grant filesystem access. Conflicts are case-insensitive and respect component boundaries. Active historical claims containing `./` or repeated separators continue to match equivalent paths. A root claim or an ambiguous absolute or parent path from an old manual assignment is treated as overlapping all requested paths until its task releases ownership. Stored historical records and exact committed request fingerprints are preserved. Review the task before any manual conflict override.
+
+An isolated Windows run passed 270/270 checks across the core, task, scheduling, runtime, CLI and Git fixture suites. Added cases cover rejected path forms before writes, canonical assignment receipts, legacy spelling, explicit directory conflicts and the actual queued text.

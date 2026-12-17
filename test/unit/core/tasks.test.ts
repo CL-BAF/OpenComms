@@ -1,4 +1,5 @@
 import { test } from "node:test"
+import { createHash } from "node:crypto"
 import assert from "node:assert/strict"
 import { mkdtempSync, rmSync, readFileSync, writeFileSync, mkdirSync, readdirSync } from "node:fs"
 import { tmpdir } from "node:os"
@@ -893,6 +894,96 @@ test("task constraint index preserves boundaries, order, nested paths and verifi
   } finally {
     f.cleanup()
   }
+})
+
+test("immediate and scheduled assignments share literal path validation before any durable side effect", async (t) => {
+  const f = fixture()
+  t.after(f.cleanup)
+  const before = f.store.load().tasks
+  for (const ownership of [
+    ["."],
+    ["./src"],
+    ["src//a"],
+    ["src/../a"],
+    ["src/./file.ts"],
+    ["src\\" + "\\subdir"],
+    ["/absolute"],
+    ["D:work"],
+    ["file.ts:stream"],
+    ["src\r\nnested"],
+    ["\tsrc"],
+    Array(7)
+      .fill("x".repeat(1950))
+      .map((v, i) => v + i),
+  ]) {
+    const assign = await f.api.assignTask(f.assignment({ ownership }))
+    const plan = await f.api.scheduler.plan({ description: "Review path", channel: "team", ownership })
+    assert.equal(assign.ok, false, assign.message)
+    assert.equal(plan.ok, false, plan.message)
+    assert.match(assign.message, /ownership/i)
+    assert.equal(plan.message, assign.message)
+  }
+  assert.equal(f.sends(), 0)
+  assert.deepEqual(f.store.load().tasks, before)
+
+  const request = f.assignment({ ownership: [" src\\view\\ ", "src/view", "lib/index.ts"] })
+  const assigned = await f.api.assignTask(request)
+  assert.ok(assigned.ok, assigned.message)
+  const task = view(f.api, (assigned.data as { task_id: string }).task_id)
+  assert.deepEqual(task.ownership, ["src/view", "lib/index.ts"])
+  const message = f.channelStore.load().messages[task.message_id!]!
+  assert.ok(message.content.includes("Advisory file ownership\nsrc/view\nlib/index.ts"))
+  const replay = await f.api.assignTask(f.assignment({ ownership: ["src/view", "lib/index.ts"] }))
+  assert.ok(replay.ok, replay.message)
+  assert.equal((replay.data as { replayed: boolean }).replayed, true)
+  assert.equal(f.sends(), 1)
+  const conflicting = await f.api.assignTask({
+    ...f.assignment({ ownership: ["SRC\\VIEW\\nested.ts"] }),
+    request_id: "different",
+  })
+  assert.equal(conflicting.ok, false)
+  assert.match(conflicting.message, /ownership overlaps/)
+  assert.equal(f.sends(), 1)
+})
+
+test("legacy ownership spellings stay visible to conflict checks and exact request retries", async (t) => {
+  const f = fixture()
+  t.after(f.cleanup)
+  const request = f.assignment({ ownership: ["src\\view\\"] })
+  const result = await f.api.assignTask(request)
+  assert.ok(result.ok, result.message)
+  await f.store.update((state) => {
+    const old = state.tasks[0]!
+    old.ownership = ["src\\view\\"]
+    const metadata = {
+      agent_id: old.agent_id,
+      title: old.title,
+      body: old.body,
+      channel: old.channel,
+      scope: old.scope,
+      dependencies: old.dependencies,
+      acceptance_criteria: old.acceptance_criteria,
+      ownership: old.ownership,
+      max_review_rounds: old.max_review_rounds,
+    }
+    old.request_fingerprint = createHash("sha256").update(JSON.stringify(metadata)).digest("hex")
+  })
+  const before = f.store.load()
+  const retry = await f.api.assignTask(request)
+  assert.ok(retry.ok, retry.message)
+  assert.equal((retry.data as { replayed: boolean }).replayed, true)
+  assert.deepEqual(f.store.load(), before)
+  assert.equal(f.sends(), 1)
+  const task = before.tasks[0]!
+  const claims = ["./src//view", "src\\.\\view\\", "src", "src2", ".", "../legacy", "D:/unknown"].map((p, i) => ({
+    ...task,
+    ownership: [p],
+    task_id: String(i),
+  }))
+  assert.deepEqual(ownershipConflicts(["src/view/file.ts"], claims), ["0", "1", "2", "4", "5", "6"])
+  assert.deepEqual(ownershipConflicts(["src2"], claims), ["3", "4", "5", "6"])
+  assert.deepEqual(ownershipConflicts(["."], claims), ["0", "1", "2", "3", "4", "5", "6"])
+  assert.deepEqual(ownershipConflicts([], claims), [])
 })
 
 test("task revisions, dependency admission, advisory ownership conflicts and bounded review cycles are enforced", async () => {

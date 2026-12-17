@@ -58,6 +58,7 @@ import {
   indexTaskConstraints,
   dependencyBlockers,
   ownershipConflicts,
+  parseOwnership,
   stringList,
   MAX_TASKS,
   MAX_TASK_REASSIGNMENTS,
@@ -1628,6 +1629,9 @@ export class OrchestratorApi {
     const requestId = body["request_id"] ?? null
     if (requestId !== null && (typeof requestId !== "string" || !/^[A-Za-z0-9_-]{1,128}$/.test(requestId)))
       return fail("request_id must contain 1–128 letters, digits, underscores or hyphens.")
+    const requestedPaths = [...new Set((task["ownership"] as string[] | undefined) ?? [])]
+    const ownership = parseOwnership(requestedPaths)
+    if (typeof ownership === "string") return fail(ownership)
     const metadata = {
       agent_id: agentId,
       title,
@@ -1636,10 +1640,20 @@ export class OrchestratorApi {
       scope: (task["scope"] as string | undefined) ?? taskBody.slice(0, 4_000),
       dependencies: [...new Set((task["dependencies"] as string[] | undefined) ?? [])],
       acceptance_criteria: [...new Set((task["acceptance_criteria"] as string[] | undefined) ?? [])],
-      ownership: [...new Set((task["ownership"] as string[] | undefined) ?? [])],
+      ownership,
       max_review_rounds: Number(maxReviewRounds),
     }
-    const requestFingerprint = createHash("sha256").update(JSON.stringify(metadata)).digest("hex")
+    const fingerprint = (paths: string[]) =>
+      createHash("sha256")
+        .update(JSON.stringify({ ...metadata, ownership: paths }))
+        .digest("hex")
+    const requestFingerprint = fingerprint(ownership)
+    // Recognize a previously committed request from before the shared path
+    // parser. Never resend it or change the original receipt in place.
+    const sameAssignment = (previous: TaskRecord) =>
+      (previous.request_fingerprint === requestFingerprint ||
+        previous.request_fingerprint === fingerprint(requestedPaths)) &&
+      !targetChanged(body, previous.request_target)
     if (containsCredential(body, this.deps.servePassword()))
       return fail("Task content must not contain the coordinator credential; remove it before assigning work.")
 
@@ -1651,8 +1665,7 @@ export class OrchestratorApi {
       const channelState = this.deps.loadChannelEngineState()
       const previous = journalTasks(state, channelState).find((t) => t.request_id === requestId)
       if (previous) {
-        if (previous.request_fingerprint !== requestFingerprint || targetChanged(body, previous.request_target))
-          return fail("request_id was already used for a different assignment.")
+        if (!sameAssignment(previous)) return fail("request_id was already used for a different assignment.")
         if (previous.dispatch_state === "dispatching")
           return fail(
             `Task ${previous.task_id} has an uncertain dispatch outcome; inspect its messages before creating another assignment.`,
@@ -1717,8 +1730,7 @@ export class OrchestratorApi {
         return fail("request_id was already used for a task handoff; use a distinct assignment operation id.")
       const previous = requestId === null ? undefined : fresh.tasks.find((t) => t.request_id === requestId)
       if (previous) {
-        if (previous.request_fingerprint !== requestFingerprint || targetChanged(body, previous.request_target))
-          return fail("request_id was already used for a different assignment.")
+        if (!sameAssignment(previous)) return fail("request_id was already used for a different assignment.")
         if (previous.dispatch_state === "dispatching")
           return fail(
             `Task ${previous.task_id} has an uncertain dispatch outcome; inspect its messages before creating another assignment.`,

@@ -24,6 +24,7 @@ import {
   validTask,
   indexTaskConstraints,
   ownershipConflicts,
+  parseOwnership,
   dependencyBlockers,
   commitTaskDispatch,
   commitTaskHandoff,
@@ -167,19 +168,11 @@ function parseIntent(body: Args, workflow: boolean, now: number): Intent | strin
   }
   const dependencies = unique((body.dependencies as string[] | undefined) ?? [])
   if (!dependencies.every((id) => /^tsk_[a-f0-9]{24}$/.test(id))) return "Each dependency must be an exact task ID."
-  const ownership = unique(
-    ((body.ownership as string[] | undefined) ?? []).map((p) => p.trim().replace(/\\/g, "/").replace(/\/$/, "")),
-  )
-  if (
-    ownership.some(
-      (path) => /[:\u0000-\u001f\u007f]/.test(path) || path.split("/").some((p) => !p || p === "." || p === ".."),
-    )
-  )
-    return "Ownership must use project-relative file or directory paths without traversal."
+  const ownership = parseOwnership((body.ownership as string[] | undefined) ?? [])
+  if (typeof ownership === "string") return ownership
   const acceptance_criteria = unique(((body.acceptance_criteria as string[] | undefined) ?? []).map((s) => s.trim()))
   if (acceptance_criteria.join("\n").length > 60_000)
     return "The combined acceptance criteria exceed 60,000 characters."
-  if (ownership.join("\n").length > 12_000) return "The combined file ownership paths exceed 12,000 characters."
   const schedule = {
     priority: body.priority === undefined ? 50 : body.priority,
     created_at: now,
