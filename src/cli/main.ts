@@ -595,6 +595,8 @@ export function runCli(argv: string[]): CliResult {
           "    Inspect the selected project and adapter files. Only --port tests a loopback port.",
           "    Review before --fix. Rerun doctor after repairs to verify current status.",
           "  opencomms diagnostics [--project <dir>] [--limit <count>] [--json]",
+          "  opencomms capacity [--project <dir>] [--json] [--extend --confirm]",
+          "    Inspect journal usage. Extension backs up the project documents and retains more history.",
           "  opencomms backup [--store state|orchestrator|both] [--project <dir>] [--json]",
           "  opencomms restore --store state|orchestrator --file <backup-name> --confirm [--project <dir>] [--json]",
           "  opencomms install <opencode|claude-code|claude-desktop|codex|chatgpt|gemini-cli> [--project <dir>]",
@@ -614,6 +616,7 @@ export function runCli(argv: string[]): CliResult {
           "  opencomms task plan --record-file <plan.json> [--request-id <id>]",
           "  opencomms workflow list | workflow create --record-file <workflow.json>",
           "  opencomms scheduler <status|enable|pause|resume|disable|run> [--json]",
+          "    For enable or resume, use --expected-policy <policy_revision> to guard a reviewed setting.",
           "  opencomms workspace changes [--project <dir>] [--json]",
           "  opencomms message list --channel <name> [--channel-id <id>] [--search <text>] [--limit <n>] [--before-id <message>]",
           "  opencomms message unresolved [--limit <1-500>] [--before-id <cursor>] [--project <dir>] [--json]",
@@ -723,6 +726,7 @@ async function dispatchEntry(): Promise<void> {
     argv[0] === "doctor" ||
     argv[0] === "diagnostics" ||
     argv[0] === "init" ||
+    argv[0] === "capacity" ||
     argv[0] === "backup" ||
     argv[0] === "restore"
   ) {

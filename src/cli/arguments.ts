@@ -119,7 +119,7 @@ export function removalPositionals(tokens: string[]) {
 export function invalidArguments(argv: string[]): string | undefined {
   const [command = "", sub = ""] = argv
   // These commands have their own validated argument schemas and JSON errors.
-  if (["init", "backup", "restore", "diagnostics", "doctor"].includes(command)) return
+  if (["init", "backup", "restore", "diagnostics", "capacity", "doctor"].includes(command)) return
   const index = argv.indexOf("--project")
   if (index !== -1) {
     const target = argv[index + 1]

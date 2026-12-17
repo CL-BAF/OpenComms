@@ -3,6 +3,7 @@ import { documentRevision } from "../core/atomic-file.js"
 import { backupDocument } from "../core/document.js"
 import { diagnosticExport, inspectProjectDocuments } from "../core/diagnostics.js"
 import { StateStore, validateState } from "../core/store.js"
+import { journalCapacityCommand } from "./journal-capacity.js"
 import { OrchestratorStore, validateOrchestratorState } from "../orchestrator/state.js"
 import { doctorReport } from "./doctor.js"
 import { formatDoctor } from "./doctor-read.js"
@@ -206,6 +207,7 @@ export async function diagnosticCommand(
       return refused(json, "Choose a row limit from 1 to 500.", 2)
     return status(projectDir, json, limit ? Number(limit) : undefined)
   }
+  if (command === "capacity") return journalCapacityCommand(projectDir, args)
   const store = args.get("store")
   if (command === "backup" && (!store || store === "both")) return backup(projectDir, [...stores], json)
   if (store !== "state" && store !== "orchestrator")

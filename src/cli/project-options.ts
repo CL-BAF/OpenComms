@@ -5,7 +5,7 @@ export interface CommandResult {
   code: number
   output: string
 }
-export type ProjectCommand = "init" | "doctor" | "diagnostics" | "backup" | "restore"
+export type ProjectCommand = "init" | "doctor" | "diagnostics" | "capacity" | "backup" | "restore"
 export type Options = ReadonlyMap<string, string>
 export const result = (json: boolean, code: number, data: unknown, lines: string[]): CommandResult => ({
   code,
@@ -18,6 +18,7 @@ const usage: Record<ProjectCommand, string> = {
   init: "init [--non-interactive] [--host <id>] [--install] [--id <member>] [--role <role>] [--session <native> | --bind-current] [--channel <name>] [--create-channel] [--status | --verify [--peer <member>] [--challenge <hex>]]",
   doctor: "doctor [--fix] [--port <number>]",
   diagnostics: "diagnostics [--limit <1-500>]",
+  capacity: "capacity [--extend --confirm]",
   backup: "backup [--store state|orchestrator|both]",
   restore: "restore --store state|orchestrator --file <backup-name> --confirm",
 }
@@ -37,6 +38,7 @@ const options: Record<ProjectCommand, { flags: string[]; values: string[] }> = {
   },
   doctor: { flags: ["fix"], values: ["port"] },
   diagnostics: { flags: [], values: ["limit"] },
+  capacity: { flags: ["extend", "confirm"], values: [] },
   backup: { flags: [], values: ["store"] },
   restore: { flags: ["confirm"], values: ["store", "file"] },
 }
