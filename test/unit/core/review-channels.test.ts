@@ -16,6 +16,7 @@ import {
   markDeliveryUncertain,
   pauseChannel,
   removeMemberAsOperator,
+  resolveUncertainDelivery,
   resumeChannel,
   setSessionPausedAsOperator,
   updateRole,
@@ -31,7 +32,7 @@ import { resolveAction } from "../../../src/gui/contracts.js"
 import { startGuiServer, type GuiServerHandle } from "../../../src/gui/server.js"
 import type { ApiResult } from "../../../src/orchestrator/api.js"
 import { dispatchBridgeCommand } from "../../../src/orchestrator/bridge.js"
-import { channelOperations, rosterRevision } from "../../../src/orchestrator/channels.js"
+import { channelOperations, rosterRevision, setCoordination } from "../../../src/orchestrator/channels.js"
 import { OrchestratorStore } from "../../../src/orchestrator/state.js"
 
 type Page = {
@@ -487,6 +488,51 @@ for (const condition of ["unchanged", "replaced", "stale", "role", "missing", "l
     assert.equal("reply_member_id" in persisted, false)
     assert.equal("retry_blocker" in persisted, false)
     assert.equal(persisted.delivery_status, allowed ? "pending" : "rejected")
+  })
+}
+
+for (const stop of ["project", "engine", "managed", "channel", "runtime", "allowance"] as const) {
+  test("a reviewed retry cannot queue new work after a change to " + stop, async (t) => {
+    const { store, ops, orchestrator, original, history } = await fixture(t)
+    data(await ops.messageSend({ ...original, to: "first", content: "Inspect original handover" }))
+    const s = store.load()
+    const [m] = drainQueue(s, "first")
+    assert.ok(m)
+    markDeliveryUncertain(s, "first", [m.message_id], "Host outcome unknown")
+    store.save(s)
+    const proof = { confirm: true, message_id: m.message_id, expected_attempts: m.attempts, decision: "retry" as const }
+    assert.equal(history().messages[0]!.retry_blocker, null)
+    if (stop === "project") data(await setCoordination(store, orchestrator, false))
+    else if (stop === "managed") {
+      const journal = orchestrator.load()
+      journal.coordination = { stopped: true, emergency_paused_channels: [] }
+      orchestrator.save(journal)
+    } else {
+      await store.update((state) => {
+        const channel = state.channels.work!
+        if (stop === "engine") state.coordination_stopped = true
+        if (stop === "channel") channel.paused = true
+        if (stop === "runtime") {
+          channel.created_at = Date.now() - 90_000
+          channel.budgets.max_runtime_ms = 60_000
+        }
+        if (stop === "allowance") channel.budgets.max_delivered_messages = channel.delivered_total
+      })
+    }
+    const timeline = history().messages[0]!
+    const overview = data<Page>(ops.messagesList({ channel: "@unresolved" })).messages[0]!
+    const refused = await ops.deliveryResolve({ ...original, ...proof })
+    assert.equal(refused.ok, false, "a stale live review cannot authorise delayed execution")
+    assert.match(refused.message, /stopped|resume|pause|budget/i)
+    assert.equal(refused.message, timeline.retry_blocker)
+    assert.equal(overview.retry_blocker, timeline.retry_blocker)
+    assert.equal((await ops.deliveryResolve(proof)).ok, false, "an unscoped operator decision is also guarded")
+    const after = store.load()
+    assert.equal(after.messages[m.message_id]!.delivery_status, "uncertain")
+    assert.equal(after.queues.first?.includes(m.message_id) ?? false, false)
+    if (stop !== "managed") assert.equal(resolveUncertainDelivery(after, proof).ok, false)
+    data(await ops.deliveryResolve({ ...proof, decision: stop === "engine" ? "reject" : "accepted" }))
+    assert.equal(store.load().messages[m.message_id]!.delivery_status, stop === "engine" ? "rejected" : "delivered")
   })
 }
 

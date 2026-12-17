@@ -1488,12 +1488,22 @@ export function rosterRevision(channel: Channel): string {
 
 /** A null blocker only describes the current snapshot. It does not authorize
  * a retry. The original receipt and explicit decision are checked at write time. */
-export function deliveryRetryBlocker(channel: Channel | undefined, msg: MessageEnvelope): string | null {
+export function deliveryRetryBlocker(
+  channel: Channel | undefined,
+  msg: MessageEnvelope,
+  stopped = false,
+): string | null {
   if (msg.delivery_status !== "uncertain") return "Choose a delivery with an uncertain outcome."
+  if (stopped)
+    return "Project coordination is stopped. Check recovery and resume coordination before reviewing a retry."
   if (msg.delivery_retired)
     return "The original delivery route is retired. Check the receiving host and record acceptance or rejection."
   if (channel && channel.lifecycle !== "active")
     return "The original channel is no longer active. Verify the receiving host before recording its outcome."
+  if (channel?.paused) return "The original channel is paused. Resume it before reviewing a retry."
+  // Do not leak channel names, times or counters into the metadata-only view.
+  if (channel && budgetRefusal(channel, Date.now()))
+    return "The original channel exhausted its delivery budget. Review the limits before retrying."
   const member = channel?.id === msg.channel_id && memberOf(channel, msg.recipient_session_id)
   if (!member || member.stale) return "The original recipient is unavailable. Check the receiving host before deciding."
   if (member.role !== msg.recipient_role)
@@ -1510,13 +1520,18 @@ export function deliveryRetryBlocker(channel: Channel | undefined, msg: MessageE
 export function resolveUncertainDelivery(
   state: State,
   input: { message_id: string; decision: "accepted" | "retry" | "reject"; confirm: boolean },
+  managedStopped = false,
 ): ToolResult {
   if (input.confirm !== true) return fail("Verify the host outcome and explicitly confirm this decision.")
   const msg = state.messages[input.message_id]
   if (!msg || msg.delivery_status !== "uncertain") return fail("Choose a delivery with an uncertain outcome.")
   if (input.decision === "retry") {
     const channel = Object.values(state.channels).find((c) => c.id === msg.channel_id)
-    const blocker = deliveryRetryBlocker(channel, msg)
+    const blocker = deliveryRetryBlocker(
+      channel,
+      msg,
+      managedStopped || state.coordination_stopped || state.recovery_required,
+    )
     if (blocker) return fail(blocker)
     msg.delivery_status = "pending"
     delete msg.delivery_started_at

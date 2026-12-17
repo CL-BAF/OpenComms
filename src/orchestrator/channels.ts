@@ -58,7 +58,12 @@ function unresolvedCursor(state: State, id: string) {
   )
 }
 
-function heldDelivery(message: MessageEnvelope, channel: Channel | undefined, gone: Map<number, boolean>) {
+function heldDelivery(
+  message: MessageEnvelope,
+  channel: Channel | undefined,
+  gone: Map<number, boolean>,
+  stopped: () => boolean,
+) {
   const id = publicMessageId(message.message_id)
   const inFlight = message.delivery_status === "in_flight"
   // Match recoverAbandonedDeliveries without changing the saved envelope.
@@ -90,7 +95,7 @@ function heldDelivery(message: MessageEnvelope, channel: Channel | undefined, go
       ? "The original channel is missing. A new channel cannot receive this delivery."
       : inFlight
         ? reason
-        : deliveryRetryBlocker(channel, message),
+        : deliveryRetryBlocker(channel, message, stopped()),
     // This recovery view only offers recording a verified outcome. Reviewing
     // redelivery to a still-current endpoint belongs in its live timeline.
     allowed_decisions: id && !waiting ? ["accepted", "reject"] : [],
@@ -100,7 +105,7 @@ function heldDelivery(message: MessageEnvelope, channel: Channel | undefined, go
 /** Authenticated operator view. A pre-v1.6 last disconnect could remove the
  * channel while a handover was still outstanding. Always start with the
  * retained envelope index and match the immutable channel ID, never a name. */
-function unresolvedPage(state: State, args: Args): ApiResult {
+function unresolvedPage(state: State, args: Args, stopped: () => boolean): ApiResult {
   const fields = new Set(["channel", "before_id", "limit", "request_id", "operation_id"])
   if (Object.keys(args).some((key) => !fields.has(key)))
     return fail("This recovery view covers the selected project. Use only a limit and an optional before_id.")
@@ -122,7 +127,7 @@ function unresolvedPage(state: State, args: Args): ApiResult {
   let bytes = 2
   for (let index = end - 1; index >= 0 && messages.length < limit; index--) {
     const envelope = held[index]!
-    const row = heldDelivery(envelope, channels.get(envelope.channel_id), gone)
+    const row = heldDelivery(envelope, channels.get(envelope.channel_id), gone, stopped)
     bytes += Buffer.byteLength(JSON.stringify(row)) + (messages.length ? 1 : 0)
     if (bytes > 750_000) break
     messages.push(row)
@@ -168,6 +173,10 @@ export function selectOperatorSession(
 }
 
 export function channelOperations(store: StateStore, archives: ArchiveStore, orchestrator: OrchestratorStore) {
+  function managedStopped(): boolean {
+    const current = orchestrator.inspect()
+    return !!(current?.recovery_required || current?.coordination?.stopped)
+  }
   async function write(
     args: Args,
     mutate: (state: State, channel: string, saved: SessionArchive | null) => ApiResult,
@@ -272,7 +281,12 @@ export function channelOperations(store: StateStore, archives: ArchiveStore, orc
     messagesList(body: Args): ApiResult {
       const state = store.load()
       if (state.recovery_required) return fail("Channel history is unavailable until recovery.")
-      if (body.channel === "@unresolved") return unresolvedPage(state, body)
+      // Only read the second journal for a page with a possible retry.
+      // Share that observation for this response and recheck it under the
+      // project lock before changing any uncertain delivery to pending.
+      let paused = state.coordination_stopped ? true : undefined
+      const stopped = () => (paused ??= managedStopped())
+      if (body.channel === "@unresolved") return unresolvedPage(state, body, stopped)
       const key = name(body)
       const { live, saved } = selectOperatorSession(state, archives, text(body.channel ?? body.name), body.channel_id)
       if (!live && !saved) return fail("Choose a channel or archive.")
@@ -317,7 +331,9 @@ export function channelOperations(store: StateStore, archives: ArchiveStore, orc
         const m: TimelineMessage = {
           ...envelope,
           reply_member_id: live && envelope.hop_count < live.max_hops ? operatorReplyMember(live, envelope) : null,
-          ...(envelope.delivery_status === "uncertain" ? { retry_blocker: deliveryRetryBlocker(live, envelope) } : {}),
+          ...(envelope.delivery_status === "uncertain"
+            ? { retry_blocker: deliveryRetryBlocker(live, envelope, stopped()) }
+            : {}),
         }
         const bytes = Buffer.byteLength(JSON.stringify(m))
         if (size + bytes > 750000) break
@@ -386,11 +402,15 @@ export function channelOperations(store: StateStore, archives: ArchiveStore, orc
           return fail("Delivery belongs to a different channel. Refresh the timeline.")
         if (!Number.isSafeInteger(body.expected_attempts) || state.messages[id]?.attempts !== body.expected_attempts)
           return fail("The delivery attempt changed. Verify the latest host outcome before deciding.")
-        return resolveUncertainDelivery(state, {
-          message_id: id,
-          decision: body.decision as "accepted" | "retry" | "reject",
-          confirm: body.confirm === true,
-        })
+        return resolveUncertainDelivery(
+          state,
+          {
+            message_id: id,
+            decision: body.decision as "accepted" | "retry" | "reject",
+            confirm: body.confirm === true,
+          },
+          body.decision === "retry" && managedStopped(),
+        )
       }),
     memberRole: (body: Args) =>
       write(body, (state, channel) =>

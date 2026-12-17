@@ -4,6 +4,8 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync,
 import { tmpdir } from "node:os"
 import { basename, dirname, join } from "node:path"
 import { Readable, Writable } from "node:stream"
+import { setCoordination } from "../../../src/orchestrator/channels.js"
+import { OrchestratorStore } from "../../../src/orchestrator/state.js"
 import { hookFromInput } from "../../../src/adapters/claude-code/hooks.js"
 import {
   createChannel,
@@ -147,13 +149,21 @@ test("reusing an OpenComms member ID does not transfer an uncertain delivery to 
 })
 
 test("restored mail retains its recovery marker after retry and error rotation without inventing attempts", async (t) => {
-  const { store, state, id } = conversation(t)
+  const { dir, store, state, id } = conversation(t)
   store.save(state)
   assert.equal(state.messages[id]!.delivery_recovered, undefined)
   const backup = "state.backup.json"
   writeFileSync(join(store.dir, backup), readFileSync(store.file))
   await store.restore(backup)
+  const stopped = store.load()
+  assert.equal(stopped.coordination_stopped, true)
+  assert.equal(stopped.messages[id]!.delivery_recovered, true)
+  assert.equal(resolveUncertainDelivery(stopped, { message_id: id, decision: "retry", confirm: true }).ok, false)
+  assert.equal(stopped.messages[id]!.delivery_status, "uncertain")
+  assert.deepEqual(Object.keys(stopped.queues), [])
+  assert.ok((await setCoordination(store, new OrchestratorStore(dir, store), true)).ok)
   const restored = store.load()
+  assert.equal(restored.coordination_stopped, false)
   assert.equal(restored.messages[id]!.delivery_recovered, true)
   assert.equal(restored.messages[id]!.delivery_status, "uncertain")
   assert.equal(restored.messages[id]!.attempts, 0)

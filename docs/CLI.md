@@ -134,7 +134,7 @@ For writes to a live channel, add `--channel-id <id> --expected-roster <revision
 
 Use `message unresolved --json` to inspect project-wide holds, including retained messages whose original channel disappeared. It returns metadata, most recent first, in pages of up to 100 rows by default. Pass the returned `data.next_before_id` to `--before-id` for another page. It never starts or retries a delivery. Verify the outcome with the original recipient before recording an allowed `accepted` or `reject` decision with the exact `message_id` and `attempts`. Leave unresolved cases on hold. A replacement channel with the same name cannot receive the old message. See [recovery after a disconnect](engineering/v1.6.0/ORPHAN_RECOVERY.md).
 
-For `uncertain`, check the actual receiving host first. Use the current `attempts` count. Select `accepted` only after confirming handover, `reject` to end delivery or `retry` only when a duplicate has been ruled out. A `retry_blocker` explains why redelivery is unavailable. Removing a member disconnects its OpenComms link. The provider session remains under its owner's control.
+For `uncertain`, check the actual receiving host first. Use the current `attempts` count. Select `accepted` only after confirming handover, `reject` to end delivery or `retry` only when a duplicate has been ruled out. A `retry_blocker` explains why redelivery is unavailable. A project stop, required recovery, a paused channel or an exhausted budget blocks even a previously reviewed retry. Verify the conditions again after any change. Removing a member disconnects its OpenComms link. The provider session remains under its owner's control.
 
 ### Managed agents
 

@@ -99,7 +99,7 @@ History shows the newest matches first. Each page holds up to 500 messages and m
 
 In history or Context, press `[` for older results, `]` for newer results and `l` for the latest page. These actions also appear in the command palette when available. Context uses pages of up to 50 records in reverse journal order. Its offsets can shift as records are added. Starting or clearing a search returns to the first page. If an old message cursor expires, use `l` to reload the latest page. If the channel identity has changed, return to Channels and verify the new roster.
 
-If delivery is uncertain, check the exact receiving host and work already completed. Use the history actions to record transport acceptance, reject the delivery or request a retry. A retry can duplicate work. An emergency stop pauses delivery and leaves linked hosts open. Resuming it preserves separately paused channels.
+If delivery is uncertain, check the exact receiving host and work already completed. Use the history actions to record transport acceptance, reject the delivery or request a retry. A retry can duplicate work. A stop, a paused channel or an exhausted budget blocks retry before the message can enter the queue. An emergency stop pauses delivery and leaves linked hosts open. Resuming it preserves separately paused channels.
 
 ### Reconcile an unresolved delivery
 
