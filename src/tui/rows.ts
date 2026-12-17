@@ -14,6 +14,7 @@ import {
 } from "./data.js"
 import { clean, fit } from "./text.js"
 import { unresolved } from "./recovery.js"
+import { historyRange, type HistoryWindow } from "./task-pages.js"
 
 export interface Row {
   id: string
@@ -300,6 +301,7 @@ function taskRows(data: Snapshot) {
             "Delivery · " + text(task.delivery_state),
           ]
         const review = object(current.review)
+        const page = detail.history_page as HistoryWindow | undefined
         return [
           "Task · " + text(current.task_id) + "   revision " + text(current.revision),
           "I · Inspect all available records, evidence and history",
@@ -350,9 +352,10 @@ function taskRows(data: Snapshot) {
             (h) => "Handoff · " + text(h.from_owner) + " to " + text(h.to_owner) + " · " + text(h.reason),
           ),
           "Transitions · " +
-            entries(current.history).length +
+            (page ? historyRange(page) + " retained" : entries(current.history).length) +
             " · Earlier omitted " +
             text(current.history_omitted, "0"),
+          ...(page?.next_offset != null ? ["I then O · Read older transitions and replaced evidence"] : []),
           "Recent messages · " + entries(detail.messages).length + " · I for records",
         ]
       },

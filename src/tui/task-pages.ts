@@ -1,6 +1,6 @@
 /** Read the same revisioned operator projections as the browser and desktop.
  * Never render or authorize changes from a partially fetched snapshot. */
-import { readOperatorDetail } from "../orchestrator/task-detail-reader.js"
+import { readOperatorDetail, validHistoryWindow } from "../orchestrator/task-detail-reader.js"
 import type { ApiResult } from "../orchestrator/api.js"
 import { MAX_RETAINED_TASKS } from "../orchestrator/tasks.js"
 import type { Call, Fields } from "./backend.js"
@@ -63,7 +63,27 @@ export async function readBoard(call: Call, query = ""): Promise<ApiResult> {
   return result.code === "snapshot_changed" ? board(call, query) : result
 }
 
-function checkedDetail(data: unknown, selected: Fields): ApiResult {
+export interface HistoryWindow {
+  offset: number
+  next_offset: number | null
+  total: number
+  snapshot: string
+}
+
+// Only consume a window after readTask has validated the whole projection.
+export function historyRange(page: HistoryWindow) {
+  const start = page.total - (page.next_offset ?? page.total) + 1
+  const end = page.total - page.offset
+  if (!page.total) return "0/0"
+  return start === end ? `${start}/${page.total}` : `${start}–${end}/${page.total}`
+}
+
+export type HistoryRequest = Pick<HistoryWindow, "offset" | "total" | "snapshot"> & {
+  omitted: number
+  beforeRevision?: number
+}
+
+function checkedDetail(data: unknown, selected: Fields, request?: HistoryRequest): ApiResult {
   if (!record(data) || !record(data.task) || !Array.isArray(data.transitions) || typeof data.handoff !== "boolean")
     return incomplete()
   // Delivery can change without a new task revision.
@@ -79,12 +99,44 @@ function checkedDetail(data: unknown, selected: Fields): ApiResult {
   ]) {
     if (selected[key] !== task[key]) return stale()
   }
+  // Older coordinators can still supply the initial unpaged detail. Never
+  // accept an unpaged response as a continuation, including a reset to zero.
+  if (request || Object.hasOwn(data, "history_page")) {
+    if (
+      request &&
+      record(data.history_page) &&
+      digest(data.history_page.snapshot) &&
+      data.history_page.snapshot !== request.snapshot
+    )
+      return stale()
+    if (!validHistoryWindow(data, request?.offset ?? 0, request?.snapshot)) return incomplete()
+    const omitted = task.history_omitted === undefined ? 0 : task.history_omitted
+    if (typeof omitted !== "number" || !Number.isSafeInteger(omitted) || omitted < 0 || omitted > Number(task.revision))
+      return incomplete()
+    if (request) {
+      const page = data.history_page as HistoryWindow
+      if (page.total !== request.total || omitted !== request.omitted) return stale()
+      const last = (task.history as Array<{ revision: number }>).at(-1)
+      if (request.beforeRevision !== undefined && (!last || last.revision >= request.beforeRevision))
+        return incomplete()
+    }
+  }
   return { ok: true, message: "ok", data }
 }
 
-export async function readTask(call: Call, selected: Fields): Promise<ApiResult> {
-  const result = await readOperatorDetail((cursor) =>
-    call("task_get", { view: "detail", task_id: selected.task_id, ...cursor }),
-  )
-  return result.ok ? checkedDetail(result.data, selected) : result
+export async function readTask(
+  call: Call,
+  selected: Fields,
+  epoch?: string,
+  request?: HistoryRequest,
+): Promise<ApiResult> {
+  const input = {
+    view: "detail",
+    task_id: selected.task_id,
+    history_offset: request?.offset ?? 0,
+    ...(request?.offset ? { history_snapshot: request.snapshot } : {}),
+    ...(epoch ? { __workspace_epoch: epoch } : {}),
+  }
+  const result = await readOperatorDetail((cursor) => call("task_get", { ...input, ...cursor }))
+  return result.ok ? checkedDetail(result.data, selected, request) : result
 }

@@ -106,10 +106,11 @@ export function render(model: TuiController, columns: number, rows: number, colo
     const position = lines.length > room ? " · " + (reader.scroll + 1) + "/" + lines.length : ""
     scrim(reader.heading + position)
     body(lines, reader.scroll)
-    footer =
-      modal.kind === "reader"
-        ? " Tab section   ← → record   ↑ ↓ scroll   Esc close"
-        : " Tab group  ←→ item  Ctrl+S review  ↑↓ scroll"
+    if (modal.kind === "reader") {
+      const history = (modal.reader.hasOlder ? " O older" : "") + (modal.reader.hasNewer ? " N newest" : "")
+      footer =
+        history + (w < history.length + 53 ? " Tab ←→ ↑↓ Esc" : "  Tab section   ← → record   ↑ ↓ scroll   Esc close")
+    } else footer = " Tab group  ←→ item  Ctrl+S review  ↑↓ scroll"
   } else if (modal?.kind === "commands") {
     const matches = model.palette
     const start = offset(modal.index, matches.length, room)
@@ -288,7 +289,12 @@ export function render(model: TuiController, columns: number, rows: number, colo
   if (modal?.kind === "confirm" && modal.action.command === "message_send" && modal.args.__workspace_epoch)
     status = "Ctrl+E edit   Esc discard"
   if (modal?.kind === "form" && modal.edit) status = "Local draft · no write yet"
-  if (modal?.kind === "reader") status = " Untrusted records · Esc closes the reader"
+  if (modal?.kind === "reader") {
+    const label = modal.reader.historyLabel
+    status = label
+      ? label + (w < 58 ? " · Untrusted" : " · Untrusted records · Read only")
+      : "Untrusted records · Esc closes the reader"
+  }
   screen.push(line(footer, "accent"), line(" " + (model.notice || status), model.error ? "error" : "muted"))
   return screen
 }

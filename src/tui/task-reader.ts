@@ -6,6 +6,7 @@ import { cleanDisplayLine } from "../core/display.js"
 import type { Fields } from "./backend.js"
 import { date, entries, object, strings, text } from "./data.js"
 import { messageDetails } from "./rows.js"
+import { historyRange, type HistoryRequest, type HistoryWindow } from "./task-pages.js"
 import { wrap } from "./text.js"
 
 type Item = () => string[]
@@ -138,13 +139,46 @@ function records(detail: Fields) {
 
 export class TaskReader {
   private readonly groups: Section[]
+  private readonly history?: HistoryWindow
+  private readonly firstRevision: number | undefined
+  private readonly omitted: number
   private group = 0
   private index = 0
   private width = 0
   private lines: string[] = []
   scroll = 0
-  constructor(detail: Fields) {
+  constructor(detail: Fields, showTransitions = false) {
     this.groups = records(detail)
+    this.history = detail.history_page as HistoryWindow | undefined
+    const task = object(detail.task)
+    this.firstRevision = entries(task.history)[0]?.revision as number | undefined
+    this.omitted = Number(task.history_omitted ?? 0)
+    if (showTransitions)
+      this.group = Math.max(
+        0,
+        this.groups.findIndex((s) => s.name === "Transitions"),
+      )
+  }
+  get historyLabel() {
+    return this.history ? "History " + historyRange(this.history) : ""
+  }
+  get hasOlder() {
+    return this.history?.next_offset != null
+  }
+  get hasNewer() {
+    return !!this.history?.offset
+  }
+  request(older: boolean): HistoryRequest | undefined {
+    if (!this.history) return
+    const offset = older ? this.history.next_offset : 0
+    if (offset === null || offset === this.history.offset) return
+    return {
+      offset,
+      snapshot: this.history.snapshot,
+      total: this.history.total,
+      omitted: this.omitted,
+      ...(older ? { beforeRevision: this.firstRevision } : {}),
+    }
   }
   private get section() {
     return this.groups[this.group]!

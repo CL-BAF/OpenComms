@@ -38,7 +38,7 @@ import { matchesDispatchReceipt } from "../gui/dispatch-view.js"
 import { matchesDeliveryReceipt, unresolved } from "./recovery.js"
 
 export type Modal =
-  | { kind: "reader"; reader: TaskReader }
+  | { kind: "reader"; reader: TaskReader; project: string; epoch?: string; selected: Fields }
   | { kind: "evidence"; draft: TaskEvidence; discard?: boolean }
   | { kind: "comparison"; discard?: boolean }
   | { kind: "commands"; input: string; index: number }
@@ -104,6 +104,7 @@ const help = [
   "V   Compare a failed or unconfirmed draft on Tasks. D twice discards the copy.",
   "Draft · Tab section   ← → record   N add   E edit   U revert   Ctrl+S review",
   "Task reader · Tab / Shift+Tab sections   ← → records   ↑ ↓ scroll",
+  "Task history · O older   N newest   Esc close and reload after paging",
   "Activity · P pause or resume display   T trace IDs   E errors",
   "Channels · D unresolved project deliveries, even if the channel is gone",
   "Messages · Ctrl+E from confirmation or E after refusal edits the body with a fresh target",
@@ -372,7 +373,11 @@ export class TuiController {
     this.inspected = undefined
     if (!this.row || this.selection.timeline) return
     if (this.selection.view === "Tasks") {
-      const response = await readTask(this.backend.call, this.row.value)
+      const selected = this.row
+      const epoch = this.workspaceEpoch
+      const project = this.project
+      const response = await readTask(this.backend.call, selected.value, epoch)
+      if (this.row !== selected || this.workspaceEpoch !== epoch || this.project !== project) return
       if (response.ok) this.detail = object(response.data)
       else this.inform(response.message, true)
       return
@@ -426,7 +431,14 @@ export class TuiController {
       return
     }
     if (action.local === "inspect") {
-      this.modal = { kind: "reader", reader: new TaskReader(this.detail) }
+      if (!this.row) return
+      this.modal = {
+        kind: "reader",
+        reader: new TaskReader(this.detail),
+        project: this.project,
+        epoch: this.workspaceEpoch,
+        selected: this.row.value,
+      }
       return
     }
     if (action.local === "evidence") {
@@ -831,9 +843,62 @@ export class TuiController {
     this.inform(response.message, !response.ok)
   }
 
+  private get workspaceEpoch() {
+    const epoch = this.data.capabilities?.project_epoch
+    return typeof epoch === "string" && epoch ? epoch : undefined
+  }
+
+  private async browseHistory(modal: Extract<Modal, { kind: "reader" }>, older: boolean) {
+    const reader = modal.reader
+    const request = reader.request(older)
+    if (!request) return
+    const current = () =>
+      modal.project === this.project &&
+      modal.epoch === this.workspaceEpoch &&
+      this.selection.view === "Tasks" &&
+      this.row?.value === modal.selected
+    const unavailable = (message: string) => {
+      this.detail = {}
+      this.inform("")
+      this.info("History unavailable", [
+        message,
+        "Esc closes this message. Check the workspace, then press R to refresh before inspecting the task again.",
+      ])
+    }
+    if (!modal.epoch || !current()) return unavailable("Workspace changed or could not be verified.")
+    try {
+      const result = await readTask(this.backend.call, modal.selected, modal.epoch, request)
+      if (this.modal !== modal || modal.reader !== reader) return
+      if (!current() || object(result.data).reason === "workspace_changed")
+        return unavailable("Workspace changed. Check the original project.")
+      if (!result.ok)
+        return unavailable(
+          result.code === "snapshot_changed"
+            ? "Task history changed. Review the latest revision."
+            : "The task history is incomplete or unavailable.",
+        )
+      // Release the previous window. Historical records never become the
+      // controller's source of current evidence or available transitions.
+      this.detail = {}
+      modal.reader = new TaskReader(object(result.data), true)
+    } catch {
+      if (this.modal === modal && modal.reader === reader) unavailable("The history read was interrupted.")
+    }
+  }
+
   private async modalKey(key: Stroke, page: number) {
     const modal = this.modal!
     const name = key.name
+    if (modal.kind === "reader") {
+      if (key.paste || key.ctrl) return
+      if (name === "escape") {
+        this.modal = undefined
+        this.inform("")
+        if (!this.detail.task) await this.refresh()
+      } else if (name === "o" || name === "n") await this.browseHistory(modal, name === "o")
+      else modal.reader.move(name, key.shift === true, page)
+      return
+    }
     if (modal.kind === "comparison") {
       if (key.paste || key.ctrl) return
       const copy = this.comparison
@@ -888,10 +953,6 @@ export class TuiController {
         this.form(edit.action, edit)
       } else if (name === "u") draft.revert()
       else draft.move(name, key.shift === true, page)
-      return
-    }
-    if (modal.kind === "reader") {
-      modal.reader.move(name, key.shift === true, page)
       return
     }
     if (modal.kind === "info" || modal.kind === "confirm") {
