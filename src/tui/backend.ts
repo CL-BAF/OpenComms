@@ -11,10 +11,11 @@ import { clean } from "./text.js"
 import { withProjectLockSync } from "../core/project-lock.js"
 
 export type Fields = Record<string, unknown>
-export type Call = (cmd: BridgeCommand, args?: Fields) => Promise<ApiResult>
+export type Call = (cmd: BridgeCommand, args?: Fields) => Promise<ApiResult & { messageNotQueued?: true }>
 export interface Coordinator {
   project: string
   call: Call
+  canKeepMessage?(project: string, epoch: string, content: string): boolean
   close(): Promise<void>
 }
 
@@ -30,6 +31,22 @@ export async function openCoordinator(projectDir: string): Promise<Coordinator> 
   const handle = await startGuiServer({ projectDir: project, listen: false, port: 0, hostname: "127.0.0.1" })
   return {
     project,
+    canKeepMessage(path, epoch, content) {
+      try {
+        const deps = handle.bridgeDeps()
+        return (
+          !!epoch &&
+          deps?.projectEpoch === epoch &&
+          deps.projectSelected === true &&
+          deps.projectDir === path &&
+          clean(content) === content &&
+          !content.includes("[REDACTED]") &&
+          deps.normalizeResult?.({ ok: true, message: content }).message === content
+        )
+      } catch {
+        return false
+      }
+    },
     async call(cmd, args = {}) {
       const id = "tui_" + randomUUID()
       try {
@@ -37,7 +54,26 @@ export async function openCoordinator(projectDir: string): Promise<Coordinator> 
         if (!deps) return { ok: false, message: "The project is unavailable. Check the selected folder." }
         // This TUI uses the local function interface, never the stdio wire protocol.
         const result = await dispatchBridgeCommand(deps, { id, cmd, args }, "tui")
-        return result.ok ? result : { ...result, message: clean(result.message) + " · " + id }
+        if (result.ok) return result
+        // The local channel writer saves this send only on success. An
+        // exception (including one after a save) never reaches this branch.
+        const refused =
+          cmd === "message_send" &&
+          result.ok === false &&
+          result.code === undefined &&
+          result.data === undefined &&
+          !!deps.channels &&
+          deps.projectSelected === true &&
+          args.expected_lifecycle === "active" &&
+          typeof args.channel_id === "string" &&
+          typeof args.expected_roster === "string" &&
+          !!deps.projectEpoch &&
+          args.__workspace_epoch === deps.projectEpoch
+        return {
+          ...result,
+          ...(refused ? { messageNotQueued: true as const } : {}),
+          message: clean(result.message) + " · " + id,
+        }
       } catch (error) {
         return {
           ok: false,

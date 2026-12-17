@@ -31,6 +31,14 @@ import { permissionView } from "../gui/permission-view.js"
 import { readTask } from "./task-pages.js"
 import { TaskReader } from "./task-reader.js"
 import { TaskEvidence, type RecordEdit } from "./task-evidence.js"
+import {
+  hasQueueReceipt,
+  messageDraft,
+  messageReview,
+  reselectRecipients,
+  sameChannel,
+  type MessageDraft,
+} from "./message-draft.js"
 import { matchesDispatchReceipt } from "../gui/dispatch-view.js"
 import { matchesDeliveryReceipt, unresolved } from "./recovery.js"
 
@@ -50,7 +58,7 @@ export type Modal =
       scroll: number
       draft?: TaskEvidence
     }
-  | { kind: "info"; title: string; lines: string[]; scroll: number }
+  | { kind: "info"; title: string; lines: string[]; scroll: number; recover?: MessageDraft }
 
 export const fieldLimit = 16000
 export type Stroke = {
@@ -92,6 +100,7 @@ const help = [
   "Task reader · Tab / Shift+Tab sections   ← → records   ↑ ↓ scroll",
   "Activity · P pause or resume display   T trace IDs   E errors",
   "Channels · D unresolved project deliveries, even if the channel is gone",
+  "Messages · Ctrl+E from confirmation or E after refusal edits the body with a fresh target",
   "History, unresolved and Context · [ older page   ] newer page   L latest",
   "Esc   Cancel, clear filters or leave history     Q   Quit",
   "Ctrl+C   Exit     !   Emergency stop or resume (confirmation required)",
@@ -275,8 +284,8 @@ export class TuiController {
     this.notice = clean(message)
     this.error = error
   }
-  private info(title: string, lines: string[]) {
-    this.modal = { kind: "info", title, lines, scroll: 0 }
+  private info(title: string, lines: string[], recover?: MessageDraft) {
+    this.modal = { kind: "info", title, lines, scroll: 0, recover }
   }
 
   async refresh(force = true, selectedTask?: string) {
@@ -435,6 +444,16 @@ export class TuiController {
   }
 
   private async prepare(action: Action, values: string[], draft?: TaskEvidence) {
+    const epoch = this.data.capabilities?.project_epoch
+    if (action.command === "message_send" && this.backend.canKeepMessage) {
+      const index = action.fields?.findIndex((field) => field.name === "content") ?? -1
+      const content = values[index]
+      if (content && (typeof epoch !== "string" || !this.backend.canKeepMessage(this.project, epoch, content))) {
+        values[index] = ""
+        if (this.modal?.kind === "form") this.modal.cursor = undefined
+        throw new Error("Message cleared. Check the project and remove credentials or redaction markers.")
+      }
+    }
     const args = formValues(action, values)
     if (action.local === "stage") {
       if (typeof args.task_id !== "string" || !args.task_id) throw new Error("Choose an existing task.")
@@ -472,6 +491,12 @@ export class TuiController {
       if (live.roster_revision) {
         args.expected_lifecycle = "active"
         args.expected_roster = live.roster_revision
+      }
+      if (action.command === "message_send" && this.backend.canKeepMessage) {
+        if (!live.roster_revision || live.id !== id || !epoch || typeof epoch !== "string")
+          throw new Error("Refresh and inspect the current project and channel before sending.")
+        args.__workspace_epoch = epoch
+        action = messageReview(action, args, live)
       }
     }
     if (
@@ -523,6 +548,38 @@ export class TuiController {
     this.inform("")
   }
 
+  private async editMessage(draft: MessageDraft | undefined) {
+    this.modal = undefined
+    await this.refresh()
+    const selected = this.selection.timeline ? this.selection.channelId : this.row?.value.id
+    if (
+      !draft ||
+      this.selection.view !== "Channels" ||
+      selected !== draft.id ||
+      !sameChannel(this.backend, this.project, this.data, draft)
+    ) {
+      this.info("Message discarded", [
+        "The original project or channel could not be verified. Inspect the current channel.",
+      ])
+      return
+    }
+    const action = this.palette.find((a) => a.command === "message_send" && a.key === (draft.broadcast ? "b" : "m"))
+    if (!action) {
+      this.info(
+        "Message not queued",
+        ["No current recipient is available. Check coordination, channel and member status before editing."],
+        draft,
+      )
+      return
+    }
+    this.form(reselectRecipients(action, draft))
+    this.inform(
+      draft.broadcast
+        ? "Select the new audience and review every recipient."
+        : "Choose a recipient again. Any previous reply link was cleared.",
+    )
+  }
+
   private async execute(modal: Extract<Modal, { kind: "confirm" }>) {
     const { action, args } = modal
     this.modal = undefined
@@ -571,12 +628,47 @@ export class TuiController {
         throw new Error("The permission request changed or expired. Inspect the current requests again.")
       }
     }
-    const response = await this.backend.call(action.command, args)
+    let response: Awaited<ReturnType<Coordinator["call"]>>
+    try {
+      response = await this.backend.call(action.command, args)
+    } catch (error) {
+      if (action.command !== "message_send") throw error
+      response = { ok: false, message: "Message operation interrupted." }
+    }
+    // Warn before refreshing. Losing a queue receipt can also prevent the
+    // next read, and a failed read must never hide an uncertain send.
+    const refused = action.command === "message_send" && response.ok === false && response.messageNotQueued === true
+    if (
+      action.command === "message_send" &&
+      !refused &&
+      (!response.ok || (args.__workspace_epoch && !hasQueueReceipt(args, response.data)))
+    ) {
+      this.lastRevision = undefined
+      this.info("Message outcome unknown", [
+        "The message may already be queued. Refresh channel history and check the receiving host before sending again.",
+        ...(response.ok
+          ? ["The receipt was incomplete or did not match the reviewed recipients."]
+          : operationFeedback(response)),
+      ])
+      return this.inform("Send unconfirmed. No draft retained.", true)
+    }
     if (response.ok && action.command === "workspace_select") {
       this.project = String(args.path)
       this.prefs = this.readSettings()
       await this.go("Overview")
     } else await this.refresh()
+    if (refused) {
+      const draft = messageDraft(this.backend, this.project, this.data, args)
+      this.info(
+        "Message not queued",
+        [
+          ...operationFeedback(response),
+          draft ? "Press E to edit only the body. Choose recipients again. Closing discards it." : "No draft retained.",
+        ],
+        draft,
+      )
+      return this.inform(response.message, true)
+    }
     if (
       action.command === "task_recover" &&
       args.dispatch_id &&
@@ -654,6 +746,7 @@ export class TuiController {
       }
     }
     if (modal.kind === "info") {
+      if (modal.recover && name === "e" && !key.paste) return this.editMessage(modal.recover)
       if (name === "return" || name === "q") this.modal = undefined
     } else if (modal.kind === "commands") {
       if (name === "return") {
@@ -678,6 +771,8 @@ export class TuiController {
       } else modal.input = edited(modal.input, key, 200)
     } else if (modal.kind === "confirm") {
       if (key.paste) return
+      if (key.ctrl && name === "e" && modal.action.command === "message_send" && modal.args.__workspace_epoch)
+        return this.editMessage(messageDraft(this.backend, this.project, this.data, modal.args))
       if (name === "return") {
         if (modal.input === modal.word) await this.execute(modal)
         else {

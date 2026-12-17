@@ -85,9 +85,11 @@ const list = (name: string, label: string): Field => ({ name, label, list: true,
 export function formValues(action: Action, raw: string[]): Fields {
   const values: Fields = {}
   for (const [index, field] of (action.fields ?? []).entries()) {
-    const value = (raw[index] ?? "").trim()
-    if (!value && field.optional) continue
-    if (!value) throw new Error(field.label + " is required.")
+    const typed = raw[index] ?? ""
+    const trimmed = typed.trim()
+    if (!trimmed && field.optional) continue
+    if (!trimmed) throw new Error(field.label + " is required.")
+    const value = action.command === "message_send" && field.name === "content" ? typed : trimmed
     if (/[\x00-\x1f\x7f-\x9f]/.test(value) || clean(value) !== value)
       throw new Error("Remove credentials or control characters from " + field.label + ".")
     if (field.options && !field.options.includes(value))

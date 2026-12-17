@@ -53,7 +53,7 @@ The terminal accepts up to 16,000 UTF-16 units in a text field, 200 in search an
 | `1` | Overview     | Check emergency status, queues, agent and channel counts, active work and recent activity. Use `o` to open the selected section                                                                                                                                  |
 | `2` | Agents       | Inspect runtime mode, model, separate member and native IDs, reported status, capabilities, permissions and tasks. Use `e` for linked roles or `l` to link an eligible managed agent                                                                             |
 | `3` | Channels     | Create with `n`. Use `u` for join instructions, `h` for history, `m` for a targeted message, `b` for broadcast, `p` to pause or resume and `d` for project delivery recovery. The actions menu includes limits, archiving, restoration and live channel deletion |
-| `4` | Tasks        | Plan with `n`, assign through the actions menu and inspect records with `i`. Use `e` on a running task to prepare evidence and request review. Inspect a handoff, request changes or record an authorised outcome                                                      |
+| `4` | Tasks        | Plan with `n`, assign through the actions menu and inspect records with `i`. Use `e` on a running task to prepare evidence and request review. Inspect a handoff, request changes or record an authorised outcome                                                |
 | `5` | Workflows    | Inspect ready and blocked work. Create a workflow with `n`, configure scheduling with `e` and pause or resume enabled scheduling with `p`                                                                                                                        |
 | `6` | Context      | Record project knowledge with `n`, inspect the handoff with `h` or inspect Git changes, worktrees and ownership conflicts through the actions menu                                                                                                               |
 | `7` | Integrations | Inspect project files, managed runtimes and manual profiles. Open actions to install, verify, repair, update or uninstall supported project files                                                                                                                |
@@ -119,6 +119,16 @@ History shows the newest matches first. Each page holds up to 500 messages and m
 In history or Context, press `[` for older results, `]` for newer results and `l` for the latest page. These actions also appear in the command palette when available. Context uses pages of up to 50 records in reverse journal order. Its offsets can shift as records are added. Starting or clearing a search returns to the first page. If an old message cursor expires, use `l` to reload the latest page. If the channel identity has changed, return to Channels and verify the new roster.
 
 If delivery is uncertain, check the exact receiving host and work already completed. Use the history actions to record transport acceptance, reject the delivery or request a retry. A retry can duplicate work. A stop, a paused channel or an exhausted budget blocks retry before the message can enter the queue. An emergency stop pauses delivery and leaves linked hosts open. Resuming it preserves separately paused channels.
+
+### Revise a message safely
+
+At the send confirmation, press Ctrl+E to return to editing. If the local coordinator refuses a send before queuing it, **Message not queued** offers `e` to edit the body. Closing the prompt discards it. The draft stays in memory only while you work in the original project and channel. Switching projects, replacing the channel or losing its identity discards the draft. Keep credentials out of the form. A failed redaction check clears the message.
+
+1. Press `e` on the refusal. If the channel is paused or has no eligible recipients, check its status and press `e` again once a recipient is available.
+2. Use the arrow keys to choose a member or **All current members** again. A recovered reply becomes a new direct message. To keep a thread instead, close the draft and use `y` on the verified original in history.
+3. Press Tab to edit the body, then Ctrl+S. Check the channel, recipients and displayed native sessions. Type `yes` and press Enter to submit. The TUI never retries automatically.
+
+**Message outcome unknown** means a send may already have reached the queue. No draft is offered. Inspect history and check with the intended host before sending anything else.
 
 ### Reconcile an unresolved delivery
 

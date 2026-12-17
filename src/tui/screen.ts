@@ -185,6 +185,7 @@ export function render(model: TuiController, columns: number, rows: number, colo
     footer = confirm
       ? " Type " + modal.word + " and Enter  > " + inputLine(modal.input, Math.max(8, w - modal.word.length - 23))
       : " ↑↓ scroll   PgUp / PgDn   Esc close"
+    if (modal.kind === "info" && modal.recover) footer = " E edit body   Esc discard   ↑↓ scroll"
   } else {
     const split = w >= 90 && model.prefs.split && !!model.row
     const onlyDetail = !split && model.focus === "details" && !!model.row
@@ -273,6 +274,8 @@ export function render(model: TuiController, columns: number, rows: number, colo
     : " Tab next view   ↑↓ move   R refresh   ! stop / resume   Q quit"
   if (modal?.kind === "evidence") status = "N add  E edit  U revert  Esc back"
   if (modal?.kind === "confirm" && modal.draft) status = "Esc returns to this draft"
+  if (modal?.kind === "confirm" && modal.action.command === "message_send" && modal.args.__workspace_epoch)
+    status = "Ctrl+E edit   Esc discard"
   if (modal?.kind === "form" && modal.edit) status = "Local draft · no write yet"
   if (modal?.kind === "reader") status = " Untrusted records · Esc closes the reader"
   screen.push(line(footer, "accent"), line(" " + (model.notice || status), model.error ? "error" : "muted"))
