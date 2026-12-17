@@ -55,21 +55,77 @@ var modal = function (title, content, submitText, onSubmit) {
     "</button></div></form></section></div>"
   const dialog = $(".modal"),
     form = $("#modalForm")
-  let pending = false
+  let pending = false,
+    reviewing = false
   form.dataset.operationId = requestId()
+  // Capture prefilled values after the caller populates the controls. Keep
+  // operator edits solely in the original form, including after a refusal.
+  const initial = new WeakMap(),
+    touched = new Set()
+  const editable = (el) =>
+    onSubmit &&
+    el.name &&
+    el.matches("input,textarea,select") &&
+    !el.matches('input[type="hidden"],input[type="password"],input[type="search"],#projectPathInput') &&
+    !["decision", "verified", "reviewed", "confirm", "confirm_token", "allow_ownership_conflict"].includes(el.name)
+  const value = (el) => (el.type === "checkbox" || el.type === "radio" ? el.checked : el.value)
+  queueMicrotask(() => {
+    for (const el of form.elements) if (editable(el)) initial.set(el, value(el))
+  })
+  const track = (e) => {
+    if (editable(e.target)) touched.add(e.target)
+  }
+  form.addEventListener("input", track)
+  form.addEventListener("change", track)
+  const dirty = () => form.dataset.edited === "true" || Array.from(touched).some((el) => initial.get(el) !== value(el))
   const close = () => {
-    if (!pending) closeModal()
+    if (pending || reviewing || !form.isConnected) return
+    if (!dirty()) return closeModal()
+    const before = document.activeElement,
+      scroll = dialog.scrollTop,
+      heading = dialog.querySelector(".modal-head"),
+      prompt = document.createElement("div")
+    reviewing = true
+    form.hidden = heading.hidden = true
+    prompt.innerHTML =
+      '<div class="modal-head"><h2 id="discardTitle">Discard edits?</h2></div>' +
+      '<div class="modal-body"><p id="discardHint">Closing this form will lose your unsaved edits. Check the outcome of any earlier submission separately.</p></div>' +
+      '<div class="modal-foot"><button type="button" class="primary" id="modalKeep">' +
+      (form.dataset.requiresRefresh === "true" ? "Review form" : "Keep editing") +
+      '</button><button type="button" class="danger" id="modalDiscard">Discard edits</button></div>'
+    dialog.append(prompt)
+    dialog.setAttribute("role", "alertdialog")
+    dialog.setAttribute("aria-labelledby", "discardTitle")
+    dialog.setAttribute("aria-describedby", "discardHint")
+    const keep = $("#modalKeep")
+    keep.onclick = () => {
+      if (!prompt.isConnected) return
+      reviewing = false
+      prompt.remove()
+      dialog.setAttribute("role", "dialog")
+      dialog.setAttribute("aria-labelledby", "modalTitle")
+      dialog.removeAttribute("aria-describedby")
+      form.hidden = heading.hidden = false
+      dialog.scrollTop = scroll
+      const target =
+        dialog.contains(before) && !before.disabled && before.getClientRects().length ? before : $("#modalCancel")
+      target.focus({ preventScroll: true })
+    }
+    $("#modalDiscard").onclick = () => {
+      if (prompt.isConnected) closeModal()
+    }
+    keep.focus()
   }
   $("#modalClose").onclick = close
   $("#modalCancel").onclick = close
-  $("#modalBackdrop").onclick = (e) => {
-    if (e.target.id === "modalBackdrop" && !form.dataset.edited) close()
+  $("#modalBackdrop").onmousedown = (e) => {
+    if (e.target === e.currentTarget) e.preventDefault()
   }
-  form.oninput = () => {
-    form.dataset.edited = "true"
+  $("#modalBackdrop").onclick = (e) => {
+    if (e.target === e.currentTarget) close()
   }
   const perform = async (fn) => {
-    if (pending || !fn || !form.isConnected) return
+    if (pending || reviewing || !fn || !form.isConnected) return
     pending = true
     // Capture FormData before locking the controls. Keep the reviewed
     // inputs unchanged across asynchronous checks and the eventual write.
@@ -101,7 +157,7 @@ var modal = function (title, content, submitText, onSubmit) {
   }
   form.onsubmit = function (e) {
     e.preventDefault()
-    if (!onSubmit) return
+    if (reviewing || !onSubmit) return
     const data = new FormData(form)
     return perform(() => onSubmit(data))
   }
@@ -117,9 +173,12 @@ var modal = function (title, content, submitText, onSubmit) {
       ),
     ).filter((el) => el.getClientRects().length && el.tabIndex >= 0)
   dialog.onkeydown = (e) => {
-    if (e.key === "Escape") {
+    if (e.key === "Escape" && !e.isComposing) {
       e.preventDefault()
-      close()
+      if (!e.repeat) {
+        if (reviewing) $("#modalKeep").click()
+        else close()
+      }
     }
     if (e.key !== "Tab") return
     const nodes = focusable()

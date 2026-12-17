@@ -1355,6 +1355,15 @@ async function planningBoardWorkflow(page, store, orchestrator, channel, prefix,
   assert.equal(Object.keys(store.load().messages).length, before)
   await page.screenshot({ path: ".verification/" + prefix + "-policy-conflict.png" })
   await page.locator("#modalCancel").click()
+  await page.getByRole("button", { name: "Review form", exact: true }).click()
+  assert.equal(await form.locator('[name="concurrency"]').inputValue(), "3")
+  assert.equal(await apply.isDisabled(), true)
+  await form
+    .getByRole("alert")
+    .filter({ hasText: /policy changed/i })
+    .waitFor()
+  await page.locator("#modalCancel").click()
+  await page.getByRole("button", { name: "Discard edits", exact: true }).click()
   await page.locator("#policyButton").click()
   assert.equal(await form.locator('[name="paused"]').isChecked(), true)
   await choose("paused")
@@ -1880,6 +1889,69 @@ async function handoffWorkflow(page, store, orchestrator, channel, prefix, fixtu
     })
   }
 }
+async function evidenceDraftWorkflow(page, prefix, task) {
+  const opener = page.locator("#taskUpdate")
+  const form = page.locator("#modalForm")
+  const summary = form.locator('[name="summary_0"]')
+  const guard = page.getByRole("alertdialog", { name: "Discard edits?" })
+  const keep = guard.getByRole("button", { name: "Keep editing" })
+  const discard = guard.getByRole("button", { name: "Discard edits" })
+  const focused = async (el) => assert.ok(await el.evaluate((node) => document.activeElement === node))
+  const before = task()
+  const draft = prefix + " unsubmitted observation\n  Keep the second line exactly.  "
+  await opener.click()
+  const original = await summary.inputValue()
+  await summary.fill(draft)
+  await summary.fill(original)
+  await page.keyboard.press("Escape")
+  await form.waitFor({ state: "detached" })
+  await focused(opener)
+  await opener.click()
+  await form.locator('[name="state"]').selectOption("verified_complete")
+  await form.locator("#operatorDecision").check()
+  await summary.fill(draft)
+  await summary.evaluate((el) => el.setSelectionRange(3, 9))
+  await page.keyboard.press("Escape")
+  await guard.waitFor()
+  await focused(keep)
+  assert.match(await guard.getAttribute("aria-describedby"), /discardHint/)
+  assert.equal(await form.isVisible(), false)
+  await page.keyboard.press("Shift+Tab")
+  await focused(discard)
+  await page.keyboard.press("Tab")
+  await focused(keep)
+  await page.screenshot({ path: ".verification/" + prefix + "-discard-edits.png" })
+  await page.keyboard.press("Enter")
+  await focused(summary)
+  assert.deepEqual(await summary.evaluate((el) => [el.selectionStart, el.selectionEnd, el.value]), [3, 9, draft])
+  // No reviewer. Preserve the rejected evidence and the refusal for inspection.
+  await form.getByRole("button", { name: "Record outcome", exact: true }).click()
+  const error = form.getByRole("alert").filter({ hasText: /review|evidence/i })
+  await error.waitFor()
+  await page.setViewportSize({ width: 360, height: 650 })
+  await page.locator("#modalClose").click()
+  await focused(keep)
+  await noPageOverflow(page, "discard edits")
+  await page.screenshot({ path: ".verification/" + prefix + "-discard-mobile.png" })
+  await page.keyboard.press("Escape")
+  await error.waitFor()
+  assert.equal(await summary.inputValue(), draft)
+  assert.equal(await form.locator("#operatorDecision").isChecked(), true)
+  await page.locator("#modalBackdrop").click({ position: { x: 2, y: 2 } })
+  await focused(keep)
+  await discard.click()
+  await form.waitFor({ state: "detached" })
+  await focused(opener)
+  assert.deepEqual(task(), before)
+  assert.equal(
+    await page.evaluate(
+      (marker) => JSON.stringify([localStorage, sessionStorage]).includes(marker),
+      prefix + " unsubmitted observation",
+    ),
+    false,
+  )
+  await page.setViewportSize({ width: 1400, height: 900 })
+}
 async function transitionTask(page, state, fill) {
   await page.locator("#taskUpdate").click()
   await page.locator('#modalForm [name="state"]').selectOption(state)
@@ -2192,8 +2264,15 @@ try {
     await refresh(page)
     assert.equal(await page.evaluate(() => taskDetailId), assigned.task_id)
     assert.equal(orchestrator.load().tasks.find((task) => task.task_id === assigned.task_id).execution_state, "review")
+    await evidenceDraftWorkflow(page, prefix, () =>
+      orchestrator.load().tasks.find((task) => task.task_id === assigned.task_id),
+    )
     // A completion click without criterion evidence and review must remain a rejected backend outcome.
     await page.locator("#taskUpdate").click()
+    assert.equal(
+      await page.locator('#modalForm [name="summary_0"]').inputValue(),
+      "Observed the transition and tested the persisted receipt.",
+    )
     await page.locator('#modalForm [name="state"]').selectOption("verified_complete")
     assert.equal(await page.locator("#operatorDecision").isChecked(), false)
     await page.locator("#operatorDecision").check()
@@ -2203,6 +2282,14 @@ try {
       .filter({ hasText: /evidence|review|criterion/i })
       .waitFor()
     assert.equal(orchestrator.load().tasks.find((task) => task.task_id === assigned.task_id).execution_state, "review")
+    await page.locator('#modalForm [name="reviewer"]').fill(prefix + " fixture reviewer")
+    await page.locator("#modalCancel").click()
+    await page.getByRole("button", { name: "Keep editing" }).click()
+    await page
+      .locator("#modalForm .form-error")
+      .filter({ hasText: /evidence|review|criterion/i })
+      .waitFor()
+    assert.equal(await page.locator('#modalForm [name="reviewer"]').inputValue(), prefix + " fixture reviewer")
     const artifact = `.verification/${prefix}-task-fixture.json`
     writeFileSync(
       artifact,
@@ -2228,7 +2315,6 @@ try {
       )
     await modal.locator('[name="passed_0"]').check()
     await modal.locator('[name="artifacts"]').fill(artifact)
-    await modal.locator('[name="reviewer"]').fill(prefix + " fixture reviewer")
     await modal
       .locator('[name="review_summary"]')
       .fill("Reviewed UI/backend fixture evidence. This does not claim live vendor execution.")
@@ -2399,6 +2485,9 @@ try {
         "three-member targeted task assignment",
         "running and review transitions",
         "unverified completion rejected",
+        "reverted edits close directly and unsaved evidence retains keyboard selection by default",
+        "mobile Close, Escape and backdrop preserve refused evidence until explicit discard",
+        "reviewed completion retry keeps feedback while locked policy review stays read-only",
         "criterion evidence and independent review completion",
         "task filter and detail refresh",
         "limits, linked roles and channel pause",
