@@ -7,7 +7,7 @@ import { clean } from "./text.js"
 export function workspaceLines(result: Fields): string[] {
   const git = gitView(result, clean)
   const claims = (row: Fields): string[] => {
-    if (!git.taskState) return ["  Ownership unknown"]
+    if (!git.taskState || row.claims_available === false) return ["  Ownership unknown"]
     const pending = new Set(strings(row.uncertain_task_ids))
     const owners = strings(row.owners).map(clean)
     return [
@@ -17,6 +17,7 @@ export function workspaceLines(result: Fields): string[] {
   }
   return [
     git.limits,
+    ...git.warnings,
     ...(result.partial ? ["Partial Git snapshot. Verify worktrees and task records before coordinating edits."] : []),
     ...(!git.taskState ? ["Task journal unavailable. Ownership unknown. Recover the project journal first."] : []),
     "Branch · " + git.branch(result),
@@ -40,14 +41,14 @@ export function workspaceLines(result: Fields): string[] {
     "",
     "Conflicts · " + entries(result.conflicts).length,
     ...entries(result.conflicts).flatMap((c) => [
-      text(c.path) + " · " + strings(c.reasons).map(git.risk).join(", "),
+      git.file(c.path) + " · " + strings(c.reasons).map(git.risk).join(", "),
       "  " + strings(c.worktrees).map(git.treeName).join(", "),
       ...claims(c),
     ]),
     "",
     "Changed files · " + entries(result.changed).length,
     ...entries(result.changed).flatMap((file) => [
-      (file.conflict ? "CONFLICT · " : "") + text(file.status) + " · " + text(file.path),
+      (file.conflict ? "CONFLICT · " : "") + text(file.status) + " · " + git.file(file.path),
       "  " +
         git.treeName(file.worktree) +
         " · staged " +
@@ -66,7 +67,7 @@ export function workspaceLines(result: Fields): string[] {
         ...strings(p.files).map(
           (file, i) =>
             "  " +
-            clean(file) +
+            git.file(file) +
             " · " +
             (hunks
               .filter((h) => h.file_index === i)
@@ -90,7 +91,7 @@ export function workspaceLines(result: Fields): string[] {
     ...entries(result.commits).flatMap((c) => [
       git.treeName(c.worktree) + " · " + text(c.commit) + (c.partial ? " · partial" : ""),
       ...claims(c),
-      ...entries(c.files).map((file) => "  " + text(file.path) + " · " + git.delta(file)),
+      ...entries(c.files).map((file) => "  " + git.file(file.path) + " · " + git.delta(file)),
     ]),
   ]
 }

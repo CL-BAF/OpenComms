@@ -2,8 +2,9 @@
 import { createHash } from "node:crypto"
 import { lstatSync, opendirSync, realpathSync } from "node:fs"
 import { join, relative } from "node:path"
+import { cleanDisplayLine } from "../core/display.js"
 import type { ApiResult } from "./api.js"
-import { indexTaskConstraints, ownershipConflicts, type TaskRecord } from "./tasks.js"
+import { indexTaskConstraints, ownershipConflicts, parseOwnership, type TaskRecord } from "./tasks.js"
 import {
   inspectCheckout,
   queryCheckout,
@@ -41,6 +42,7 @@ interface Checkout {
   agent_id: string | null
   head: string | null
   branch: string | null
+  branch_state: "named" | "detached" | "unknown"
   files: FileStatus[]
   patches: PatchReview[]
   partial: boolean
@@ -55,13 +57,24 @@ const visible = (path: string) =>
   !!path &&
   path.length <= 4096 &&
   !path.includes("\uFFFD") &&
+  cleanDisplayLine(path) === path &&
   !/(?:^|\/)(?:\.git|\.opencomms|\.opencode-comms|\.{1,2})(?:$|\/)/i.test(path) &&
   !/(?:sk-[a-z0-9_-]{16,}|gh[pousr]_[a-z0-9]{20,}|github_pat_|(?:secret|token|password|api[_-]?key)[=:])/i.test(path) &&
   !/^[\\/]|^[a-z]:|[\u0000-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/i.test(path)
 
+// Git reports slash-separated literal names on every platform. The task
+// editor trims external whitespace and interprets backslashes as separators.
+// A filename that would change during that conversion is still reviewable,
+// but looking it up would silently assign a different path's owner.
+function literalClaim(path: string) {
+  const claim = parseOwnership([path])
+  return Array.isArray(claim) && claim[0] === path
+}
+
 function statusRecords(raw: string) {
   let head: string | null = null
   let branch: string | null = null
+  let branch_state: Checkout["branch_state"] = "unknown"
   let partial = false
   let sawHead = false
   const files: FileStatus[] = []
@@ -76,9 +89,10 @@ function statusRecords(raw: string) {
     }
     if (line.startsWith("# branch.head ")) {
       const name = line.slice(14)
-      if (name !== "(detached)" && name !== "(unknown)") {
-        if (visible(name) && name.length <= 255) branch = name
-        else partial = true
+      if (name === "(detached)") branch_state = "detached"
+      else if (name !== "(unknown)" && visible(name) && name.length <= 255) {
+        branch = name
+        branch_state = "named"
       }
       continue
     }
@@ -106,7 +120,7 @@ function statusRecords(raw: string) {
     })
   }
   if (!sawHead) throw invalid()
-  return { head, branch, files, partial }
+  return { head, branch, branch_state, files, partial: partial || branch_state === "unknown" }
 }
 
 function parseStats(raw: string) {
@@ -447,11 +461,15 @@ export async function workspaceChanges(projectDir: string, records: TaskRecord[]
         )
         .map((task) => task.task_id),
     )
-    const cached = new Map<string, { owners: string[]; task_ids: string[]; uncertain_task_ids: string[] }>()
+    const cached = new Map<
+      string,
+      { claims_available: boolean; owners: string[]; task_ids: string[]; uncertain_task_ids: string[] }
+    >()
     function claims(path: string) {
       const known = cached.get(path)
       if (known) return known
-      const matches = ownershipConflicts([path], tasks, undefined, constraints)
+      const claims_available = records !== null && literalClaim(path)
+      const matches = claims_available ? ownershipConflicts([path], tasks, undefined, constraints) : []
       const task_ids = matches.slice(0, 64)
       const uncertain_task_ids = task_ids.filter((id) => uncertain.has(id))
       const ids = new Set(
@@ -460,8 +478,8 @@ export async function workspaceChanges(projectDir: string, records: TaskRecord[]
           .map((id) => owners.get(id))
           .filter((v): v is string => !!v),
       )
-      if (matches.length > task_ids.length || uncertain_task_ids.length) partial = true
-      const result = { owners: [...ids], task_ids, uncertain_task_ids }
+      if (!claims_available || matches.length > task_ids.length || uncertain_task_ids.length) partial = true
+      const result = { claims_available, owners: [...ids], task_ids, uncertain_task_ids }
       cached.set(path, result)
       return result
     }
@@ -475,16 +493,23 @@ export async function workspaceChanges(projectDir: string, records: TaskRecord[]
     const changed = changes
       .slice(0, LIMIT.changes)
       .map((file) => ({ ...file, conflict: risks.get(fileKey(file.path))?.worktrees.has(file.worktree) ?? false }))
-    const conflicts = [...risks.values()].slice(0, LIMIT.changes).map((risk) => ({
-      path: risk.path,
-      ...claims(risk.path),
-      worktrees: [...risk.worktrees],
-      reasons: [...risk.reasons],
-    }))
-    const worktrees = checkouts.map(({ path, head, branch, agent_id, files, repo, partial }) => ({
+    const conflicts = [...risks.values()].slice(0, LIMIT.changes).map((risk) => {
+      // A path shared by two committed branches may be absent from both
+      // working trees' status rows. It can still have multiple task claims.
+      const claim = claims(risk.path)
+      if (claim.task_ids.length > 1) risk.reasons.add("ownership_overlap")
+      return {
+        path: risk.path,
+        ...claim,
+        worktrees: [...risk.worktrees],
+        reasons: [...risk.reasons],
+      }
+    })
+    const worktrees = checkouts.map(({ path, head, branch, branch_state, agent_id, files, repo, partial }) => ({
       path,
       head,
       branch,
+      branch_state,
       agent_id,
       changed: files.length,
       partial,
@@ -518,6 +543,7 @@ export async function workspaceChanges(projectDir: string, records: TaskRecord[]
         project_root: repo.root,
         task_state_available: records !== null,
         branch: source.branch,
+        branch_state: source.branch_state,
         head: source.head,
         changed,
         worktrees,

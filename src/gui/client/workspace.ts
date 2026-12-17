@@ -39,11 +39,11 @@ function taskRef(id, title) {
 function gitText(value) {
   return esc(cleanDisplayLine(value))
 }
-function gitFile(value) {
-  return '<code class="git-file" dir="auto">' + gitText(value) + "</code>"
+function gitFile(value, info) {
+  return '<code class="git-file" dir="auto">' + esc(info.file(value)) + "</code>"
 }
-function gitRefs(ids, held, info) {
-  if (!info.taskState) return '<span class="warn-text">Ownership unknown</span>'
+function gitRefs(ids, held, info, claimsAvailable) {
+  if (!info.taskState || claimsAvailable === false) return '<span class="warn-text">Ownership unknown</span>'
   if (!ids?.length) return '<span class="muted">No claim</span>'
   return (
     '<div class="git-claims">' +
@@ -105,7 +105,7 @@ function gitChanges(rows, info) {
           '">' +
           gitText(row.status) +
           "</span>" +
-          gitFile(row.path) +
+          gitFile(row.path, info) +
           (row.unmerged
             ? '<span class="badge warning">Unmerged</span>'
             : row.conflict
@@ -118,10 +118,10 @@ function gitChanges(rows, info) {
           '</div><div class="mono" role="cell" data-caption="Unstaged">' +
           esc(info.delta(row.unstaged)) +
           '</div><div role="cell" data-caption="Claims">' +
-          (info.taskState && row.owners?.length
+          (info.taskState && row.claims_available !== false && row.owners?.length
             ? '<div class="git-agents">' + row.owners.map(gitText).join("<br>") + "</div>"
             : "") +
-          gitRefs(row.task_ids, row.uncertain_task_ids, info) +
+          gitRefs(row.task_ids, row.uncertain_task_ids, info, row.claims_available) +
           "</div></div>",
       )
       .join("") +
@@ -134,13 +134,13 @@ function gitConflicts(rows, info) {
       (row) =>
         '<article class="panel git-risk"><div class="section-head"><h3>' +
         icon("warn") +
-        gitFile(row.path) +
+        gitFile(row.path, info) +
         "</h3></div><p>" +
         row.reasons.map((reason) => esc(info.risk(reason))).join(" · ") +
         '</p><p class="muted">' +
         row.worktrees.map((path) => esc(info.treeName(path))).join(" · ") +
         "</p>" +
-        gitRefs(row.task_ids, row.uncertain_task_ids, info) +
+        gitRefs(row.task_ids, row.uncertain_task_ids, info, row.claims_available) +
         "</article>",
     )
     .join("")
@@ -172,7 +172,7 @@ function gitPatches(rows, info) {
           .map(
             (file, index) =>
               '<div class="git-range">' +
-              gitFile(file) +
+              gitFile(file, info) +
               '<span class="mono">' +
               esc(ranges.get(index)?.join("  ·  ") || "No ranges reported") +
               "</span></div>",
@@ -202,7 +202,7 @@ function gitCommits(rows, info) {
           .map(
             (file) =>
               '<div class="git-range">' +
-              gitFile(file.path) +
+              gitFile(file.path, info) +
               '<span class="mono">' +
               esc(info.delta(file)) +
               "</span></div>",
@@ -297,14 +297,14 @@ function showGitSnapshot(snap) {
   const info = gitView(snap, cleanDisplayLine)
   if (gitTree && !snap.worktrees.some((tree) => tree.path === gitTree)) gitTree = ""
   const unresolved = info.unresolved
-  const problems = []
+  const problems = [...info.warnings]
   if (!info.taskState)
     problems.push("Task records are unavailable. Recover the project journal before relying on file ownership.")
   if (unresolved)
     problems.push(
       plural(unresolved, "commit reference") + " unresolved. Check full task evidence IDs and local history.",
     )
-  if (snap.changed.some((row) => row.uncertain_task_ids?.length))
+  if ([...snap.changed, ...snap.conflicts].some((row) => row.uncertain_task_ids?.length))
     problems.push("One or more paths are reserved during an unconfirmed assignment. Inspect the task before editing.")
   if (snap.partial) problems.push("Partial results. Verify remaining changes and references locally.")
   $("#view").innerHTML =

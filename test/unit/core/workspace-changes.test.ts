@@ -6,6 +6,11 @@ import { createHash } from "node:crypto"
 import { mkdtempSync, mkdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
+import { runInNewContext } from "node:vm"
+import { cleanDisplayLine } from "../../../src/core/display.js"
+import { WORKSPACE } from "../../../src/gui/client/workspace.js"
+import { gitView } from "../../../src/gui/git-view.js"
+import { workspaceLines } from "../../../src/tui/git-info.js"
 import { workspaceChanges } from "../../../src/orchestrator/changes.js"
 import { createManagedWorktree } from "../../../src/orchestrator/worktrees.js"
 import { agentWorktreeDir } from "../../../src/orchestrator/runtime.js"
@@ -15,12 +20,14 @@ import type { TaskRecord } from "../../../src/orchestrator/tasks.js"
 interface Summary {
   project_root: string
   branch: string | null
+  branch_state: string
   head: string | null
   changed: Array<{
     path: string
     status: string
     worktree: string
     owners: string[]
+    claims_available: boolean
     task_ids: string[]
     uncertain_task_ids: string[]
     conflict: boolean
@@ -31,6 +38,7 @@ interface Summary {
   worktrees: Array<{
     path: string
     branch: string | null
+    branch_state: string
     head: string | null
     agent_id: string | null
     disabled_filters: number
@@ -160,6 +168,7 @@ test("unborn and detached roots report actual identity without accessing a paren
   const empty = await f.inspect()
   assert.equal(empty.head, null)
   assert.equal(empty.branch, "trunk")
+  assert.equal(empty.branch_state, "named")
   assert.equal(empty.project_root, realpathSync.native(f.root))
   assert.deepEqual(
     empty.changed.map((r) => [r.path, r.status]),
@@ -173,9 +182,93 @@ test("unborn and detached roots report actual identity without accessing a paren
   git(f.root, ["switch", "--detach", "HEAD"])
   const detached = await f.inspect()
   assert.equal(detached.branch, null)
+  assert.equal(detached.branch_state, "detached")
+  assert.ok(workspaceLines({ ...detached }).some((line) => line === "Branch · Detached HEAD"))
   assert.equal(detached.head, git(f.root, ["rev-parse", "HEAD"]))
   assert.equal(detached.partial, false)
   assert.deepEqual(detached.changed, [])
+})
+
+test("a withheld branch is reported as unknown, including worktree summaries", async (t) => {
+  const f = fixture(t)
+  git(f.root, ["branch", "-m", "feature/token=sample"])
+  const snapshot = await f.inspect()
+  assert.equal(snapshot.head, f.head)
+  assert.equal(snapshot.partial, true)
+  assert.equal(snapshot.branch, null)
+  assert.equal(snapshot.branch_state, "unknown")
+  assert.equal(snapshot.worktrees[0]!.branch_state, "unknown")
+  const info = gitView({ ...snapshot }, cleanDisplayLine)
+  assert.match(info.branch({ ...snapshot }), /unknown/i)
+  const lines = workspaceLines({ ...snapshot }).join("\n")
+  assert.match(lines, /branch.*unknown|unknown.*branch/i)
+  assert.doesNotMatch(JSON.stringify(snapshot) + lines, /feature\/token|sample|detached/i)
+})
+
+function browserFiles(snapshot: Record<string, unknown>): string {
+  const context = {
+    projectResets: new Set(),
+    snapshot,
+    gitView,
+    cleanDisplayLine,
+    icon: () => "",
+    plural: (n: number) => String(n),
+    esc: (value: unknown) => String(value),
+  }
+  return runInNewContext(
+    WORKSPACE +
+      "\nconst info = gitView(snapshot, cleanDisplayLine)\n" +
+      "gitChanges(snapshot.changed,info)+gitConflicts(snapshot.conflicts,info)+gitPatches(snapshot.patches,info)",
+    context,
+  )
+}
+
+test("literal Git names cannot inherit a different file's normalized claim", async (t) => {
+  const f = fixture(t)
+  const names = [" shared.txt"]
+  if (process.platform !== "win32") names.push("shared.txt ", " ", "src\\file.ts", "file:part")
+  for (const name of names) writeFileSync(join(f.root, name), "unusual filename fixture\n")
+  git(f.root, ["add", "--", names[0]!])
+  writeFileSync(join(f.root, "shared.txt"), "legitimate edit\n")
+  const owner = task(1, newAgentId(), ["shared.txt"])
+  const snapshot = await f.inspect([owner, task(2, newAgentId(), ["src/file.ts"])])
+  const actual = snapshot.changed.find((row) => row.path === "shared.txt")!
+  assert.deepEqual(actual.owners, [owner.owner])
+  assert.equal(actual.claims_available, true)
+  for (const name of names) {
+    const row = snapshot.changed.find((entry) => entry.path === name)!
+    assert.ok(row)
+    assert.equal(row.claims_available, false)
+    assert.deepEqual(row.owners, [])
+    assert.deepEqual(row.task_ids, [])
+    assert.equal(row.conflict, false)
+  }
+  assert.equal(snapshot.partial, true)
+  assert.deepEqual(snapshot.conflicts, [])
+  assert.ok(gitView({ ...snapshot }, cleanDisplayLine).warnings.some((message) => /ownership unknown/i.test(message)))
+  assert.ok(snapshot.patches.some((p) => p.files.includes(names[0]!)))
+  for (const output of [workspaceLines({ ...snapshot }).join("\n"), browserFiles({ ...snapshot })]) {
+    assert.ok(output.includes(JSON.stringify(names[0])))
+    assert.match(output, /ownership unknown/i)
+  }
+})
+
+test("both Git clients preserve ambiguous whitespace and literal backslashes on every platform", () => {
+  for (const path of [" leading.txt", " ", "trailing.txt ", "src\\file.ts", '"quoted"']) {
+    const snapshot = {
+      partial: true,
+      task_state_available: true,
+      worktrees: [],
+      changed: [{ path, claims_available: false, worktree: ".", status: "??", owners: [], task_ids: [] }],
+      patches: [],
+      conflicts: [],
+    }
+    for (const output of [workspaceLines(snapshot).join("\n"), browserFiles(snapshot)]) {
+      assert.ok(output.includes(JSON.stringify(path)), output)
+      assert.match(output, /ownership unknown/i)
+      assert.doesNotMatch(output, /no claim|confirmed owners/i)
+    }
+  }
 })
 
 test("staged and working changes show bounded patch evidence, active ownership and exact commit references", async (t) => {
@@ -420,6 +513,9 @@ test("independent managed checkouts report sibling overlaps while an unchanged s
   assert.deepEqual(clean.changed, [])
   assert.deepEqual(new Set(clean.commits.map((row) => row.commit)), new Set([first, second]))
   assert.ok(clean.commits.every((row) => row.worktree !== "."))
+  const claims = await f.inspect([task(2, newAgentId(), ["shared.txt"]), task(3, newAgentId(), ["shared.txt"])])
+  assert.deepEqual(claims.changed, [])
+  assert.deepEqual(claims.conflicts[0]!.reasons, ["worktree_overlap", "ownership_overlap"])
   assert.equal(git(f.root, ["rev-parse", "HEAD"]), f.head)
 })
 
