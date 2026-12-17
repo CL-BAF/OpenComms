@@ -363,11 +363,13 @@ export async function setCoordination(
     // may miss both notifications during a slow host operation.
     state.coordination_epoch = randomBytes(16).toString("hex")
     const ids = new Set(state.emergency_pause_ids ?? prior?.paused_ids ?? [])
+    // Retained records are read only, including IDs in an older pause ledger.
+    const active = Object.values(state.channels).filter((ch) => ch.lifecycle === "active")
     if (resume) {
       if (!state.coordination_stopped && !prior?.stopped)
         return { ok: true, message: "Coordination is already enabled." }
       state.coordination_stopped = false
-      for (const ch of Object.values(state.channels)) {
+      for (const ch of active) {
         if (ids.has(ch.id) && ch.paused) setSessionPausedAsOperator(state, { channel: ch.name, paused: false })
       }
       state.emergency_pause_ids = []
@@ -381,13 +383,11 @@ export async function setCoordination(
       }
     }
     state.coordination_stopped = true
-    const channels = Object.values(state.channels)
-    for (const ch of channels) {
+    for (const ch of active) {
       if (ch.paused) continue
-      ids.add(ch.id)
-      setSessionPausedAsOperator(state, { channel: ch.name, paused: true })
+      if (setSessionPausedAsOperator(state, { channel: ch.name, paused: true }).ok) ids.add(ch.id)
     }
-    const paused = channels.filter((ch) => ids.has(ch.id))
+    const paused = active.filter((ch) => ch.paused && ids.has(ch.id))
     state.emergency_pause_ids = paused.map((ch) => ch.id)
     store.save(state)
     if (managed.recovery_required) return fail("Channel delivery stopped. Restore orchestration state before resuming.")

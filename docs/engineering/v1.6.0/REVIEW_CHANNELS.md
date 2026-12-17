@@ -45,3 +45,16 @@ A retained record can be marked saved or deleted in state. It is distinct from a
 CLI inspection and mutation now share channel normalization. Selecting a name with surrounding spaces resolves to the same current channel on both paths. Archive IDs disambiguate reused names. The argument parser no longer moves `--project` out of a missing value position and thereby interprets a different positional argument as the intended value.
 
 Seven new lifecycle and parser cases failed in a 36-case control run. The corrected build passed 631/631 including a name-reuse test, migrations, delivery and membership lifecycles, protected CLI writes, terminal views and native bridge parity.
+
+## Emergency pause and retained status follow-up
+
+Two P2 inconsistencies remained after `da417b5`. Emergency stop recorded saved and deleted channels in its pause ledgers even when the engine declined to pause them. The older `status`, `channels` and `members` commands also displayed retained rosters just like live ones. A member lookup failed on surrounding whitespace despite a successful session inspection.
+
+The controller now limits emergency pause and resume to active channels. It records confirmed automatic pauses and drops obsolete retained IDs when a stop is repeated. Manual pauses survive resume. Each visible channel in core status includes its lifecycle. The CLI labels retained rosters `[saved, read only]` or `[deleted, read only]` and normalizes names the same way as the engine. Aggregate status counts still include visible retained records. For separate live, inactive and archive lists use `opencomms session list --json`. The persistence format is unchanged.
+
+Independent Windows checks used Node 22.14.0, isolated project directories, synthetic identities and in-process command functions. No host interaction, installer or graphical console was involved in this pass.
+
+- On a frozen `da417b5` build, 12 separate operations succeeded against active channels. Each refused both retained lifecycles in the same 36-case matrix. The operations covered role and limit changes, removal, pause and unpause, send, guarded retry, legacy retry, guarded rejection and acceptance, save and delete.
+- A second uncertain attempt rejected each decision made against the original attempt count. The engine preserved the envelope and queue. Decisions against the current count succeeded. Replacing a native binding or a join identity prevented replies and retries even after refreshing the roster.
+- Six valid project flag placements, seven malformed selectors and same-name archive selection checks passed. A stale deletion failed, and explicit saved-ID deletion preserved the live channel.
+- Each of the four new tests in `test/unit/core/review-channel-status.test.ts` failed on `da417b5` and passed with the status and emergency changes. The combined isolated runs with `engine.test.ts`, `cross-host.test.ts` and `session-lifecycle.test.ts` passed all 78 tests. The isolated TypeScript build, strict no-emit check and scoped formatting check passed.

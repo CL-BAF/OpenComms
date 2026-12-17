@@ -1971,6 +1971,7 @@ export function status(state: State, input: StatusInput): ToolResult {
     summaries.push({
       id: channel.id,
       name: channel.name,
+      lifecycle: channel.lifecycle,
       project_id: channel.project_id,
       worktree: channel.worktree,
       created_at: channel.created_at,

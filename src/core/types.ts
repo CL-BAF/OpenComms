@@ -289,6 +289,8 @@ export interface State {
 export interface ChannelSummary {
   id: string
   name: string
+  /** Retained saved/deleted records can still have a roster and queue. */
+  lifecycle: SessionLifecycle
   project_id: string
   worktree: string
   created_at: number

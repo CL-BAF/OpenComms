@@ -11,13 +11,13 @@ import { installCodex, detectCodex } from "../adapters/codex/install.js"
 import { buildDesktopBundle, DESKTOP_CAPABILITIES } from "../adapters/claude-desktop/package.js"
 import { scaffoldChatGptIntegration, detectChatGptDesktop } from "../adapters/chatgpt/install.js"
 import { StateStore } from "../core/store.js"
-import { status } from "../core/engine.js"
+import { normalizeChannelName, status } from "../core/engine.js"
 import { withProjectLockSync } from "../core/project-lock.js"
 import { prepareIntegrationMarker } from "../integrations/versioning.js"
 import { supportsOperation, runOperation } from "./operations.js"
 import { projectArguments, invalidArguments } from "./arguments.js"
 import { initialWorkspaceProject, workspaceConfigDir } from "../gui/workspace.js"
-import { SCHEMA_VERSION } from "../core/types.js"
+import { SCHEMA_VERSION, type ChannelSummary, type StatusReport } from "../core/types.js"
 import { listMemberPins, loadProjectPin } from "../mcp/identity.js"
 import { joinCommandFor } from "./join-command.js"
 import { launchWindowsWizard } from "./wizard.js"
@@ -81,20 +81,16 @@ function fail(output: string): CliResult {
   return { code: 1, output }
 }
 
+function channelLabel(channel: ChannelSummary, pausedLabel = "paused") {
+  if (channel.lifecycle !== "active") return `${channel.name} [${channel.lifecycle}, read only]`
+  return channel.paused ? `${channel.name} [${pausedLabel}]` : channel.name
+}
+
 function fmtStatus(projectDir: string): CliResult {
   const store = new StateStore(resolve(projectDir))
   const state = store.load()
   const report = status(state, {})
-  const data = report.data as {
-    channels: Array<{
-      name: string
-      paused: boolean
-      members: Array<{ role: string; host: string; delivery_mode?: string }>
-    }>
-    total_messages: number
-    pending_messages: number
-    errors: unknown[]
-  }
+  const data = report.data as StatusReport
   const lines: string[] = []
   lines.push(`OpenComms v${VERSION} - project ${resolve(projectDir)}`)
   lines.push(`State schema: v${SCHEMA_VERSION} at .opencomms/state.json`)
@@ -104,7 +100,7 @@ function fmtStatus(projectDir: string): CliResult {
   lines.push(`Channels: ${data.channels.length}, messages: ${data.total_messages}, pending: ${data.pending_messages}`)
   for (const channel of data.channels) {
     lines.push("")
-    lines.push(`  ${channel.name}${channel.paused ? " [PAUSED]" : ""}`)
+    lines.push(`  ${channelLabel(channel, "PAUSED")}`)
     for (const member of channel.members) {
       lines.push(`    ${member.role} (${member.host}, delivery: ${member.delivery_mode ?? "push"})`)
     }
@@ -121,38 +117,22 @@ function fmtStatus(projectDir: string): CliResult {
 
 function fmtChannels(projectDir: string): CliResult {
   const store = new StateStore(resolve(projectDir))
-  const data = status(store.load(), {}).data as {
-    channels: Array<{ name: string; paused: boolean; members: unknown[]; delivery_modes?: unknown }>
-  }
+  const data = status(store.load(), {}).data as StatusReport
   if (data.channels.length === 0) return ok("No channels in this project.")
-  return ok(
-    data.channels
-      .map((c) => `${c.name}${c.paused ? " [paused]" : ""} (${(c.members as unknown[]).length} members)`)
-      .join("\n"),
-  )
+  return ok(data.channels.map((c) => `${channelLabel(c)} (${c.members.length} members)`).join("\n"))
 }
 
 function fmtMembers(projectDir: string, channel: string | undefined): CliResult {
   if (!channel) return fail("Usage: opencomms members <channel> --project <dir>")
   const store = new StateStore(resolve(projectDir))
-  const data = status(store.load(), { channel }).data as {
-    channels: Array<{
-      name: string
-      members: Array<{
-        role: string
-        host: string
-        surface: string
-        delivery_mode: string
-        host_session_id: string | null
-        stale: boolean
-      }>
-    }>
-  }
-  const found = data.channels.find((c) => c.name === channel.toLowerCase())
+  const data = status(store.load(), { channel }).data as StatusReport
+  const name = normalizeChannelName(channel)
+  const found = data.channels.find((c) => c.name === name)
   if (!found) return fail(`Channel "${channel}" not found (or you are not a member).`)
   const lines = found.members.map(
     (m) => `${m.role}: host=${m.host} surface=${m.surface} delivery=${m.delivery_mode}${m.stale ? " [STALE]" : ""}`,
   )
+  if (found.lifecycle !== "active") lines.unshift(channelLabel(found))
   return ok(lines.join("\n"))
 }
 
