@@ -1,9 +1,9 @@
 /** Managed-only queue delivery; linked host processes retain their own delivery controller. */
 import { randomBytes } from "node:crypto"
-import type { State } from "../core/types.js"
 import { drainQueue, formatUntrustedMessage, handoverRecipient } from "../core/engine.js"
 import { ownsAttempt } from "../core/delivery-lease.js"
 import { managedReceipts } from "./managed-receipts.js"
+import { idleCheck, initialRoutes, observeEndpoint, unsettled } from "./managed-observation.js"
 import { recoverAbandonedDeliveries, type StateStore } from "../core/store.js"
 import type { OrchestratorState, OrchestratorStore, AgentRecord, AgentRuntimeStatus } from "./state.js"
 import { managedAgentIssue, sameManagedIdentity, RuntimeUnavailable, type AgentRuntime } from "./runtime.js"
@@ -22,23 +22,6 @@ export interface ManagedDeliveryDeps {
   /** The owner supplies actual runtime credentials; never persist raw host diagnostics. */
   redact?: (detail: string) => string
 }
-
-// Other controllers share the engine lock, but never hold it while
-// waiting on a host. A completed or pruned batch still invalidates an
-// earlier idle observation. Keep just one marker per live membership.
-function observeEndpoint(state: State, endpoint: string) {
-  const routes = []
-  for (const ch of Object.values(state.channels)) {
-    const member = ch.members.find((m) => m.session_id === endpoint)
-    if (member) routes.push([ch.id, member.membership_id, member.managed_handover])
-  }
-  return JSON.stringify([state.coordination_epoch, routes])
-}
-const unsettled = (state: State, endpoint: string) =>
-  Object.values(state.messages).some(
-    (m) =>
-      m.recipient_session_id === endpoint && (m.delivery_status === "in_flight" || m.delivery_status === "uncertain"),
-  )
 
 // A handoff first journals the intent, then atomically replaces the
 // queue entry. While interrupted, the old message can still be pending.
@@ -141,20 +124,32 @@ export function createManagedDelivery(deps: ManagedDeliveryDeps) {
     }
   }
 
-  async function poll(agent: AgentRecord, epoch: number): Promise<void> {
+  const heartbeatDue = (agent: AgentRecord) => now() - (agent.last_heartbeat ?? 0) >= 30_000
+  async function poll(
+    agent: AgentRecord,
+    epoch: number,
+    routes: ReturnType<typeof initialRoutes>,
+    stillIdle: ReturnType<typeof idleCheck>,
+  ): Promise<void> {
+    const route = routes.get(agent.id)
+    if (!route) return
     const endpoint = (agent.member_id ?? agent.host_session_id)!
-    const snapshot = deps.store.load()
-    if (snapshot.coordination_stopped || snapshot.recovery_required) return
-    const beforeObservation = observeEndpoint(snapshot, endpoint)
-    const epochAtStart = snapshot.coordination_epoch
-    const hadOutstanding = unsettled(snapshot, endpoint)
     const enginePaused = (state = deps.store.load()) =>
       !!(
         state.coordination_stopped ||
         state.recovery_required ||
-        observeEndpoint(state, endpoint) !== beforeObservation
+        observeEndpoint(state, endpoint) !== route.fingerprint
       )
-    const observed = await observe(agent, epoch, enginePaused)
+    // A sibling may start work between the shared sample and this worker's
+    // resume. A lease seen before either host call invalidates this idle
+    // sample even if it settles before the queue lock is available.
+    let hadOutstanding = route.outstanding
+    const observed = await observe(agent, epoch, () => {
+      const state = deps.store.load()
+      if (enginePaused(state)) return true
+      hadOutstanding ||= unsettled(state, endpoint)
+      return false
+    })
     if (!observed || epoch !== generation || stopped || paused) return
     const detail = observed.detail
       ? (deps.redact ? deps.redact(observed.detail) : observed.detail)
@@ -164,6 +159,17 @@ export function createManagedDelivery(deps: ManagedDeliveryDeps) {
       : null
     if (observed.status === "stale") backoff(agent)
     else if (agent.status === "stale") retryAfter.delete(agent.id)
+    if (
+      route.quiet &&
+      !hadOutstanding &&
+      observed.status === "idle" &&
+      agent.status === "idle" &&
+      (agent.status_detail ?? null) === detail &&
+      !heartbeatDue(agent) &&
+      (await stillIdle(agent, endpoint)) &&
+      !heartbeatDue(agent)
+    )
+      return
     const statusChanged = await deps.orchestrator.withLock(() => {
       const state = deps.orchestrator.load()
       const fresh = current(state, agent)
@@ -177,7 +183,7 @@ export function createManagedDelivery(deps: ManagedDeliveryDeps) {
       )
         return null
       const changed = fresh.status !== observed.status || (fresh.status_detail ?? null) !== detail
-      const heartbeat = observed.status !== "stale" && now() - (fresh.last_heartbeat ?? 0) >= 30_000
+      const heartbeat = observed.status !== "stale" && heartbeatDue(fresh)
       if (changed || heartbeat) {
         fresh.status = observed.status
         fresh.status_detail = detail
@@ -248,7 +254,7 @@ export function createManagedDelivery(deps: ManagedDeliveryDeps) {
       const canSubmit =
         epoch === generation &&
         !engine.coordination_stopped &&
-        engine.coordination_epoch === epochAtStart &&
+        engine.coordination_epoch === route.epoch &&
         !engine.recovery_required &&
         !observed.external() &&
         latest?.status === "idle" &&
@@ -340,6 +346,9 @@ export function createManagedDelivery(deps: ManagedDeliveryDeps) {
       }
       const start = next
       const started: Promise<void>[] = []
+      const selected: AgentRecord[] = []
+      const stillIdle = idleCheck(deps)
+      let routes: ReturnType<typeof initialRoutes> | undefined
       // Reserve each worker synchronously. Re-entrant ticks may fill free
       // slots, never wait on a provider before checking the next worker.
       for (let i = 0; i < agents.length && active.size + receipts.size < CAPACITY && !stopped && !paused; i++) {
@@ -354,10 +363,13 @@ export function createManagedDelivery(deps: ManagedDeliveryDeps) {
           continue
         if (deps.canObserve?.(agent) === false || !current(initial, agent)) continue
         next = index + 1
+        selected.push(agent)
         const epoch = generation
         const work = Promise.resolve()
           .then(() => {
-            if (epoch === generation && !stopped && !paused) return poll(agent, epoch)
+            if (epoch !== generation || stopped || paused) return
+            routes ??= initialRoutes(deps.store.load(), selected)
+            return poll(agent, epoch, routes, stillIdle)
           })
           .finally(() => active.delete(agent.id))
         active.set(agent.id, work)
