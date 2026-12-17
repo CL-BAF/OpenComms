@@ -666,11 +666,53 @@ function shouldLaunchWizard(argv: string[]): boolean {
   )
 }
 
+const installationHelp = {
+  install:
+    "opencomms install <opencode|claude-code|claude-desktop|codex|chatgpt|gemini-cli> [--project <dir>]\n" +
+    "Configures a project integration. Use opencomms init --status before installation and opencomms doctor afterward.",
+  uninstall:
+    "opencomms uninstall <host> [--project <dir>]\n" +
+    "Remove an integration's owned files. Project history and member pins are retained. Use the original installer to remove the CLI.",
+  "install-member":
+    "opencomms install-member --host <id> --id <member> [--role <label>] [--bind-current | --session <nativeId>] [--project <dir>]\n" +
+    "Use --with-mcp for a manual profile. Changing an existing native binding also requires --previous-session <oldId> --confirm.",
+  "install-wizard":
+    "opencomms install-wizard\nOpen setup from the standalone Windows executable. Use the same installer for upgrades.",
+  "uninstall-self":
+    "opencomms uninstall-self --confirm\nRemove only files tracked by the Windows wizard. For Inno Setup use its uninstaller.",
+  update:
+    "opencomms update [--check] [--json]\n" +
+    "Use --check to compare with the latest stable GitHub release. Only a standalone Linux x86_64 executable can update in place.",
+  repair:
+    "Use opencomms doctor [--project <dir>] to inspect first. " +
+    "Review the findings, run opencomms doctor --fix for existing integrations, then run doctor again to verify the result.",
+}
+
+/** Handle setup help before the installer, updater or wizard can do any work. */
+function setupAdvice(tokens: string[]): CliResult | undefined {
+  const command = tokens[0]
+  if (!command || !Object.hasOwn(installationHelp, command)) return
+  const help = tokens.includes("--help") || tokens.includes("-h")
+  if (!help && command !== "repair") return
+  const message = installationHelp[command as keyof typeof installationHelp]
+  return {
+    code: help ? 0 : 2,
+    output: tokens.includes("--json") ? JSON.stringify(help ? { usage: message } : { ok: false, message }) : message,
+  }
+}
+
 function launchWizard(mode: "install" | "uninstall" = "install", args: string[] = []): CliResult {
-  if (process.platform !== "win32") return fail("The setup wizard is Windows-only. On Linux use scripts/install.sh.")
   if (!runningAsPackagedExe())
     return fail(
-      "The setup wizard requires a packaged Windows executable. For npm installations use npm uninstall opencomms.",
+      "The setup wizard requires the standalone Windows executable. " +
+        (mode === "uninstall"
+          ? "For npm, run npm uninstall opencomms locally or npm uninstall -g opencomms for a global install."
+          : "For npm or source builds, run opencomms init to configure a project."),
+    )
+  if (process.platform !== "win32")
+    return fail(
+      "The setup wizard is Windows-only. On Linux use the release's install.sh" +
+        (mode === "uninstall" ? " --uninstall with the same --bin-dir." : " or the checkout's scripts/install.sh."),
     )
   return launchWindowsWizard(mode, args, join(workspaceConfigDir(), "logs", "installer.log"))
 }
@@ -681,6 +723,8 @@ export function runCli(argv: string[]): CliResult {
   // appear ("opencomms members <ch> --project <dir>" AND
   // "opencomms --project <dir> members <ch>" both work).
   const tokens = projectArguments(argv)
+  const advice = setupAdvice(tokens)
+  if (advice) return advice
   const invalid = invalidArguments(tokens)
   if (invalid) return fail(invalid)
   const cmd = tokens[0]
@@ -708,6 +752,8 @@ export function runCli(argv: string[]): CliResult {
         return fail("Doctor --fix is async: await doctorCommand(...) (CLI main handles this).")
       }
       return fmtDoctor(projectDir)
+    case "--version":
+    case "-v":
     case "version":
       return ok(`opencomms ${VERSION} (state schema v${SCHEMA_VERSION})`)
     case "update":
@@ -751,7 +797,7 @@ export function runCli(argv: string[]): CliResult {
     case "bridge":
       return fail("Bridge command is async: the CLI entry handles it directly.")
     case "install-wizard":
-      return launchWizard()
+      return tokens.length === 1 ? launchWizard() : fail(installationHelp["install-wizard"])
     case "uninstall-self":
       return launchWizard("uninstall", tokens.slice(1))
     case "session":
@@ -768,18 +814,23 @@ export function runCli(argv: string[]): CliResult {
       return runInstallMember(projectDir, tokens)
     case "uninstall":
       return guardedInstall(positional, projectDir, false)
+    case "--help":
+    case "-h":
     case "help":
     case undefined:
       return ok(
         [
           "opencomms - cross-agent communication channels",
           "",
+          "  opencomms help                        # also --help or -h",
+          "  opencomms version                     # also --version or -v",
           "  opencomms status [--project <dir>]",
           "  opencomms channels [--project <dir>]",
           "  opencomms members <channel> [--project <dir>]",
-          "  opencomms init [--project <dir>] [--host <host>] [--status|--install] [--json]",
+          "  opencomms init [--project <dir>] [--host <host>] [--status|--install] [--json]  # init --help for registration and verification",
           "  opencomms tui [--project <dir>] [--refresh-ms <500..60000>] [--no-color]",
           "  opencomms doctor [--project <dir>] [--fix] [--port <number>] [--json]",
+          "    Inspect before --fix. Rerun doctor after repairs to verify current status.",
           "  opencomms diagnostics [--project <dir>] [--limit <count>] [--json]",
           "  opencomms backup [--store state|orchestrator|both] [--project <dir>] [--json]",
           "  opencomms restore --store state|orchestrator --file <backup-name> --confirm [--project <dir>] [--json]",
@@ -803,10 +854,9 @@ export function runCli(argv: string[]): CliResult {
           "  opencomms install-wizard             # Windows setup wizard (also launched by double-clicking the exe)",
           "  opencomms uninstall-self --confirm   # remove only files tracked by the Windows wizard",
           "  opencomms join-command <session> [--host <opencode|claude-code|codex|gemini-cli|claude-desktop|chatgpt>]",
-          "  opencomms update [--check] [--json]  # self-update (Linux; Windows prints the installer pointer)",
+          "  opencomms update [--check] [--json]  # GitHub release check, in-place update for Linux x86_64 standalone only",
           "  opencomms agent <list|create|stop|restart|status> [...]  # orchestrator CLI (console must be running)",
           "  opencomms uninstall <host> [--project <dir>]",
-          "  opencomms version",
         ].join("\n"),
       )
     default:
@@ -830,6 +880,8 @@ async function dispatchEntry(): Promise<void> {
     process.exitCode = result.code
   }
   const argv = projectArguments(process.argv.slice(2))
+  const advice = setupAdvice(argv)
+  if (advice) return emit(advice)
   const invalid = invalidArguments(argv)
   if (invalid)
     emit({ code: 2, output: argv.includes("--json") ? JSON.stringify({ ok: false, message: invalid }) : invalid })
