@@ -5,7 +5,7 @@ import { gitView } from "./git-view.js"
 import { handoffView } from "./handoff-view.js"
 import { permissionView } from "./permission-view.js"
 import { cleanDisplayLine } from "../core/display.js"
-import { ACTION_ROUTES, resolveAction } from "./contracts.js"
+import { ACTION_ROUTES, resolveAction, dispatchAvailability, queueState } from "./contracts.js"
 import { WORKFLOW_SCRIPT } from "./workflows.js"
 import { TEAM_WORKFLOW_SCRIPT } from "./team-workflows.js"
 import { ACCESS_SCRIPT } from "./transport.js"
@@ -96,6 +96,8 @@ const client = [
   '"use strict"',
   "var ACTION_ROUTES=" + JSON.stringify(ACTION_ROUTES),
   "var resolveAction=" + resolveAction.toString(),
+  "var dispatchAvailability=" + dispatchAvailability.toString(),
+  "var queueState=" + queueState.toString(),
   "var permissionView=" + permissionView.toString(),
   "var gitView=" + gitView.toString(),
   "var handoffView=" + handoffView.toString(),

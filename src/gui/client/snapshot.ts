@@ -37,7 +37,7 @@ function transportState(a) {
   if (a.health?.runtime_reachable === false) return "Unreachable"
   return "Unknown"
 }
-function projectRoster(agents, channels, tasks) {
+function projectRoster(agents, channels, tasks, policy) {
   // Only merge a managed membership when every available identity agrees.
   const rows = agents.map((a) => ({
     a,
@@ -50,6 +50,7 @@ function projectRoster(agents, channels, tasks) {
     role: a.role,
     model: reportedModel(a),
     transport: transportState(a),
+    dispatch: dispatchAvailability(a, policy),
   }))
   const linked = new Map()
   for (const channel of channels) {

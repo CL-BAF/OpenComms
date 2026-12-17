@@ -154,3 +154,26 @@ export function redactDiagnostic(message: string, secrets: string[] = []): strin
     .replace(/(Bearer|Basic)\s+[A-Za-z0-9+/=_-]+/gi, "$1 [REDACTED]")
     .replace(/((?:password|token|api[_-]?key|secret)\s*[=:]\s*)[^\s,;]+/gi, "$1[REDACTED]")
 }
+
+/** The roster and scheduler are separate reads. Never transfer an observation to a replacement worker. */
+export function dispatchAvailability(
+  agent: Record<string, unknown>,
+  policy: Record<string, unknown> | undefined,
+): "idle" | "busy" | "unknown" | "unavailable" {
+  if (policy?.controller_active !== true || !Array.isArray(policy.workers) || !agent.id || !agent.identity_revision)
+    return "unknown"
+  const sample = policy.workers.find((w) => w?.agent_id === agent.id)
+  if (sample?.identity_revision !== agent.identity_revision) return "unknown"
+  if (sample.availability === "idle") return agent.status === "idle" && !agent.lifecycle_operation ? "idle" : "unknown"
+  if (sample.availability === "busy" || sample.availability === "unavailable") return sample.availability
+  return "unknown"
+}
+
+/** Shared scheduler summary for the operator consoles. */
+export function queueState(value: Record<string, unknown>): string {
+  if (value.emergency_stopped === true) return "Emergency stop"
+  if (value.enabled === false) return "Disabled"
+  if (value.enabled !== true || typeof value.paused !== "boolean") return "Unknown"
+  if (value.paused) return "Paused"
+  return value.controller_active === true ? "Enabled" : "Controller unavailable"
+}

@@ -1,8 +1,5 @@
 export const PLANNING = String.raw`
 const schedulerPath = "/api/orchestrator/scheduler"
-function queueState(value) {
-  return value.emergency_stopped ? "Emergency stop" : !value.enabled ? "Disabled" : value.paused ? "Paused" : "Running"
-}
 function openScheduler(settings) {
   const field = (key, title, min, max) =>
     '<label class="field">' +
@@ -240,7 +237,8 @@ async function renderPlanning() {
   const s = policy.data,
     w = workflows.data,
     agents = roster.data?.agents || []
-  const active = s.enabled && !s.paused && !s.emergency_stopped
+  const active = s.controller_active === true && s.enabled && !s.paused && !s.emergency_stopped
+  const idle = agents.filter((a) => dispatchAvailability(a, s) === "idle")
   const entries = s.ready.concat(s.blocked)
   const blocked = new Set(s.blocked.map((entry) => entry.task_id))
   let h =
@@ -258,7 +256,7 @@ async function renderPlanning() {
   if (s.enabled)
     h +=
       '<button id="schedulePause" ' +
-      (s.emergency_stopped ? "disabled" : "") +
+      (s.emergency_stopped || (s.paused && s.controller_active !== true) ? "disabled" : "") +
       ">" +
       icon(s.paused ? "play" : "pause") +
       (s.paused ? "Resume" : "Pause") +
@@ -269,6 +267,8 @@ async function renderPlanning() {
     esc(s.active) +
     " / " +
     esc(s.concurrency) +
+    "</b></span><span>Idle workers <b>" +
+    (s.controller_active === true && roster.ok ? idle.length : "Unknown") +
     "</b></span><span>Ready <b>" +
     s.ready.length +
     "</b></span><span>Blocked <b>" +
@@ -278,7 +278,13 @@ async function renderPlanning() {
     "</b></span><span>Attempt limit <b>" +
     esc(s.max_attempts) +
     "</b></span></div>"
-  if (!active)
+  if (!roster.ok || s.controller_active !== true)
+    h +=
+      '<p class="notice">Current worker availability could not be verified. Check the project coordinator and refresh.</p>'
+  else if (active && !idle.length)
+    h +=
+      '<p class="muted">Waiting for a managed worker with a current idle observation. Check dispatch availability in Agents.</p>'
+  else if (!active)
     h +=
       '<p class="muted">' +
       (s.emergency_stopped
@@ -342,7 +348,7 @@ async function renderPlanning() {
           " · " +
           esc(entry.reason || plural(entry.eligible_agents.length, "eligible worker")) +
           "</div></div>" +
-          (active && agents.some((a) => a.identity_revision && entry.manual_agents?.includes(a.id))
+          (active && idle.some((a) => a.identity_revision && entry.manual_agents?.includes(a.id))
             ? '<button data-override="' + i + '">Select worker</button>'
             : "") +
           "</div>",
@@ -363,7 +369,7 @@ async function renderPlanning() {
       toast(r.message)
       if (r.ok) renderPlanning()
     }
-  bindAll("[data-override]", (button) => runSchedule(entries[Number(button.dataset.override)], agents))
+  bindAll("[data-override]", (button) => runSchedule(entries[Number(button.dataset.override)], idle))
   wireTaskRefs()
 }
 `

@@ -111,7 +111,7 @@ opencomms gui --server --project .
 
 `gui` normally opens the browser. `--server` and `--no-open` suppress browser launch. `serve` is an alias for `gui`. The default port is 4919. When using `--port <port>` set `OPENCOMMS_ORCH_API_PORT` in client shells to the same number. Keep console links and keys private. `bridge` is the native desktop's stdio sidecar.
 
-The remaining operator command groups use the authenticated console. Supply `--project <dir>` so the client checks the selected workspace. Without this check the running console's selected project is the target. The client checks the local listener and pins the selected project for the request. `--json` gives scriptable output. A missing local key, a different selected project or an unreachable console requires correcting the connection first.
+The remaining operator command groups use the authenticated console. Run the command from the project root or supply `--project <dir>`. The client checks the local listener, verifies that the selected project matches the resolved directory and pins that selection for the request. `--json` gives scriptable output. A missing local key, a different selected project or an unreachable console requires correcting the connection first.
 
 ### Messages and member removal
 

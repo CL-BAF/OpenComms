@@ -650,3 +650,79 @@ test("a partial workspace with missing task state does not present unowned files
   assert.match(lines, /Unresolved commit references · unknown/)
   assert.doesNotMatch(lines, /Unresolved commit references · 0/)
 })
+
+test("TUI separates saved status from current dispatch availability and only offers matching plan overrides", async (t) => {
+  const identity_revision = "a".repeat(64)
+  const entry = { task_id: review.task_id, revision: review.revision, manual_agents: [managed.id], eligible_agents: [] }
+  const worker = { agent_id: managed.id, identity_revision: "b".repeat(64), availability: "idle" }
+  const policy = {
+    enabled: true,
+    controller_active: true,
+    paused: false,
+    emergency_stopped: false,
+    workers: [worker],
+    ready: [],
+    blocked: [entry],
+  }
+  const { model, press, show, action, requests } = keyboard(t, {
+    scheduler_status: policy,
+    agents_list: { agents: [{ ...managed, identity_revision }] },
+    tasks_list: {
+      tasks: [
+        {
+          ...review,
+          owner: null,
+          agent_id: null,
+          execution_state: "ready",
+          dispatch_state: "planned",
+          dependencies: [],
+        },
+      ],
+    },
+  })
+  const dispatch = () => model.palette.find((a) => a.command === "task_schedule")
+  await press("2")
+  assert.match(show(), /Recorded status · idle/)
+  assert.match(show(), /Dispatch availability · unknown/)
+  assert.doesNotMatch(model.rows[0]!.badge, /^idle$/i)
+  await press("4")
+  assert.ok(!dispatch(), "different worker revision")
+  worker.identity_revision = identity_revision
+  worker.availability = "busy"
+  await model.refresh()
+  assert.ok(!dispatch(), "busy")
+  worker.availability = "idle"
+  entry.revision++
+  await model.refresh()
+  assert.ok(!dispatch(), "different task revision")
+  entry.revision--
+  policy.controller_active = false
+  await press("5")
+  assert.ok(!dispatch(), "no worker controller")
+  assert.match(show(), /Controller active · no/)
+  assert.equal(model.rows[0]!.badge, "Controller unavailable")
+  await press("1")
+  assert.equal(model.rows.find((r) => r.id === "agents")!.badge, "Dispatch unknown")
+  policy.controller_active = true
+  await model.refresh()
+  assert.equal(model.rows.find((r) => r.id === "agents")!.badge, "1 idle for dispatch")
+  policy.emergency_stopped = true
+  await press("5")
+  assert.equal(model.rows[0]!.badge, "Emergency stop")
+  assert.ok(!dispatch())
+  policy.emergency_stopped = false
+  await press("2")
+  assert.match(show(), /Dispatch availability · idle/)
+  await press("4")
+  assert.ok(dispatch(), "explicit override of a plan with a compatible idle worker")
+  await action("dispatch plan")
+  await press("^s", "@yes", "return")
+  assert.deepEqual(requests("task_schedule"), [
+    {
+      task_id: review.task_id,
+      expected_revision: review.revision,
+      agent_id: managed.id,
+      expected_agent: identity_revision,
+    },
+  ])
+})

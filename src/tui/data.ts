@@ -106,7 +106,7 @@ export async function snapshot(call: Call, selection: Selection) {
     }
     result.events_list = { events }
   }
-  if (wanted("Workflows", "Tasks", "Overview")) result.scheduler_status = await read("scheduler_status")
+  if (wanted("Workflows", "Tasks", "Overview", "Agents")) result.scheduler_status = await read("scheduler_status")
   if (wanted("Workflows")) result.workflows_list = await read("workflows_list")
   if (wanted("Integrations")) result.integrations_overview = await read("integrations_overview")
   if (wanted("Settings")) result.workspace_state = await read("workspace_state")

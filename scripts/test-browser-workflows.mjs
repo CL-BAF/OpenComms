@@ -1,9 +1,10 @@
 /** Real Chrome + real persisted backend. Native mode emulates Tauri transport, not a packaged WebView. */
 import assert from "node:assert/strict"
+import { spawnSync } from "node:child_process"
 import { existsSync, readFileSync, mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import { pathToFileURL } from "node:url"
+import { fileURLToPath, pathToFileURL } from "node:url"
 import { startGuiServer } from "../dist/gui/server.js"
 import { OrchestratorStore, newAgentId, pushEvent } from "../dist/orchestrator/state.js"
 import { OrchestratorApi, newTaskId } from "../dist/orchestrator/api.js"
@@ -102,6 +103,50 @@ async function refresh(page) {
   })
 }
 
+// Exercise only our CLI against fixture files. Never execute content from the DOM,
+// inherit a real native ID or start a provider.
+async function bindingWorkflow(page, host, member, variable) {
+  const choice = page.locator("#bindCurrent")
+  const guide = page.locator("#memberBindingHelp")
+  const args = ["install-member", "--host", host, "--id", member]
+  await page.locator("#memberExample").fill(member)
+  assert.equal(await choice.isChecked(), false)
+  assert.equal(await page.locator("#preparedCommand").innerText(), "opencomms " + args.join(" "))
+  assert.ok((await guide.innerText()).includes(variable))
+  assert.match(await guide.innerText(), /stop and check the original session/i)
+  await choice.check()
+  args.push("--bind-current")
+  await refresh(page)
+  assert.ok(await choice.isChecked())
+  assert.equal(await page.locator("#preparedCommand").innerText(), "opencomms " + args.join(" "))
+  const run = (identity) =>
+    spawnSync(process.execPath, [fileURLToPath(new URL("../dist/cli/main.js", import.meta.url)), ...args], {
+      cwd: project,
+      encoding: "utf8",
+      windowsHide: true,
+      timeout: 10000,
+      env: {
+        SystemRoot: process.env.SystemRoot,
+        OPENCOMMS_CONFIG_DIR: process.env.OPENCOMMS_CONFIG_DIR,
+        OPENCOMMS_NO_WIZARD: "1",
+        OPENCOMMS_NO_SPAWN: "1",
+        ...identity,
+      },
+    })
+  const missing = run({})
+  assert.ok(missing.status > 0)
+  assert.match(missing.stdout, /inside the intended host session/)
+  await choice.uncheck()
+  assert.doesNotMatch(await page.locator("#preparedCommand").innerText(), /--bind-current/)
+  return (pinFile) => {
+    const syntheticId = "fixture-" + member
+    const result = run({ [variable]: syntheticId })
+    assert.equal(result.status, 0)
+    assert.match(result.stdout, /Native session bound/)
+    assert.equal(JSON.parse(readFileSync(pinFile, "utf8")).host_session_id, syntheticId)
+  }
+}
+
 async function integrationWorkflow(page, prefix) {
   const config = join(project, ".codex", "config.toml")
   const existing = '# operator preference\nmodel = "fixture-only"\n'
@@ -115,6 +160,24 @@ async function integrationWorkflow(page, prefix) {
   const close = async () => page.locator("#modalForm").waitFor({ state: "detached" })
   await choose("claude-code")
   assert.match(await page.locator("#setupGuide").innerText(), /SessionStart/)
+  await action("install")
+  await apply()
+  await close()
+  const reader = prefix + "-reader-fixture"
+  const bindReader = await bindingWorkflow(page, "claude-code", reader, "CLAUDE_CODE_SESSION_ID")
+  await page.setViewportSize({ width: 375, height: 800 })
+  await noPageOverflow(page, "mobile session binding")
+  await page.setViewportSize({ width: 1400, height: 900 })
+  const readerPin = registerProjectMember(project, { host: "claude-code", memberId: reader })
+  assert.equal(readerPin.binding, "unbound")
+  await page.locator("#recheckIntegrations").click()
+  await page.locator('[data-iact="verify"]').waitFor()
+  assert.match(await page.locator("#memberBindingHelp").innerText(), /same member ID and add --bind-current/)
+  bindReader(readerPin.pinFile)
+  await action("uninstall")
+  await apply()
+  await close()
+  await page.locator('[data-iact="install"]').waitFor()
   await choose("codex")
   assert.equal(await page.locator(".setup-evidence dd").count(), 6)
   await action("install")
@@ -129,11 +192,7 @@ async function integrationWorkflow(page, prefix) {
   assert.ok(file().includes(existing.trim()))
   await page.locator("#memberExample").fill("operator")
   assert.ok(await page.locator("#copySetup").isDisabled())
-  await page.locator("#memberExample").fill(member)
-  assert.equal(
-    await page.locator("#preparedCommand").innerText(),
-    "opencomms install-member --host codex --id " + member,
-  )
+  const bindWorker = await bindingWorkflow(page, "codex", member, "CODEX_THREAD_ID")
   await page.screenshot({ path: ".verification/" + prefix + "-integration-pin.png" })
   // Simulate another legitimate project operator registering the member while removal is being reviewed.
   await action("uninstall")
@@ -154,6 +213,7 @@ async function integrationWorkflow(page, prefix) {
   await apply()
   await close()
   await page.locator("#setupChange").filter({ hasText: "checks passed" }).waitFor()
+  assert.match(await page.locator("#memberBindingHelp").innerText(), /same member ID and add --bind-current/)
   assert.deepEqual(await page.locator(".setup-evidence dd").allInnerTexts(), [
     "Detected",
     "Passed",
@@ -163,6 +223,7 @@ async function integrationWorkflow(page, prefix) {
     "Unknown",
   ])
   await page.screenshot({ path: ".verification/" + prefix + "-integration-checked.png" })
+  bindWorker(registered.pinFile)
   await action("uninstall")
   assert.ok(await page.locator("#modalCancel").evaluate((el) => document.activeElement === el))
   await apply()
@@ -174,9 +235,11 @@ async function integrationWorkflow(page, prefix) {
   await page.locator('[data-setup-mode="managed"]').click()
   await choose("codex-managed")
   assert.equal(await page.locator("[data-iact]").count(), 0)
+  assert.equal(await page.locator("#bindCurrent, #memberBindingHelp").count(), 0)
   assert.match(await page.locator("#setupGuide").innerText(), /App Server/i)
   await page.locator('[data-setup-mode="profile"]').click()
   await choose("cursor")
+  assert.equal(await page.locator("#bindCurrent, #memberBindingHelp").count(), 0)
   await page.locator("#memberExample").fill("reviewer")
   const profile = await page.locator("#preparedCommand").innerText()
   assert.match(profile, /install-member --host cursor --id reviewer --with-mcp/)
@@ -352,6 +415,13 @@ async function rosterWorkflow(page, fixture, prefix, orchestrator) {
   assert.ok(verified > 0)
   assert.equal(await page.locator('[data-total="verified_complete"] strong').innerText(), String(verified))
   assert.match(await page.locator("#teamStrip").innerText(), /Presence unknown/i)
+  // The saved OpenCode worker has an idle journal row but no owned runtime.
+  const availability = await worker
+    .locator("xpath=ancestor::div[contains(@class,'digest-row')][1]")
+    .locator(".digest-end")
+    .innerText()
+  assert.match(availability, /Dispatch (unavailable|unknown|busy)/i)
+  assert.doesNotMatch(availability, /Dispatch idle/i)
   assert.match(await page.locator(".health-lines").last().innerText(), /Token usage\s*Unknown/i)
   await noPageOverflow(page, "overview")
   await page.screenshot({ path: ".verification/" + prefix + "-overview.png", fullPage: true })
@@ -363,6 +433,8 @@ async function rosterWorkflow(page, fixture, prefix, orchestrator) {
   await selected.waitFor()
   assert.ok((await selected.innerText()).includes(fixture.sessions[1]))
   assert.ok((await selected.innerText()).includes("host_" + fixture.sessions[1]))
+  assert.match(await selected.innerText(), /Recorded status\s*idle/i)
+  assert.match(await selected.innerText(), /Dispatch availability\s*(unavailable|unknown|busy)/i)
   await noPageOverflow(page, "agent mobile")
   await page.setViewportSize({ width: 1400, height: 900 })
   await noPageOverflow(page, "agent")
@@ -704,6 +776,8 @@ async function planningBoardWorkflow(page, store, orchestrator, channel, prefix,
   assert.equal(policy.enabled, true)
   assert.equal(policy.concurrency, 2)
   assert.equal(await page.locator("#scheduleRun").count(), 0)
+  assert.match(await page.locator(".scheduler .inline-stats").innerText(), /Idle workers\s*0/i)
+  assert.equal(await page.locator("[data-override]").count(), 0)
   const workflow = prefix + " workflow · Confirm ordering under parallel writers"
   await page.locator("#newWorkflow").click()
   await page.locator("#workflowTemplate").selectOption("research")
@@ -1484,6 +1558,7 @@ try {
         "diagnostics navigation",
         "unsupported GUI Updates visibly provides CLI recovery",
         "integration onboarding stages and unverified round trip",
+        "Claude Code and Codex explicit session binding with and without fixture identity",
         "reviewed install cancellation and project configuration preservation",
         "member registration rejects stale removal and verifies local files only",
         "uninstall keeps member pin and unrelated settings",
@@ -1509,6 +1584,7 @@ try {
         "channel mobile layout and keyboard palette",
         "overview totals, channel metadata and unknown usage",
         "roster lookup, identity and managed controls remain separate",
+        "saved idle records never imply observed dispatch availability",
         "managed resume cancelled and linked setup opens join instructions",
         "redacted or incomplete permission requests cannot be allowed",
         "permission decision checks original revision and supports explicit deny and one-time allow",

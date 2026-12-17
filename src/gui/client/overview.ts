@@ -101,7 +101,7 @@ function compactRoster(rows, complete) {
               ? channelLink(channel.name, channel.id, icon("sessions") + esc(channel.name))
               : "") +
           '</div><div class="digest-end">' +
-          statePill(row.status) +
+          availabilityPill(row) +
           "<span>" +
           esc(row.transport === "Unknown" ? "Presence unknown" : row.transport) +
           "</span>" +
@@ -242,7 +242,7 @@ async function renderOverview() {
     live = sessions.ok ? sessions.data.live : [],
     tasks = list.ok ? list.data.tasks : []
   const pending = trust.ok ? trust.data?.pending_requests || [] : null
-  const roster = projectRoster(agents, live, tasks)
+  const roster = projectRoster(agents, live, tasks, policy.ok ? policy.data : undefined)
   const leads = agents.filter((a) => a.designated === "lead")
   const leadText =
     leads.length === 1

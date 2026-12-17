@@ -1,4 +1,5 @@
 import type { Fields, Preferences } from "./backend.js"
+import { dispatchAvailability, queueState } from "../gui/contracts.js"
 import { date, entries, linkedRows, object, strings, taskSummary, text, type Snapshot, type Selection } from "./data.js"
 import { clean, fit } from "./text.js"
 
@@ -98,11 +99,12 @@ function agentRows(data: Snapshot) {
       "runtime/" + key(agent, "id"),
       text(agent.name),
       [text(agent.host), text(agent.role), "managed"].join(" · "),
-      text(agent.status),
+      "dispatch " + dispatchAvailability(agent, data.scheduler_status),
       agent,
       () => [
         "MANAGED · " + text(agent.host) + " / " + text(agent.runtime),
         "Recorded status · " + text(agent.status),
+        "Dispatch availability · " + dispatchAvailability(agent, data.scheduler_status),
         "Last heartbeat · " + date(agent.last_heartbeat),
         ...(agent.status_detail ? ["Host report · " + text(agent.status_detail)] : []),
         "Model · " + text(object(agent.health).model, text(agent.model)),
@@ -293,10 +295,11 @@ function workflowRows(data: Snapshot) {
       "scheduler",
       "Scheduler",
       `${ready.length} ready · ${blocked.length} blocked`,
-      scheduler.enabled === false ? "off" : scheduler.paused ? "paused" : scheduler.enabled ? "enabled" : "unknown",
+      queueState(scheduler),
       scheduler,
       () => [
         "Enabled · " + on(scheduler.enabled) + "   paused · " + on(scheduler.paused),
+        "Controller active · " + on(scheduler.controller_active),
         "Active · " + text(scheduler.active) + " / " + text(scheduler.concurrency),
         "Fallback · " + on(scheduler.fallback),
         "Emergency stop · " + on(scheduler.emergency_stopped),
@@ -500,10 +503,22 @@ export function buildRows(selection: Selection, data: Snapshot, prefs: Preferenc
           "agents",
           "Agents",
           managed.length + " managed · " + linked.length + " linked memberships",
-          managed.filter((a) => a.status === "running").length + " running",
+          data.scheduler_status?.controller_active === true && Array.isArray(data.agents_list?.agents)
+            ? managed.filter((a) => dispatchAvailability(a, data.scheduler_status) === "idle").length +
+                " idle for dispatch"
+            : "Dispatch unknown",
           {},
           () => [
-            ...[...managed, ...linked].map((a) =>
+            ...managed.map((a) =>
+              [
+                text(a.name),
+                text(a.host),
+                text(a.model),
+                "recorded " + text(a.status),
+                "dispatch " + dispatchAvailability(a, data.scheduler_status),
+              ].join(" · "),
+            ),
+            ...linked.map((a) =>
               [text(a.name, text(a.role)), text(a.host), text(a.model), text(a.status, text(a.state))].join(" · "),
             ),
             "Usage · unknown unless reported by a provider",

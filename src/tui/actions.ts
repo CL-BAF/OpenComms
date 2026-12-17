@@ -1,4 +1,5 @@
 /** Declarative operator forms. There is no shell or free-form bridge dispatch in the palette. */
+import { dispatchAvailability } from "../gui/contracts.js"
 import { handoffView } from "../gui/handoff-view.js"
 import { cleanDisplayLine } from "../core/display.js"
 import type { BridgeCommand } from "../orchestrator/bridge.js"
@@ -438,16 +439,18 @@ function taskActions(scope: Scope, channel?: Field): Action[] {
   const transitions = strings(scope.detail.transitions)
   const destinations = agents.filter((a) => a.id !== task.owner).map((a) => text(a.id))
   if (task.dispatch_state === "planned") {
-    if (
-      agents.length &&
-      scope.data.scheduler_status?.enabled &&
-      !scope.data.scheduler_status?.paused &&
-      !scope.data.scheduler_status.emergency_stopped
+    const policy = scope.data.scheduler_status
+    const plan = [...entries(policy?.ready), ...entries(policy?.blocked)].find(
+      (entry) => entry.task_id === task.task_id && entry.revision === task.revision,
     )
+    const eligible = agents
+      .filter((a) => strings(plan?.manual_agents).includes(text(a.id)) && dispatchAvailability(a, policy) === "idle")
+      .map((a) => text(a.id))
+    if (eligible.length && policy?.enabled && !policy.paused && !policy.emergency_stopped)
       actions.push({
         title: "Dispatch plan to a chosen agent",
         command: "task_schedule",
-        fields: [agent],
+        fields: [choose("agent_id", "Eligible managed agent", eligible)],
         args: (v) => ({ ...id, ...v }),
       })
   } else if (
@@ -564,14 +567,17 @@ function operations(scope: Scope): Action[] {
           ],
           warning: "When enabled and unpaused, work can be sent to eligible existing agents.",
         })
-        if (settings.enabled)
+        if (
+          settings.enabled &&
+          (!settings.paused || (settings.controller_active === true && !settings.emergency_stopped))
+        )
           actions.push({
             title: settings.paused ? "Resume scheduling" : "Pause scheduling",
             key: "p",
             command: "scheduler_configure",
             args: () => ({ paused: !settings.paused }),
           })
-        if (settings.enabled && !settings.paused && !settings.emergency_stopped)
+        if (settings.controller_active === true && settings.enabled && !settings.paused && !settings.emergency_stopped)
           actions.push({
             title: "Run one scheduling pass",
             command: "task_schedule",

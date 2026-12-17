@@ -94,20 +94,48 @@ function setupObservations(row) {
   )
 }
 function setupMember(row, host) {
-  if (row.mode !== "profile" && !host?.requires_member) return ""
+  const nativeId =
+    row.mode === "linked" && host?.id === row.host && (host.requires_member || host.actions?.verify)
+      ? row.host === "claude-code"
+        ? "CLAUDE_CODE_SESSION_ID"
+        : row.host === "codex"
+          ? "CODEX_THREAD_ID"
+          : ""
+      : ""
+  const guidance = nativeId
+    ? '<p class="setup-trust" id="memberBindingHelp">Registration alone can leave a member unbound. File checks cannot confirm session identity. ' +
+      (host.requires_member
+        ? "To bind the member, select the option below. "
+        : "If unbound, repeat the original install-member command with the same member ID and add <code>--bind-current</code>. ") +
+      "Run the binding command only in the intended session’s approved shell at the project root. If the host does not supply <code>" +
+      nativeId +
+      "</code>, stop and check the original session. Never guess an ID. Use <code>opencomms doctor</code> and verify a targeted reply in both sessions.</p>"
+    : ""
+  if (row.mode !== "profile" && !host?.requires_member) return guidance
   return (
     '<div class="setup-command"><label>OpenComms member ID<input id="memberExample" maxlength="64" autocomplete="off" placeholder="Choose a distinct member ID" aria-describedby="memberInfo"></label>' +
-    '<p id="memberInfo">Use a new member name here. Keep the provider conversation ID separate. Run the command in the selected project after reviewing the files.</p><pre id="preparedCommand" tabindex="0">Enter a member ID to prepare the command.</pre><button type="button" class="small" id="copySetup" disabled>Copy command</button></div>'
+    '<p id="memberInfo">Use a new member name here. Keep the provider conversation ID separate. Run the command in the selected project after reviewing the files.</p>' +
+    guidance +
+    (nativeId
+      ? '<label class="check"><input type="checkbox" id="bindCurrent" aria-describedby="memberBindingHelp"> Bind to this existing session (--bind-current)</label>'
+      : "") +
+    '<pre id="preparedCommand" tabindex="0">Enter a member ID to prepare the command.</pre><button type="button" class="small" id="copySetup" disabled>Copy command</button></div>'
   )
 }
 function wireSetupMember(row) {
   const input = $("#memberExample")
-  if (!input) return
-  const output = $("#preparedCommand"),
+  if (!input) {
+    memberDrafts.delete(row.id)
+    return
+  }
+  const binding = $("#bindCurrent"),
+    draft = memberDrafts.get(row.id),
+    output = $("#preparedCommand"),
     copy = $("#copySetup")
-  input.oninput = () => {
+  function prepare() {
     const member = input.value
-    memberDrafts.set(row.id, member)
+    const bind = !!binding?.checked
+    memberDrafts.set(row.id, { member, bind })
     const ok =
       /^[a-zA-Z0-9][A-Za-z0-9_-]{0,63}$/.test(member) &&
       !Object.hasOwn(Object.prototype, member) &&
@@ -123,10 +151,17 @@ function wireSetupMember(row) {
     }
     const command = "opencomms install-member --host " + row.host + " --id " + member
     output.textContent =
-      row.mode === "profile" ? command + " --with-mcp\nopencomms mcp-profile " + row.host + " --id " + member : command
+      row.mode === "profile"
+        ? command + " --with-mcp\nopencomms mcp-profile " + row.host + " --id " + member
+        : command + (bind ? " --bind-current" : "")
   }
-  input.value = memberDrafts.get(row.id) || ""
-  input.oninput()
+  if (binding) {
+    binding.checked = !!draft?.bind
+    binding.onchange = prepare
+  }
+  input.value = draft?.member || ""
+  input.oninput = prepare
+  prepare()
   copy.onclick = () => copyText(output.textContent, "Setup command copied")
 }
 

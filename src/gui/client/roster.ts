@@ -20,12 +20,16 @@ function capabilities(c) {
         .join(", ") || "None reported"
     : "Not reported"
 }
-function statePill(state) {
+function statePill(state, label = words(state)) {
   const s = String(state || "").toLowerCase()
   const className = ["running", "idle", "starting", "stale", "stopped", "failed", "offline", "working"].includes(s)
     ? s
     : ""
-  return '<span class="pill ' + className + '">' + esc(words(state)) + "</span>"
+  return '<span class="pill ' + className + '">' + esc(label) + "</span>"
+}
+function availabilityPill(row) {
+  if (!row.managed || ["stale", "failed", "stopped"].includes(row.status)) return statePill(row.status)
+  return statePill(row.dispatch, "Dispatch " + row.dispatch)
 }
 let agentFocus = "",
   agentFilter = "",
@@ -166,7 +170,9 @@ function agentDetails(row, i, channels) {
     kv("Host session", a.host_session_id || "Not exposed") +
     kv("Workspace", worktree) +
     (managed
-      ? kv("Last heartbeat", stamp(a.last_heartbeat)) +
+      ? kv("Recorded status", words(a.status)) +
+        kv("Dispatch availability", row.dispatch) +
+        kv("Last heartbeat", stamp(a.last_heartbeat)) +
         kv("Restarts", a.restart_count) +
         kv("Model pin", a.model || "None recorded") +
         kv("Host-reported model", a.health?.model || "Unknown") +
@@ -231,7 +237,7 @@ function agentCard(row, i, channels) {
     esc(plural(row.waiting, "queued message")) +
     "</span></span>" +
     '<span class="agent-state">' +
-    statePill(row.status) +
+    availabilityPill(row) +
     '<span class="secondary">' +
     esc(row.transport === "Unknown" ? "Presence unknown" : row.transport) +
     "</span></span>" +
@@ -244,19 +250,26 @@ function agentCard(row, i, channels) {
 
 async function renderTeam() {
   const token = viewToken
-  const [ag, sessions, list] = await Promise.all([
+  const [ag, sessions, list, policy] = await Promise.all([
     api("/api/orchestrator/agents"),
     api("/api/sessions"),
     readTaskIndex(),
+    api(schedulerPath),
     loadCapabilities(),
   ])
   if (token !== viewToken || app.route !== "team") return
   const channels = sessions.ok ? sessions.data.live : []
-  const rows = projectRoster(ag.ok ? ag.data.agents : [], channels, list.ok ? list.data.tasks : [])
+  const rows = projectRoster(
+    ag.ok ? ag.data.agents : [],
+    channels,
+    list.ok ? list.data.tasks : [],
+    policy.ok ? policy.data : undefined,
+  )
   const issues = requestIssues([
     ["Managed agents", ag],
     ["Channels", sessions],
     ["Tasks", list],
+    ["Dispatch availability", policy],
   ])
   updateCounter("team", rows.length)
   const canCreate = allowed("agent_create")
@@ -308,6 +321,7 @@ async function renderTeam() {
           r.model,
           r.mode,
           r.status,
+          r.dispatch,
           r.a.id,
           r.a.host_session_id,
           r.a.member_id,
