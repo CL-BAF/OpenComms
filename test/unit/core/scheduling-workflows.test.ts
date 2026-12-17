@@ -6,6 +6,8 @@ import { dirname, join } from "node:path"
 import { StateStore } from "../../../src/core/store.js"
 import {
   createChannel,
+  handoverRecipient,
+  MAX_PROCESSED_CORRELATIONS,
   joinChannel,
   sendMessageAsOperator,
   drainQueue,
@@ -23,6 +25,7 @@ import {
 } from "../../../src/orchestrator/state.js"
 import { OrchestratorApi, type OrchestratorApiDeps, type ApiResult } from "../../../src/orchestrator/api.js"
 import { createScheduler, cycleBlockedTasks } from "../../../src/orchestrator/scheduling.js"
+import { managedRevision } from "../../../src/orchestrator/runtime.js"
 import { MAX_TASKS, type TaskRecord } from "../../../src/orchestrator/tasks.js"
 import { workflowStages, workflowSummaries } from "../../../src/orchestrator/workflows.js"
 
@@ -579,6 +582,16 @@ test("operator verification, independent review, ownership release and dependenc
   const reviewMessage = f.channels.load().messages[reviewer.message_id]!
   assert.ok(reviewMessage.content.includes(implement))
   assert.ok(reviewMessage.content.includes(first.workflow_id))
+  const reader = f.store.load().agents.find((a) => a.id === reviewer.agent_id)!
+  const scope = {
+    session_id: reader.member_id!,
+    host_session_id: reader.host_session_id,
+    channels: [{ name: "team", id: f.task(review).channel_id!, endpoint: f.task(review).recipient_endpoint }],
+  }
+  assert.equal(f.api.getTask(review, false, scope).ok, true)
+  assert.equal(f.api.getTask(implement, false, scope).ok, false)
+  assert.doesNotMatch(reviewMessage.content, /inspect prior evidence with task_get/i)
+  assert.match(reviewMessage.content, /operator.*references|references.*operator/i)
   ok(await f.transition(review, "failed", { blocker: "Review failed." }))
   assert.deepEqual(await f.schedule(), [])
   assert.match(f.status().blocked.find((b) => b.task_id === first.task_ids[2])!.reason!, /verified dependencies/)
@@ -759,8 +772,10 @@ test("only comparable observed outcomes may break a tie, while preferences stay 
   const f = fixture(t)
   const seed = await f.plan()
   await f.update(f.researcher.id, { status: "stopped" })
+  const team = f.channels.load().channels.team!
   await f.store.update((state) => {
     for (const agent of [f.builder, f.reviewer]) {
+      const member = team.members.find((m) => m.session_id === agent.member_id)!
       for (let i = 0; i < 5; i++) {
         const passed = agent === f.reviewer || i === 0
         const task: TaskRecord = {
@@ -771,6 +786,10 @@ test("only comparable observed outcomes may break a tie, while preferences stay 
           owner: agent.id,
           agent_id: agent.id,
           recipient_session_id: agent.member_id!,
+          request_target: { channel_id: team.id, agent_revision: managedRevision(agent) },
+          recipient_endpoint: handoverRecipient(member),
+          message_id: "pruned_" + state.tasks.length,
+          delivery_state: "acknowledged",
           assigned_at: f.now.time - 1_000,
           acknowledged_at: f.now.time - 500,
           acceptance_criteria: ["fixture"],
@@ -849,4 +868,394 @@ test("explicit assignment lists only compatible idle workers and respects planni
   assert.equal(f.task(archived.task_id).schedule?.attempts, 0)
   await f.configure({ paused: true })
   assert.equal(find(task.task_id).manual_agents, undefined)
+})
+
+for (const mismatch of ["receipt", "revision", "endpoint", "rejoin", "role", "duplicate", "correlation"]) {
+  test("restarted fallback leaves the assignment untouched on conflicting " + mismatch, async (t) => {
+    const f = fixture(t)
+    await f.configure({ fallback: true })
+    const { task_id } = await f.plan({ preferred_agents: [f.builder.id] })
+    const [first] = await f.schedule()
+    assert.equal(first!.agent_id, f.builder.id)
+    const state = f.channels.load()
+    const original = state.messages[first!.message_id]!
+    const team = state.channels.team!
+    const member = team.members.find((m) => m.session_id === original.recipient_session_id)!
+    if (mismatch === "receipt") state.delivered_to[original.message_id] = [original.recipient_session_id]
+    if (mismatch === "endpoint") original.delivery_recipient = "c".repeat(64)
+    if (mismatch === "rejoin") member.joined_at += 10
+    if (mismatch === "role") member.role = "Replacement"
+    if (mismatch === "duplicate") state.queues[f.reviewer.member_id!] = [original.message_id]
+    if (mismatch === "correlation") team.processed_correlations = []
+    if (mismatch === "duplicate") {
+      // StateStore also rejects this shape. Exercise the scheduler's
+      // independent check with a contradictory in-memory snapshot.
+      assert.throws(() => f.channels.save(state), /queue/)
+      f.deps.loadChannelEngineState = () => structuredClone(state)
+    } else f.channels.save(state)
+    await f.update(f.builder.id, { status: "stale", ...(mismatch === "revision" ? { restart_count: 1 } : {}) })
+    const before = f.task(task_id)
+    const snapshot = f.channels.load()
+    const scheduler = createScheduler(f.deps)
+    assert.deepEqual(ok<{ assignments: Assignment[] }>(await scheduler.schedule()).assignments, [])
+    assert.equal(f.counts.sends, 1)
+    assert.deepEqual(f.task(task_id), before)
+    assert.deepEqual(f.channels.load(), snapshot)
+    assert.match(f.status().blocked.find((entry) => entry.task_id === task_id)!.reason!, /reconcile/i)
+    const manual = await f.api.reassignTask(task_id, {
+      actor_id: "operator",
+      agent_id: f.researcher.id,
+      request_id: "check",
+      expected_revision: before.revision,
+      reason: "Check old membership before transfer.",
+    })
+    assert.equal(manual.ok, false)
+    assert.equal(f.counts.sends, 1)
+  })
+}
+
+test("fallback preserves the operator's transfer after work has started, including displaced proof", async (t) => {
+  const f = fixture(t)
+  await f.configure({ fallback: true })
+  const { task_id } = await f.plan({ preferred_agents: [f.builder.id] })
+  await f.schedule()
+  f.drain(task_id)
+  ok(await f.transition(task_id, "running", { actor_id: f.builder.id, artifacts: ["earlier.patch"] }))
+  ok(await f.transition(task_id, "blocked", { actor_id: f.builder.id, blocker: "Provider limit.", artifacts: [] }))
+  ok(
+    await f.api.reassignTask(task_id, {
+      actor_id: "operator",
+      agent_id: f.reviewer.id,
+      request_id: "handoff",
+      expected_revision: f.task(task_id).revision,
+      reason: "The original worker has stopped.",
+      handoff_confirmed: true,
+    }),
+  )
+  const before = f.task(task_id)
+  assert.deepEqual(before.history!.at(-1)!.superseded_artifacts, ["earlier.patch"])
+  await f.update(f.reviewer.id, { status: "failed" })
+  assert.deepEqual(await f.schedule(), [])
+  assert.deepEqual(f.task(task_id), before)
+  assert.equal(f.counts.sends, 2)
+})
+
+test("a worker whose evidence was handed over cannot independently review it under a session alias", async (t) => {
+  const f = fixture(t)
+  await f.configure()
+  const { task_id } = await f.plan({ preferred_agents: [f.builder.id], acceptance_criteria: ["fixture"] })
+  await f.schedule()
+  f.drain(task_id)
+  const evidence = [{ criterion: "fixture", kind: "check", reference: "result.log", summary: "Passed.", passed: true }]
+  ok(await f.transition(task_id, "running", { actor_id: f.builder.id, evidence, artifacts: ["original.patch"] }))
+  ok(await f.transition(task_id, "blocked", { actor_id: f.builder.id, blocker: "Provider limit." }))
+  ok(
+    await f.api.reassignTask(task_id, {
+      actor_id: "operator",
+      agent_id: f.reviewer.id,
+      request_id: "transfer",
+      expected_revision: f.task(task_id).revision,
+      reason: "Operator verified the original worker stopped.",
+      handoff_confirmed: true,
+    }),
+  )
+  f.drain(task_id)
+  ok(await f.transition(task_id, "running", { actor_id: f.reviewer.id }))
+  ok(await f.transition(task_id, "review", { actor_id: f.reviewer.id }))
+  const before = f.task(task_id)
+  assert.deepEqual(before.evidence, evidence)
+  assert.deepEqual(before.artifacts, ["original.patch"])
+  const complete = (reviewer: string) =>
+    f.transition(task_id, "verified_complete", {
+      review: { outcome: "accepted", reviewer, summary: "Reviewed all evidence." },
+    })
+  for (const alias of [f.builder.id, f.builder.name, f.builder.member_id!, f.builder.host_session_id!, f.reviewer.id]) {
+    const invalid = await complete(" " + alias.toUpperCase() + " ")
+    assert.equal(invalid.ok, false)
+    assert.match(invalid.message, /independent/i)
+    assert.deepEqual(f.task(task_id), before)
+  }
+  ok(await complete("Independent"))
+  // A v1 journal accepted before the contributor check remains readable.
+  // Its contradictory reviewer must not release any work downstream.
+  const dependent = await f.plan({ dependencies: [task_id] })
+  assert.ok(f.status().ready.some((entry) => entry.task_id === dependent.task_id))
+  await f.store.update((state) => {
+    state.tasks.find((task) => task.task_id === task_id)!.review!.reviewer = f.builder.id
+  })
+  assert.equal(f.task(task_id).execution_state, "verified_complete")
+  assert.match(f.status().blocked.find((entry) => entry.task_id === dependent.task_id)!.reason!, /dependencies/)
+  assert.deepEqual(await f.schedule(), [])
+  const manual = await f.api.assignTask({
+    agent_id: f.researcher.id,
+    task: { title: "Inspect", body: "Check dependency", channel: "team", dependencies: [task_id] },
+  })
+  assert.equal(manual.ok, false)
+  assert.match(manual.message, /dependencies/i)
+})
+
+test("a last-round review may be decided but cannot queue work that will never reach another review", async (t) => {
+  const f = fixture(t)
+  await f.configure()
+  const { task_id } = await f.plan({ preferred_agents: [f.builder.id] })
+  await f.schedule()
+  f.drain(task_id)
+  const change = { review: { outcome: "changes_requested", reviewer: "Independent", summary: "Fix remaining issue." } }
+  for (let i = 0; i < f.task(task_id).max_review_rounds; i++) {
+    ok(await f.transition(task_id, "running", i === 0 ? {} : change))
+    ok(await f.transition(task_id, "review"))
+  }
+  const before = f.task(task_id)
+  const result = await f.api.reassignTask(task_id, {
+    actor_id: "operator",
+    agent_id: f.reviewer.id,
+    request_id: "move",
+    expected_revision: before.revision,
+    reason: "Previous worker has stopped.",
+    handoff_confirmed: true,
+  })
+  assert.equal(result.ok, false)
+  assert.match(result.message, /review.*budget/i)
+  const detail = ok<{ handoff: boolean; transitions: string[] }>(f.api.getTask(task_id, true))
+  assert.equal(detail.handoff, false)
+  assert.ok(detail.transitions.includes("verified_complete"))
+  assert.deepEqual(f.task(task_id), before)
+  assert.equal(f.counts.sends, 1)
+  ok(await f.transition(task_id, "failed", { blocker: "Review budget exhausted." }))
+})
+
+test("real acknowledged outcomes stop ranking after a different managed generation or route", async (t) => {
+  const f = fixture(t)
+  const engine = f.channels.load()
+  engine.channels.team!.delivery_cooldown_ms = 0
+  f.channels.save(engine)
+  await f.update(f.researcher.id, { status: "stopped" })
+  await f.configure()
+  for (const agent of [f.builder, f.reviewer]) {
+    for (let i = 0; i < 5; i++) {
+      f.now.time += 100
+      const { task_id } = await f.plan({ preferred_agents: [agent.id], acceptance_criteria: ["check"] })
+      assert.equal((await f.schedule())[0]!.agent_id, agent.id)
+      f.drain(task_id)
+      ok(await f.transition(task_id, "running", { actor_id: agent.id }))
+      if (agent === f.builder) ok(await f.transition(task_id, "failed", { blocker: "Fixture failed." }))
+      else {
+        ok(await f.transition(task_id, "review"))
+        ok(
+          await f.transition(task_id, "verified_complete", {
+            evidence: [{ criterion: "check", kind: "check", reference: "fixture", summary: "Verified.", passed: true }],
+            review: { outcome: "accepted", reviewer: "Independent", summary: "Reviewed." },
+          }),
+        )
+      }
+    }
+  }
+  await f.plan()
+  const order = () => ok<Summary>(createScheduler(f.deps).status()).ready[0]!.eligible_agents
+  assert.deepEqual(order(), [f.reviewer.id, f.builder.id])
+  await f.update(f.builder.id, { restart_count: 1 })
+  assert.deepEqual(order(), [f.builder.id, f.reviewer.id])
+  await f.update(f.builder.id, { restart_count: 0 })
+  const current = f.channels.load()
+  current.channels.team!.members.find((m) => m.session_id === f.builder.member_id)!.joined_at += 100
+  f.channels.save(current)
+  assert.deepEqual(order(), [f.builder.id, f.reviewer.id])
+})
+
+test("eligibility expires between sends and retry delay starts when a refusal is observed", async (t) => {
+  const f = fixture(t)
+  await f.configure({ concurrency: 2, retry_base_ms: 5000 })
+  const first = await f.plan({ priority: 90, preferred_agents: [f.builder.id] })
+  const next = await f.plan({ preferred_agents: [f.reviewer.id] })
+  const original = f.deps.engineSend
+  f.deps.engineSend = (...args) => {
+    const sent = original(...args)
+    f.now.time += 90_001
+    return sent
+  }
+  assert.deepEqual(
+    (await f.schedule()).map((a) => a.task_id),
+    [first.task_id],
+  )
+  assert.equal(f.task(next.task_id).schedule!.attempts, 0)
+  await f.update(f.reviewer.id, { last_heartbeat: f.now.time })
+  f.deps.engineSend = () => {
+    f.now.time += 5001
+    return { ok: false, message: "Fixture refusal" }
+  }
+  assert.equal((await f.scheduler.schedule()).ok, false)
+  assert.equal(f.task(next.task_id).schedule!.retry_at, f.now.time + 5000)
+  f.deps.engineSend = original
+  assert.deepEqual(await f.schedule(), [])
+  f.now.time += 5000
+  assert.equal((await f.schedule())[0]!.task_id, next.task_id)
+})
+
+test("a refused out-of-preference manual attempt requires an explicit new decision", async (t) => {
+  const f = fixture(t)
+  await f.configure()
+  const { task_id } = await f.plan({ preferred_agents: [f.builder.id] })
+  const override = () => ({ task_id, agent_id: f.reviewer.id, expected_revision: f.task(task_id).revision })
+  const refusing = createScheduler({ ...f.deps, engineSend: () => ({ ok: false, message: "Offline." }) })
+  assert.equal((await refusing.schedule(override())).ok, false)
+  f.now.time += 60000
+  assert.equal(f.task(task_id).schedule!.requires_confirmation, true)
+  assert.equal(f.task(task_id).schedule!.retry_at, null)
+  assert.deepEqual(await f.schedule(), [])
+  assert.match(f.status().blocked[0]!.reason!, /explicit/i)
+  assert.equal((await f.schedule(override()))[0]!.agent_id, f.reviewer.id)
+})
+
+test("a contradictory refusal cannot publish an untracked assignment alongside another worker's queue", async (t) => {
+  const f = fixture(t)
+  await f.configure({ concurrency: 2 })
+  const first = await f.plan({ priority: 100, preferred_agents: [f.builder.id] })
+  const next = await f.plan({ priority: 99, preferred_agents: [f.reviewer.id] })
+  const original = f.deps.engineSend
+  f.deps.engineSend = (...args) => {
+    const sent = original(...args)
+    return f.counts.sends === 1 ? { ok: false, message: "Unexpected refusal after staging." } : sent
+  }
+  const response = await f.scheduler.schedule()
+  assert.equal(response.code, "uncertain")
+  assert.equal(f.counts.sends, 1)
+  assert.deepEqual(f.channels.load().messages, {})
+  assert.equal(f.task(first.task_id).dispatch_state, "dispatching")
+  assert.equal(f.task(next.task_id).dispatch_state, "planned")
+  f.deps.engineSend = original
+  const recovered = ok<{ assignments: Assignment[] }>(await createScheduler(f.deps).schedule())
+  assert.deepEqual(
+    recovered.assignments.map((a) => a.task_id),
+    [next.task_id],
+  )
+  assert.equal(Object.keys(f.channels.load().messages).length, 1)
+})
+
+test("the durable reservation can expire a heartbeat without touching the channel", async (t) => {
+  const f = fixture(t)
+  const { task_id } = await f.plan({ preferred_agents: [f.builder.id] })
+  await f.configure()
+  const delayed = createScheduler({
+    ...f.deps,
+    saveOrchestrator: (state) => {
+      f.deps.saveOrchestrator(state)
+      if (state.tasks[0]!.dispatch_state === "dispatching") f.now.time += 90_001
+    },
+  })
+  assert.equal((await delayed.schedule()).ok, false)
+  assert.equal(f.counts.sends, 0)
+  assert.equal(f.task(task_id).dispatch_state, "planned")
+  assert.match(f.task(task_id).blocker!, /heartbeat/i)
+  assert.deepEqual(f.channels.load().messages, {})
+})
+
+test("success with contradictory receipt metadata cannot publish an assignment", async (t) => {
+  for (const change of ["endpoint", "receipt", "attempts", "correlation"]) {
+    const f = fixture(t)
+    const { task_id } = await f.plan()
+    await f.configure()
+    const inconsistent = createScheduler({
+      ...f.deps,
+      engineSend: (...args) => {
+        const sent = f.deps.engineSend(...args)
+        const snapshot = args[0] as State
+        const message = Object.values(snapshot.messages)[0]!
+        if (change === "endpoint") message.delivery_recipient = "b".repeat(64)
+        if (change === "receipt") snapshot.delivered_to[message.message_id] = [message.recipient_session_id]
+        if (change === "attempts") message.attempts++
+        if (change === "correlation") snapshot.channels.team!.processed_correlations = []
+        return sent
+      },
+    })
+    assert.equal((await inconsistent.schedule()).code, "uncertain")
+    assert.equal(f.task(task_id).dispatch_state, "dispatching")
+    assert.deepEqual(f.channels.load().messages, {})
+    assert.deepEqual(await f.schedule(), [])
+    assert.equal(f.counts.sends, 1)
+  }
+})
+
+test("a second undrained fallback uses the last published owner and leaves one envelope", async (t) => {
+  const f = fixture(t)
+  const { task_id } = await f.plan({ preferred_agents: [f.builder.id, f.reviewer.id] })
+  await f.configure({ fallback: true })
+  const first = (await f.schedule())[0]!
+  assert.equal(first.agent_id, f.builder.id)
+  await f.update(f.builder.id, { status: "stopped" })
+  const second = (await f.schedule())[0]!
+  assert.equal(second.agent_id, f.reviewer.id)
+  await f.update(f.reviewer.id, { status: "stale" })
+  const [third] = ok<{ assignments: Assignment[] }>(await createScheduler(f.deps).schedule()).assignments
+  assert.equal(third!.agent_id, f.researcher.id)
+  assert.deepEqual(
+    f.task(task_id).reassignments!.map((entry) => entry.from_owner),
+    [f.builder.id, f.reviewer.id],
+  )
+  assert.deepEqual(Object.values(f.channels.load().queues).flat(), [third!.message_id])
+})
+
+test("staging a replacement cannot change previous delivery evidence and then revoke the original", async (t) => {
+  for (const mode of ["receipt", "content"]) {
+    const f = fixture(t)
+    await f.configure({ fallback: true })
+    const { task_id } = await f.plan({ preferred_agents: [f.builder.id, f.reviewer.id] })
+    const [first] = await f.schedule()
+    await f.update(f.builder.id, { status: "stale" })
+    const before = f.channels.load()
+    const changed = createScheduler({
+      ...f.deps,
+      engineSend: (...args) => {
+        const sent = f.deps.engineSend(...args)
+        const engine = args[0] as State
+        const id = first!.message_id
+        if (mode === "receipt") engine.delivered_to[id] = [f.builder.member_id!]
+        else engine.messages[id]!.content = "Edited. " + engine.messages[id]!.content
+        return sent
+      },
+    })
+    assert.equal((await changed.schedule()).code, "uncertain")
+    assert.equal(f.task(task_id).owner, f.builder.id)
+    assert.equal(f.task(task_id).reassignments![0]!.dispatch_state, "dispatching")
+    assert.deepEqual(f.channels.load(), before)
+    assert.deepEqual(await f.schedule(), [])
+    assert.equal(f.counts.sends, 2)
+  }
+})
+
+test("same-channel handoff preserves its original correlation across the retention boundary", async (t) => {
+  for (const mode of ["oldest", "second", "room", "missing", "duplicate"]) {
+    const f = fixture(t)
+    await f.configure({ fallback: true })
+    const { task_id } = await f.plan({ preferred_agents: [f.builder.id, f.reviewer.id] })
+    const [first] = await f.schedule()
+    await f.update(f.builder.id, { status: "stale" })
+    const state = f.channels.load()
+    const correlation = state.messages[first!.message_id]!.correlation_id
+    const entries = Array.from(
+      { length: MAX_PROCESSED_CORRELATIONS - Number(mode === "room") },
+      (_, i) => "ocr_" + i.toString(16).padStart(32, "0"),
+    )
+    if (mode !== "missing") entries[mode === "second" ? 1 : 0] = correlation
+    if (mode === "duplicate") entries[3] = correlation
+    state.channels.team!.processed_correlations = entries
+    f.channels.save(state)
+    const before = f.channels.load()
+    const result = await f.schedule()
+    if (mode === "room" || mode === "second") {
+      assert.equal(result.length, 1, mode)
+      assert.equal(result[0]!.agent_id, f.reviewer.id)
+      const after = f.channels.load()
+      const next = after.messages[result[0]!.message_id]!.correlation_id
+      assert.deepEqual(
+        after.channels.team!.processed_correlations,
+        [...entries, next].slice(-MAX_PROCESSED_CORRELATIONS),
+      )
+      assert.equal(after.channels.team!.processed_correlations[0], correlation)
+    } else {
+      assert.deepEqual(result, [], mode)
+      assert.equal(f.task(task_id).reassignments, undefined)
+      assert.equal(f.counts.sends, 1)
+      assert.deepEqual(f.channels.load(), before)
+    }
+  }
 })

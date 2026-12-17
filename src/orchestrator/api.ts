@@ -45,7 +45,9 @@ import {
   journalTasks,
   taskRecipient,
   hasDeliveryDecision,
-  unattemptedAssignment,
+  queueHasExactly,
+  reviewerContributed,
+  unattemptedSource,
   taskDispatchContent,
   dispatchSizeIssue,
   validTaskChannel,
@@ -126,6 +128,18 @@ function revokePending(engine: TaskEngineSnapshot, recipient: string, messageId:
 
 function uncertainDelivery(task: TaskRecord, engine: TaskEngineSnapshot): boolean {
   const unresolved = (status?: string) => status === "in_flight" || status === "uncertain"
+  const current = task.message_id && engine.messages[task.message_id]
+  if (
+    current &&
+    current.delivery_status === "pending" &&
+    (current.message_id !== task.message_id ||
+      current.recipient_session_id !== task.recipient_session_id ||
+      (task.channel_id && current.channel_id !== task.channel_id) ||
+      (task.recipient_endpoint && current.delivery_recipient !== task.recipient_endpoint) ||
+      !queueHasExactly(engine, current.message_id, task.recipient_session_id) ||
+      (engine.delivered_to && Object.hasOwn(engine.delivered_to, current.message_id)))
+  )
+    return true
   return (
     task.dispatch_state === "dispatching" ||
     unresolved(task.delivery_state) ||
@@ -1909,6 +1923,7 @@ export class OrchestratorApi {
     })
     const handoff =
       (task.reassignments?.length ?? 0) < MAX_TASK_REASSIGNMENTS &&
+      task.review_rounds < task.max_review_rounds &&
       !dispatching &&
       !uncertain &&
       !pendingRecovery(task, engineState) &&
@@ -2026,15 +2041,9 @@ export class OrchestratorApi {
       if (body.state === "verified_complete") {
         const submitted = body.review as { reviewer?: unknown } | undefined
         const reviewer = submitted?.reviewer ?? task.review?.reviewer
-        const owner = state.agents.find((a) => a.id === task.owner)
-        if (
-          typeof reviewer === "string" &&
-          [task.owner, task.recipient_session_id, owner?.name, owner?.member_id, owner?.host_session_id].some(
-            (v) => v && v.trim().toLowerCase() === reviewer.trim().toLowerCase(),
-          )
-        )
+        if (typeof reviewer === "string" && reviewerContributed(task, reviewer, state.agents))
           return fail(
-            "Completion requires an independent reviewer. The task owner's name and session aliases cannot review their own work.",
+            "Completion requires an independent reviewer. Current and previous contributors cannot review their own work under a name or session alias.",
           )
       }
       const error = transitionTaskRecord(task, body, state.tasks)
@@ -2141,6 +2150,10 @@ export class OrchestratorApi {
         return fail(
           `Task handoff limit reached (${MAX_TASK_REASSIGNMENTS}); preserve this history and scope follow-up work.`,
         )
+      if (task.review_rounds >= task.max_review_rounds)
+        return fail(
+          "Review round budget exhausted. Decide the current review or fail or cancel this task and scope follow-up work.",
+        )
       if (task.owner === agentId) return fail("Task is already owned by this agent.")
       if (uncertainDelivery(task, engine))
         return fail("Host acceptance is uncertain for in-flight work; reconcile that delivery before reassigning.")
@@ -2148,15 +2161,19 @@ export class OrchestratorApi {
         return fail(
           "A recovered delivery is queued for its original owner. Reconcile that delivery before reassigning.",
         )
+      const channel = typeof body["channel"] === "string" ? body["channel"].trim().toLowerCase() : task.channel
       const current = task.message_id && engine.messages[task.message_id]
       if (
         (task.execution_state !== "assigned" ||
           !["queued", "failed", "stale"].includes(task.delivery_state) ||
           (!!current && hasDeliveryDecision(engine, current.message_id)) ||
           (task.delivery_state === "queued" &&
-            (!current ||
-              !unattemptedAssignment(current, task.task_id) ||
-              !engine.queues?.[task.recipient_session_id]?.includes(current.message_id)))) &&
+            !unattemptedSource(
+              task,
+              engine,
+              state.agents.find((a) => a.id === task.owner),
+              channel,
+            ))) &&
         body["handoff_confirmed"] !== true
       )
         return fail(
@@ -2188,7 +2205,6 @@ export class OrchestratorApi {
         return fail(
           `Advisory ownership overlaps ${conflicts.join(", ")}; review it and explicitly set allow_ownership_conflict to continue.`,
         )
-      const channel = typeof body["channel"] === "string" ? body["channel"].trim().toLowerCase() : task.channel
       if (!validTaskChannel(channel)) return fail("Choose an explicit existing channel for the handoff.")
       const expected = body.channel_id === undefined && channel === task.channel ? task.channel_id : body.channel_id
       if (

@@ -16,8 +16,9 @@ import {
   MAX_TASK_REASSIGNMENTS,
   journalTasks,
   taskRecipient,
-  unattemptedAssignment,
-  hasDeliveryDecision,
+  currentTaskTarget,
+  taskContributors,
+  unattemptedSource,
   validTaskChannel,
   stringList,
   validTaskSchedule,
@@ -316,7 +317,6 @@ function disconnected(agent: AgentRecord | undefined, now: number) {
 
 /** Only a positively identified, never-drained operator envelope can move automatically. */
 function movable(task: TaskRecord, engine: TaskEngineSnapshot, owner: AgentRecord | undefined): boolean {
-  const message = task.message_id ? engine.messages[task.message_id] : undefined
   // A recovered assignment is an explicit operator decision. Preserve its
   // original scheduling history without immediately undoing that decision
   // on the next fallback pass. A later explicit handoff has a distinct ID.
@@ -339,28 +339,19 @@ function movable(task: TaskRecord, engine: TaskEngineSnapshot, owner: AgentRecor
     return false
   return (
     !!task.schedule &&
-    !!owner &&
-    !owner.lifecycle_operation &&
-    task.agent_id === owner.id &&
-    (owner.member_id ?? owner.host_session_id) === task.recipient_session_id &&
-    task.dispatch_state === "sent" &&
     task.execution_state === "assigned" &&
-    task.delivery_state === "queued" &&
-    task.acknowledged_at === null &&
+    // A pristine new envelope after a confirmed manual transfer is not
+    // evidence that the task itself has never been started.
+    !task.history?.length &&
+    !task.history_omitted &&
+    !task.reassignments?.some((r) => r.dispatch_state === "sent" && r.handoff_confirmed) &&
     !task.review &&
     !task.evidence.length &&
     !task.artifacts.length &&
     task.review_rounds === 0 &&
     !unconfirmed(task) &&
     (task.reassignments?.length ?? 0) < MAX_TASK_REASSIGNMENTS &&
-    !!message &&
-    message.message_id === task.message_id &&
-    message.channel_id === task.channel_id &&
-    message.recipient_session_id === task.recipient_session_id &&
-    unattemptedAssignment(message, task.task_id) &&
-    !hasDeliveryDecision(engine, message.message_id) &&
-    message.delivery_status === "pending" &&
-    engine.queues?.[task.recipient_session_id]?.filter((id) => id === message.message_id).length === 1
+    !!unattemptedSource(task, engine, owner, task.channel)
   )
 }
 
@@ -406,12 +397,7 @@ export function assignmentIssue(
     independentStage(task) &&
     task.dependencies.some((id) => {
       const prior = byId.get(id)
-      return (
-        prior?.owner === agent.id ||
-        prior?.reassignments?.some(
-          (r) => r.dispatch_state === "sent" && r.from_owner === agent.id && r.handoff_confirmed,
-        )
-      )
+      return prior && taskContributors(prior).some((worker) => worker.id === agent.id)
     })
   )
     return "This workflow stage requires an independent agent."
@@ -495,14 +481,18 @@ function inspect(
   const constraints = indexTaskConstraints(tasks)
   const cycles = cycleBlockedTasks(tasks)
   const history = new Map<string, { passed: number; count: number; last: number }>()
+  const idleIds = new Set(idle.map((agent) => agent.id))
   for (const task of tasks) {
     const agent = task.owner ? agents.get(task.owner) : undefined
-    if (!agent || task.legacy || task.recipient_session_id !== (agent.member_id ?? agent.host_session_id)) continue
+    if (!agent || !idleIds.has(agent.id) || !currentTaskTarget(task, engine, agent)) continue
     const record = history.get(agent.id) ?? { passed: 0, count: 0, last: 0 }
     record.last = Math.max(record.last, task.assigned_at)
+    for (const handoff of task.reassignments ?? [])
+      if (handoff.dispatch_state === "sent" && handoff.message_id === task.message_id)
+        record.last = Math.max(record.last, handoff.at)
     if (
       task.acknowledged_at !== null &&
-      task.dispatch_state === "sent" &&
+      task.delivery_state === "acknowledged" &&
       !task.reassignments?.length &&
       (task.execution_state === "failed" || constraints.verified.has(task.task_id))
     ) {
@@ -542,7 +532,13 @@ function inspect(
       hold(entry, "The original channel is unavailable. Verify its identity.")
     else if (channel.paused !== false) hold(entry, "The channel is paused or its state is unknown.")
     else {
-      const confirmation = !manual && (schedule.requires_confirmation || schedule.attempts >= policy.max_attempts)
+      const restrictedRetry =
+        !policy.fallback &&
+        schedule.last_agent_id &&
+        schedule.preferred_agents.length &&
+        !schedule.preferred_agents.includes(schedule.last_agent_id)
+      const confirmation =
+        !manual && (schedule.requires_confirmation || schedule.attempts >= policy.max_attempts || restrictedRetry)
       const waiting = !manual && schedule.retry_at !== null && now < schedule.retry_at
       const sizeIssue = dispatchSizeIssue(taskDispatchContent(task))
       if (sizeIssue) {
@@ -643,14 +639,32 @@ function performDispatch(
   const policy = policyFor(state)
   const priorSchedule = fallback ? structuredClone(plan) : undefined
   const previous = manual ? 0 : plan.attempts
+  const clock = deps.now ?? Date.now
+  // Even within the project lock a durable reservation can take long
+  // enough to expire the selected worker's last heartbeat.
+  const dispatch: Pick<SchedulerDeps, "saveOrchestrator" | "saveChannelEngineState" | "servePassword" | "engineSend"> =
+    {
+      saveOrchestrator: (s) => deps.saveOrchestrator(s),
+      saveChannelEngineState: (s) => deps.saveChannelEngineState(s),
+      servePassword: deps.servePassword?.bind(deps),
+      engineSend: (...args) =>
+        heartbeat(agent, clock())
+          ? deps.engineSend(...args)
+          : { ok: false, message: "Worker heartbeat expired before dispatch. Verify the managed connection." },
+    }
   plan.attempts = 0
   plan.last_agent_id = agent.id
   plan.requires_confirmation = false
   plan.retry_at = null
   const refused = (message: string) => {
+    const refusedAt = Math.max(now, clock())
     plan.attempts = previous + 1
-    if (plan.attempts >= policy.max_attempts) plan.requires_confirmation = true
-    else plan.retry_at = now + Math.min(300_000, policy.retry_base_ms * 2 ** (plan.attempts - 1))
+    if (
+      plan.attempts >= policy.max_attempts ||
+      (manual && !policy.fallback && plan.preferred_agents.length && !plan.preferred_agents.includes(agent.id))
+    )
+      plan.requires_confirmation = true
+    else plan.retry_at = refusedAt + Math.min(300_000, policy.retry_base_ms * 2 ** (plan.attempts - 1))
     if (fallback) task.revision++
     else {
       task.agent_id = null
@@ -660,7 +674,7 @@ function performDispatch(
       task.dispatch_state = "planned"
       task.blocker = message
     }
-    task.updated_at = now
+    task.updated_at = refusedAt
     note(
       state,
       "task_schedule_refused",
@@ -696,7 +710,7 @@ function performDispatch(
       blocker: null,
     }
     const content = fallbackContent(task, agent)
-    return commitTaskHandoff(deps, state, engine, task, agent, handoff, content, refused, priorSchedule)
+    return commitTaskHandoff(dispatch, state, engine, task, agent, handoff, content, refused, priorSchedule)
   }
   task.agent_id = agent.id
   task.owner = agent.id
@@ -706,7 +720,7 @@ function performDispatch(
   task.revision++
   task.blocker = null
   task.dispatch_state = "dispatching"
-  return commitTaskDispatch(deps, state, engine, task, agent, refused)
+  return commitTaskDispatch(dispatch, state, engine, task, agent, refused)
 }
 
 export function createScheduler(deps: SchedulerDeps) {
@@ -870,6 +884,7 @@ export function createScheduler(deps: SchedulerDeps) {
         let slots = policy.concurrency - view.active
         if (manual && slots <= 0) return fail("The configured concurrency limit is in use.")
         const assigned: TaskRecord[] = []
+        const workers = new Map(state.agents.map((agent) => [agent.id, agent]))
         const selected = new Set<string>()
         const rejected: Array<{
           task_id: string
@@ -888,14 +903,19 @@ export function createScheduler(deps: SchedulerDeps) {
           // At most one attempt per agent per pass, including known refusals.
           if (selected.size >= policy.concurrency) break
           if (!entry.fallback && slots <= 0) continue
-          const id = entry.eligible_agents.find((a) => !selected.has(a))
-          if (!id) continue
+          const attemptAt = clock()
+          const id = entry.eligible_agents.find((a) => !selected.has(a) && heartbeat(workers.get(a)!, attemptAt))
+          if (!id) {
+            if (manual) return fail("Worker heartbeat expired. Refresh and select an eligible agent.")
+            continue
+          }
           const task = state.tasks.find((t) => t.task_id === entry.task_id)!
-          const agent = state.agents.find((a) => a.id === id)!
+          const agent = workers.get(id)!
           if (ownershipConflicts(task.ownership, assigned).length) continue
           if (!taskRecipient(engine, agent, task.channel)) continue
+          if (entry.fallback && !movable(task, engine, task.owner ? workers.get(task.owner) : undefined)) continue
           selected.add(id)
-          const sent = performDispatch(deps, state, engine, task, agent, now, entry.fallback, !!manual)
+          const sent = performDispatch(deps, state, engine, task, agent, attemptAt, entry.fallback, !!manual)
           if (!sent.ok) {
             if (sent.uncertain) return fail(sent.message, "uncertain", { task_id: task.task_id, assignments, rejected })
             rejected.push({

@@ -1043,6 +1043,9 @@ export function kickChannel(state: State, input: KickInput): ToolResult {
   )
 }
 
+/** FIFO length for recent root correlations, also used during handoff recovery. */
+export const MAX_PROCESSED_CORRELATIONS = 500
+
 export function sendMessage(state: State, input: SendInput, senderSessionId: string): ToolResult {
   return enqueueMessage(state, input, senderSessionId, false)
 }
@@ -1204,8 +1207,8 @@ function enqueueMessage(state: State, input: SendInput, senderSessionId: string,
   }
   if (!input.reply_to) {
     channel.processed_correlations.push(correlationId)
-    if (channel.processed_correlations.length > 500) {
-      channel.processed_correlations = channel.processed_correlations.slice(-500)
+    if (channel.processed_correlations.length > MAX_PROCESSED_CORRELATIONS) {
+      channel.processed_correlations = channel.processed_correlations.slice(-MAX_PROCESSED_CORRELATIONS)
     }
   }
 
