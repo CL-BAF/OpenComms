@@ -24,6 +24,11 @@ var consoleLink = (function () {
     if (controller) controller.abort()
     cancelRefresh()
     let dialog = $("#accessDialog")
+    if (stale && dialog?.querySelector("input")) {
+      dialog.close()
+      dialog.remove()
+      dialog = null
+    }
     if (dialog) {
       dialog.querySelector("[role=alert]").textContent = message
       return
@@ -48,11 +53,18 @@ var consoleLink = (function () {
       const field = dialog.querySelector("input")
       const access = field.value.trim()
       field.value = ""
-      if (await authorize(access)) {
+      const submit = dialog.querySelector("button")
+      if (submit.disabled) return
+      submit.disabled = true
+      const workspace = await authorize(access)
+      if (workspace) {
         dialog.close()
         dialog.remove()
-        start()
-      } else field.focus()
+        start(workspace)
+      } else {
+        submit.disabled = false
+        field.focus()
+      }
     }
     document.body.append(dialog)
     dialog.showModal()
@@ -65,14 +77,21 @@ var consoleLink = (function () {
           cache: "no-store",
           redirect: "error",
         })
-        if (reply.ok) {
+        if (reply.ok && !disposed) {
+          const workspace = await reply.json()
+          const target = reply.headers.get("X-OpenComms-Project")
+          if (disposed) return false
+          if (!target || workspace?.ok !== true || workspace.data?.project_epoch !== target)
+            throw new Error("Unverified workspace.")
+          checkTarget(workspace, false)
           save(value)
-          return true
+          return workspace
         }
       }
     } catch {
       /* Give the same safe recovery instruction. */
     }
+    if (disposed) return false
     save("")
     gate(
       "Use the private key file printed by the running opencomms gui command. The key changes each time the console starts.",
@@ -80,6 +99,11 @@ var consoleLink = (function () {
     return false
   }
   function checkTarget(result, selecting) {
+    if (disposed) throw new Error("Console closed.")
+    if (result?.ok === false && result.data?.reason === "workspace_changed") {
+      gate("The coordinator or project changed. Reload and inspect the workspace before making changes.", true)
+      throw new Error("Project changed.")
+    }
     const target = result && result.data && result.data.project_epoch
     if (!target) return
     if (!epoch || selecting) epoch = target
@@ -182,9 +206,10 @@ var consoleLink = (function () {
       }
     }, prefs.refresh)
   }
-  async function start() {
+  async function start(initial) {
     if (disposed) return
-    await loadWorkspace()
+    await loadWorkspace(initial)
+    if (disposed) return
     await loadCapabilities()
     if (disposed || (!invokeNative && !key)) return
     renderRoute("overview")
@@ -206,12 +231,13 @@ var consoleLink = (function () {
           headers: { Authorization: "Bearer " + ticket },
           redirect: "error",
         })
-        if (res.ok) save((await res.json()).key)
+        if (res.ok) key = (await res.json()).key
       } else key = sessionStorage.getItem(cacheName) || ""
     } catch {
       /* Manual entry remains available. */
     }
-    if (await authorize(key)) start()
+    const workspace = await authorize(key)
+    if (workspace) await start(workspace)
   }
   window.addEventListener("pagehide", function () {
     disposed = true
@@ -223,6 +249,9 @@ var consoleLink = (function () {
   })
   return {
     connect: connect,
+    get closed() {
+      return disposed
+    },
     configureRefresh,
     request: request,
     checkTarget: checkTarget,

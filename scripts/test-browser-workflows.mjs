@@ -954,15 +954,22 @@ try {
     page.setDefaultTimeout(12000)
     const errors = []
     page.on("pageerror", (e) => errors.push(e.message))
+    let activeBridge = server
+    let nativeCalls = 0
+    let workspaceReads = 0
+    page.on("request", (request) => {
+      if (new URL(request.url()).pathname === "/api/workspace") workspaceReads++
+    })
     if (native) {
       await page.exposeFunction("__nativeBridge", async (cmd, args) => {
         if (cmd === "pick_project") return project
-        const deps = server.bridgeDeps()
+        nativeCalls++
+        const deps = activeBridge.bridgeDeps()
         // Rust generates an independent frame ID and validates both IDs and
         // the command. The operation ID inside args remains caller-owned.
         const frame = "contract_" + crypto.randomUUID()
         const reply = await dispatchBridgeCommand(
-          { ...deps, getCoreDeps: server.bridgeDeps, write() {}, error() {} },
+          { ...deps, getCoreDeps: activeBridge.bridgeDeps, write() {}, error() {} },
           { id: frame, cmd, args },
         )
         return { ...reply, id: frame, request_id: frame, operation: cmd }
@@ -980,6 +987,7 @@ try {
     const prefix = native ? "native-contract" : "browser"
     await page.goto(native ? base : base + "/#ticket=" + server.issueTicket())
     await page.locator("#teamStrip").waitFor()
+    assert.equal(workspaceReads, native ? 0 : 1, "Only one authenticated browser workspace read at startup")
     // Substitute only the response to a test write. An uncorrelated
     // success must not be displayed or automatically repeated.
     const invalidReceipt = await page.evaluate(async () => {
@@ -1379,6 +1387,37 @@ try {
       true,
     )
     await page.screenshot({ path: `.verification/${prefix}-workflows.png`, fullPage: true })
+    if (native) {
+      // A different coordinator has its own project epoch. Keep the same
+      // page, shell and original view to exercise stale native reads.
+      const other = join(root, "replacement coordinator")
+      mkdirSync(other)
+      activeBridge = await startGuiServer({ projectDir: other, hostname: "127.0.0.1", port: 0 })
+      try {
+        await page.evaluate(async () => refreshCurrent(true))
+        await page.getByRole("dialog").getByText("Workspace changed", { exact: true }).waitFor()
+        assert.equal(await page.locator("#connectionText").innerText(), "Offline")
+        const count = nativeCalls
+        const outcome = await page.evaluate(async () =>
+          api("/api/workspace", { method: "POST", body: JSON.stringify({ path: app.workspace.current_project }) }),
+        )
+        assert.equal(outcome.ok, false)
+        assert.equal(outcome.outcome, "not_executed")
+        assert.equal(nativeCalls, count, "No automatic rebind or operation from the stale page")
+        await page.screenshot({ path: ".verification/native-contract-reload.png" })
+        await Promise.all([
+          page.waitForEvent("domcontentloaded"),
+          page.getByRole("button", { name: "Reload workspace" }).click(),
+        ])
+        await page.locator("#teamStrip").waitFor()
+        assert.equal(await page.evaluate(() => app.workspace.current_project), other)
+        assert.equal(await page.locator("#connectionText").innerText(), "Connected")
+        assert.equal(await page.locator("#accessDialog").count(), 0)
+      } finally {
+        await activeBridge.close()
+        activeBridge = server
+      }
+    }
     assert.deepEqual(errors, [], "Uncaught UI errors")
     evidence.push({
       surface: prefix,
@@ -1386,6 +1425,9 @@ try {
       task_id: assigned.task_id,
       checks: [
         "create",
+        ...(native
+          ? ["stale bridge blocks writes and requires explicit workspace reload"]
+          : ["single authorized workspace read at startup"]),
         "unrelated mutation receipt is uncertain with no replay",
         "unsupported folder picker capability disables HTTP only",
         "join query",

@@ -44,7 +44,7 @@ export const AGENT_STYLES = String.raw`
 .agent-info strong,
 .agent-info .agent-work {
   font-size: 14px;
-  font-weight: 500;
+  font-weight: 400;
   color: var(--text);
 }
 .agent-info .agent-title strong {

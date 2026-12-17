@@ -67,7 +67,7 @@ body.modal-open {
 .field-label {
   display: block;
   color: var(--text);
-  font-weight: 510;
+  font-weight: 400;
   margin-bottom: 5px;
 }
 .field-help {
@@ -112,7 +112,7 @@ body.modal-open {
 }
 .form-error {
   color: var(--bad);
-  font-weight: 500;
+  font-weight: 400;
   font-size: 13px;
   background: #301e26;
   border: 1px solid #59353b;

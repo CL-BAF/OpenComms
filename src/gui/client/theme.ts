@@ -59,9 +59,8 @@ body {
   background: var(--page);
   color: var(--text);
   font:
-    14px/1.5 "Segoe UI Variable Text",
+    14px/1.5 system-ui,
     "Segoe UI",
-    system-ui,
     sans-serif;
   overflow-wrap: anywhere;
 }
@@ -71,7 +70,7 @@ body {
 :where(h1, h2, h3, h4) {
   line-height: 1.3;
   letter-spacing: -0.015em;
-  font-weight: 620;
+  font-weight: 600;
 }
 h1 {
   font-size: 19px;
@@ -98,7 +97,7 @@ a {
 }
 strong,
 b {
-  font-weight: 630;
+  font-weight: 600;
 }
 code,
 kbd,
@@ -157,7 +156,7 @@ button {
   background: var(--surface-2);
   padding: 7px 12px;
   cursor: pointer;
-  font-weight: 530;
+  font-weight: 600;
   font-size: 13px;
   line-height: 1.45;
   min-height: 35px;
@@ -177,7 +176,7 @@ button:disabled {
 button.primary {
   background: var(--accent);
   color: #082720;
-  font-weight: 660;
+  font-weight: 700;
   border-color: transparent;
 }
 button.primary:enabled:hover {
@@ -238,7 +237,7 @@ button.link,
   border-radius: 3px;
   text-align: left;
   color: var(--accent);
-  font-weight: 550;
+  font-weight: 600;
   font-size: 13px;
   text-decoration: none;
 }
@@ -315,7 +314,7 @@ select:focus-visible {
 }
 summary {
   cursor: pointer;
-  font-weight: 550;
+  font-weight: 600;
 }
 summary:hover {
   color: var(--text);
@@ -390,7 +389,7 @@ summary:hover {
   min-height: var(--bar);
   margin-bottom: -10px;
   padding: 0 8px;
-  font-weight: 650;
+  font-weight: 600;
   font-size: 17px;
   letter-spacing: -0.04em;
 }
@@ -460,7 +459,7 @@ summary:hover {
   justify-content: flex-start;
   gap: 11px;
   font-size: 13.5px;
-  font-weight: 490;
+  font-weight: 400;
   text-align: left;
 }
 .nav button:hover:enabled {
@@ -764,7 +763,7 @@ table {
 }
 th {
   font-size: 11px;
-  font-weight: 580;
+  font-weight: 600;
   text-transform: uppercase;
   letter-spacing: 0.06em;
   color: var(--dim);
@@ -807,7 +806,7 @@ tr:hover td {
 .agent-role,
 .integration-name,
 .session-name {
-  font-weight: 620;
+  font-weight: 600;
 }
 .agent-identity,
 .role-line,
@@ -871,7 +870,7 @@ details.tech {
   max-width: 100%;
   width: fit-content;
   font-size: 11.5px;
-  font-weight: 550;
+  font-weight: 600;
   letter-spacing: 0;
   padding: 2px 7px;
   border: 1px solid var(--line-strong);

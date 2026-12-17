@@ -205,7 +205,9 @@ test("the embedded transport removes the launch fragment before the real ticket 
       log.push(clean ? path : "incorrect transport")
       return send(path, options)
     },
-    loadWorkspace() {
+    loadWorkspace(initial: { ok: boolean; data: { project_epoch: string } }) {
+      assert.ok(initial.ok)
+      assert.equal(initial.data.project_epoch, handle.bridgeDeps()!.projectEpoch)
       bootstrap++
       pageHide?.()
     },

@@ -30,6 +30,9 @@ function rememberDraft() {
   } else drafts.delete(id)
 }
 function timelineShell(d, saved) {
+  if (historyState.id !== d.id) resetHistory(d.id)
+  const pending = historyState.draft
+  if (pending && (pending.roster !== d.roster_revision || pending.saved !== saved)) historyState.draft = null
   const members = d.agents.filter((a) => !a.stale)
   const draft = drafts.get(d.id)
   const locked = saved
@@ -72,8 +75,8 @@ function timelineShell(d, saved) {
       'Send</button></div><div class="form-error" role="alert" id="sendError"></div></form>'
   return (
     '<div class="conversation-title"><h3>Conversation <span class="count" id="historyCount">…</span></h3><form id="messageSearch"><label class="sr-only" for="messageQuery">Search text, members or correlation IDs</label><input type="search" id="messageQuery" value="' +
-    esc(historyState.search) +
-    '" maxlength="256" placeholder="Search messages or IDs"><button class="ghost square" aria-label="Search messages">' +
+    esc(historyState.draft?.value ?? historyState.search) +
+    '" maxlength="256" placeholder="Search messages or IDs"><button id="historySubmit" class="ghost square" aria-label="Search messages">' +
     icon("search") +
     "</button></form></div>" +
     '<div class="trust-line">' +
@@ -277,6 +280,7 @@ async function wireTimeline(d, saved, token, same) {
   }
   function search(value) {
     query.value = value
+    state.draft = null
     state.search = value.trim()
     state.pages = []
     return readPage()
@@ -284,6 +288,9 @@ async function wireTimeline(d, saved, token, same) {
   $("#messageSearch").onsubmit = (e) => {
     e.preventDefault()
     search(query.value)
+  }
+  query.oninput = () => {
+    state.draft = { value: query.value, roster: d.roster_revision, saved }
   }
   query.onsearch = () => {
     if (!query.value && state.search) search("")

@@ -1,6 +1,7 @@
 /** One board model for the table, status lanes and connected task graph. */
 export const BOARD = String.raw`
 let boardMode = "list",
+  boardDraft = null,
   boardGroup = "",
   boardPage = 0,
   boardAgent = "",
@@ -18,6 +19,7 @@ const boardGroups = [
 const boardLimit = 80
 function resetBoard() {
   taskFilter = ""
+  boardDraft = null
   boardGroup = ""
   boardAgent = ""
   boardPage = 0
@@ -264,9 +266,11 @@ async function renderTasks() {
     api("/api/sessions"),
   ])
   if (token !== viewToken || app.route !== "tasks" || taskDetailId) return
+  const restoreFocus = retainViewFocus()
   if (!list.ok) {
     $("#view").innerHTML = unavailable("Task board", list)
     wireRecovery(() => renderRoute("tasks"))
+    restoreFocus()
     return
   }
   const all = list.data.tasks
@@ -349,7 +353,7 @@ async function renderTasks() {
     ) +
     "</select></div>" +
     '<form id="taskSearch" class="board-filters"><label class="sr-only" for="boardQuery">Search tasks</label><input id="boardQuery" type="search" name="query" maxlength="256" placeholder="Search by title, ID, file or owner" value="' +
-    esc(taskFilter) +
+    esc(boardDraft ?? taskFilter) +
     '">' +
     '<label class="sr-only" for="boardGroup">Execution group</label><select id="boardGroup" name="status">' +
     select([["", "All states"], ...boardGroups], boardGroup) +
@@ -357,7 +361,7 @@ async function renderTasks() {
     '<label class="sr-only" for="boardAgent">Agent</label><select id="boardAgent" name="owner">' +
     select(options, boardAgent) +
     "</select>" +
-    "<button>" +
+    '<button id="boardSubmit">' +
     icon("search") +
     "Search</button>" +
     (hasFilter ? '<button class="ghost" id="clearBoard" type="button">Clear filters</button>' : "") +
@@ -430,8 +434,14 @@ async function renderTasks() {
         ?.scrollTo(x, y),
     )
   }
+  // Background reads use the last submitted filter, while edits survive
+  // refresh and navigation within this project only.
+  $("#boardQuery").oninput = (e) => {
+    boardDraft = e.currentTarget.value
+  }
   function search() {
     taskFilter = $("#boardQuery").value.trim()
+    boardDraft = null
     boardGroup = $("#boardGroup").value
     boardAgent = $("#boardAgent").value
     boardSort = $("#boardSort").value
@@ -461,5 +471,6 @@ async function renderTasks() {
   $("#boardPlan").onclick = () => openPlan(false)
   if (canAssign) $("#assignTaskBtn").onclick = () => openAssignTaskModal([...agents.values()], sessions.data.live)
   draw()
+  restoreFocus()
 }
 `

@@ -139,7 +139,7 @@ export const INTEGRATION_STYLES = String.raw`
   margin: 0;
 }
 .setup-evidence dd {
-  font-weight: 550;
+  font-weight: 600;
   font-size: 14px;
 }
 .setup-caps {

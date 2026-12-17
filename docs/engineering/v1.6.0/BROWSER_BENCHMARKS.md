@@ -55,3 +55,22 @@ Profile the interval between script initialization, workspace validation, capabi
 Initial harness attempts failed when relocating Chrome's installation lookup and temporary profile, and when the legacy API received distinct managed and native IDs. The harness now lets Playwright resolve Chrome and create its own temporary profile while restricting executable search paths and isolating application configuration. The synthetic identity mapping follows each version's routing model. A first timing method waited for Playwright to return before observing content, clustering results near 48 ms. Capturing activation and content inside Chrome removed that delay from the primary measurement.
 
 An earlier four-pair run before adding navigation timing fields also showed slower first load, with medians of 68.9 and 128.7 ms. It is excluded from the table. The samples cover one machine and a small warm workload. Millisecond-scale differences should be treated cautiously. These results do not establish native WebView responsiveness, cold installation performance, accessibility, provider availability or successful task execution.
+
+## Layout and workspace rerun
+
+The first result above describes `e6b2ade`. A disposable instrumented run found the unlock resource completed quickly while the fetch promise waited around 45 ms for the page. A Chrome timeline recorded two layout spans near 40 and 31 ms. Isolated comparisons of the existing Windows variable font family, the default system typeface and a smaller set of weights reduced layout time. The tuned console uses the system typeface, three weights and one authenticated workspace read. That read checks the project header against the returned workspace identity. The one-use unlock exchange, project checks and native IPC boundaries remain enabled.
+
+Repeated the uninstrumented command with the same baseline and a build from `1406de3` plus the startup, stale workspace and keyboard changes. The candidate compiled module SHA-256 was `9470f0481e87152c7bc67720078021926dc57a68b02c3c5abe568c1dd65ebbb2`. Both builds passed four measured pairs after the excluded warm-up. The candidate made one startup workspace read in every pair. The same Chrome version, workload, machine and measurement method apply.
+
+| Operation | Baseline DOM ms | Tuned DOM ms | Baseline frames ms | Tuned frames ms |
+| --- | ---: | ---: | ---: | ---: |
+| First Overview | 70.9 | 78.7 | 84.0 | 85.9 |
+| Return to Overview | 23.4 | 22.1 | 48.3 | 48.2 |
+| Channels | 16.4 | 15.5 | 47.3 | 47.1 |
+| Channel roster | 30.4 | 21.3 | 49.3 | 48.2 |
+| Tasks | 19.0 | 20.0 | 47.9 | 48.3 |
+| Task search | 18.7 | 17.1 | 48.4 | 47.7 |
+| Task detail | 16.9 | 18.6 | 48.1 | 47.9 |
+| Timeline search | Unavailable | 16.1 | Unavailable | 47.5 |
+
+The new median for first Overview was 44.9 ms lower than the earlier candidate run. The matched v1.5.0 baseline still populated 7.8 ms sooner on this machine. Absolute costs and font behavior may differ on another desktop. This small comparison cannot isolate a portable percentage improvement or demonstrate multi-user performance.

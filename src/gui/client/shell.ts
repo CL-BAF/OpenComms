@@ -108,10 +108,10 @@ function renderShell() {
       "<div><strong>Coordination paused</strong> Delivery and scheduling are suspended. Existing host sessions may still be running.</div>"
     : ""
 }
-async function loadWorkspace() {
+async function loadWorkspace(initial) {
   const epoch = projectEpoch,
     read = ++workspaceRead
-  const r = await api("/api/workspace")
+  const r = initial ?? (await api("/api/workspace"))
   if (epoch !== projectEpoch || read !== workspaceRead) return r
   if (r.ok) app.workspace = r.data
   renderShell()
@@ -126,12 +126,97 @@ function emptyProject() {
     "Choose Project</button></div>"
   $("#chooseProject").onclick = openProjectModal
 }
+// Use entity IDs for repeated controls. A row number may refer to a different
+// agent, request or message by the time the next snapshot arrives.
+const focusKeys = [
+  "data-task-detail",
+  "data-graph-task",
+  "data-task-ref",
+  "data-channel-id",
+  "data-agent-ref",
+  "data-connector",
+  "data-layout",
+  "data-agent-mode",
+  "data-tab",
+  "id",
+]
+const focusKey = (el) => focusKeys.find((name) => el.getAttribute(name))
+function onScreen(el) {
+  const rect = el.getBoundingClientRect()
+  return rect.bottom > 0 && rect.top < innerHeight && rect.right > 0 && rect.left < innerWidth
+}
+let focusRevision = 0
+document.addEventListener("focusin", () => {
+  ++focusRevision
+})
+function retainViewFocus() {
+  const view = $("#view"),
+    el = document.activeElement
+  if (el === view || !view.contains(el)) return () => {}
+  const revision = focusRevision,
+    project = projectEpoch,
+    route = app.route,
+    detail = app.detail,
+    task = taskDetailId
+  const key = focusKey(el)
+  const visible = el.matches(":focus-visible") && onScreen(el)
+  const selection =
+    typeof el.selectionStart === "number" ? [el.selectionStart, el.selectionEnd, el.selectionDirection] : null
+  return () => {
+    if (
+      el.isConnected ||
+      revision !== focusRevision ||
+      document.activeElement !== document.body ||
+      project !== projectEpoch ||
+      route !== app.route ||
+      detail !== app.detail ||
+      task !== taskDetailId ||
+      $("#modalForm") ||
+      $("#accessDialog")
+    )
+      return
+    const matches = key
+      ? qAll("[" + key + "]", view).filter(
+          (next) =>
+            next.getAttribute(key) === el.getAttribute(key) &&
+            next.tagName === el.tagName &&
+            next.type === el.type &&
+            (key !== "id" ||
+              next.tagName !== "BUTTON" ||
+              (el.textContent === next.textContent &&
+                el.getAttribute("aria-label") === next.getAttribute("aria-label"))),
+        )
+      : []
+    const next = matches.length === 1 ? matches[0] : null
+    if (
+      !next ||
+      next.disabled ||
+      !next.getClientRects().length ||
+      (next.tagName === "SELECT" && next.value !== el.value)
+    ) {
+      view.focus({ preventScroll: true })
+      toast("The selected control changed. Review the updated view before continuing.")
+      return
+    }
+    next.focus({ preventScroll: true })
+    if (selection && next.value === el.value) next.setSelectionRange(...selection)
+    // A refresh also restores the previous view and pane scroll positions.
+    // Recheck keyboard visibility afterwards in case a row changed position.
+    if (visible)
+      requestAnimationFrame(() => {
+        if (document.activeElement === next && !onScreen(next))
+          next.scrollIntoView({ block: "nearest", inline: "nearest" })
+      })
+  }
+}
 function busy() {
+  const focused = document.activeElement
   return !!(
     $("#modalForm") ||
     $("#accessDialog") ||
     pendingWrites.size ||
-    document.activeElement?.closest("#view input,#view select,#view textarea") ||
+    focused?.closest("#view input,#view select,#view textarea") ||
+    (focused?.matches("#view :focus-visible") && !focusKey(focused)) ||
     $("#view [data-unsaved]")
   )
 }
@@ -204,8 +289,6 @@ async function refreshCurrent(force = false) {
     route = app.route,
     detail = app.detail,
     before = viewToken
-  const focus = document.activeElement
-  const focusId = focus?.id
   const savedDetails = qAll("#view details[open]")
     .map((el) => el.id)
     .filter(Boolean)
@@ -219,6 +302,7 @@ async function refreshCurrent(force = false) {
     }
     if (!app.workspace) await loadWorkspace()
     if (app.route !== route || app.detail !== detail || before !== viewToken || (busy() && !force)) return
+    const restoreFocus = retainViewFocus()
     ++viewToken
     await display(route, false)
     if (app.route === route && app.detail === detail) {
@@ -231,8 +315,7 @@ async function refreshCurrent(force = false) {
           .find((el) => el.dataset.scroll === id)
           ?.scrollTo(left, top)
       window.scrollTo(0, scroll)
-      if (focusId && !focus?.isConnected && document.activeElement === document.body)
-        document.getElementById(focusId)?.focus({ preventScroll: true })
+      restoreFocus()
     }
   } finally {
     refreshQueued = false
@@ -265,27 +348,35 @@ const commandPalette = () => {
     matching = commands
   modal(
     "Go to",
-    '<label class="sr-only" for="commandSearch">Find a view or command</label><input type="search" id="commandSearch" autocomplete="off" placeholder="Find a view or command"><div id="commandChoices" class="palette"></div>',
+    '<label class="sr-only" for="commandSearch">Find a view or command</label><input type="search" id="commandSearch" role="combobox" aria-autocomplete="list" aria-controls="commandChoices" aria-expanded="true" autocomplete="off" placeholder="Find a view or command"><div id="commandChoices" role="listbox" aria-label="Commands" class="palette"></div><span id="commandStatus" role="status"></span>',
     "Open",
     () => choose(matching[current]),
   )
   const filter = $("#commandSearch")
+  const optionId = (item) => "commandOption" + commands.indexOf(item)
   const show = () => {
     const target = $("#commandChoices")
-    target.innerHTML =
-      matching
-        .map(
-          (item, i) =>
-            '<button type="button" data-choice="' +
-            i +
-            '" class="' +
-            (current === i ? "selected" : "") +
-            '">' +
-            esc(item.name) +
-            icon("arrow") +
-            "</button>",
-        )
-        .join("") || '<span role="status">No matching commands</span>'
+    target.innerHTML = matching
+      .map(
+        (item, i) =>
+          '<button type="button" role="option" tabindex="-1" id="' +
+          optionId(item) +
+          '" aria-selected="' +
+          (current === i) +
+          '" data-choice="' +
+          i +
+          '" class="' +
+          (current === i ? "selected" : "") +
+          '">' +
+          esc(item.name) +
+          icon("arrow") +
+          "</button>",
+      )
+      .join("")
+    $("#commandStatus").textContent = matching.length ? "" : "No matching commands"
+    $("#modalForm [type=submit]").disabled = !matching.length
+    if (matching.length) filter.setAttribute("aria-activedescendant", optionId(matching[current]))
+    else filter.removeAttribute("aria-activedescendant")
     bindAll("[data-choice]", (el) => choose(matching[Number(el.dataset.choice)]))
     target.querySelector(".selected")?.scrollIntoView({ block: "nearest" })
   }

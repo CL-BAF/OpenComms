@@ -43,10 +43,13 @@ fn isolated_profile() -> PathBuf {
 }
 
 fn run_workflow(window: &WebviewWindow, project: &Path) -> Result<(), String> {
+    let replacement = project.with_file_name("alternate project");
+    fs::create_dir(&replacement).map_err(|_| "Cannot create alternate test project")?;
     let probe = format!(
-        "({})({})",
+        "({})({},{})",
         include_str!("hidden-webview.js"),
-        serde_json::to_string(project).unwrap()
+        serde_json::to_string(project).unwrap(),
+        serde_json::to_string(&replacement).unwrap()
     );
     let until = Instant::now() + Duration::from_secs(40);
     let mut stage = "boot".to_string();

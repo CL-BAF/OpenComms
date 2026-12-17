@@ -1,11 +1,12 @@
 // Loaded by the ignored Rust test only. Poll from Rust, since timers in an
 // invisible document may be throttled. Advance each form exactly once.
-function hiddenWorkflow(project) {
+function hiddenWorkflow(project, replacement) {
   const find = (selector) => document.querySelector(selector)
   if (document.readyState !== "complete" || !find("#projectBtn")) return "boot"
   const step = (name) => (window.openCommsTestStage = name)
   const state = window.openCommsTestStage || "start"
-  const invoke = (cmd) => window.__TAURI__.core.invoke("orchestrator_invoke", { cmd, args: {} })
+  const invoke = (cmd, args = {}) => window.__TAURI__.core.invoke("orchestrator_invoke", { cmd, args })
+  const reloadMarker = "fixture.expected.reload"
   function fillAndSubmit(selector, text) {
     const input = find(selector)
     input.value = text
@@ -16,8 +17,16 @@ function hiddenWorkflow(project) {
     switch (state) {
       case "start":
         if (!window.__TAURI__?.core?.invoke || !window.app?.workspace) return "bootstrap"
-        if (location.hostname !== "tauri.localhost" || window.app.workspace.current_project)
-          return step("failed-origin")
+        if (location.hostname !== "tauri.localhost") return step("failed-origin")
+        if (sessionStorage.getItem(reloadMarker) === "yes") {
+          if (!find("#teamStrip")) return "reloading"
+          if (window.app.workspace.current_project !== replacement || find("#accessDialog"))
+            return step("failed-reload")
+          if (find("#connectionText")?.textContent !== "Connected") return step("failed-status")
+          sessionStorage.removeItem(reloadMarker)
+          return step("passed")
+        }
+        if (window.app.workspace.current_project) return step("failed-origin")
         step("project")
         find("#projectBtn").click()
         break
@@ -55,8 +64,27 @@ function hiddenWorkflow(project) {
           }
           if (!denied) return step("failed-allowlist")
           const healthy = await invoke("sessions_list")
-          step(healthy.ok ? "passed" : "failed-recovery")
+          if (!healthy.ok) return step("failed-recovery")
+          // A second client selects another disposable root on this coordinator.
+          // The visible application still holds the first workspace epoch.
+          const previous = window.app.workspace.project_epoch
+          const moved = await invoke("workspace_select", { path: replacement, __workspace_epoch: previous })
+          if (!moved.ok || !moved.data?.project_epoch || moved.data.project_epoch === previous)
+            return step("failed-alternate")
+          await refreshCurrent(true)
+          if (!find("#accessDialog") || find("#connectionText")?.textContent !== "Offline") return step("failed-stale")
+          const refused = await api("/api/workspace", { method: "POST", body: JSON.stringify({ path: project }) })
+          if (refused.ok || refused.outcome !== "not_executed") return step("failed-write")
+          const active = await invoke("workspace_state")
+          if (!active.ok || active.data.current_project !== replacement) return step("failed-binding")
+          step("confirm-reload")
         })().catch(() => step("failed-diagnostics"))
+        break
+      case "confirm-reload":
+        sessionStorage.setItem(reloadMarker, "yes")
+        step("reloading")
+        find("#accessDialog button").click()
+        break
     }
     return window.openCommsTestStage
   } catch {

@@ -489,6 +489,8 @@ test("native dispatch binds workspace epochs before same-name history, send and 
       const rejected = await call(cmd, { ...stale, confirm: true, to: "second", content: "stale" })
       assert.equal(rejected.ok, false)
       assert.match(rejected.message, /workspace changed/i)
+      assert.equal(rejected.code, "temporarily_unavailable")
+      assert.deepEqual(rejected.data, { reason: "workspace_changed" })
     }
     const current = data<Page>(await call("messages_list", { channel: "work", __workspace_epoch: next }))
     assert.equal(current.total, 0)

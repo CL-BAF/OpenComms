@@ -75,6 +75,12 @@ var api = async function (path, options) {
     body = opts.body ? safeParse(opts.body) : {},
     key = projectEpoch + ":" + method + ":" + path + ":" + JSON.stringify(body),
     id = method !== "GET" && $("#modalForm") ? $("#modalForm").dataset.operationId : requestId()
+  if (consoleLink.closed)
+    return {
+      ok: false,
+      outcome: "not_executed",
+      message: "Reload the workspace and inspect the project before continuing.",
+    }
   if (method !== "GET") {
     const specified = body.request_id ?? body.operation_id ?? id
     if (
@@ -129,6 +135,13 @@ var api = async function (path, options) {
       }
       return result
     } catch (error) {
+      if (consoleLink.closed) {
+        setConnection(false)
+        if (result?.ok === false && result.data?.reason === "workspace_changed")
+          return { ...result, outcome: "not_executed" }
+        if (method !== "GET") return unconfirmedWrite(id)
+        return { ok: false, message: "Reload the workspace and inspect the project before continuing." }
+      }
       setConnection("reconnecting")
       if (error && typeof error === "object" && error.message && error.request_id)
         return Object.assign({ ok: false, error: { state: error.code || "temporarily_unavailable" } }, error, {

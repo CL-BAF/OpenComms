@@ -200,18 +200,22 @@ export async function dispatchBridgeCommand(
       return { ok: false, message: "Select a project before this operation.", data: { code: "not_configured" } }
     deps = { ...deps, ...current }
   }
+  const { __workspace_epoch: projectEpoch, ...input } = req.args
+  // Stale views need to distinguish a coordinator restart from a transient
+  // error, even if the replacement has no active project. Never return a
+  // new epoch to a stale caller or let a retry rebind an old operation.
+  if (projectEpoch !== undefined && projectEpoch !== deps.projectEpoch)
+    return {
+      ok: false,
+      code: "temporarily_unavailable",
+      data: { reason: "workspace_changed" },
+      message: "Workspace changed. Reload and inspect the target before retrying.",
+    }
   if (
     deps.projectSelected === false &&
     !["workspace_state", "workspace_select", "capabilities", "diagnostics", "sessions_list"].includes(req.cmd)
   )
     return { ok: false, code: "not_configured", message: "Select a project before this operation." }
-  const { __workspace_epoch: projectEpoch, ...input } = req.args
-  if (projectEpoch !== undefined && projectEpoch !== deps.projectEpoch)
-    return {
-      ok: false,
-      code: "temporarily_unavailable",
-      message: "Workspace changed. Reload and inspect the target before retrying.",
-    }
   req = { ...req, args: input }
   if (["task_plan", "workflow_create", "scheduler_configure", "task_schedule"].includes(req.cmd)) {
     delete req.args.operation_id

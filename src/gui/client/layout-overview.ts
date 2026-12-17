@@ -55,7 +55,7 @@ export const OVERVIEW_STYLES = String.raw`
 }
 .meter-name {
   font-size: 13px;
-  font-weight: 500;
+  font-weight: 400;
   color: var(--muted);
   gap: 8px;
   white-space: nowrap;
@@ -170,7 +170,7 @@ export const OVERVIEW_STYLES = String.raw`
   place-items: center;
   font-family: var(--mono);
   font-size: 15px;
-  font-weight: 500;
+  font-weight: 400;
   color: var(--info);
   background: #1c2b40;
 }
@@ -207,7 +207,7 @@ export const OVERVIEW_STYLES = String.raw`
 }
 .info-pair strong {
   text-align: right;
-  font-weight: 500;
+  font-weight: 400;
   color: var(--text);
   font-variant-numeric: tabular-nums;
 }
