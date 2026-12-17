@@ -104,7 +104,7 @@ function makeFakeDeps(state: State, opts: { failSpawn?: boolean; spawnError?: st
     spawn: (cmd, message) => {
       spawned.push({ cmd, message })
       return opts.failSpawn
-        ? Promise.resolve({ ok: false, error: opts.spawnError ?? "simulated CLI failure" })
+        ? Promise.resolve({ ok: false, notStarted: true, error: opts.spawnError ?? "simulated CLI failure" })
         : Promise.resolve({ ok: true, stdout: "ok" })
     },
     recordError: (m) => errors.push(m),
@@ -131,7 +131,7 @@ test("deliverViaSpawn happy path: drains, spawns with framed batch, commits deli
   assert.equal(state.messages[Object.keys(state.messages)[0]!]!.delivery_status, "delivered")
 })
 
-test("deliverViaSpawn failure: CLI error requeues in FIFO order + records error", async () => {
+test("deliverViaSpawn failure: pre-launch error requeues in FIFO order + records error", async () => {
   const state = emptyState()
   const member = makeMember()
   seedChannelWithSpawnMember(state, member)
@@ -148,6 +148,25 @@ test("deliverViaSpawn failure: CLI error requeues in FIFO order + records error"
     ["m1", "m2"],
   )
   for (const m of Object.values(state.messages)) assert.equal(m.delivery_status, "pending")
+})
+
+test("after a possible launch, failed or lost process results require explicit reconciliation", async () => {
+  for (const throws of [false, true]) {
+    const state = emptyState()
+    const member = makeMember()
+    seedChannelWithSpawnMember(state, member)
+    assert.ok(sendMessage(state, { channel: "spawn-ch", content: "work" }, "sess_sender").ok)
+    const { deps } = makeFakeDeps(state)
+    deps.spawn = async () => {
+      if (throws) throw new Error("secret")
+      return { ok: false, error: "timed out secret" }
+    }
+    const result = await deliverViaSpawn(deps, member)
+    assert.equal(result.status, "uncertain")
+    assert.deepEqual(state.queues[member.session_id], [])
+    assert.equal(Object.values(state.messages)[0]!.delivery_status, "uncertain")
+    assert.equal(JSON.stringify(state.errors).includes("secret"), false)
+  }
 })
 
 test("deliverViaSpawn skips ineligible members without spawning", async () => {

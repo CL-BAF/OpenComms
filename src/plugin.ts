@@ -6,7 +6,8 @@
 import { tool, type Plugin, type ToolContext } from "@opencode-ai/plugin"
 import type { Event } from "@opencode-ai/sdk"
 import { StateStore } from "./core/store.js"
-import { createDeliveryController } from "./hosts/opencode/delivery.js"
+import { resolve } from "node:path"
+import { createDeliveryController, linkedEndpoint } from "./hosts/opencode/delivery.js"
 import { createSpawnDeliveryHook } from "./hosts/spawn-delivery.js"
 import { ArchiveStore, buildArchiveContext } from "./core/archive.js"
 import {
@@ -18,11 +19,11 @@ import {
   disconnectChannel,
   history,
   inbox,
-  isMember,
   joinChannel,
   kickChannel,
   markStale,
   memberInfosFor,
+  uniqueTarget,
   normalizeRole,
   pauseChannel,
   REJECT_REASON_INVALID_MESSAGE_TYPE,
@@ -96,22 +97,35 @@ export const OpenCommsPlugin: Plugin = async ({ client, project, directory, work
   // reader never observes a torn write.
   const load = (): State => store.load()
 
+  const matchesHost = (state: State, id: string) => {
+    const own = Object.values(state.channels).filter((c) => c.members.some((m) => m.session_id === id))
+    return (
+      own.length > 0 && own.every((c) => c.worktree === worktreePath && c.members.some((m) => linkedEndpoint(m, id)))
+    )
+  }
   const recordError = (message: string): void => {
-    void store.withLock(() => {
-      const state = load()
-      state.errors.push({ at: Date.now(), message })
-      if (state.errors.length > 200) state.errors = state.errors.slice(-200)
-      store.save(state)
-    })
+    void store
+      .withLock(() => {
+        const state = load()
+        state.errors.push({ at: Date.now(), message })
+        if (state.errors.length > 200) state.errors = state.errors.slice(-200)
+        store.save(state)
+      })
+      .catch(() => {
+        /* diagnostics must not take down a provider host */
+      })
   }
 
-  const spawnPush = createSpawnDeliveryHook(store, recordError)
+  const spawnPush =
+    process.env.OPENCOMMS_ALLOW_SPAWN === "1" && process.env.OPENCOMMS_NO_SPAWN !== "1"
+      ? createSpawnDeliveryHook(store, recordError)
+      : undefined
   const delivery = createDeliveryController({
     store,
     load,
     client,
     recordError,
-    spawnDelivery: (recipientSessionId) => spawnPush([recipientSessionId]),
+    ...(spawnPush ? { spawnDelivery: (recipientSessionId: string) => spawnPush([recipientSessionId]) } : {}),
   })
   void delivery
     .startupSweep()
@@ -130,7 +144,7 @@ export const OpenCommsPlugin: Plugin = async ({ client, project, directory, work
   }
 
   const requireMember = (state: State, sessionId: string): ToolResult | null => {
-    if (!isMember(state, sessionId)) {
+    if (!matchesHost(state, sessionId)) {
       return {
         ok: false,
         message: "This session is not linked to any OpenComms channel. Create or join a channel first.",
@@ -147,11 +161,22 @@ export const OpenCommsPlugin: Plugin = async ({ client, project, directory, work
    */
   const requireRootSession = async (sessionId: string): Promise<string | null> => {
     try {
-      const res = await client.session.get({ path: { id: sessionId } })
-      const parentID = res.data?.parentID
+      const res = await client.session.get({ path: { id: sessionId }, signal: AbortSignal.timeout(8000) })
+      const canonical = (path: string) => (process.platform === "win32" ? resolve(path).toLowerCase() : resolve(path))
+      if (
+        res.error != null ||
+        !res.data ||
+        res.data.id !== sessionId ||
+        res.data.projectID !== projectId ||
+        !res.data.directory ||
+        canonical(res.data.directory) !== canonical(directory)
+      ) {
+        return "Root-session verification failed. Check the native session, project and working directory before linking."
+      }
+      const parentID = res.data.parentID
       return assertNotChildSession(parentID, sessionId)
-    } catch (error) {
-      const msg = `Root-session lookup for ${sessionId} failed (${(error as Error).message}); refusing to link until the session can be verified as a root session. Retry shortly.`
+    } catch {
+      const msg = `Root-session lookup for ${sessionId} failed. Retry when the root session can be verified.`
       await store.withLock(() => {
         const state = load()
         state.errors.push({ at: Date.now(), message: msg })
@@ -165,7 +190,7 @@ export const OpenCommsPlugin: Plugin = async ({ client, project, directory, work
   const tools = {
     opencomms_create: tool({
       description:
-        "Create a NEW OpenComms channel and register the CURRENT session under the exact role label the user chose. There is no role allowlist: never rename, translate, or substitute that label. Use this ONLY when the user explicitly asks to create a new channel. Never call it as a fallback after a failed join; report the join error instead. The current session's real session id is taken from the tool execution context â€” no new session is created. Role instructions in `role_prompt` become the persistent per-session system instructions.",
+        "Create a NEW OpenComms channel and register the CURRENT session under the exact role label the user chose. There is no role allowlist: never rename, translate, or substitute that label. Use this ONLY when the user explicitly asks to create a new channel. Never call it as a fallback after a failed join; report the join error instead. The current session's real session id is taken from the tool execution context — no new session is created. Role instructions in `role_prompt` become the persistent per-session system instructions.",
       args: {
         channel: tool.schema.string().describe("Channel name (case-insensitive slug)."),
         role: tool.schema.string().describe(`User-chosen role label, unique within the channel. ${ROLE_RULES}`),
@@ -192,7 +217,7 @@ export const OpenCommsPlugin: Plugin = async ({ client, project, directory, work
         const role = normalizeRole(args.role)
         if (!role) return ROLE_RULES
         const rootReject = await requireRootSession(ctx.sessionID)
-        if (rootReject) return rootReject
+        if (rootReject) return JSON.stringify({ ok: false, message: rootReject })
         const result = await withLockedState(
           (state) =>
             createChannel(state, {
@@ -220,7 +245,7 @@ export const OpenCommsPlugin: Plugin = async ({ client, project, directory, work
 
     opencomms_join: tool({
       description:
-        "Join an existing OpenComms channel with the CURRENT session under the exact free role label the user chose. There is no role allowlist: never rename, translate, or substitute that label. The current session's real session id is taken from the tool execution context â€” no new session is created. If joining fails for any reason, STOP and report the exact error. Do not create another channel, change roles, replace, disconnect, or take over a member unless the user separately and explicitly instructs you to do so. Rejects joining the same session twice, using one session for two roles, replacing an existing member, full channels, child sessions, and sessions from incompatible projects or worktrees.",
+        "Join an existing OpenComms channel with the CURRENT session under the exact free role label the user chose. There is no role allowlist: never rename, translate, or substitute that label. The current session's real session id is taken from the tool execution context — no new session is created. If joining fails for any reason, STOP and report the exact error. Do not create another channel, change roles, replace, disconnect, or take over a member unless the user separately and explicitly instructs you to do so. Rejects joining the same session twice, using one session for two roles, replacing an existing member, full channels, child sessions, and sessions from incompatible projects or worktrees.",
       args: {
         channel: tool.schema.string().describe("Channel name (case-insensitive)."),
         role: tool.schema.string().describe(`User-chosen role label, unique within the channel. ${ROLE_RULES}`),
@@ -230,7 +255,7 @@ export const OpenCommsPlugin: Plugin = async ({ client, project, directory, work
         const role = normalizeRole(args.role)
         if (!role) return ROLE_RULES
         const rootReject = await requireRootSession(ctx.sessionID)
-        if (rootReject) return rootReject
+        if (rootReject) return JSON.stringify({ ok: false, message: rootReject })
         const result = await withLockedState(
           (state) =>
             joinChannel(state, {
@@ -266,7 +291,7 @@ export const OpenCommsPlugin: Plugin = async ({ client, project, directory, work
 
     opencomms_send: tool({
       description:
-        "Send a structured peer message on the current session's OpenComms channel. Queued and delivered when recipients are idle. On channels with more than one other member, target one member with `to` (session id or role label) or fan out with broadcast=true. Never auto-forwards assistant responses â€” only explicit calls to this tool cross sessions.",
+        "Send a structured peer message on the current session's OpenComms channel. Queued and delivered when recipients are idle. On channels with more than one other member, target one member with `to` (session id or role label) or fan out with broadcast=true. Never auto-forwards assistant responses — only explicit calls to this tool cross sessions.",
       args: {
         channel: tool.schema.string().describe("Channel name (case-insensitive)."),
         type: tool.schema
@@ -321,7 +346,7 @@ export const OpenCommsPlugin: Plugin = async ({ client, project, directory, work
           },
           (r) => r.ok === true,
         )
-        // Fire deliveries only AFTER the state lock is released â€”
+        // Fire deliveries only AFTER the state lock is released —
         // deliverPending acquires the lock itself and must never nest.
         if (result.ok) {
           notifyRecipients = ((result.data as { recipients?: string[] } | undefined)?.recipients ?? []).slice()
@@ -343,6 +368,8 @@ export const OpenCommsPlugin: Plugin = async ({ client, project, directory, work
         // Member-scoped: session ids are capability handles; the roster is not
         // handed to unlinked sessions. (The /OpenComms slash command keeps
         // the full project view.)
+        if (!matchesHost(state, ctx.sessionID))
+          return JSON.stringify(status({ ...state, channels: {} }, { session_id: ctx.sessionID }))
         return JSON.stringify(status(state, { channel: args.channel, session_id: ctx.sessionID }))
       },
     }),
@@ -370,6 +397,8 @@ export const OpenCommsPlugin: Plugin = async ({ client, project, directory, work
       },
       async execute(args, ctx: ToolContext) {
         const state = load()
+        if (!matchesHost(state, ctx.sessionID))
+          return JSON.stringify({ ok: false, message: "This session is not a member." })
         return JSON.stringify(history(state, { channel: args.channel, session_id: ctx.sessionID, limit: args.limit }))
       },
     }),
@@ -455,7 +484,7 @@ export const OpenCommsPlugin: Plugin = async ({ client, project, directory, work
 
     opencomms_kick: tool({
       description:
-        "Remove ANOTHER member from a channel. Only the channel coordinator (the first current member), not any particular role name, may do this. Kicking only severs the channel link â€” the kicked OpenCode session keeps running; it just stops receiving this channel's traffic and gets clean 'not a member' errors. Remaining members are notified with a system message. The channel survives even with one member and can be rejoined.",
+        "Remove ANOTHER member from a channel. Only the channel coordinator (the first current member), not any particular role name, may do this. Kicking only severs the channel link — the kicked OpenCode session keeps running; it just stops receiving this channel's traffic and gets clean 'not a member' errors. Remaining members are notified with a system message. The channel survives even with one member and can be rejoined.",
       args: {
         channel: tool.schema.string().describe("Channel name (case-insensitive)."),
         target_session_id: tool.schema.string().optional().nullable().describe("Session id of the member to remove."),
@@ -539,6 +568,8 @@ export const OpenCommsPlugin: Plugin = async ({ client, project, directory, work
         // Phase A (locked): build + persist the archive, then purge live state.
         const result = await store.withLock(() => {
           const state = load()
+          const blocked = requireMember(state, ctx.sessionID)
+          if (blocked) return blocked
           const built = buildSessionArchive(state, {
             channel: args.channel,
             session_id: ctx.sessionID,
@@ -592,7 +623,7 @@ export const OpenCommsPlugin: Plugin = async ({ client, project, directory, work
             result = { ok: false, message: `No saved session matches "${args.channel}".` }
             return
           }
-          if (!archive.members.some((m) => m.session_id === ctx.sessionID)) {
+          if (!archive.members.some((m) => linkedEndpoint(m, ctx.sessionID))) {
             result = {
               ok: false,
               message: `Only archived members may resume "${archive.name}" (you are not in the archived roster). Ask an archived member or the operator (opencomms session resume via CLI).`,
@@ -621,39 +652,19 @@ export const OpenCommsPlugin: Plugin = async ({ client, project, directory, work
       async execute(args, ctx: ToolContext) {
         const result = await store.withLock(() => {
           const state = load()
+          const blocked = requireMember(state, ctx.sessionID)
+          if (blocked) return blocked
           const decided = deleteSession(state, {
             channel: args.channel,
             session_id: ctx.sessionID,
             confirm: args.confirm === true,
           })
           if (!decided.ok) return decided
-          const phase = (decided.data as { phase: string; channel_id: string }).phase
-          const channelId = (decided.data as { phase: string; channel_id: string }).channel_id
-          if (phase === "live") {
-            const doomed = Object.values(state.messages).filter((m) => m.channel_id === channelId)
-            for (const m of doomed) {
-              delete state.messages[m.message_id]
-              delete state.delivered_to[m.message_id]
-            }
-            for (const key of Object.keys(state.queues)) {
-              const ids = state.queues[key] ?? []
-              const filtered = ids.filter((id) => !doomed.some((m) => m.message_id === id))
-              if (filtered.length !== ids.length) state.queues[key] = filtered
-            }
-            for (const [name, ch] of Object.entries(state.channels)) {
-              if (ch.id === channelId) delete state.channels[name]
-            }
-            store.save(state)
-            return {
-              ok: true,
-              message: `Session ${channelId} DELETED (live state purged; no archive existed for an active session).`,
-            } satisfies ToolResult
-          }
-          const removed = archives.delete(channelId)
-          return {
-            ok: removed,
-            message: removed ? `Archived session ${channelId} DELETED.` : `No archive found for ${channelId}.`,
-          } satisfies ToolResult
+          const { phase, channel_id } = decided.data as { phase: string; channel_id: string }
+          if (phase !== "live") return { ok: false, message: "Only the local operator may delete a saved archive." }
+          commitSessionSave(state, channel_id)
+          store.save(state)
+          return { ok: true, message: "Live session deleted." }
         })
         return JSON.stringify(result)
       },
@@ -673,7 +684,9 @@ export const OpenCommsPlugin: Plugin = async ({ client, project, directory, work
       async execute(args, ctx: ToolContext) {
         const mode = args.mode ?? "list"
         if (mode === "list") {
-          const all = archives.list()
+          const all = archives
+            .list(ctx.sessionID)
+            .filter((item) => archives.get(item.channel_id)?.members.some((m) => linkedEndpoint(m, ctx.sessionID)))
           return JSON.stringify({
             ok: true,
             message: `${all.length} archived session(s).`,
@@ -683,7 +696,7 @@ export const OpenCommsPlugin: Plugin = async ({ client, project, directory, work
         const byName = archives.findByName(args.channel ?? "")
         const archive = byName ?? archives.get(args.channel ?? "")
         if (!archive) return JSON.stringify({ ok: false, message: `No saved session matches "${args.channel ?? ""}".` })
-        if (!archive.members.some((m) => m.session_id === ctx.sessionID)) {
+        if (!archive.members.some((m) => linkedEndpoint(m, ctx.sessionID))) {
           return JSON.stringify({
             ok: false,
             message: `Only archived members may read "${archive.name}" (you are not in the archived roster).`,
@@ -726,8 +739,9 @@ export const OpenCommsPlugin: Plugin = async ({ client, project, directory, work
       if (!input.sessionID) return
       // The transform runs inside THIS server for THIS session - direct
       // ownership evidence, stronger than event inference.
-      delivery.markLocal(input.sessionID)
       const state = load()
+      if (!matchesHost(state, input.sessionID)) return
+      delivery.markBusy(input.sessionID)
       // A session may belong to multiple channels; inject one labeled section
       // per membership so roles/prompts never blur across channels.
       for (const info of memberInfosFor(state, input.sessionID)) {
@@ -737,55 +751,58 @@ export const OpenCommsPlugin: Plugin = async ({ client, project, directory, work
 
     event: async ({ event }) => {
       const e = event as Event
-      // Any session.* event on this bus proves the session is hosted on THIS
-      // server: register ownership before acting on the event.
-      if (e.type.startsWith("session.")) {
-        const props = e.properties as { sessionID?: string; info?: { id?: string } }
-        delivery.markLocal(props.info?.id ?? props.sessionID)
-      }
-      if (e.type === "session.idle") {
-        const sessionId = e.properties.sessionID
-        const linked = await store.withLock(() => {
-          const state = load()
-          if (!isMember(state, sessionId)) return false
-          clearStale(state, sessionId)
-          store.save(state)
-          return true
-        })
-        if (linked) void delivery.deliverPending(sessionId)
+      // Only an idle boundary grants a local delivery opportunity.
+      if (e.type === "server.instance.disposed") {
+        if (resolve(e.properties.directory) === resolve(directory)) delivery.dispose()
         return
       }
       if (e.type === "session.deleted") {
         const sessionId = e.properties.info.id
-        const linked = await store.withLock(() => {
+        if (e.properties.info.projectID !== projectId) return
+        delivery.forget(sessionId)
+        await store.withLock(() => {
           const state = load()
-          if (!isMember(state, sessionId)) return false
+          if (!matchesHost(state, sessionId)) return
           markStale(state, sessionId)
           store.save(state)
-          return true
         })
-        void linked
         return
       }
-      if (e.type === "session.status") {
-        const sessionId = e.properties.sessionID
-        if (e.properties.status.type === "idle") {
-          const linked = await store.withLock(() => {
-            const state = load()
-            if (!isMember(state, sessionId)) return false
-            clearStale(state, sessionId)
-            store.save(state)
-            return true
-          })
-          if (linked) void delivery.deliverPending(sessionId)
+      if (e.type !== "session.idle" && e.type !== "session.status") return
+      const sessionId = e.properties.sessionID
+      if (e.type === "session.status" && e.properties.status.type !== "idle") {
+        if (matchesHost(load(), sessionId)) delivery.markBusy(sessionId)
+        return
+      }
+      const current = load()
+      if (!matchesHost(current, sessionId)) return
+      delivery.markIdle(sessionId)
+      if (Object.values(current.channels).some((c) => c.members.some((m) => m.session_id === sessionId && m.stale))) {
+        if (await requireRootSession(sessionId)) {
+          delivery.forget(sessionId)
+          return
         }
-        return
+        await store.withLock(() => {
+          const state = load()
+          if (
+            !matchesHost(state, sessionId) ||
+            !Object.values(state.channels).some((c) => c.members.some((m) => m.session_id === sessionId && m.stale))
+          )
+            return
+          clearStale(state, sessionId)
+          store.save(state)
+        })
       }
+      await delivery.deliverPending(sessionId)
     },
 
     "command.execute.before": async (input, output) => {
       if (input.command !== "OpenComms") return
       const sub = slashSub(input.arguments)
+      if (!["create", "join"].includes(sub) && !matchesHost(load(), input.sessionID)) {
+        output.parts.push({ type: "text", text: "OpenComms: Join a channel with this host session first." } as never)
+        return
+      }
       const { params, rest } = extractSlashArgs(input.arguments)
       const channel = params["channel"]
       const roleRaw = params["as"]
@@ -842,7 +859,7 @@ export const OpenCommsPlugin: Plugin = async ({ client, project, directory, work
           break
         }
         case "status":
-          result = status(load(), { channel })
+          result = status(load(), { channel, session_id: input.sessionID })
           break
         case "pause":
         case "resume":
@@ -866,11 +883,14 @@ export const OpenCommsPlugin: Plugin = async ({ client, project, directory, work
           let notifyRecipients: string[] = []
           result = await store.withLock(() => {
             const state = load()
+            const target = uniqueTarget(
+              Object.values(state.channels).find((c) => c.name === channel?.toLowerCase())?.members ?? [],
+              params.target ?? "",
+            )
             const r = kickChannel(state, {
               channel: channel ?? "",
               session_id: input.sessionID,
-              target_session_id: params["target"] ?? null,
-              target_role: params["target"] ?? null,
+              target_session_id: target?.session_id ?? null,
             })
             if (r.ok) {
               notifyRecipients = (

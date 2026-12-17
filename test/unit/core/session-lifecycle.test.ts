@@ -231,7 +231,14 @@ test("24: deletion is destructive and gated on confirm; archive is removed", asy
     assert.equal(refused.ok, false)
     assert.match(refused.message, /confirm/)
     // Operator (no session id) may delete a SAVED session's archive.
-    const decided = deleteSession(state, { channel: archive.channel_id, session_id: null, confirm: true })
+    const peer = deleteSession(state, { channel: archive.channel_id, session_id: "outsider", confirm: true })
+    assert.equal(peer.ok, false)
+    const decided = deleteSession(state, {
+      channel: archive.channel_id,
+      session_id: null,
+      confirm: true,
+      operator: true,
+    })
     assert.equal(decided.ok, true)
     assert.equal((decided.data as { phase: string }).phase, "archive")
     assert.equal(archives.delete(archive.channel_id), true)

@@ -23,7 +23,9 @@ async function makeHarness(): Promise<Harness> {
   const hooks = (await (OpenCommsPlugin as (input: unknown) => Promise<unknown>)({
     client: {
       session: {
-        get: async () => ({ data: { id: SESSION_A, parentID: undefined } }),
+        get: async ({ path }: { path: { id: string } }) => ({
+          data: { id: path.id, projectID: PROJECT_ID, directory: dir, parentID: undefined },
+        }),
         prompt: async () => ({ data: null }),
       },
     },
@@ -58,6 +60,38 @@ test("opencomms_status tool scopes the roster to the calling session", async () 
     assert.equal(outsider.data?.channels?.length ?? 0, 0, "non-member must not see the roster")
   } finally {
     h.cleanup()
+  }
+})
+
+test("a missing, errored, child, cross-project or mismatched SDK row cannot be registered", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "oc-plugin-check-"))
+  try {
+    const row = { id: SESSION_A, projectID: PROJECT_ID, directory: dir }
+    for (const res of [
+      {},
+      { error: {}, data: row },
+      { data: { ...row, parentID: "parent" } },
+      { data: { ...row, id: SESSION_B } },
+      { data: { ...row, projectID: "foreign" } },
+      { data: { ...row, directory: join(dir, "elsewhere") } },
+    ]) {
+      const hooks = (await (OpenCommsPlugin as (i: unknown) => Promise<unknown>)({
+        client: { session: { get: async () => res } },
+        project: { id: PROJECT_ID },
+        directory: dir,
+        worktree: dir,
+      })) as { tool: ToolMap }
+      const result = JSON.parse(
+        await hooks.tool.opencomms_create!.execute(
+          { channel: "verify", role: "Lead", role_prompt: "p" } as never,
+          { sessionID: SESSION_A } as never,
+        ),
+      )
+      assert.equal(result.ok, false)
+      assert.match(result.message, /root|child/i)
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
   }
 })
 

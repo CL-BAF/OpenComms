@@ -83,7 +83,8 @@ test("GUI: create â†’ list shows the empty active session; join-command is 
     }
     assert.equal(cmd.ok, true)
     assert.match(cmd.data.command, /opencomms_join\(channel="billing-v2"/)
-    assert.match(cmd.data.command, /spawn_push=true/)
+    assert.match(cmd.data.command, /opencomms_join/)
+    assert.doesNotMatch(cmd.data.command, /spawn_push/)
   })
 })
 
@@ -316,7 +317,7 @@ test("join-command helper: real commands per host, fail-closed unknown host", ()
   const oc = joinCommandFor("My-Feature", "opencode")
   assert.ok(!("error" in oc) && oc.command.includes("Channel=my-feature"), "names are normalized")
   const cc = joinCommandFor("lab", "claude-code")
-  assert.ok(!("error" in cc) && cc.command.includes("spawn_push=true"))
+  assert.ok(!("error" in cc) && cc.command.includes("opencomms_join") && !cc.command.includes("spawn_push"))
   const bad = joinCommandFor("lab", "telepathy")
   assert.ok("error" in bad)
 })
@@ -348,7 +349,17 @@ test("P0 repro: GUI-created empty session joined by an MCP-style caller (sentine
 
 test("P0: empty operator session ADOPTS the first joiner's real host identity; later joiners compare strictly", () => {
   const state = emptyState()
-  createSessionAsOperator(state, { channel: "adopt", project_id: "gui-local-project", worktree: "C:\\gui" })
+  createSessionAsOperator(state, { channel: "adopt", project_id: "gui-local-project", worktree: "C:\\real\\worktree" })
+  const wrongTree = joinChannel(state, {
+    channel: "adopt",
+    role: "Builder",
+    role_prompt: "p",
+    session_id: "u_front",
+    project_id: "other",
+    worktree: "C:\\gui",
+  })
+  assert.equal(wrongTree.ok, false)
+  assert.equal(state.channels.adopt!.project_id, "gui-local-project")
   const first = joinChannel(state, {
     channel: "adopt",
     role: "Builder",

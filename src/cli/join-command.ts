@@ -14,6 +14,8 @@ export interface JoinCommandResult {
 export function joinCommandFor(sessionName: string, host: string = "opencode"): JoinCommandResult | { error: string } {
   const name = normalizeChannelName(sessionName)
   if (!name) return { error: "Session name is required." }
+  if (!/^[a-z0-9][a-z0-9_-]{0,63}$/.test(name) || name === "constructor" || name === "prototype")
+    return { error: "Invalid session name." }
   const hostId = host.toLowerCase()
   switch (hostId) {
     case "opencode":
@@ -26,13 +28,13 @@ export function joinCommandFor(sessionName: string, host: string = "opencode"): 
       return {
         host: hostId,
         where: "Inside a Claude Code session (MCP tool call by the agent)",
-        command: `opencomms_join(channel="${name}", role="<role>", role_prompt="...", spawn_push=true)`,
+        command: `opencomms_join(channel="${name}", role="<role>", role_prompt="...")`,
       }
     case "codex":
       return {
         host: hostId,
         where: "Inside a Codex session (MCP tool call by the agent)",
-        command: `opencomms_join(channel="${name}", role="<role>", role_prompt="...", spawn_push=true)`,
+        command: `opencomms_join(channel="${name}", role="<role>", role_prompt="...")`,
       }
     case "claude-desktop":
       return {
