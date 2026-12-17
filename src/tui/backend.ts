@@ -104,6 +104,11 @@ export function revision(project: string, integrations: boolean) {
       ".codex/config.toml",
       ".gemini/settings.json",
       ".opencomms/opencomms-mcp.mjs",
+      ".opencomms/profiles/opencomms-mcp.mjs",
+      ".opencomms/pins",
+      ".opencomms/member-pin.json",
+      ".opencomms/owned-files/manual-mcp.json",
+      ".opencomms/owned-files/shared-mcp.json",
       ".opencomms/gemini-cli-hooks.mjs",
       ".opencomms/claude-code-hooks.mjs",
       "opencode.json",
@@ -118,7 +123,9 @@ export function revision(project: string, integrations: boolean) {
     .map((path) => {
       try {
         const file =
-          path === ".opencomms/archives" ? dirname(projectFile(project, path + "/.probe")) : projectFile(project, path)
+          path === ".opencomms/archives" || path === ".opencomms/pins"
+            ? dirname(projectFile(project, path + "/.probe"))
+            : projectFile(project, path)
         const stat = lstatSync(file, { bigint: true, throwIfNoEntry: false })
         return stat ? [stat.ino, stat.size, stat.mtimeNs, stat.ctimeNs].join("/") : "-"
       } catch {

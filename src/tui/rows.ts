@@ -404,14 +404,23 @@ function integrationRows(data: Snapshot) {
     const application = text(guide.application, text(onboarding.application))
     const runtime = stage(stages.runtime_reachable, "reachable", "unavailable", onboarding.connection)
     const id = key(host ?? guide, "id")
+    const local = object(guide.project_preparation)
+    const status = (field: string) => text(local[field]).replaceAll("_", " ")
     return row(
       id,
       text(host?.name, text(guide.name)),
-      application + " · " + runtime,
+      local.status ? "Local profile · " + status("status") : application + " · " + runtime,
       text(host?.status, text(guide.mode)),
       host ?? { id, mode: guide.mode },
       () => [
         "Mode · " + text(guide.mode) + "   " + text(guide.transport, ""),
+        ...(local.status
+          ? [
+              "Local profile · " + status("status"),
+              "Member pin · " + status("member") + "   Server file · " + status("server"),
+              "These checks cover the client type. Confirm your member ID separately.",
+            ]
+          : []),
         "Application · " + application,
         ...(host ? ["Files · " + text(host.status) + "   version · " + text(host.installedVersion)] : []),
         "Configuration detected · " + on(stages.configuration_detected),
