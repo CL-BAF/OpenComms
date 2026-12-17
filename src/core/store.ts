@@ -154,6 +154,7 @@ export function isValidEnvelope(msg: unknown, id: string): boolean {
     Number(msg.attempts) >= 0 &&
     typeof msg.delivery_status === "string" &&
     messageStatuses.has(msg.delivery_status) &&
+    (msg.delivery_recovered === undefined || msg.delivery_recovered === true) &&
     (msg.sender_endpoint === undefined || (msg.operator_origin === undefined && hexId(msg.sender_endpoint, 64))) &&
     (msg.addressed_membership === undefined || hexId(msg.addressed_membership, 32)) &&
     (msg.delivery_recipient === undefined || hexId(msg.delivery_recipient, 64)) &&
@@ -539,6 +540,7 @@ export class StateStore {
         for (const msg of Object.values(state.messages)) {
           if (msg.delivery_status === "pending" || msg.delivery_status === "in_flight") {
             msg.delivery_status = "uncertain"
+            msg.delivery_recovered = true
             delete msg.delivery_owner_pid
             delete state.delivered_to[msg.message_id]
             msg.delivery_error = "Restored from backup. Check the recipient before replay."

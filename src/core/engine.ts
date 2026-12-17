@@ -1453,6 +1453,7 @@ export function resolveUncertainDelivery(
   } else if (input.decision === "reject") msg.delivery_status = "rejected"
   else return fail("Select accepted, retry or reject.")
   delete msg.delivery_error
+  msg.delivery_recovered = true
   state.errors.push({ at: Date.now(), message: `Operator resolved ${msg.message_id} as ${input.decision}.` })
   state.errors = state.errors.slice(-200)
   return ok("Delivery decision recorded.", { message_id: msg.message_id, delivery_status: msg.delivery_status })

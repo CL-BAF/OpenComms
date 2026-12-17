@@ -146,6 +146,36 @@ test("reusing an OpenComms member ID does not transfer an uncertain delivery to 
   assert.ok(!state.queues.reader?.includes(id))
 })
 
+test("restored mail retains its recovery marker after retry and error rotation without inventing attempts", async (t) => {
+  const { store, state, id } = conversation(t)
+  store.save(state)
+  assert.equal(state.messages[id]!.delivery_recovered, undefined)
+  const backup = "state.backup.json"
+  writeFileSync(join(store.dir, backup), readFileSync(store.file))
+  await store.restore(backup)
+  const restored = store.load()
+  assert.equal(restored.messages[id]!.delivery_recovered, true)
+  assert.equal(restored.messages[id]!.delivery_status, "uncertain")
+  assert.equal(restored.messages[id]!.attempts, 0)
+  // Previous versions may have stored the uncertain outcome without the new marker.
+  delete restored.messages[id]!.delivery_recovered
+  assert.equal(resolveUncertainDelivery(restored, { message_id: id, decision: "retry", confirm: false }).ok, false)
+  assert.equal(restored.messages[id]!.delivery_recovered, undefined)
+  assert.ok(resolveUncertainDelivery(restored, { message_id: id, decision: "retry", confirm: true }).ok)
+  restored.errors = []
+  store.save(restored)
+  const current = store.load()
+  assert.deepEqual(current.queues.reader, [id])
+  const mail = current.messages[id]!
+  assert.equal(mail.attempts, 0)
+  assert.equal(mail.delivery_status, "pending")
+  assert.equal(mail.delivery_error, undefined)
+  assert.equal(mail.delivery_recovered, true)
+  Object.assign(mail, { delivery_recovered: false })
+  assert.throws(() => store.save(current))
+  assert.equal(store.load().messages[id]!.delivery_recovered, true)
+})
+
 test("a restored member row conflicting with the native pin cannot consume private hook context", async (t) => {
   const { dir, store, state, id } = conversation(t)
   store.save(state)

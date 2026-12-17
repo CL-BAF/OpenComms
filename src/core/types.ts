@@ -53,6 +53,8 @@ export interface MessageEnvelope {
   addressed_membership?: string
   delivery_started_at?: number
   delivery_error?: string
+  /** Restored unresolved work or an operator decision. A zero attempt count no longer proves a pristine queue entry. */
+  delivery_recovered?: true
   message_id: string
   channel_id: string
   sender_session_id: string
