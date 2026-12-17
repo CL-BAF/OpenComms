@@ -29,7 +29,7 @@ interface Lease {
 const context = new AsyncLocalStorage<Lease>()
 const stat = (file: string) => lstatSync(file, { bigint: true, throwIfNoEntry: false })
 // On Windows libuv can report dev=0 for lstat but a volume ID for fstat.
-const sameFile = (a: BigIntStats, b?: BigIntStats) =>
+export const sameFile = (a: BigIntStats, b?: BigIntStats) =>
   b !== undefined &&
   b.isFile() &&
   (process.platform === "win32" || a.dev === b.dev) &&

@@ -15,10 +15,19 @@ export interface OrchestratorToolDeps {
   admin: boolean
 }
 
+type TaskIdentity = { session_id: string; host_session_id: string | null; channels?: { id: string; name: string }[] }
+function owns(task: TaskRecord, identity: TaskIdentity): boolean {
+  return (
+    task.recipient_session_id === identity.session_id &&
+    (!identity.channels ||
+      identity.channels.some((c) => c.name === task.channel && !!task.channel_id && c.id === task.channel_id))
+  )
+}
+
 export function orchestratorTools(
   api: OrchestratorApi,
   admin: boolean,
-  taskIdentity?: () => { session_id: string; host_session_id: string | null } | null,
+  taskIdentity?: () => TaskIdentity | null,
 ): Array<McpToolDef> {
   const tools: Array<McpToolDef> = []
 
@@ -53,9 +62,7 @@ export function orchestratorTools(
           ok: false,
           message: "Task reads require a pinned live channel member; repair or rejoin this integration.",
         })
-      const tasks = (result.data as { tasks: TaskRecord[] }).tasks.filter(
-        (t) => t.recipient_session_id === identity.session_id || t.recipient_session_id === identity.host_session_id,
-      )
+      const tasks = (result.data as { tasks: TaskRecord[] }).tasks.filter((t) => owns(t, identity))
       return toPayload({ ...result, data: { tasks } })
     },
   })
@@ -69,11 +76,7 @@ export function orchestratorTools(
       if (!result.ok) return toPayload(result)
       const identity = taskIdentity?.()
       const task = (result.data as { task: TaskRecord }).task
-      if (
-        !admin &&
-        (!identity ||
-          (task.recipient_session_id !== identity.session_id && task.recipient_session_id !== identity.host_session_id))
-      )
+      if (!admin && (!identity || !owns(task, identity)))
         return toPayload({
           ok: false,
           message: "This task belongs to another endpoint; task transcripts are member-scoped.",
@@ -113,10 +116,7 @@ export function orchestratorTools(
       const result = api.getTask(id)
       if (!result.ok) return toPayload(result)
       const task = (result.data as { task: TaskRecord }).task
-      if (
-        !task.owner ||
-        (task.recipient_session_id !== identity.session_id && task.recipient_session_id !== identity.host_session_id)
-      )
+      if (!task.owner || !owns(task, identity))
         return toPayload({ ok: false, message: "This task is not assigned to the pinned endpoint." })
       return toPayload(
         await api.transitionTask(id, {
@@ -271,7 +271,24 @@ export function orchestratorTools(
     },
   })
 
-  return tools
+  const scoped = new Set([
+    "opencomms_agent_list",
+    "opencomms_agent_status",
+    "opencomms_node_list",
+    "opencomms_events_list",
+  ])
+  return tools.map((tool) =>
+    admin || !scoped.has(tool.name)
+      ? tool
+      : {
+          ...tool,
+          async execute(args) {
+            if (!taskIdentity?.())
+              return toPayload({ ok: false, message: "A current pinned channel member is required." })
+            return tool.execute(args)
+          },
+        },
+  )
 }
 
 function toPayload(result: ApiResult): ToolPayload {

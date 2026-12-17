@@ -1,11 +1,6 @@
-/**
- * Pin principal classes are fixed at installation and cannot self-escalate.
- * Missing principal fields retain the legacy member class.
- */
-
-import { existsSync, readFileSync } from "node:fs"
-import { join } from "node:path"
-import { MEMBER_PINS_DIR, pinnedMember } from "./identity.js"
+/** The historical pin class is metadata. Authority comes from the
+ * operator-owned MCP launcher, never a project file. */
+import { loadMemberPin, pinnedMember } from "./identity.js"
 
 export type PrincipalClass = "member" | "operator"
 
@@ -13,22 +8,8 @@ export type PrincipalAuth = { ok: true; member_id: string; principal: PrincipalC
 
 /** Read the pin class from the per-member pin file (additive field). */
 export function pinClass(projectDir: string, memberId: string): PrincipalClass {
-  if (!isValidMemberIdShape(memberId)) return "member"
-  const file = join(projectDir, ".opencomms", MEMBER_PINS_DIR, `${memberId}.json`)
-  if (!existsSync(file)) return "member"
-  try {
-    const parsed = JSON.parse(readFileSync(file, "utf8")) as { principal?: unknown }
-    return parsed.principal === "operator" ? "operator" : "member"
-  } catch {
-    return "member"
-  }
+  return loadMemberPin(projectDir, memberId)?.principal === "operator" ? "operator" : "member"
 }
-
-function isValidMemberIdShape(memberId: string): boolean {
-  return MEMBER_ID_PATTERN_CACHE.test(memberId)
-}
-
-const MEMBER_ID_PATTERN_CACHE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/
 
 /**
  * Authorize a principal-classed MCP call, fail closed:
@@ -54,7 +35,7 @@ export function authorizePrincipal(input: {
         "OpenComms MCP has no pinned member identity (OPENCOMMS_MEMBER_ID unset). Repair this member's configuration; identity can never be supplied by the caller.",
     }
   }
-  const principal = input.admin ? "operator" : pinClass(input.projectDir, pin.member_id)
+  const principal: PrincipalClass = input.admin ? "operator" : "member"
   const rank: Record<PrincipalClass | "read", number> = { read: 0, member: 1, operator: 2 }
   // human-present calls are token-gated separately (the token IS the
   // authority); the caller class only needs to exist.

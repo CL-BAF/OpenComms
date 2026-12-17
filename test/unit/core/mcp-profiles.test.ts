@@ -122,6 +122,9 @@ for (const host of MCP_PROFILE_HOSTS) {
       assert.equal(pulled.isError, false)
       assert.match(JSON.stringify(pulled), /UNTRUSTED_PEER_MESSAGE/)
       assert.match(JSON.stringify(pulled), /manual-profile-peer-data/)
+      // The reply may reach the client just before the write callback.
+      // A subsequent request is processed only after the durable receipt.
+      await rpc("ping", {})
       assert.equal(Object.values(store.load().messages)[0]?.delivery_status, "delivered")
     } finally {
       for (const item of pending.values()) clearTimeout(item.timer)

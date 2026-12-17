@@ -5,7 +5,8 @@ import { pathToFileURL } from "node:url"
 import { McpStdioServer } from "./server.js"
 import { buildMcpToolDefs } from "./opencomms-tools.js"
 import { orchestratorTools } from "./orchestrator-tools.js"
-import { pinnedMember } from "./identity.js"
+import { authorizeMember, pinnedMember, matchesProjectPin, hostSessionId } from "./identity.js"
+import { FALLBACK_VERSION } from "../version-constants.js"
 import { StateStore } from "../core/store.js"
 import { ArchiveStore } from "../core/archive.js"
 import { createSpawnDeliveryHook } from "../hosts/spawn-delivery.js"
@@ -15,11 +16,13 @@ import type { State, ToolResult } from "../core/types.js"
 export function serve(opts: { projectDir: string; host: string; admin: boolean }): void {
   const store = new StateStore(resolve(opts.projectDir))
   const projectId = process.env["OPENCOMMS_PROJECT_ID"] ?? "local-project"
-  // Spawn-push: hosts with a documented non-interactive resume (claude-code,
-  // codex) enable real push delivery from this member. Disabled for
-  // desktop-facing/web-facing instances via OPENCOMMS_NO_SPAWN=1.
+  const pin = pinnedMember()
+  const trusted = () => !!pin && matchesProjectPin(opts.projectDir, pin.member_id, opts.host, hostSessionId(opts.host))
+  const admin = opts.admin && trusted() && !["claude-desktop", "chatgpt"].includes(opts.host)
   const spawnDelivery =
-    process.env["OPENCOMMS_NO_SPAWN"] === "1"
+    !["claude-code", "codex"].includes(opts.host) ||
+    process.env.OPENCOMMS_ALLOW_SPAWN !== "1" ||
+    process.env.OPENCOMMS_NO_SPAWN === "1"
       ? undefined
       : createSpawnDeliveryHook(store, (message) => {
           void store
@@ -38,7 +41,7 @@ export function serve(opts: { projectDir: string; host: string; admin: boolean }
       store,
       {
         host: opts.host,
-        admin: opts.admin,
+        admin,
         projectId,
         worktree: resolve(opts.projectDir),
         spawnDelivery,
@@ -56,19 +59,32 @@ export function serve(opts: { projectDir: string; host: string; admin: boolean }
       },
     ),
     // Operator tools require --admin; human-present tools remain confirm-token gated.
-    ...orchestratorTools(buildOrchestratorApi(resolve(opts.projectDir), store), opts.admin, () => {
-      const pin = pinnedMember()
-      if (!pin) return null
-      const member = Object.values(store.load().channels)
-        .flatMap((c) => c.members)
-        .find((m) => m.session_id === pin.member_id && !m.stale)
-      return member ? { session_id: member.session_id, host_session_id: member.host_session_id ?? null } : null
-    }),
+    ...orchestratorTools(buildOrchestratorApi(resolve(opts.projectDir), store), admin, () => {
+      const state = store.load()
+      const auth = authorizeMember(state, process.env, opts.host, resolve(opts.projectDir))
+      if (!auth.ok) return null
+      return {
+        session_id: auth.member_id,
+        host_session_id: hostSessionId(opts.host),
+        channels: Object.values(state.channels)
+          .filter((c) => c.members.some((m) => m.session_id === auth.member_id))
+          .map((c) => ({ name: c.name, id: c.id })),
+      }
+    }).map((tool) => ({
+      ...tool,
+      execute: async (args: Record<string, unknown>) => {
+        if (!trusted())
+          return {
+            isError: true,
+            text: JSON.stringify({ ok: false, message: "Repair the project pin and reconnect this integration." }),
+          }
+        return tool.execute(args)
+      },
+    })),
   ]
-  const server = new McpStdioServer({ name: "opencomms", version: "2.0.0", tools })
-  const pin = pinnedMember()
+  const server = new McpStdioServer({ name: "opencomms", version: FALLBACK_VERSION, tools })
   server.log(
-    `ready (pinned: ${pin ? "yes" : "NO — tools will deny"}, host: ${opts.host}, admin: ${opts.admin ? "yes" : "no"}, spawn-push: ${spawnDelivery ? "on" : "off"}, project: ${opts.projectDir})`,
+    `ready (pinned: ${pin ? "yes" : "NO — tools will deny"}, host: ${opts.host}, admin: ${admin ? "yes" : "no"}, spawn-push: ${spawnDelivery ? "on" : "off"})`,
   )
   server.listen()
 }

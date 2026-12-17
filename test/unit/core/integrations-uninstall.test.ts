@@ -239,7 +239,11 @@ test("codex uninstall: orphan env block is fully removed (no reinstall ghost)", 
   const dir = mkTmp("oc-un-cxorph-")
   try {
     mkdirSync(join(dir, ".codex"), { recursive: true })
-    writeFileSync(join(dir, ".codex", "config.toml"), '[mcp_servers.opencomms.env]\nX = "1"\n', "utf8")
+    writeFileSync(
+      join(dir, ".codex", "config.toml"),
+      '[mcp_servers.opencomms.env]\nOPENCOMMS_MEMBER_ID = "sess_x"\n',
+      "utf8",
+    )
     const removed = await uninstall(codexAdapter, mkCtx(dir))
     assert.equal(removed.ok, true)
     assert.ok(!readFileSync(join(dir, ".codex", "config.toml"), "utf8").includes("opencomms"))

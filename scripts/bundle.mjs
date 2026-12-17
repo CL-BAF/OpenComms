@@ -4,6 +4,7 @@
  * Node. This avoids a Windows/esbuild 0.28 entry-path quirk seen when the
  * workspace is under a protected Desktop parent directory.
  */
+import { createRequire } from "node:module"
 import { build } from "esbuild"
 import { existsSync, readFileSync } from "node:fs"
 import { dirname, extname, isAbsolute, join, resolve } from "node:path"
@@ -17,6 +18,7 @@ const outfile = resolve(value("--outfile", ""))
 const format = value("--format", "esm")
 if (!entry || !outfile || !existsSync(entry)) throw new Error("bundle.mjs requires an existing --entry and --outfile")
 
+const require = createRequire(import.meta.url)
 const extensions = [".ts", ".tsx", ".js", ".mjs", ".cjs"]
 const resolveFile = (candidate) => {
   if (existsSync(candidate)) return candidate
@@ -44,6 +46,7 @@ await build({
       name: "opencomms-source-files",
       setup(buildApi) {
         buildApi.onResolve({ filter: /.*/ }, (args) => {
+          if (args.path === "toml") return { path: require.resolve("toml") }
           if (args.path.startsWith("node:") || (!args.path.startsWith(".") && !isAbsolute(args.path))) {
             return { path: args.path, external: true }
           }

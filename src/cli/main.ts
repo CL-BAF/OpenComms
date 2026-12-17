@@ -1,11 +1,12 @@
-﻿/** Shared CLI entry point. Diagnostics summarize identities and never print secrets. */
+#!/usr/bin/env node
+/** Shared CLI entry point. Diagnostics summarize identities and never print secrets. */
 
-import { existsSync, readFileSync, writeFileSync, mkdirSync, appendFileSync, unlinkSync, statSync } from "node:fs"
+import { existsSync, mkdirSync, appendFileSync, statSync, realpathSync } from "node:fs"
 import { join, resolve, dirname } from "node:path"
-import { tmpdir } from "node:os"
-import { execFileSync, spawn, spawnSync } from "node:child_process"
+import { execFileSync, spawn } from "node:child_process"
 import { isSea } from "node:sea"
 import { installClaudeCode, registerProjectMember } from "../adapters/claude-code/install.js"
+import { uninstallCodex } from "../integrations/adapters/codex.js"
 import { installCodex, detectCodex } from "../adapters/codex/install.js"
 import { buildDesktopBundle, DESKTOP_CAPABILITIES } from "../adapters/claude-desktop/package.js"
 import { scaffoldChatGptIntegration, detectChatGptDesktop } from "../adapters/chatgpt/install.js"
@@ -18,8 +19,7 @@ import { initialWorkspaceProject, workspaceConfigDir } from "../gui/workspace.js
 import { SCHEMA_VERSION } from "../core/types.js"
 import { listMemberPins, loadProjectPin } from "../mcp/identity.js"
 import { joinCommandFor } from "./join-command.js"
-import { WIZARD_PS1 } from "./wizard.js"
-import { iconIcoBytes } from "./icon-base64.js"
+import { launchWindowsWizard } from "./wizard.js"
 import { updateCommand } from "./update.js"
 import { runAgentCommand } from "./agent.js"
 import {
@@ -36,7 +36,8 @@ import { VERSION } from "../version.js"
 import { doctorReport } from "./doctor.js"
 import { runBridge } from "../orchestrator/bridge.js"
 import { createDefaultManager } from "../integrations/registry.js"
-import { sharedMcpBundleInUse } from "../integrations/shared-artifacts.js"
+import { uninstallClaudeCode } from "../integrations/adapters/claude-code.js"
+import { hostSessionId } from "../mcp/identity.js"
 import { createMcpProfile, MCP_PROFILE_HOSTS } from "../integrations/mcp-profiles.js"
 
 function flagValue(tokens: string[], name: string): string | undefined {
@@ -220,7 +221,7 @@ function fmtDoctor(projectDir: string): CliResult {
     `  Node identity: ${
       existsSync(join(resolve(projectDir), ".opencomms", "node-identity", "node-keypair.json"))
         ? "keypair present (enrolled or enrollable)"
-        : "no keypair — run `opencomms daemon enroll --code <CODE> --name <label>` to enroll as a remote node"
+        : "no keypair. Remote daemon enrollment is unavailable in this build."
     }`,
   )
   lines.push(
@@ -341,7 +342,7 @@ function runInstall(host: string | undefined, projectDir: string): CliResult {
     }
     case "chatgpt": {
       const report = scaffoldChatGptIntegration(projectDir)
-      return ok(
+      return (report.ok ? ok : fail)(
         [
           "ChatGPT integration scaffold (EXPERIMENTAL):",
           ...report.filesWritten.map((f) => `  wrote ${f.path} (${f.purpose})`),
@@ -362,100 +363,12 @@ function runUninstall(host: string | undefined, projectDir: string): CliResult {
       return fail("Gemini uninstall uses the async integration manager (CLI main handles this).")
     }
     case "claude-code": {
-      // Remove ONLY OpenComms entries; never touch unrelated config.
-      const target = resolve(projectDir)
-      const settingsPath = join(target, ".claude", "settings.json")
-      let removed = false
-      if (existsSync(settingsPath)) {
-        const raw = JSON.parse(readFileSync(settingsPath, "utf8")) as { hooks?: Record<string, unknown> }
-        if (raw.hooks) {
-          let changedAny = false
-          for (const event of Object.keys(raw.hooks)) {
-            const entries = raw.hooks[event]
-            if (Array.isArray(entries)) {
-              const filtered = entries.filter((e) => !JSON.stringify(e).includes("claude-code-hooks.mjs"))
-              if (filtered.length !== entries.length) {
-                raw.hooks[event] = filtered
-                removed = true
-                changedAny = true
-              }
-            }
-          }
-          for (const event of Object.keys(raw.hooks)) {
-            if (Array.isArray(raw.hooks[event]) && (raw.hooks[event] as unknown[]).length === 0) {
-              delete raw.hooks[event]
-              changedAny = true
-            }
-          }
-          if (Object.keys(raw.hooks).length === 0) delete raw.hooks
-          if (changedAny) writeFileSync(settingsPath, JSON.stringify(raw, null, 2) + "\n", "utf8")
-        }
-      }
-      const mcpJsonPath = join(target, ".mcp.json")
-      if (existsSync(mcpJsonPath)) {
-        const mcpConfig = JSON.parse(readFileSync(mcpJsonPath, "utf8")) as { mcpServers?: Record<string, unknown> }
-        if (mcpConfig.mcpServers && "opencomms" in mcpConfig.mcpServers) {
-          delete mcpConfig.mcpServers["opencomms"]
-          if (Object.keys(mcpConfig.mcpServers).length === 0) delete mcpConfig.mcpServers
-          writeFileSync(mcpJsonPath, JSON.stringify(mcpConfig, null, 2) + "\n", "utf8")
-          removed = true
-        }
-      }
-      for (const bundle of ["claude-code-hooks.mjs", "opencomms-mcp.mjs"]) {
-        if (bundle === "opencomms-mcp.mjs" && sharedMcpBundleInUse(target, "claude-code")) continue
-        const bundlePath = join(target, ".opencomms", bundle)
-        if (existsSync(bundlePath)) {
-          try {
-            unlinkSync(bundlePath)
-            removed = true
-          } catch {
-            /* best effort; report continues */
-          }
-        }
-      }
-      return ok(
-        removed
-          ? "OpenComms integration removed (hooks, .mcp.json entry, copied bundles). Other config untouched. NOTE: .opencomms/state.json and pins are shared project state and were NOT removed."
-          : "No OpenComms integration found (nothing to remove).",
-      )
+      const report = uninstallClaudeCode(projectDir)
+      return (report.ok ? ok : fail)([...report.actions, ...report.warnings].join("\n"))
     }
     case "codex": {
-      // Remove server headers and their nested env tables together.
-      const configPath = join(resolve(projectDir), ".codex", "config.toml")
-      if (!existsSync(configPath)) return ok("No Codex config present.")
-      const toml = readFileSync(configPath, "utf8")
-      const sectionRe = /^\[mcp_servers\.opencomms(?:\.[^\]]*)?\]$/gm
-      if (!sectionRe.test(toml)) return ok("No opencomms section in config.toml.")
-      sectionRe.lastIndex = 0
-      const cuts: Array<[number, number]> = []
-      for (let m = sectionRe.exec(toml); m !== null; m = sectionRe.exec(toml)) {
-        const start = m.index
-        const afterHeader = toml.indexOf("\n[", start + 1)
-        // Find the next section header that is NOT an opencomms sub-table.
-        let end = toml.length
-        let cursor = afterHeader
-        while (cursor !== -1) {
-          const lineEnd = toml.indexOf("\n", cursor + 1)
-          const line = toml.slice(cursor + 1, lineEnd === -1 ? toml.length : lineEnd).trim()
-          if (/^\[mcp_servers\.opencomms(?:\.[^\]]*)?\]$/.test(line)) {
-            cursor = toml.indexOf("\n[", cursor + 1)
-            continue
-          }
-          end = cursor === -1 ? toml.length : cursor + 1
-          break
-        }
-        cuts.push([start, end])
-      }
-      let cleaned = toml
-      for (let i = cuts.length - 1; i >= 0; i--) {
-        const [start, end] = cuts[i]!
-        cleaned = cleaned.slice(0, start) + cleaned.slice(end)
-      }
-      cleaned = cleaned.replace(/\n{3,}/g, "\n\n")
-      if (cleaned !== toml) writeFileSync(configPath, cleaned, "utf8")
-      return ok(
-        "[mcp_servers.opencomms] (incl. env sub-table) removed from .codex/config.toml (other sections untouched).",
-      )
+      const report = uninstallCodex(projectDir)
+      return (report.ok ? ok : fail)([...report.actions, ...report.warnings].join("\n"))
     }
     case "claude-desktop":
       return ok(
@@ -472,14 +385,42 @@ function runUninstall(host: string | undefined, projectDir: string): CliResult {
   }
 }
 
-function runInstallMember(projectDir: string, host: string | undefined, memberId: string | null): CliResult {
+function runInstallMember(projectDir: string, tokens: string[]): CliResult {
+  const host = flagValue(tokens, "--host") ?? "claude-code"
+  const current = tokens.includes("--bind-current")
+  const native = current ? hostSessionId(host) : flagValue(tokens, "--session")
+  if (current && (!native || tokens.includes("--session")))
+    return fail(
+      "Run --bind-current inside the intended host session with its native ID available, or supply --session separately.",
+    )
+  for (const flag of ["--id", "--host", "--role", "--session", "--previous-session", "--name"]) {
+    const value = flagValue(tokens, flag)
+    if (tokens.includes(flag) && (!value || value.startsWith("--"))) return fail(flag + " requires a value.")
+  }
   const result = registerProjectMember(resolve(projectDir), {
-    host: host ?? "claude-code",
-    memberId: memberId ?? undefined,
+    host,
+    memberId: flagValue(tokens, "--id") ?? flagValue(tokens, "--name"),
+    role: flagValue(tokens, "--role"),
+    nativeSessionId: native ?? undefined,
+    previousSessionId: flagValue(tokens, "--previous-session"),
+    confirm: tokens.includes("--confirm"),
   })
   if (!result.ok) return fail(result.reason)
+  const guidance =
+    result.config === "other-member"
+      ? "Existing MCP registration preserved. This additional member needs its own host configuration."
+      : result.config === "absent"
+        ? "No matching project MCP entry. Install the integration, then run install-member again with this --id."
+        : "Check host trust and reconnect the MCP server before calling create or join."
   return ok(
-    `Member registered: ${result.memberId} (pin file ${result.pinFile.replace(/\\/g, "/")}). Now run create/join inside the host session to link it to a channel.`,
+    "Member registered: " +
+      result.memberId +
+      " (pin file " +
+      result.pinFile.replace(/\\/g, "/") +
+      "). Native session " +
+      result.binding +
+      ". " +
+      guidance,
   )
 }
 
@@ -693,6 +634,7 @@ function startGui(projectDir: string | undefined, portFlag: string | undefined, 
 /** Start the GUI-backed stdio bridge used by the native Tauri shell. */
 async function startBridge(projectDir: string, bootstrap = false): Promise<void> {
   const handle = await startGuiServer({
+    listen: false,
     projectDir: bootstrap ? undefined : projectDir,
     bridgeStorageDir: bootstrap ? projectDir : undefined,
     port: 0,
@@ -742,80 +684,13 @@ function shouldLaunchWizard(argv: string[]): boolean {
   )
 }
 
-/** Detach the wizard and pass paths via env; -EncodedCommand needs no temporary script. */
-function launchWizard(): CliResult {
-  if (process.platform !== "win32") {
+function launchWizard(mode: "install" | "uninstall" = "install", args: string[] = []): CliResult {
+  if (process.platform !== "win32") return fail("The setup wizard is Windows-only. On Linux use scripts/install.sh.")
+  if (!runningAsPackagedExe())
     return fail(
-      "The installer wizard is Windows-only (Windows first, per spec). On macOS/Linux build on the target OS (npm run build:exe) and run scripts/install.sh.",
+      "The setup wizard requires a packaged Windows executable. For npm installations use npm uninstall opencomms.",
     )
-  }
-  if (!runningAsPackagedExe()) {
-    return fail(
-      "The wizard installs the packaged exe. Build it first (npm run build:exe), then run opencomms.exe install-wizard.",
-    )
-  }
-  const iconPath = join(tmpdir(), "opencomms-wizard-icon.ico")
-  try {
-    writeFileSync(iconPath, iconIcoBytes())
-  } catch (error) {
-    appendInstallerLog(`Could not extract the icon: ${(error as Error).stack ?? (error as Error).message}`)
-    return fail(`Could not extract the icon: ${(error as Error).message}`)
-  }
-  const encoded = Buffer.from(WIZARD_PS1, "utf16le").toString("base64")
-  try {
-    const child = spawn("powershell.exe", ["-NoProfile", "-ExecutionPolicy", "Bypass", "-EncodedCommand", encoded], {
-      detached: true,
-      stdio: "ignore",
-      windowsHide: true,
-      env: {
-        ...process.env,
-        OPENCOMMS_WIZARD_EXE: process.execPath,
-        OPENCOMMS_WIZARD_ICON: iconPath,
-        OPENCOMMS_WIZARD_LOG: join(workspaceConfigDir(), "logs", "installer.log"),
-      },
-    })
-    child.on("error", (error) =>
-      appendInstallerLog(`Could not start installer wizard: ${error.stack ?? error.message}`),
-    )
-    child.unref()
-  } catch (error) {
-    appendInstallerLog(`Could not start installer wizard: ${(error as Error).stack ?? (error as Error).message}`)
-    return fail(
-      `Could not start the installer wizard. Details were written to ${join(workspaceConfigDir(), "logs", "installer.log")}.`,
-    )
-  }
-  return ok("Installer wizard launched (a setup window will open shortly).")
-}
-
-/** Remove installed files after this process exits to avoid Windows executable locks. */
-function runUninstallSelf(): CliResult {
-  if (process.platform !== "win32") {
-    return fail("uninstall-self is Windows-only. On macOS/Linux remove the binary from ~/.local/bin manually.")
-  }
-  if (!runningAsPackagedExe()) {
-    return fail("uninstall-self removes the PACKAGED exe install. Build it first: npm run build:exe.")
-  }
-  const installDir = dirname(process.execPath)
-  const encoded = Buffer.from(WIZARD_PS1, "utf16le").toString("base64")
-  const result = spawnSync("powershell.exe", ["-NoProfile", "-ExecutionPolicy", "Bypass", "-EncodedCommand", encoded], {
-    timeout: 120_000,
-    encoding: "utf8",
-    env: { ...process.env, OPENCOMMS_WIZARD_DIR: installDir },
-  })
-  const output = `${result.stdout ?? ""}${result.stderr ?? ""}`.trim()
-  if (result.status !== 0) {
-    return fail(`Uninstall failed (status ${result.status}):\n${output}`)
-  }
-  try {
-    const cleaner = spawn("cmd.exe", ["/c", `ping -n 3 127.0.0.1 > nul & rmdir /s /q "${installDir}"`], {
-      detached: true,
-      stdio: "ignore",
-    })
-    cleaner.unref()
-  } catch {
-    /* the user can delete the folder manually */
-  }
-  return ok(`${output}\nInstall folder removal scheduled: ${installDir}`)
+  return launchWindowsWizard(mode, args, join(workspaceConfigDir(), "logs", "installer.log"))
 }
 
 /** Session commands hit the async state lock and are awaited by main()/tests directly. */
@@ -889,7 +764,7 @@ export function runCli(argv: string[]): CliResult {
     case "install-wizard":
       return launchWizard()
     case "uninstall-self":
-      return runUninstallSelf()
+      return launchWizard("uninstall", tokens.slice(1))
     case "session":
       return fail('Session commands are async: await runSession(["save", "<name>"]) (CLI main handles this).')
     case "agent":
@@ -901,11 +776,7 @@ export function runCli(argv: string[]): CliResult {
     case "join":
       return runJoinCommand(positional, flagValue(tokens, "--host"))
     case "install-member":
-      return runInstallMember(
-        projectDir,
-        flagValue(tokens, "--host"),
-        flagValue(tokens, "--id") ?? flagValue(tokens, "--name") ?? null,
-      )
+      return runInstallMember(projectDir, tokens)
     case "uninstall":
       return runUninstall(positional, projectDir)
     case "help":
@@ -919,13 +790,13 @@ export function runCli(argv: string[]): CliResult {
           "  opencomms members <channel> [--project <dir>]",
           "  opencomms doctor [--project <dir>] [--fix]   # --fix repairs safe, understood problems",
           "  opencomms install <opencode|claude-code|claude-desktop|codex|chatgpt|gemini-cli> [--project <dir>]",
-          "  opencomms install-member [--host <id>] [--id <memberId> | --name <name>] [--project <dir>]",
+          "  opencomms install-member [--host <id>] [--id <memberId>] [--role <label>] [--bind-current | --session <nativeId>] [--project <dir>]",
           `  opencomms mcp-profile <${MCP_PROFILE_HOSTS.join("|")}> --id <member> [--project <dir>] [--server <bundle>] [--node <executable>]  # read-only config export`,
           "  opencomms session <list|get|save|delete|resume> [name] [--summary ...] [--as name] [--confirm]",
           "  opencomms gui [--project <dir>] [--port <port>] [--server]  # embedded HTML console",
           "  opencomms bridge [--project <dir>]  # native GUI stdio sidecar",
           "  opencomms install-wizard             # Windows setup wizard (also launched by double-clicking the exe)",
-          "  opencomms uninstall-self             # remove PATH entry, shortcuts, and the install folder",
+          "  opencomms uninstall-self --confirm   # remove only files tracked by the Windows wizard",
           "  opencomms join-command <session> [--host <opencode|claude-code|codex|claude-desktop|chatgpt>]",
           "  opencomms update [--check] [--json]  # self-update (Linux; Windows prints the installer pointer)",
           "  opencomms agent <list|create|stop|restart|status> [...]  # orchestrator CLI (console must be running)",
@@ -938,8 +809,16 @@ export function runCli(argv: string[]): CliResult {
   }
 }
 
-import { realpathSync } from "node:fs"
-const invoked = process.argv[1] ? realpathSync(process.argv[1]).replace(/\\/g, "/") : ""
+// POSIX npm bins are symlinks. Resolve argv without throwing when imported
+// by a process with no on-disk entry point (e.g. node --input-type=module).
+const invoked = (() => {
+  if (!process.argv[1]) return ""
+  try {
+    return realpathSync(process.argv[1]).replace(/\\/g, "/")
+  } catch {
+    return ""
+  }
+})()
 const isCliEntry = isCliEntryPoint(invoked, process.argv[1], process.execPath, runningAsPackagedExe())
 if (isCliEntry) {
   const emit = (result: { code: number; output: string }): void => {
@@ -984,7 +863,7 @@ if (isCliEntry) {
     void updateCommand(argv.slice(1), {
       currentVersion: VERSION,
       execPath: process.execPath,
-      env: process.env,
+      packaged: runningAsPackagedExe(),
     }).then(emit)
   } else if (argv[0] === "agent") {
     void runAgentCommand(argv.slice(1), projectDirFromFlag(argv, "--project")).then(emit)

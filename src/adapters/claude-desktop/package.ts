@@ -1,64 +1,182 @@
-﻿/**
- * Desktop MCPB layout is pull-only: no native conversation identity, lifecycle
- * or push. Non-privileged tools are exposed by default.
- */
-
-import { existsSync, mkdirSync, writeFileSync } from "node:fs"
-import { readFileSync } from "node:fs"
-import { join, resolve } from "node:path"
+/** Claude Desktop MCPB layout. User approval, installation and model checks happen in Desktop. */
+import { existsSync, readdirSync } from "node:fs"
+import { basename, dirname, join, parse, relative, resolve } from "node:path"
 import { readAdapterResource } from "../../cli/adapter-resources.js"
+import { applyProjectChanges, prepareOwnedFiles, projectFile, readProjectFile } from "../../integrations/owned-files.js"
+
+export const DESKTOP_BUNDLE_DIR = "opencomms-claude-desktop"
+const serverEntry = "server/main.mjs"
+const manifestFile = "manifest.json"
+const args = ["${__dirname}/server/main.mjs", "${user_config.project_dir}", "--host", "claude-desktop"]
 
 export interface DesktopPackageResult {
   ok: boolean
-  /** Directory laid out in MCPB format (zip with `mcpb pack` to ship). */
   bundleDir: string | null
   manifestValid: boolean
   warnings: string[]
   capabilities: Record<string, string>
+  changedFiles: string[]
 }
 
-const REQUIRED_MANIFEST_FIELDS = ["manifest_version", "name", "version", "description", "author", "server"] as const
+export const DESKTOP_CAPABILITIES: Record<string, string> = {
+  installation: "PARTIAL (bundle layout, pack and install manually in Claude Desktop)",
+  delivery: "PULL ONLY (tool calls, no push into conversations)",
+  sessionIdentity: "UNSUPPORTED",
+  existingConversationPush: "UNSUPPORTED",
+  roleInjection: "UNSUPPORTED",
+  lifecycle: "UNSUPPORTED",
+  memberIdentity: "PARTIAL (one explicit OpenComms member per extension instance)",
+}
 
-/** Validate the Desktop extension manifest (MCPB spec v0.3 essentials). */
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value)
+}
+
+/** Validate the OpenComms-specific entrypoint and privileges in addition to essential MCPB 0.3 fields. */
+function parseManifest(content: string) {
+  let manifest: unknown
+  try {
+    manifest = JSON.parse(content)
+  } catch {
+    throw new Error("Invalid MCPB manifest JSON.")
+  }
+  if (
+    !isRecord(manifest) ||
+    manifest.manifest_version !== "0.3" ||
+    manifest.name !== "opencomms" ||
+    typeof manifest.description !== "string" ||
+    !manifest.description.trim() ||
+    typeof manifest.version !== "string" ||
+    !/^\d+\.\d+\.\d+(?:[-+][\w.+-]+)?$/.test(manifest.version) ||
+    !isRecord(manifest.author) ||
+    typeof manifest.author.name !== "string" ||
+    !manifest.author.name.trim()
+  ) {
+    throw new Error("Invalid OpenComms MCPB manifest metadata.")
+  }
+  const server = manifest.server
+  if (
+    !isRecord(server) ||
+    server.type !== "node" ||
+    server.entry_point !== serverEntry ||
+    !isRecord(server.mcp_config)
+  ) {
+    throw new Error("Invalid MCPB server entry point.")
+  }
+  const config = server.mcp_config
+  if (
+    config.command !== "node" ||
+    JSON.stringify(config.args) !== JSON.stringify(args) ||
+    Object.keys(config).some((key) => !["command", "args", "env"].includes(key))
+  ) {
+    throw new Error("Unexpected OpenComms Desktop command, arguments or launch options.")
+  }
+  const env = config.env
+  if (
+    !isRecord(env) ||
+    env.OPENCOMMS_MEMBER_ID !== "${user_config.member_id}" ||
+    (env.OPENCOMMS_MEMBER_ROLE !== undefined && env.OPENCOMMS_MEMBER_ROLE !== "${user_config.member_role}") ||
+    (env.OPENCOMMS_NO_SPAWN !== undefined && env.OPENCOMMS_NO_SPAWN !== "1") ||
+    Object.keys(env).some(
+      (key) => !["OPENCOMMS_MEMBER_ID", "OPENCOMMS_MEMBER_ROLE", "OPENCOMMS_NO_SPAWN"].includes(key),
+    )
+  ) {
+    throw new Error("Unexpected OpenComms Desktop environment or member pin.")
+  }
+  const settings = manifest.user_config
+  if (
+    !isRecord(settings) ||
+    !isRecord(settings.member_id) ||
+    settings.member_id.type !== "string" ||
+    settings.member_id.required !== true ||
+    !isRecord(settings.project_dir) ||
+    settings.project_dir.type !== "directory" ||
+    settings.project_dir.required !== true
+  ) {
+    throw new Error("Desktop requires an explicit project directory and member ID.")
+  }
+  return { manifest, env }
+}
+
 export function validateDesktopManifest(manifestPath: string): { ok: true } | { ok: false; reason: string } {
-  if (!existsSync(manifestPath)) {
-    return { ok: false, reason: `manifest not found: ${manifestPath}` }
-  }
-  return validateManifestContent(readFileSync(manifestPath, "utf8"))
-}
-
-function validateManifestContent(content: string): { ok: true } | { ok: false; reason: string } {
-  let parsed: unknown
   try {
-    parsed = JSON.parse(content)
+    const raw = readProjectFile(dirname(manifestPath), basename(manifestPath))
+    if (raw === null) throw new Error("Manifest not found.")
+    parseManifest(raw)
+    return { ok: true }
   } catch (error) {
-    return { ok: false, reason: `manifest JSON invalid: ${(error as Error).message}` }
+    return { ok: false, reason: (error as Error).message }
   }
-  if (!isRecord(parsed)) return { ok: false, reason: "manifest root is not an object" }
-  for (const field of REQUIRED_MANIFEST_FIELDS) {
-    if (!(field in parsed)) return { ok: false, reason: `manifest missing "${field}"` }
-  }
-  const server = parsed["server"]
-  if (!isRecord(server) || !isRecord(server["mcp_config"])) {
-    return { ok: false, reason: "manifest.server.mcp_config missing" }
-  }
-  const mcpConfig = server["mcp_config"] as Record<string, unknown>
-  if (typeof mcpConfig["command"] !== "string") {
-    return { ok: false, reason: "manifest.server.mcp_config.command missing" }
-  }
-  return { ok: true }
 }
 
-/**
- * Write manifest.json and the standalone server/main.mjs into outDir.
- * Package with npx @anthropic-ai/mcpb pack <bundleDir>.
- */
+function resources(): Record<string, string> {
+  const source = readAdapterResource("claude-desktop-manifest")
+  const { manifest, env } = parseManifest(source)
+  const server = readAdapterResource("opencomms-mcp")
+  if (!server.trim()) throw new Error("Embedded Desktop MCP server is empty.")
+  // Older build trees may lack this default. A Desktop tool call must never launch another host.
+  const patched = env.OPENCOMMS_NO_SPAWN !== "1"
+  env.OPENCOMMS_NO_SPAWN = "1"
+  return { [manifestFile]: patched ? JSON.stringify(manifest, null, 2) + "\n" : source, [serverEntry]: server }
+}
+
+function checkBundleContents(projectDir: string, folder: string) {
+  for (const [file, allowed] of [
+    [manifestFile, [manifestFile, "server"]],
+    [serverEntry, ["main.mjs"]],
+  ] as const) {
+    const directory = dirname(projectFile(projectDir, `${folder}/${file}`))
+    if (
+      existsSync(directory) &&
+      readdirSync(directory).some((name) => !(allowed as readonly string[]).includes(name))
+    ) {
+      throw new Error(
+        "The bundle contains additional files. Use a clean output directory to avoid packaging private data.",
+      )
+    }
+  }
+}
+
+export function prepareDesktopBundle(projectDir: string, action: "detect" | "install" | "uninstall" = "install") {
+  const mapped = Object.entries(resources()).map(([path, text]) => [`${DESKTOP_BUNDLE_DIR}/${path}`, text])
+  const plan = prepareOwnedFiles(projectDir, "claude-desktop", Object.fromEntries(mapped))
+  if (action === "install" || (action === "detect" && plan.missing.length < mapped.length)) {
+    checkBundleContents(projectDir, DESKTOP_BUNDLE_DIR)
+  }
+  return plan
+}
+
+/** An explicit standalone export is independent of the project and must never acquire sidecar files. */
+function exportBundle(directory: string) {
+  const root = parse(directory).root
+  const folder = relative(root, directory)
+  checkBundleContents(root, folder)
+  const changes = Object.entries(resources()).map(([file, after]) => {
+    const path = `${folder}/${file}`
+    const before = readProjectFile(root, path)
+    if (before !== null && before !== after)
+      throw new Error(`Preserved existing ${file}. Select a clean output directory.`)
+    return { path, before, after }
+  })
+  return applyProjectChanges(root, changes).map((path) => relative(directory, join(root, path)).replace(/\\/g, "/"))
+}
+
 export function buildDesktopBundle(opts: { projectDir: string; outDir?: string }): DesktopPackageResult {
-  let manifest: string
-  let server: string
+  const bundleDir = resolve(opts.outDir ?? join(opts.projectDir, DESKTOP_BUNDLE_DIR))
   try {
-    manifest = readAdapterResource("claude-desktop-manifest")
-    server = readAdapterResource("opencomms-mcp")
+    const changedFiles =
+      opts.outDir === undefined ? prepareDesktopBundle(opts.projectDir).install() : exportBundle(bundleDir)
+    return {
+      ok: true,
+      bundleDir,
+      changedFiles,
+      manifestValid: true,
+      warnings: [
+        "Bundle layout verified. Inspect the files before running mcpb pack <bundleDir> in a clean directory.",
+        "Install the extension in Claude Desktop, choose a project and a unique member ID, then verify a pull.",
+      ],
+      capabilities: DESKTOP_CAPABILITIES,
+    }
   } catch (error) {
     return {
       ok: false,
@@ -66,50 +184,7 @@ export function buildDesktopBundle(opts: { projectDir: string; outDir?: string }
       manifestValid: false,
       warnings: [(error as Error).message],
       capabilities: DESKTOP_CAPABILITIES,
+      changedFiles: [],
     }
   }
-  const check = validateManifestContent(manifest)
-  if (!check.ok) {
-    return {
-      ok: false,
-      bundleDir: null,
-      manifestValid: false,
-      warnings: [check.reason],
-      capabilities: DESKTOP_CAPABILITIES,
-    }
-  }
-
-  const bundleDir = resolve(opts.outDir ?? join(opts.projectDir, "opencomms-claude-desktop"))
-  mkdirSync(bundleDir, { recursive: true })
-  writeFileSync(join(bundleDir, "manifest.json"), manifest, "utf8")
-
-  // The published/embedded bundle is already self-contained. Installation
-  // requires neither a source checkout nor build-time dependencies.
-  const serverDir = join(bundleDir, "server")
-  mkdirSync(serverDir, { recursive: true })
-  writeFileSync(join(serverDir, "main.mjs"), server, "utf8")
-
-  return {
-    ok: true,
-    manifestValid: check.ok,
-    bundleDir,
-    warnings: [
-      "Manifest + server laid out. Produce the installable with the official CLI: `npm i -g @anthropic-ai/mcpb && mcpb pack <bundleDir>` (see docs/CLAUDE_DESKTOP.md).",
-    ],
-    capabilities: DESKTOP_CAPABILITIES,
-  }
-}
-
-export const DESKTOP_CAPABILITIES: Record<string, string> = {
-  installation: "PARTIAL (.mcpb bundle; install via Claude Desktop > Settings > Extensions)",
-  delivery: "PULL ONLY (model/user invokes opencomms_inbox; no push into conversations)",
-  sessionIdentity: "UNSUPPORTED (Claude Desktop exposes no conversation id to MCP servers)",
-  existingConversationPush: "UNSUPPORTED (documented)",
-  roleInjection: "UNSUPPORTED (paste role instructions into the conversation)",
-  lifecycle: "UNSUPPORTED",
-  memberIdentity: "PARTIAL (pinned per-instance env; machine-local, not cryptographic)",
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value)
 }

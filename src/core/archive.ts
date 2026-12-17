@@ -168,7 +168,7 @@ export class ArchiveStore {
     return all.length > 0 ? this.get(all[0]!.channel_id) : null
   }
 
-  list(memberId?: string): ArchiveSummary[] {
+  list(memberId?: string, accept?: (member: Member) => boolean): ArchiveSummary[] {
     checkPrivateDirectory(dirname(this.dir))
     checkPrivateDirectory(this.dir)
     if (!existsSync(this.dir)) return []
@@ -181,7 +181,11 @@ export class ArchiveStore {
     const out: ArchiveSummary[] = []
     for (const entry of entries) {
       const archive = this.read(join(this.dir, entry))
-      if (!archive || (memberId !== undefined && !archive.members.some((m) => m.session_id === memberId))) continue
+      if (
+        !archive ||
+        (memberId !== undefined && !archive.members.some((m) => m.session_id === memberId && (!accept || accept(m))))
+      )
+        continue
       out.push({
         channel_id: archive.channel_id,
         name: archive.name,

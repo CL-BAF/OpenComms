@@ -4,37 +4,40 @@
  * Windows uses the installer because a running SEA executable is locked.
  */
 
-import {
-  existsSync,
-  mkdirSync,
-  readFileSync,
-  writeFileSync,
-  renameSync,
-  rmSync,
-  chmodSync,
-  copyFileSync,
-} from "node:fs"
-import { tmpdir } from "node:os"
-import { dirname, join, resolve } from "node:path"
 import { execFileSync } from "node:child_process"
 import { createHash } from "node:crypto"
+import {
+  chmodSync,
+  constants,
+  copyFileSync,
+  createReadStream,
+  createWriteStream,
+  lstatSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  renameSync,
+  rmdirSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from "node:fs"
+import { basename, dirname, isAbsolute, join, resolve } from "node:path"
+import { pipeline } from "node:stream/promises"
 import { compareVersions } from "../integrations/versioning.js"
 
 const REPO = "CL-BAF/OpenComms"
-const RELEASES_BASE = `https://github.com/${REPO}/releases/download`
-const API_LATEST = `https://api.github.com/repos/${REPO}/releases/latest`
-const MAX_DOWNLOAD_BYTES = 209_715_200
+const RELEASES_BASE = "https://github.com/" + REPO + "/releases/download"
+const API_LATEST = "https://api.github.com/repos/" + REPO + "/releases/latest"
+const MAX_DOWNLOAD_BYTES = 200 * 1024 * 1024
+const MAX_METADATA_BYTES = 1024 * 1024
+const VERSION = /^(?:0|[1-9]\d{0,8})(?:\.(?:0|[1-9]\d{0,8})){2}$/
+const RECEIPT = ".opencomms-install"
 
 export interface UpdateResult {
   code: number
   output: string
-}
-
-function ok(output: string): UpdateResult {
-  return { code: 0, output }
-}
-function fail(output: string): UpdateResult {
-  return { code: 1, output }
 }
 
 interface CliIo {
@@ -43,42 +46,13 @@ interface CliIo {
   execFile(file: string, args: string[]): { status: number | null; stdout: string }
 }
 
-function defaultIo(): CliIo {
-  const fetchText = async (url: string): Promise<string> => {
-    const response = await fetch(url, { signal: AbortSignal.timeout(30_000) })
-    if (!response.ok) throw new Error(`HTTP ${response.status} for ${url}`)
-    return response.text()
-  }
-  const fetchToFile = async (url: string, outPath: string): Promise<void> => {
-    const response = await fetch(url, { signal: AbortSignal.timeout(120_000) })
-    if (!response.ok) throw new Error(`HTTP ${response.status} for ${url}`)
-    const contentLength = Number(response.headers.get("content-length") ?? "0")
-    if (contentLength > MAX_DOWNLOAD_BYTES)
-      throw new Error(`artifact exceeds the 200M safety limit (${contentLength} bytes)`)
-    const buffer = Buffer.from(await response.arrayBuffer())
-    if (buffer.byteLength > MAX_DOWNLOAD_BYTES)
-      throw new Error(`artifact exceeds the 200M safety limit (${buffer.byteLength} bytes)`)
-    writeFileSync(outPath, buffer)
-  }
-  const execFile = (file: string, args: string[]) => {
-    try {
-      const stdout = execFileSync(file, args, {
-        encoding: "utf8",
-        timeout: 30_000,
-        stdio: ["ignore", "pipe", "ignore"],
-      })
-      return { status: 0, stdout: stdout ?? "" }
-    } catch (error) {
-      const err = error as { status?: number | null; stdout?: string }
-      return { status: err.status ?? 1, stdout: err.stdout ?? "" }
-    }
-  }
-  return { fetchText, fetchToFile, execFile }
-}
-
-function parseTagVersion(payload: string): string | null {
-  const match = payload.match(/"tag_name"\s*:\s*"([^"]+)"/)
-  return match?.[1] ?? null
+interface UpdateDeps {
+  io?: CliIo
+  currentVersion: string
+  execPath: string
+  packaged?: boolean
+  platform?: NodeJS.Platform
+  arch?: NodeJS.Architecture
 }
 
 export { compareVersions }
@@ -87,177 +61,280 @@ export function sha256Hex(buffer: Buffer): string {
   return createHash("sha256").update(buffer).digest("hex")
 }
 
-interface UpdateDeps {
-  io?: CliIo
-  currentVersion: string
-  execPath: string
-  platform?: NodeJS.Platform
-  homeDir?: string
-  env?: Record<string, string | undefined>
+export async function digest(file: string): Promise<string> {
+  const hash = createHash("sha256")
+  for await (const chunk of createReadStream(file)) hash.update(chunk)
+  return hash.digest("hex")
 }
 
-async function fetchLatestVersion(deps: UpdateDeps): Promise<{ version: string } | { error: string }> {
-  const io = deps.io ?? defaultIo()
+async function* download(url: string, limit: number) {
+  const response = await fetch(url, { signal: AbortSignal.timeout(limit === MAX_METADATA_BYTES ? 30_000 : 120_000) })
+  if (!response.ok || !response.body) throw new Error("HTTP " + response.status + " for " + url)
+  const reader = response.body.getReader()
+  let bytes = 0
   try {
-    const payload = await io.fetchText(API_LATEST)
-    const tag = parseTagVersion(payload)
-    if (!tag || !/^v\d+\.\d+\.\d+$/.test(tag)) {
-      return { error: `could not parse the latest release version from ${API_LATEST} (unexpected response shape).` }
+    if (Number(response.headers.get("content-length")) > limit) throw new Error("Download exceeds the size limit.")
+    for (;;) {
+      const chunk = await reader.read()
+      if (chunk.done) break
+      bytes += chunk.value.byteLength
+      if (bytes > limit) throw new Error("Download exceeds the size limit.")
+      yield chunk.value
     }
-    return { version: tag }
-  } catch (error) {
-    return { error: `cannot reach GitHub Releases: ${(error as Error).message}` }
+  } finally {
+    await reader.cancel().catch(() => {})
+  }
+}
+
+function probeEnv(): NodeJS.ProcessEnv {
+  const env = { ...process.env, LC_ALL: "C" } as NodeJS.ProcessEnv
+  delete env.OPENCOMMS_VERSION
+  delete env.TAR_OPTIONS
+  delete env.GZIP
+  return env
+}
+
+const defaultIo: CliIo = {
+  async fetchText(url) {
+    const chunks = []
+    for await (const part of download(url, MAX_METADATA_BYTES)) chunks.push(part)
+    return Buffer.concat(chunks).toString("utf8")
+  },
+  async fetchToFile(url, outPath) {
+    await pipeline(download(url, MAX_DOWNLOAD_BYTES), createWriteStream(outPath, { flags: "wx", mode: 0o600 }))
+  },
+  execFile(file, args) {
+    return {
+      status: 0,
+      stdout: execFileSync(file, args, {
+        encoding: "utf8",
+        env: probeEnv(),
+        timeout: 30_000,
+        maxBuffer: 4096,
+        stdio: ["ignore", "pipe", "ignore"],
+      }),
+    }
+  },
+}
+
+function parseTagVersion(payload: string): string {
+  let value: unknown
+  try {
+    value = JSON.parse(payload)
+  } catch {
+    throw new Error("GitHub Releases returned invalid JSON.")
+  }
+  const tag = (value as { tag_name?: unknown } | null)?.tag_name
+  if (typeof tag !== "string" || !tag.startsWith("v") || !VERSION.test(tag.slice(1)))
+    throw new Error("GitHub Releases did not return a stable vX.Y.Z tag.")
+  return tag
+}
+
+export function releaseDigest(manifest: string, name: string): string {
+  // The release builder writes bare filenames. The opencomms/ prefix appears
+  // only in the second, internal manifest inside the Linux tarball.
+  const matches = manifest
+    .split(/\r?\n/)
+    .map((line) => line.trim().split(/\s+/))
+    .filter((parts) => parts[1] === name)
+  const hash = matches[0]?.[0]
+  if (matches.length !== 1 || matches[0]?.length !== 2 || !hash || !/^[0-9a-f]{64}$/i.test(hash))
+    throw new Error("SHA256SUMS must contain exactly one valid checksum for " + name + ".")
+  return hash.toLowerCase()
+}
+
+function extractCandidate(archive: string, candidate: string): void {
+  // Never unpack archive-provided paths, permissions or links onto disk.
+  const member = "opencomms/opencomms"
+  const tar = process.platform === "win32" ? join(process.env.SystemRoot!, "System32", "tar.exe") : "/usr/bin/tar"
+  const options = { env: probeEnv(), timeout: 60_000, windowsHide: true }
+  const listing = execFileSync(tar, ["-tvzf", archive, "--", member], {
+    ...options,
+    encoding: "utf8",
+    maxBuffer: 16_384,
+  }).trim()
+  if (!listing.startsWith("-") || /[\r\n]/.test(listing) || !listing.endsWith(" " + member))
+    throw new Error("Archive must contain exactly one regular " + member + " file.")
+  const bytes = execFileSync(tar, ["-xOzf", archive, "--", member], { ...options, maxBuffer: MAX_DOWNLOAD_BYTES })
+  if (!bytes.length || bytes.byteLength > MAX_DOWNLOAD_BYTES) throw new Error("Invalid executable size.")
+  writeFileSync(candidate, bytes, { mode: 0o700, flag: "wx", flush: true })
+}
+
+function verifyVersion(io: CliIo, file: string, version: string): void {
+  const response = io.execFile(file, ["version"])
+  if (response.status !== 0 || response.stdout.match(/^opencomms ([^\s]+)/)?.[1] !== version)
+    throw new Error("Executable did not report the expected OpenComms version " + version + ".")
+}
+
+function validateBinary(file: string): void {
+  if (!isAbsolute(file) || basename(file) !== "opencomms" || realpathSync(file) !== resolve(file))
+    throw new Error("Refusing to replace a linked or unexpected executable. Use the original installer.")
+  const stat = lstatSync(file)
+  if (!stat.isFile() || stat.nlink !== 1 || (process.getuid && stat.uid !== process.getuid()))
+    throw new Error("Update requires a regular, user-owned standalone executable.")
+  if (file === process.execPath && process.platform === "linux") {
+    const running = statSync("/proc/self/exe")
+    if (running.dev !== stat.dev || running.ino !== stat.ino)
+      throw new Error("Executable changed. Restart before updating.")
+  }
+}
+
+function readReceipt(file: string, current: string, previousHash: string): string | undefined {
+  const stat = lstatSync(file, { throwIfNoEntry: false })
+  if (!stat) return undefined // Standalone portable binaries have no shell installer receipt.
+  if (!stat.isFile() || stat.size > 512 || stat.nlink !== 1) throw new Error("Invalid Linux installer receipt.")
+  const lines = readFileSync(file, "utf8").split("\n")
+  if (
+    lines.length !== 5 ||
+    lines[0] !== "opencomms-linux-v1" ||
+    lines[1] !== current ||
+    lines[2] !== previousHash ||
+    !/^(?:-|[0-9a-f]{64})$/.test(lines[3] ?? "") ||
+    lines[4] !== ""
+  ) {
+    throw new Error("Linux installer receipt does not match this executable. Inspect the installation first.")
+  }
+  return lines[3]
+}
+
+async function install(io: CliIo, binPath: string, current: string, tag: string): Promise<void> {
+  const dir = dirname(binPath)
+  const lock = join(dir, ".opencomms-install.lock")
+  try {
+    mkdirSync(lock, { mode: 0o700 })
+  } catch {
+    throw new Error("Cannot acquire " + lock + ". Check permissions and active or interrupted installs.")
+  }
+  let staging: string | undefined
+  let retainBackup = false
+  try {
+    validateBinary(binPath)
+    const previous = lstatSync(binPath)
+    const previousHash = await digest(binPath)
+    const receipt = join(dir, RECEIPT)
+    const unitHash = readReceipt(receipt, current, previousHash)
+    verifyVersion(io, binPath, current)
+    const version = tag.slice(1)
+    const name = "opencomms-linux-" + version + "-x86_64.tar.gz"
+    const base = RELEASES_BASE + "/" + tag + "/"
+    const expected = releaseDigest(await io.fetchText(base + "SHA256SUMS"), name)
+    staging = mkdtempSync(join(dir, ".opencomms-update-"))
+    const archive = join(staging, name)
+    const candidate = join(staging, "candidate")
+    const backup = join(staging, "previous")
+    const nextReceipt = join(staging, RECEIPT)
+    await io.fetchToFile(base + name, archive)
+    if ((await digest(archive)) !== expected)
+      throw new Error("Checksum mismatch for " + name + ". Nothing was installed.")
+    extractCandidate(archive, candidate)
+    const candidateHash = await digest(candidate)
+    verifyVersion(io, candidate, version)
+    chmodSync(candidate, previous.mode & 0o777)
+    if (unitHash)
+      writeFileSync(nextReceipt, ["opencomms-linux-v1", version, candidateHash, unitHash, ""].join("\n"), {
+        mode: 0o600,
+        flag: "wx",
+        flush: true,
+      })
+    validateBinary(binPath)
+    if (
+      (await digest(candidate)) !== candidateHash ||
+      (await digest(binPath)) !== previousHash ||
+      readReceipt(receipt, current, previousHash) !== unitHash
+    )
+      throw new Error("Installation changed during update. Retry after inspection.")
+    copyFileSync(binPath, backup, constants.COPYFILE_EXCL)
+    if ((await digest(backup)) !== previousHash) throw new Error("Backup verification failed. Nothing was installed.")
+    renameSync(candidate, binPath)
+    try {
+      verifyVersion(io, binPath, version)
+      if ((await digest(binPath)) !== candidateHash) throw new Error("Installed executable changed unexpectedly.")
+      if (readReceipt(receipt, current, previousHash) !== unitHash)
+        throw new Error("Installer receipt changed during validation.")
+      if (unitHash) renameSync(nextReceipt, receipt)
+    } catch (error) {
+      try {
+        if (!lstatSync(binPath).isFile() || (await digest(binPath)) !== candidateHash)
+          throw new Error("Target changed after replacement. Inspect before restoring.")
+        renameSync(backup, binPath)
+      } catch (rollbackError) {
+        retainBackup = true
+        throw new Error(
+          (error as Error).message +
+            " Rollback failed: " +
+            (rollbackError as Error).message +
+            " Previous executable retained at " +
+            backup,
+        )
+      }
+      throw new Error((error as Error).message + " Previous executable restored.")
+    }
+  } finally {
+    if (staging && !retainBackup) {
+      try {
+        if (dirname(realpathSync(staging)) === dir && basename(staging).startsWith(".opencomms-update-"))
+          rmSync(staging, { recursive: true, force: true })
+      } catch {
+        process.stderr.write("Inspect temporary update files at " + staging + "\n")
+      }
+    }
+    try {
+      rmdirSync(lock)
+    } catch {
+      process.stderr.write("Inspect installer lock at " + lock + "\n")
+    }
   }
 }
 
 export async function updateCommand(argv: string[], deps: UpdateDeps): Promise<UpdateResult> {
   const checkOnly = argv.includes("--check")
   const asJson = argv.includes("--json")
-  const io = deps.io ?? defaultIo()
+  const io = deps.io ?? defaultIo
   const platform = deps.platform ?? process.platform
-
-  const latest = await fetchLatestVersion(deps)
-  if ("error" in latest) return fail(latest.error)
   const current = deps.currentVersion
-  const upToDate = compareVersions(current, latest.version) >= 0
-
-  const line = upToDate ? `opencomms is up to date (${current})` : `update available: ${current} -> ${latest.version}`
-  if (checkOnly) {
-    if (asJson) {
-      return ok(JSON.stringify({ ok: true, data: { current, latest: latest.version, up_to_date: upToDate } }))
-    }
-    return ok(line)
+  function fail(message: string): UpdateResult {
+    return { code: 1, output: asJson ? JSON.stringify({ ok: false, error: message }) : message }
   }
-
-  if (platform !== "linux") {
-    return fail(
-      platform === "win32"
-        ? "Self-update on Windows is refused by design (a running executable cannot replace itself). Download the new OpenComms-Setup-<version>.exe from GitHub Releases and run the installer."
-        : `Self-update is not supported on ${platform} in v1. Download the release artifact from GitHub Releases.`,
-    )
-  }
-
-  if (upToDate) {
-    return ok(
-      asJson
-        ? JSON.stringify({ ok: true, data: { current, latest: latest.version, up_to_date: true, updated: false } })
-        : line,
-    )
-  }
-
-  const binPath = resolve(deps.execPath)
-  const binDir = dirname(binPath)
-  const staging = join(tmpdir(), `opencomms-update-${process.pid}-${Date.now().toString(36)}`)
-  const created = (() => {
-    try {
-      mkdirSync(staging, { recursive: true })
-      return true
-    } catch {
-      return false
-    }
-  })()
-  if (!created) return fail(`could not create the staging directory ${staging}.`)
-
-  const version = latest.version
-  const versioned = version.replace(/^v/, "")
-  const tarballName = `opencomms-linux-${versioned}-x86_64.tar.gz`
-  const backupPath = (() => {
-    try {
-      return mkTempIn(binDir, ".opencomms-update-prev-XXXXXXXX")
-    } catch {
-      return null
-    }
-  })()
-
+  if (argv.some((arg) => !["--json", "--check"].includes(arg)))
+    return fail("Usage: opencomms update [--check] [--json]")
+  if (!VERSION.test(current)) return fail("The current version is not a stable X.Y.Z release.")
   try {
-    const tarballPath = join(staging, tarballName)
-    const sumsPath = join(staging, "SHA256SUMS")
-    await io.fetchToFile(`${RELEASES_BASE}/${version}/${tarballName}`, tarballPath)
-    await io.fetchToFile(`${RELEASES_BASE}/${version}/SHA256SUMS`, sumsPath)
-    const sums = readFileSync(sumsPath, "utf8")
-    const entry = sums
-      .split("\n")
-      .map((line) => line.trim())
-      .find((line) => line.endsWith(`opencomms/${tarballName}`))
-    if (!entry) return fail(`SHA256SUMS does not list ${tarballName} ÔÇö refusing to install an unverifiable artifact.`)
-    const [expectedHash] = entry.split(/ {2}/)
-    const actualHash = sha256Hex(readFileSync(tarballPath))
-    if (expectedHash !== actualHash) {
-      return fail(
-        `checksum mismatch for ${tarballName}: expected ${expectedHash}, got ${actualHash}. Nothing was changed.`,
-      )
+    if (!checkOnly) {
+      if (platform === "win32")
+        return fail("On Windows download the matching OpenComms installer from GitHub Releases.")
+      if (platform !== "linux" || (deps.arch ?? process.arch) !== "x64")
+        return fail("In-place update only supports Linux x86_64.")
+      if (!deps.packaged)
+        return fail(
+          "In-place updates require the standalone executable. Use npm update opencomms for npm installations.",
+        )
+      validateBinary(deps.execPath)
     }
-
-    execTarExtract(tarballPath, staging)
-    const candidate = join(staging, "opencomms", "opencomms")
-    if (!existsSync(candidate))
-      return fail(
-        "tarball layout unexpected: opencomms/opencomms missing ÔÇö refusing to install an incomplete artifact.",
-      )
-    chmodSync(candidate, 0o755)
-    const versionProbe = io.execFile(candidate, ["version"])
-    if (versionProbe.status !== 0 || !versionProbe.stdout.includes("opencomms ")) {
-      return fail("candidate binary failed 'version' BEFORE install ÔÇö artifact defective, nothing was changed.")
+    const latest = parseTagVersion(await io.fetchText(API_LATEST))
+    const upToDate = compareVersions(current, latest) >= 0
+    let line = upToDate ? "opencomms is up to date (" + current + ")" : "update available: " + current + " -> " + latest
+    const updated = !checkOnly && !upToDate
+    if (updated) {
+      await install(io, deps.execPath, current, latest)
+      line =
+        "updated: " +
+        current +
+        " -> " +
+        latest +
+        " (" +
+        deps.execPath +
+        ")\nRunning sessions keep the previous version until restarted."
     }
-
-    const previous = readFileSync(binPath)
-    if (backupPath) {
-      copyFileSync(binPath, backupPath)
+    return {
+      code: 0,
+      output: asJson
+        ? JSON.stringify({
+            ok: true,
+            data: { current, latest, up_to_date: upToDate || updated, ...(checkOnly ? {} : { updated }) },
+          })
+        : line,
     }
-    renameSync(candidate, binPath)
-    chmodSync(binPath, 0o755)
-    const postProbe = io.execFile(binPath, ["version"])
-    if (postProbe.status !== 0 || !postProbe.stdout.includes("opencomms ")) {
-      writeFileSync(binPath, previous)
-      chmodSync(binPath, 0o755)
-      return fail("post-install validation FAILED ÔÇö rolled back to the previous binary.")
-    }
-    return ok(
-      asJson
-        ? JSON.stringify({ ok: true, data: { current, latest: version, updated: true } })
-        : `updated: ${current} -> ${version} (${binPath})\nRunning sessions keep using the old binary until restarted. Project .opencomms state is untouched.`,
-    )
   } catch (error) {
-    // Best-effort rollback on ANY mid-flight failure.
-    if (backupPath && existsSync(backupPath)) {
-      try {
-        copyFileSync(backupPath, binPath)
-        chmodSync(binPath, 0o755)
-      } catch {
-        /* the backup copy failed; report below */
-      }
-    }
-    return fail(
-      `update failed: ${(error as Error).message}${backupPath && existsSync(backupPath) ? " (previous binary restored)" : ""}`,
-    )
-  } finally {
-    if (backupPath && existsSync(backupPath)) {
-      try {
-        rmSync(backupPath, { force: true })
-      } catch {
-        /* non-fatal */
-      }
-    }
-    try {
-      rmSync(staging, { recursive: true, force: true })
-    } catch {
-      /* non-fatal */
-    }
+    return fail("Update failed: " + (error as Error).message)
   }
-}
-
-function mkTempIn(dir: string, template: string): string {
-  mkdirSync(dir, { recursive: true })
-  // Node has no mktemp; emulate with random bytes (unpredictable, O_EXCL-ish
-  // via exclusive rename loop is unnecessary here ÔÇö the binary dir is
-  // user-owned and we verify contents after copy).
-  for (let attempt = 0; attempt < 16; attempt++) {
-    const candidate = join(dir, template.replace("XXXXXXXX", Math.random().toString(36).slice(2, 10)))
-    if (!existsSync(candidate)) return candidate
-  }
-  throw new Error("could not allocate a unique backup path")
-}
-
-function execTarExtract(tarballPath: string, into: string): void {
-  execFileSync("tar", ["-xzf", tarballPath, "-C", into], { stdio: "ignore", timeout: 60_000 })
 }

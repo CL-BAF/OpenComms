@@ -67,6 +67,7 @@ function setup(opts: { admin?: boolean; env?: Record<string, string> } = {}) {
     const tool = find(name)
     assert.ok(tool, `tool ${name} must exist`)
     const payload = await tool.execute(args)
+    await payload.afterWrite?.(true)
     return JSON.parse(payload.text)
   }
   return { state: () => store.load(), call, sendAsPeer, cleanup, store }

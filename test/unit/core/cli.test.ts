@@ -213,9 +213,11 @@ test("uninstall codex removes only the opencomms section (other config survives)
     mkdirSync(join(p.dir, ".codex"), { recursive: true })
     writeFileSync(
       join(p.dir, ".codex", "config.toml"),
-      'model = "keep"\n\n[mcp_servers.docs]\ncommand = "docs"\n\n[mcp_servers.opencomms]\ncommand = "node"\n\n[mcp_servers.opencomms.env]\nA = "b"\n',
+      'model = "keep"\n\n[mcp_servers.docs]\ncommand = "docs"\n',
       "utf8",
     )
+    const installed = runCli(["install", "codex", "--project", p.dir])
+    assert.equal(installed.code, 0, installed.output)
     const r = runCli(["uninstall", "codex", "--project", p.dir])
     assert.equal(r.code, 0)
     const toml = readFileSync(join(p.dir, ".codex", "config.toml"), "utf8")
@@ -223,6 +225,22 @@ test("uninstall codex removes only the opencomms section (other config survives)
     assert.ok(toml.includes('model = "keep"'), "unrelated keys preserved")
     assert.ok(toml.includes("[mcp_servers.docs]"), "other mcp servers preserved")
     assert.ok(existsSync(join(p.dir, ".opencomms", "state.json")), "STATE MUST SURVIVE uninstall")
+  } finally {
+    p.cleanup()
+  }
+})
+
+test("uninstall codex preserves foreign OpenComms tables and leaves the operator a recovery message", () => {
+  const p = mkProject()
+  try {
+    mkdirSync(join(p.dir, ".codex"))
+    const path = join(p.dir, ".codex", "config.toml")
+    const raw = '[mcp_servers.opencomms]\ncommand = "node"\n\n[mcp_servers.opencomms.env]\nA = "b"\n'
+    writeFileSync(path, raw)
+    const result = runCli(["uninstall", "codex", "--project", p.dir])
+    assert.notEqual(result.code, 0)
+    assert.match(result.output, /custom|mismatch|review/i)
+    assert.equal(readFileSync(path, "utf8"), raw)
   } finally {
     p.cleanup()
   }

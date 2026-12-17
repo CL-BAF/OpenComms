@@ -29,6 +29,11 @@ test("M4.6 principal: pin class read + member default (additive backfill)", () =
   const dir = projectWithPin("operator")
   try {
     assert.equal(pinClass(dir, "member_test01"), "operator")
+    assert.equal(
+      authorizePrincipal({ projectDir: dir, env: ENV, admin: false, required: "operator", state: { channels: {} } }).ok,
+      false,
+      "a project file alone must not grant operator authority",
+    )
     assert.equal(pinClass(dir, "member_absent"), "member")
     writeFileSync(join(dir, ".opencomms", "pins", "member_bad.json"), "{broken", "utf8")
     assert.equal(pinClass(dir, "member_bad"), "member")
@@ -169,7 +174,7 @@ test("M4.6 wiring: the production MCP server registry includes the orchestrator 
   try {
     const { spawn } = await import("node:child_process")
     const serverTarget = join(process.cwd(), "dist-test", "src", "mcp", "main.js")
-    const child = spawn(process.execPath, [serverTarget, dir, "--host", "probe", "--admin"], {
+    const child = spawn(process.execPath, [serverTarget, dir, "--host", "mcp", "--admin"], {
       env: { ...process.env, OPENCOMMS_MEMBER_ID: "member_test01" },
       stdio: ["pipe", "pipe", "pipe"],
     })

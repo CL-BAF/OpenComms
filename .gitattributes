@@ -6,3 +6,5 @@
 *.rs text eol=lf
 *.ico binary
 *.png binary
+/package.json text eol=lf
+/package-lock.json text eol=lf

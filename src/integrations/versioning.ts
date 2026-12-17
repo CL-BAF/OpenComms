@@ -1,6 +1,7 @@
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs"
-import { dirname, join, resolve } from "node:path"
-import { randomBytes } from "node:crypto"
+import { join, resolve } from "node:path"
+import { createHash } from "node:crypto"
+import { safeKey } from "../core/identity.js"
+import { applyProjectChanges, readProjectFile, type ProjectFileChange } from "./owned-files.js"
 
 export const CURRENT_INTEGRATION_SCHEMA_VERSION = 1
 
@@ -39,72 +40,70 @@ function isValidMarker(value: unknown): value is IntegrationMarker {
   return true
 }
 
-/**
- * Read the integration marker file. Returns null when the file is missing,
- * malformed, or fails shape validation — never throws.
- */
-export function readIntegrationMarkers(projectDir: string): IntegrationFile | null {
-  let raw: string
-  try {
-    const file = integrationFilePath(projectDir)
-    if (!existsSync(file)) return null
-    raw = readFileSync(file, "utf8")
-  } catch {
-    return null
-  }
+const markerPath = INTEGRATION_STATE_DIR + "/" + INTEGRATION_FILE_NAME
+type MarkerOptions = { version: string; host_meta?: Record<string, unknown>; now?: number }
+
+function parseMarkers(raw: string | null, forWrite = false): IntegrationFile | null {
+  if (raw === null) return null
   let parsed: unknown
   try {
-    parsed = JSON.parse(raw) as unknown
+    parsed = JSON.parse(raw)
   } catch {
     return null
   }
   if (!isRecord(parsed)) return null
-  if (parsed["schema_version"] !== CURRENT_INTEGRATION_SCHEMA_VERSION) return null
-  const integrations = parsed["integrations"]
-  if (!isRecord(integrations)) return null
-  const clean: Record<string, IntegrationMarker> = {}
-  for (const [id, marker] of Object.entries(integrations)) {
-    if (!id || !isValidMarker(marker)) return null
-    clean[id] = {
-      version: marker.version,
-      installed_at: marker.installed_at,
-      updated_at: marker.updated_at,
-      ...(marker.host_meta !== undefined ? { host_meta: marker.host_meta } : {}),
-    }
+  if (parsed.schema_version !== CURRENT_INTEGRATION_SCHEMA_VERSION) {
+    if (forWrite && parsed.schema_version !== undefined)
+      throw new Error(
+        "Unknown integration.json schema. Use the matching OpenComms version before editing integrations.",
+      )
+    return null
   }
-  return { schema_version: CURRENT_INTEGRATION_SCHEMA_VERSION, integrations: clean }
-}
-
-/** Compatibility alias; missing or malformed markers return null. */
-export function readIntegrationFile(projectDir: string): IntegrationFile | null {
-  return readIntegrationMarkers(projectDir)
-}
-
-/** Atomic write (temp + rename) of the full marker file. */
-export function writeIntegrationMarkers(projectDir: string, file: IntegrationFile): void {
-  const target = integrationFilePath(projectDir)
-  mkdirSync(dirname(target), { recursive: true })
-  const temporary = join(dirname(target), `.integration.${process.pid}.${randomBytes(4).toString("hex")}.tmp`)
-  writeFileSync(temporary, `${JSON.stringify(file, null, 2)}\n`, "utf8")
-  try {
-    renameSync(temporary, target)
-  } catch {
-    // Windows AV/OneDrive can briefly hold a handle; fall back to a direct
-    // write so the marker is never lost silently.
-    writeFileSync(target, `${JSON.stringify(file, null, 2)}\n`, "utf8")
+  if (!isRecord(parsed.integrations)) return null
+  for (const [id, marker] of Object.entries(parsed.integrations)) {
+    if (!safeKey(id) || !isValidMarker(marker)) return null
+  }
+  return {
+    schema_version: CURRENT_INTEGRATION_SCHEMA_VERSION,
+    integrations: parsed.integrations as Record<string, IntegrationMarker>,
   }
 }
 
-/** Read a single id's marker; null when missing/malformed — never throws. */
-export function getIntegrationMarker(projectDir: string, id: string): IntegrationMarker | null {
+/** Missing, malformed and unsafe files are never evidence of an installation. */
+export function readIntegrationMarkers(projectDir: string): IntegrationFile | null {
   try {
-    const file = readIntegrationMarkers(projectDir)
-    if (!file) return null
-    const marker = file.integrations[id]
-    return marker ?? null
+    return parseMarkers(readProjectFile(projectDir, markerPath))
   } catch {
     return null
   }
+}
+
+export const readIntegrationFile = readIntegrationMarkers
+
+function markerChanges(projectDir: string, before: string | null, file: IntegrationFile): ProjectFileChange[] {
+  const after = JSON.stringify(file, null, 2) + "\n"
+  if (!parseMarkers(after)) throw new Error("Refusing to write invalid integration markers.")
+  const changes: ProjectFileChange[] = []
+  if (before !== null && !parseMarkers(before, true)) {
+    // A repair must preserve the rejected file. Never replace a pre-existing backup with other contents.
+    const hash = createHash("sha256").update(before).digest("hex")
+    const path = `.opencomms/integration.rejected.${hash}.json`
+    const existing = readProjectFile(projectDir, path)
+    if (existing !== null && existing !== before)
+      throw new Error("Conflicting integration.json recovery file. Inspect it before retrying.")
+    changes.push({ path, before: existing, after: before })
+  }
+  return [...changes, { path: markerPath, before, after }]
+}
+
+/** A failed atomic publish must leave the previous file in place. */
+export function writeIntegrationMarkers(projectDir: string, file: IntegrationFile): void {
+  applyProjectChanges(projectDir, markerChanges(projectDir, readProjectFile(projectDir, markerPath), file))
+}
+
+export function getIntegrationMarker(projectDir: string, id: string): IntegrationMarker | null {
+  const file = readIntegrationMarkers(projectDir)
+  return file && Object.hasOwn(file.integrations, id) ? (file.integrations[id] ?? null) : null
 }
 
 /**
@@ -129,46 +128,38 @@ export function setInstalledVersion(
   updateIntegrationMarker(projectDir, id, { version, ...(host_meta !== undefined ? { host_meta } : {}) })
 }
 
-/**
- * Upsert one id's marker, preserving all other ids. Creates the file when
- * absent; repairs (replaces) it when malformed. Returns the file that was
- * written. Timestamps default to now; version defaults to currentVersion.
- */
-export function updateIntegrationMarker(
-  projectDir: string,
-  id: string,
-  opts: { version: string; host_meta?: Record<string, unknown>; now?: number },
-): IntegrationFile {
-  const now = opts.now ?? Date.now()
-  const existing = readIntegrationMarkers(projectDir) ?? emptyIntegrationFile()
-  const previous = existing.integrations[id]
-  const next: IntegrationMarker = {
-    version: opts.version,
-    installed_at: previous?.installed_at ?? now,
-    updated_at: now,
-    ...(opts.host_meta !== undefined ? { host_meta: opts.host_meta } : {}),
+/** Compose marker and artifact changes so an I/O failure can roll back both. Null options remove the marker. */
+export function prepareIntegrationMarker(projectDir: string, id: string, opts: MarkerOptions | null) {
+  if (!safeKey(id)) throw new Error("Invalid integration identifier.")
+  const before = readProjectFile(projectDir, markerPath)
+  const existing = parseMarkers(before, true)
+  const previous = existing?.integrations[id]
+  if (opts === null && !previous) return { file: existing, changes: [] as ProjectFileChange[] }
+  const file = existing ?? emptyIntegrationFile()
+  if (opts === null) delete file.integrations[id]
+  else {
+    const now = opts.now ?? Date.now()
+    const host_meta = opts.host_meta ?? previous?.host_meta
+    file.integrations[id] = {
+      version: opts.version,
+      installed_at: previous?.installed_at ?? now,
+      updated_at: now,
+      ...(host_meta !== undefined ? { host_meta } : {}),
+    }
   }
-  const file: IntegrationFile = {
-    schema_version: CURRENT_INTEGRATION_SCHEMA_VERSION,
-    integrations: { ...existing.integrations, [id]: next },
-  }
-  writeIntegrationMarkers(projectDir, file)
-  return file
+  return { file, changes: markerChanges(projectDir, before, file) }
 }
 
-/**
- * Remove one id's marker, preserving all other ids. No-op when the id (or
- * the file) is absent. Used by the manager's failure rollback so a failed
- * op never leaves a success stamp behind.
- */
+export function updateIntegrationMarker(projectDir: string, id: string, opts: MarkerOptions): IntegrationFile {
+  const plan = prepareIntegrationMarker(projectDir, id, opts)
+  applyProjectChanges(projectDir, plan.changes)
+  return plan.file!
+}
+
 export function removeIntegrationMarker(projectDir: string, id: string): IntegrationFile | null {
-  const existing = readIntegrationMarkers(projectDir)
-  if (!existing || !(id in existing.integrations)) return existing
-  const rest: Record<string, IntegrationMarker> = { ...existing.integrations }
-  delete rest[id]
-  const file: IntegrationFile = { schema_version: CURRENT_INTEGRATION_SCHEMA_VERSION, integrations: rest }
-  writeIntegrationMarkers(projectDir, file)
-  return file
+  const plan = prepareIntegrationMarker(projectDir, id, null)
+  applyProjectChanges(projectDir, plan.changes)
+  return plan.file
 }
 
 function parseVersionParts(value: string): [number, number, number] {

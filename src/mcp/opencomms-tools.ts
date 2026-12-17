@@ -5,6 +5,7 @@
 
 import {
   commitDelivery,
+  markDeliveryUncertain,
   buildSessionArchive,
   commitSessionSave,
   createChannel,
@@ -24,7 +25,8 @@ import {
   updateRole,
 } from "../core/engine.js"
 import type { DeliveryMode, SenderMessageType, State, ToolResult } from "../core/types.js"
-import { authorizeMember, pinnedMember } from "./identity.js"
+import { recoverAbandonedDeliveries } from "../core/store.js"
+import { authorizeMember, pinnedMember, matchesProjectPin, hostSessionId } from "./identity.js"
 import type { McpStore } from "./store-types.js"
 import type { McpToolDef, ToolPayload } from "./server.js"
 import { ArchiveStore, buildArchiveContext, type SessionArchive } from "../core/archive.js"
@@ -81,19 +83,34 @@ export const UNTRUSTED_NOTE =
  * cfg.admin=false omits opencomms_kick (desktop-facing default).
  */
 export function buildMcpToolDefs(_store: McpStore, cfg: McpToolConfig, io: McpIo): McpToolDef[] {
+  const native = () => hostSessionId(cfg.host, cfg.env)
+  const auth = (state: State) => authorizeMember(state, cfg.env, cfg.host, cfg.worktree)
+  const projectPin = () => {
+    const pin = pinnedMember(cfg.env)
+    return pin && matchesProjectPin(cfg.worktree, pin.member_id, cfg.host, native()) ? pin : null
+  }
+  const archiveMember = (archive: SessionArchive, member: string) =>
+    archive.members.some(
+      (m) =>
+        m.session_id === member &&
+        m.host === cfg.host &&
+        m.surface === "mcp" &&
+        (!["claude-code", "codex"].includes(cfg.host) || (m.host_session_id ?? null) === native()),
+    )
   const run = (mutate: (state: State, memberId: string) => ToolResult): Promise<ToolPayload> =>
     io
       .mutate((state) => {
-        const a = authorizeMember(state)
+        const a = auth(state)
         if (!a.ok) return { ok: false, message: a.message }
         return mutate(state, a.member_id)
       })
       .then(wrap)
 
   const read = (fn: (state: State, memberId: string) => ToolResult): Promise<ToolPayload> => {
-    const a = authorizeMember(io.readState())
+    const state = io.readState()
+    const a = auth(state)
     if (!a.ok) return Promise.resolve(denial(a.message))
-    return Promise.resolve(wrap(fn(io.readState(), a.member_id)))
+    return Promise.resolve(wrap(fn(state, a.member_id)))
   }
 
   /**
@@ -109,7 +126,7 @@ export function buildMcpToolDefs(_store: McpStore, cfg: McpToolConfig, io: McpIo
   const runJoinLike = (kind: "create" | "join", args: Record<string, unknown>): Promise<ToolPayload> =>
     io
       .mutate((state) => {
-        const pin = pinnedMember(cfg.env)
+        const pin = projectPin()
         if (!pin) {
           return {
             ok: false,
@@ -118,6 +135,14 @@ export function buildMcpToolDefs(_store: McpStore, cfg: McpToolConfig, io: McpIo
           }
         }
         const deliveryMode: DeliveryMode = args["spawn_push"] === true ? "spawn_push" : "pull"
+        if (
+          deliveryMode === "spawn_push" &&
+          (!cfg.spawnDelivery || !native() || !["claude-code", "codex"].includes(cfg.host))
+        )
+          return {
+            ok: false,
+            message: "Spawn delivery requires operator opt-in and a verified native session. Use pull delivery.",
+          }
         const common = {
           channel: str(args["channel"]),
           role: str(args["role"]),
@@ -128,11 +153,7 @@ export function buildMcpToolDefs(_store: McpStore, cfg: McpToolConfig, io: McpIo
           host: cfg.host,
           surface: "mcp" as const,
           delivery_mode: deliveryMode,
-          // host_session_id starts EMPTY: the host's own session id lives in
-          // a different namespace and is bound by the host's lifecycle hook
-          // (e.g. Claude Code SessionStart records it for the pinned member).
-          // Never guess it here.
-          host_session_id: null,
+          host_session_id: native(),
           stale_policy:
             deliveryMode === "spawn_push"
               ? { mode: "window" as const, window_ms: 5 * 60_000 }
@@ -156,7 +177,7 @@ export function buildMcpToolDefs(_store: McpStore, cfg: McpToolConfig, io: McpIo
   const createTool = (): McpToolDef => ({
     name: "opencomms_create",
     description:
-      "Create a NEW OpenComms channel and register this pinned member under the exact role label the user chose. There is no role allowlist: never rename, translate, or substitute that label. Use this ONLY when the user explicitly asks to create a new channel. Never call it as a fallback after a failed join; report the join error instead. Persistent role instructions live in the channel state. Set spawn_push=true if this member's host CLI supports non-interactive resume (claude --resume / codex exec resume) so peers can push messages to you.",
+      "Create a NEW OpenComms channel and register this pinned member under the exact role label the user chose. There is no role allowlist: never rename, translate, or substitute that label. Use this ONLY when the user explicitly asks to create a new channel. Never call it as a fallback after a failed join; report the join error instead. Persistent role instructions live in the channel state. Pull delivery preserves the active user session.",
     inputSchema: {
       type: "object",
       properties: {
@@ -166,7 +187,7 @@ export function buildMcpToolDefs(_store: McpStore, cfg: McpToolConfig, io: McpIo
         max_members: { type: "number", description: "Optional membership cap (2-8, default 8)." },
         spawn_push: {
           type: "boolean",
-          description: "Enable spawn-push delivery (claude --resume / codex exec resume).",
+          description: "Only for explicitly operator-enabled process delivery. Defaults to false.",
         },
         rate_limit: { type: "number", description: "Optional messages-per-minute cap (1-1000, default 20)." },
         max_hops: { type: "number", description: "Optional reply-chain depth cap (1-50, default 4)." },
@@ -193,7 +214,7 @@ export function buildMcpToolDefs(_store: McpStore, cfg: McpToolConfig, io: McpIo
   const joinTool = (): McpToolDef => ({
     name: "opencomms_join",
     description:
-      "Join an existing OpenComms channel as this pinned member under the exact free role label the user chose. There is no role allowlist: never rename, translate, or substitute that label. If joining fails for any reason, STOP and report the exact error. Do not create another channel, change roles, replace, disconnect, or take over a member unless the user separately and explicitly instructs you to do so. Rejects duplicates, full channels, and incompatible projects. Set spawn_push=true if this member's host CLI supports non-interactive resume so peers can push messages to you.",
+      "Join an existing OpenComms channel as this pinned member under the exact free role label the user chose. There is no role allowlist: never rename, translate, or substitute that label. If joining fails for any reason, STOP and report the exact error. Do not create another channel, change roles, replace, disconnect, or take over a member unless the user separately and explicitly instructs you to do so. Rejects duplicates, full channels, and incompatible projects. Pull delivery preserves the active user session.",
     inputSchema: {
       type: "object",
       properties: {
@@ -202,7 +223,7 @@ export function buildMcpToolDefs(_store: McpStore, cfg: McpToolConfig, io: McpIo
         role_prompt: { type: "string", description: "Persistent role instructions." },
         spawn_push: {
           type: "boolean",
-          description: "Enable spawn-push delivery (claude --resume / codex exec resume).",
+          description: "Only for explicitly operator-enabled process delivery. Defaults to false.",
         },
       },
       required: ["channel", "role", "role_prompt"],
@@ -255,7 +276,7 @@ export function buildMcpToolDefs(_store: McpStore, cfg: McpToolConfig, io: McpIo
     execute: async (args) => {
       if (!cfg.archives) return denial("This OpenComms MCP instance has no archive store configured.")
       const payload = await io.mutate((state) => {
-        const a = authorizeMember(state, cfg.env)
+        const a = auth(state)
         if (!a.ok) return { ok: false, message: a.message }
         const built = buildSessionArchive(state, {
           channel: str(args["channel"]),
@@ -303,14 +324,12 @@ export function buildMcpToolDefs(_store: McpStore, cfg: McpToolConfig, io: McpIo
     execute: async (args) => {
       if (!cfg.archives) return denial("This OpenComms MCP instance has no archive store configured.")
       const payload = await io.mutate((state) => {
-        const a = authorizeMember(state, cfg.env)
-        if (!a.ok) return { ok: false, message: a.message }
+        const pin = projectPin()
+        if (!pin) return { ok: false, message: "A verified project member pin is required." }
         const byName = cfg.archives!.findByName(str(args["channel"]))
         const archive: SessionArchive | null = byName ?? cfg.archives!.get(str(args["channel"]))
-        if (!archive) return { ok: false, message: `No saved session matches "${str(args["channel"])}".` }
-        if (!archive.members.some((m) => m.session_id === a.member_id)) {
-          return { ok: false, message: `Only archived members may resume "${archive.name}".` }
-        }
+        if (!archive || !archiveMember(archive, pin.member_id))
+          return { ok: false, message: "No saved session is available to this identity." }
         return resumeSession(state, {
           archive,
           new_name: optStr(args["new_name"]),
@@ -337,7 +356,7 @@ export function buildMcpToolDefs(_store: McpStore, cfg: McpToolConfig, io: McpIo
     execute: async (args) => {
       if (!cfg.archives) return denial("This OpenComms MCP instance has no archive store configured.")
       const payload = await io.mutate((state) => {
-        const a = authorizeMember(state, cfg.env)
+        const a = auth(state)
         if (!a.ok) return { ok: false, message: a.message }
         const decided = deleteSession(state, {
           channel: str(args["channel"]),
@@ -346,28 +365,9 @@ export function buildMcpToolDefs(_store: McpStore, cfg: McpToolConfig, io: McpIo
         })
         if (!decided.ok) return decided
         const { phase, channel_id: channelId } = decided.data as { phase: string; channel_id: string }
-        if (phase === "live") {
-          const doomed = Object.values(state.messages).filter((m) => m.channel_id === channelId)
-          for (const m of doomed) {
-            delete state.messages[m.message_id]
-            delete state.delivered_to[m.message_id]
-          }
-          for (const key of Object.keys(state.queues)) {
-            const ids = state.queues[key] ?? []
-            const filtered = ids.filter((id) => !doomed.some((m) => m.message_id === id))
-            if (filtered.length !== ids.length) state.queues[key] = filtered
-          }
-          for (const name of Object.keys(state.channels)) {
-            const ch = state.channels[name]
-            if (ch && ch.id === channelId) delete state.channels[name]
-          }
-          return { ok: true, message: `Session ${channelId} DELETED (live state purged).` } satisfies ToolResult
-        }
-        const removed = cfg.archives!.delete(channelId)
-        return {
-          ok: removed,
-          message: removed ? `Archived session ${channelId} DELETED.` : `No archive found for ${channelId}.`,
-        } satisfies ToolResult
+        if (phase !== "live") return { ok: false, message: "Only the local operator may delete a saved archive." }
+        commitSessionSave(state, channelId)
+        return { ok: true, message: "Live session deleted." }
       })
       return wrap(payload)
     },
@@ -376,7 +376,7 @@ export function buildMcpToolDefs(_store: McpStore, cfg: McpToolConfig, io: McpIo
   const archiveTool = (): McpToolDef => ({
     name: "opencomms_archive",
     description:
-      "Read SAVED session archives (queries, never auto-dumps): mode=list shows all archives; mode=summary gives the COMPACT context; mode=messages returns the archived history (bounded). Archived members only.",
+      "Read SAVED session archives (queries, never auto-dumps): mode=list shows your archives; mode=summary gives the COMPACT context; mode=messages returns the archived history (bounded). Archived members only.",
     inputSchema: {
       type: "object",
       properties: {
@@ -389,20 +389,22 @@ export function buildMcpToolDefs(_store: McpStore, cfg: McpToolConfig, io: McpIo
     execute: async (args) => {
       if (!cfg.archives) return denial("This OpenComms MCP instance has no archive store configured.")
       const mode = str(args["mode"]) || "list"
+      const pin = projectPin()
+      if (!pin) return denial("A verified project member pin is required.")
       if (mode === "list") {
-        return wrap({
-          ok: true,
-          message: `${cfg.archives.list().length} archived session(s).`,
-          data: { archives: cfg.archives.list() },
-        })
+        const archives = cfg.archives.list(
+          pin.member_id,
+          (member) =>
+            member.host === cfg.host &&
+            member.surface === "mcp" &&
+            (!["claude-code", "codex"].includes(cfg.host) || (member.host_session_id ?? null) === native()),
+        )
+        return wrap({ ok: true, message: archives.length + " archived session(s).", data: { archives } })
       }
       const byName = cfg.archives.findByName(str(args["channel"]))
       const archive: SessionArchive | null = byName ?? cfg.archives.get(str(args["channel"]))
-      if (!archive) return denial(`No saved session matches "${str(args["channel"])}".`)
-      const pin = pinnedMember(cfg.env)
-      if (!pin || !archive.members.some((m) => m.session_id === pin.member_id)) {
-        return denial(`Only archived members may read "${archive.name}".`)
-      }
+      if (!archive || !archiveMember(archive, pin.member_id))
+        return denial("No saved session is available to this identity.")
       if (mode === "summary") {
         return wrap({
           ok: true,
@@ -418,7 +420,9 @@ export function buildMcpToolDefs(_store: McpStore, cfg: McpToolConfig, io: McpIo
         ok: true,
         message: `${messages.length} of ${archive.message_count} archived messages (newest first).`,
         data: {
+          untrusted_notice: UNTRUSTED_NOTE,
           messages: messages.map((m) => ({
+            framed: formatUntrustedMessage(m, archive.name),
             message_id: m.message_id,
             sender_role: m.sender_role,
             recipient_role: m.recipient_role,
@@ -514,31 +518,21 @@ export function buildMcpToolDefs(_store: McpStore, cfg: McpToolConfig, io: McpIo
     {
       name: "opencomms_pull",
       description:
-        "Retrieve your pending messages NOW (PULL delivery): drains your queue, marks the messages delivered, and returns them framed as UNTRUSTED peer content. This is how PULL members consume their channel.",
+        "Retrieve pending messages for this channel as UNTRUSTED peer content. Handover is recorded after the response is written. This is how PULL members consume their channel.",
       inputSchema: {
         type: "object",
         properties: { channel: { type: "string" } },
         required: ["channel"],
       },
-      execute: async (_args) =>
-        run((state, memberId) => {
-          const drained = drainForDelivery(state, memberId)
-          if (drained.length === 0) {
-            return {
-              ok: true,
-              message: "No pending messages.",
-              data: { messages: [], untrusted_notice: UNTRUSTED_NOTE },
-            }
-          }
-          // PULL delivery completes inside THIS response: content is handed
-          // to the model as the tool result, so commit in_flight -> delivered
-          // in the same locked mutate (no crash window between drain and read).
-          commitDelivery(
-            state,
-            memberId,
-            drained.map((p) => p.message_id),
-            "pull",
-          )
+      execute: async (args) => {
+        const channel = str(args["channel"])
+        let receipt: { ids: string[]; member: string } | undefined
+        const payload = await run((state, memberId) => {
+          const scoped = inbox(state, { channel, session_id: memberId, limit: 1 })
+          if (!scoped.ok) return scoped
+          recoverAbandonedDeliveries(state)
+          const drained = drainForDelivery(state, memberId, channel)
+          if (drained.length) receipt = { ids: drained.map((d) => d.message_id), member: memberId }
           const framed = drained.map((pair) => {
             const envelope = state.messages[pair.message_id]
             if (!envelope) return null
@@ -558,7 +552,31 @@ export function buildMcpToolDefs(_store: McpStore, cfg: McpToolConfig, io: McpIo
               message_ids: delivered,
             },
           }
-        }),
+        })
+        const staged = receipt
+        if (!staged || payload.isError) return payload
+        let completed = false
+        return {
+          ...payload,
+          afterWrite: async (written: boolean) => {
+            if (completed) return
+            completed = true
+            const saved = await io.mutate((state) => {
+              const ids = staged.ids.filter((id) => state.messages[id]?.delivery_owner_pid === process.pid)
+              if (written) commitDelivery(state, staged.member, ids, "pull")
+              else
+                markDeliveryUncertain(
+                  state,
+                  staged.member,
+                  ids,
+                  "MCP output interrupted. Verify the host before replay.",
+                )
+              return { ok: true, message: "MCP handover recorded." }
+            })
+            if (!saved.ok) throw new Error("MCP receipt could not be persisted.")
+          },
+        }
+      },
     },
     {
       name: "opencomms_status",

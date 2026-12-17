@@ -1,0 +1,174 @@
+import { test, type TestContext } from "node:test"
+import assert from "node:assert/strict"
+import { Writable } from "node:stream"
+import { mkdtempSync, rmSync } from "node:fs"
+import { join } from "node:path"
+import { tmpdir } from "node:os"
+import { createChannel, joinChannel, sendMessage } from "../../../src/core/engine.js"
+import { StateStore } from "../../../src/core/store.js"
+import { ArchiveStore } from "../../../src/core/archive.js"
+import { buildMcpToolDefs, type McpIo } from "../../../src/mcp/opencomms-tools.js"
+import { McpStdioServer } from "../../../src/mcp/server.js"
+
+const rpc = (id: number, method: string, params: Record<string, unknown> = {}) =>
+  JSON.stringify({ jsonrpc: "2.0", method, id, params }) + "\n"
+const pull = (channel = "beta") => rpc(1, "tools/call", { name: "opencomms_pull", arguments: { channel } })
+async function* chunks(...values: (string | Uint8Array)[]) {
+  yield* values
+}
+
+function fixture(t: TestContext) {
+  const dir = mkdtempSync(join(tmpdir(), "oc-fixture-"))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const store = new StateStore(dir)
+  const state = store.load()
+  const env: NodeJS.ProcessEnv = { OPENCOMMS_MEMBER_ID: "reader", CLAUDE_CODE_SESSION_ID: "nativeA" }
+  const io: McpIo = {
+    readState: () => store.load(),
+    mutate: async (mutate) =>
+      store.withLock(() => {
+        const s = store.load()
+        const result = mutate(s)
+        if (result.ok) store.save(s)
+        return result
+      }),
+  }
+  for (const channel of ["alpha", "beta"]) {
+    const common = { channel, project_id: "proj", worktree: dir, role_prompt: "work" }
+    assert.ok(createChannel(state, { ...common, role: "Author", session_id: "writer" }).ok)
+    assert.ok(
+      joinChannel(state, {
+        ...common,
+        role: "Review",
+        session_id: "reader",
+        host: "claude-code",
+        host_session_id: "nativeA",
+        surface: "mcp",
+        delivery_mode: "pull",
+      }).ok,
+    )
+    assert.ok(sendMessage(state, { channel, content: "private-" + channel }, "writer").ok)
+  }
+  store.save(state)
+  const tools = buildMcpToolDefs(
+    store,
+    { worktree: dir, projectId: "proj", host: "claude-code", admin: false, env, archives: new ArchiveStore(dir) },
+    io,
+  )
+  const server = new McpStdioServer({ name: "test", version: "1", tools })
+  const request = async (...lines: (string | Uint8Array)[]) => {
+    const text: string[] = []
+    await server.serve(
+      chunks(...lines),
+      new Writable({
+        write(bytes, _, done) {
+          text.push(bytes.toString())
+          done()
+        },
+      }),
+    )
+    return text.map((v) => JSON.parse(v))
+  }
+  return {
+    server,
+    env,
+    request,
+    state: () => store.load(),
+    call: (name: string, args: Record<string, unknown>) => tools.find((t) => t.name === name)!.execute(args),
+  }
+}
+
+test("MCP refuses invalid input, notifications and oversized tails without running a tool", async (t) => {
+  const { request, state } = fixture(t)
+  const noId = JSON.parse(pull())
+  delete noId.id
+  const lines = await request(
+    "null\n[]\n",
+    Buffer.from([255, 10]),
+    JSON.stringify(noId) + "\n",
+    "X".repeat(1_048_577),
+    pull(),
+    rpc(1, "tools/call", { name: "opencomms_pull", arguments: { channel: 123 } }),
+    rpc(2, "tools/call", { name: "opencomms_pull", arguments: { channel: "beta", session_id: "writer" } }),
+    rpc(3, "tools/call", { name: "opencomms_pull", arguments: [] }),
+    rpc(4, "ping"),
+  )
+  assert.deepEqual(
+    lines.map((r) => r.error?.code),
+    [-32600, -32600, -32700, -32700, -32602, -32602, -32602, undefined],
+  )
+  assert.equal(state().queues.reader?.length, 2)
+})
+
+test("MCP receipts serialize with pipelined frames and preserve other channels through EOF", async (t) => {
+  const { request, state } = fixture(t)
+  const lines = await request(pull("unknown") + pull() + pull() + rpc(3, "ping"))
+  assert.equal(lines[0].result.isError, true)
+  assert.match(JSON.stringify(lines[1]), /private-beta/)
+  assert.doesNotMatch(JSON.stringify(lines[2]), /private-/)
+  assert.deepEqual(
+    Object.values(state().messages).map((m) => m.delivery_status),
+    ["pending", "delivered"],
+  )
+})
+
+test("MCP marks an interrupted pipe uncertain and never automatically replays it", async (t) => {
+  const { server, state, request } = fixture(t)
+  const pipe = new Writable({
+    write(_bytes, _, done) {
+      assert.equal(Object.values(state().messages)[1]?.delivery_status, "in_flight")
+      done(new Error("broken pipe"))
+    },
+  })
+  await assert.rejects(server.serve(chunks(pull() + pull("alpha")), pipe), /broken pipe/)
+  assert.deepEqual(
+    Object.values(state().messages).map((m) => m.delivery_status),
+    ["pending", "uncertain"],
+  )
+  assert.doesNotMatch(JSON.stringify(await request(pull())), /private-/)
+})
+
+test("MCP refuses a changed or absent native binding, spawn opt-in via tool and stale archive access", async (t) => {
+  const { env, request, call } = fixture(t)
+  delete env.CLAUDE_CODE_SESSION_ID
+  assert.ok((await request(pull()))[0].result.isError)
+  env.CLAUDE_CODE_SESSION_ID = "nativeB"
+  assert.ok((await request(pull()))[0].result.isError)
+  env.CLAUDE_CODE_SESSION_ID = "nativeA"
+  assert.ok(
+    (await call("opencomms_create", { channel: "forbidden", role: "Work", role_prompt: "code", spawn_push: true }))
+      .isError,
+  )
+  for (const channel of ["alpha", "beta"]) {
+    assert.ok(!(await call("opencomms_save_session", { channel, summary: "archive-private" })).isError)
+  }
+  env.CLAUDE_CODE_SESSION_ID = "nativeB"
+  assert.doesNotMatch((await call("opencomms_archive", { mode: "list" })).text, /archive-private/)
+  assert.ok((await call("opencomms_resume_session", { channel: "alpha" })).isError)
+  env.CLAUDE_CODE_SESSION_ID = "nativeA"
+  assert.match((await call("opencomms_archive", { mode: "list" })).text, /archive-private/)
+  assert.ok(!(await call("opencomms_resume_session", { channel: "alpha" })).isError)
+})
+
+test("MCP negotiates the legacy handshake, stateless discovery and rejects unknown versions before side effects", async (t) => {
+  const { request, state } = fixture(t)
+  const meta = {
+    "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+    "io.modelcontextprotocol/clientCapabilities": {},
+  }
+  const replies = await request(
+    rpc(1, "initialize", { protocolVersion: "2025-11-25" }),
+    rpc(2, "server/discover", { _meta: meta }),
+    rpc(3, "tools/list", { _meta: meta }),
+    rpc(4, "tools/call", {
+      ...JSON.parse(pull()).params,
+      _meta: { ...meta, "io.modelcontextprotocol/protocolVersion": "2030-01-01" },
+    }),
+  )
+  assert.equal(replies[0].result.protocolVersion, "2025-11-25")
+  assert.ok(replies[1].result.supportedVersions.includes("2026-07-28"))
+  assert.equal(replies[2].result.resultType, "complete")
+  assert.equal(replies[2].result.cacheScope, "private")
+  assert.equal(replies[3].error.code, -32022)
+  assert.equal(state().queues.reader?.length, 2)
+})

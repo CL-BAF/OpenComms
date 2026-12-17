@@ -84,7 +84,8 @@ test("installCodex uses absolute paths + explicit cwd (no cwd assumptions)", () 
       "absolute server path in args",
     )
     assert.ok(toml.includes(`"${dir.replace(/\\/g, "/")}"`), "absolute project dir as args[1]")
-    assert.ok(/cwd = "\."/.test(toml), "documented cwd option set explicitly")
+    assert.ok(toml.includes(`cwd = "${dir.replace(/\\/g, "/")}"`), "project working directory is absolute")
+    assert.ok(toml.includes('OPENCOMMS_NO_SPAWN = "1"'), "process launches disabled in linked mode")
     assert.ok(
       report.warnings.some((w) => w.includes("TRUSTED")),
       "trusted-project caveat surfaced",
@@ -97,5 +98,5 @@ test("installCodex uses absolute paths + explicit cwd (no cwd assumptions)", () 
 test("detectCodex returns a deterministic shape (detected or not) without throwing", () => {
   const result = detectCodex()
   assert.equal(typeof result.detected, "boolean")
-  if (result.detected) assert.equal(typeof result.version, "string")
+  assert.equal(result.version, null, "file detection never executes Codex to infer its version")
 })

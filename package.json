@@ -1,6 +1,6 @@
 {
   "name": "opencomms",
-  "version": "1.5.0",
+  "version": "1.6.0",
   "description": "OpenComms links existing OpenCode, Claude Code, Claude Desktop, Codex and Gemini CLI sessions into project-local multi-agent channels, and separately creates explicitly managed OpenCode or configured ACP sessions. Includes framed push/pull messaging, workflow records, loopback GUI, integration onboarding and a standalone CLI. Linked sessions remain user-owned; managed capabilities and live verification limits are explicit.",
   "type": "module",
   "license": "MIT",
@@ -17,7 +17,7 @@
     "dist/"
   ],
   "engines": {
-    "opencode": ">=1.18.0",
+    "opencode": ">=1.18.0 <2",
     "buildNode": "22.14.0"
   },
   "scripts": {
@@ -42,7 +42,8 @@
   },
   "dependencies": {
     "@opencode-ai/plugin": "1.18.23",
-    "@opencode-ai/sdk": "1.18.23"
+    "@opencode-ai/sdk": "1.18.23",
+    "toml": "4.3.0"
   },
   "devDependencies": {
     "@types/node": "^22.10.0",

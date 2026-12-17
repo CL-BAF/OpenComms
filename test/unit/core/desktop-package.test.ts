@@ -108,6 +108,11 @@ test("bundle layout + self-contained server end-to-end pull (packaging smoke)", 
     const bundle = buildDesktopBundle({ projectDir: repoRoot, outDir: join(project, "bundle") })
     assert.equal(bundle.ok, true, bundle.warnings.join("; "))
     assert.ok(existsSync(join(bundle.bundleDir!, "manifest.json")))
+    const manifest = JSON.parse(readFileSync(join(bundle.bundleDir!, "manifest.json"), "utf8"))
+    assert.equal(manifest.server.mcp_config.env.OPENCOMMS_NO_SPAWN, "1")
+    assert.deepEqual(manifest.server.mcp_config.args.slice(-2), ["--host", "claude-desktop"])
+    assert.equal(manifest.server.mcp_config.args.includes("--admin"), false)
+    assert.equal(existsSync(join(bundle.bundleDir!, ".opencomms")), false, "no private state in export")
     const serverPath = join(bundle.bundleDir!, "server", "main.mjs")
     assert.ok(existsSync(serverPath))
 
@@ -127,7 +132,7 @@ test("bundle layout + self-contained server end-to-end pull (packaging smoke)", 
       encoding: "utf8",
       cwd: project,
       // Claude Desktop substitutes ${user_config.member_id} into env.
-      env: { ...process.env, OPENCOMMS_MEMBER_ID: "sess_pin_dt" },
+      env: { ...process.env, OPENCOMMS_MEMBER_ID: "sess_pin_dt", OPENCOMMS_NO_SPAWN: "1" },
     })
     assert.equal(res.status, 0, `bundle server failed: ${res.stderr?.slice(0, 300)}`)
     const lines = (res.stdout ?? "").split(/\r?\n/).filter((l) => l.trim())
@@ -156,5 +161,36 @@ test("bundle layout + self-contained server end-to-end pull (packaging smoke)", 
     assert.equal(after.messages["ocm_e1"]?.delivery_status, "delivered")
   } finally {
     rmSync(project, { recursive: true, force: true })
+  }
+})
+
+test("Desktop standalone export rejects foreign files and privileged manifest overrides", () => {
+  const root = mkdtempSync(join(tmpdir(), "oc-desktop-check-"))
+  try {
+    const opts = { projectDir: repoRoot, outDir: join(root, "bundle") }
+    assert.equal(buildDesktopBundle(opts).ok, true)
+    assert.deepEqual(buildDesktopBundle(opts).changedFiles, [])
+    const path = join(opts.outDir, "manifest.json")
+    const source = readFileSync(path, "utf8")
+    for (const patch of [
+      { args: ["${__dirname}/server/main.mjs", "--host", "claude-desktop", "--admin"] },
+      { command: "unrecognized" },
+      { env: { OPENCOMMS_MEMBER_ID: "fixed-member" } },
+      { env: { OPENCOMMS_MEMBER_ID: "${user_config.member_id}", OPENCOMMS_NO_SPAWN: "0" } },
+    ]) {
+      const changed = JSON.parse(source)
+      Object.assign(changed.server.mcp_config, patch)
+      const edited = JSON.stringify(changed)
+      writeFileSync(path, edited)
+      assert.equal(validateDesktopManifest(path).ok, false)
+      assert.equal(buildDesktopBundle(opts).ok, false)
+      assert.equal(readFileSync(path, "utf8"), edited)
+    }
+    writeFileSync(path, source)
+    writeFileSync(join(opts.outDir, "server", ".env"), "private fixture")
+    assert.equal(buildDesktopBundle(opts).ok, false)
+    assert.equal(readFileSync(join(opts.outDir, "server", ".env"), "utf8"), "private fixture")
+  } finally {
+    rmSync(root, { recursive: true, force: true })
   }
 })
