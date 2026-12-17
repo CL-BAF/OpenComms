@@ -133,7 +133,13 @@ A host permission covers the requested operation. Task acceptance needs evidence
 
 Use **List** to filter by execution group or agent, **Kanban** to scan progress and **Dependencies** to follow prerequisites or downstream tasks. A review, permission decision or message receipt cannot replace the other checks.
 
+A new or edited criterion appears in **Add evidence** immediately. Existing evidence remains attached to the original text. If you remove that criterion, restore it or clear the affected proof before saving. Review all evidence, including earlier failed checks. Adding a pass leaves a failure in place.
+
+On the last round, requesting changes requires an explicit acknowledgement. The task can return to work but can no longer enter review or reach verified completion. If the review failed, record the reviewer, feedback and blocker together when marking it failed. Resolve uncertain delivery first. A failed task leaves dependents blocked.
+
 The editor keeps multiline references intact when you change a neighbouring record. A masked preview, including literal `[REDACTED]`, is read-only. Inspect the original separately before accepting evidence. Keep protected entries in place. If a competing edit changes the task revision, reopen the task and compare the saved history before submitting another change.
+
+When you have unsaved edits, Esc, the close button and a click outside the dialog open **Discard edits?**. The default keeps the form available, including feedback on rejected changes. After an uncertain write, check the saved record before trying again. Edits exist only in this window and can be lost if you close or reload the application.
 
 ## Recover an interrupted managed operation
 

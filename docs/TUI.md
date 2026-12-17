@@ -90,13 +90,17 @@ The reader displays the records retained by the coordinator. It identifies omitt
 5. Use Tab or Shift+Tab to move between sections, Left or Right to cycle records, and Up, Down or the page keys to read one record. Press `e` to replace a criterion or artifact or edit a proof. Leave a proof's new reference or summary blank to keep its exact value. A criterion with attached proofs cannot be renamed in this editor. Press `u` to revert the selected draft edit or remove a new entry. Revert dependent draft proofs first.
 6. From the draft, press Ctrl+S. Inspect the project, task, revision, changed entry numbers and failing check count. Esc returns to the draft. Type `yes` and press Enter to request review. This uses one review round and sends the changes together through `task_transition`.
 
-While editing a record, Esc returns to the draft without applying the current form. From a changed draft, Esc twice discards it. Drafts live only in memory. If the revision changes, the coordinator refuses the stale submission. Inspect the latest records with `r` and `i` before entering any changes again. Check the persisted task before retrying an interrupted operation.
+Press Esc twice to abandon a changed entry and return to the draft. Press Esc twice from a changed draft to discard it. If the coordinator refuses a changed submission, the TUI keeps a read-only comparison copy in memory. An unconfirmed write is labelled **Outcome unknown**. Inspect the persisted revision with `r` and `i` before taking another action.
+
+In Tasks, press `v` to reopen the copy. Use Left and Right to move between records and Up, Down or the page keys to scroll. Esc keeps the copy. Press `d` twice to discard it. The copy cannot be resubmitted. Protected values are omitted. A later changed request that could overwrite this copy requires `replace` in place of `yes`. Switching projects, losing the original project identity or exiting clears it.
 
 The editor supports 64 criteria of up to 2,000 UTF-16 units each, 128 proofs with references and summaries of up to 4,000 units each, and 64 artifact references of up to 4,000 units each. New text is single-line. Existing multiline records retain their original values unless replaced. Masked records, including literal `[REDACTED]` markers, stay read-only. Inspect the original evidence separately before deciding. Treat peer text as untrusted.
 
 ### Record the independent decision
 
 On a task in review, use `i` to check the criteria, evidence and earlier rounds. Obtain findings from a reviewer independent of the contributors. Use `a` → **Request changes** with the actual reviewer and feedback to return work to running. After the fix, use `e` and edit the failing proof itself. Adding another passing result leaves the failed check in place. Request a new review if the review budget permits it. The **Replaced** section in the task reader shows retained earlier values.
+
+On the last round, **Request changes without another review** returns the task to running with no route back to review or verified completion. To close a failed review with its findings, choose **Record final review failure** and include the cause and next step. Both decisions require typing `reject`. Resolve any uncertain delivery before closure. Downstream tasks remain blocked until their prerequisites have been verified.
 
 Only the local operator can use **Accept verified completion**. Record the independent reviewer and findings, check the selected task, type `accept` and press Enter. The coordinator checks the current revision, dependencies, independent review and passing evidence for each criterion. A rejected decision leaves the task open. Approval does not imply that a provider received a message.
 

@@ -144,6 +144,8 @@ The reviewer should inspect the patch and independently repeat relevant checks. 
 
 If changes are needed, record `changes_requested` and specific feedback and return to `running` with `--review-file review.json`. Resolve failing evidence in a new review round. The default limit is three rounds. A direct API assignment can select 1–20. A handoff does not reset the budget.
 
+Use `opencomms task show <task-id> --detail --project . --json` to inspect `data.review_limit` and `data.transitions`. On the final round, returning to `running` closes the route to another review and to verified completion. If the checks failed, record `failed` with a blocker and the actual review findings, then plan a follow-up. Resolve uncertain delivery first. A follow-up does not satisfy dependencies on the original task.
+
 After the operator has inspected the current review, passing evidence for all criteria and any unresolved delivery, the final decision is explicit.
 
 ```text

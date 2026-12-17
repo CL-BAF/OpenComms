@@ -201,7 +201,7 @@ Copy `data.policy_revision` from `scheduler status --json` into `--expected-poli
 
 ```text
 opencomms task list [--board [--query <text>] [--offset <positive-integer> --snapshot <digest>]]
-opencomms task show <task-id>
+opencomms task show <task-id> [--detail]
 opencomms task assign --agent <agent-id> --channel <name> --title <text> --body <text> [--scope <text>] [--criterion <text>] [--dependency <task-id>] [--owns <path>]
 opencomms task transition <task-id> --state <state> --revision <n> [--blocker <reason>] [--evidence-file <json>] [--review-file <json>] [--criteria-file <json>] [--artifacts-file <json>]
 opencomms task reassign <task-id> --agent <agent-id> --revision <n> --reason <text> [--channel <name>] [--handoff-confirmed] [--allow-ownership-conflict]
@@ -210,7 +210,8 @@ opencomms task recover <task-id> --handoff-request <id> --revision <n> --decisio
 ```
 
 - `task list` returns `data.tasks`. `task show` returns `data.task`, `data.messages` and `data.recovery`. Read the current positive decimal `data.task.revision` before a change. Commands taking a positional task ID also accept `--id <task-id>` in its place.
-- `task list --board` reads one bounded page. With `--query`, text output shows matches on that page. JSON retains rows with a `matches` flag. Follow `data.next_offset` as `--offset` with `data.snapshot` as `--snapshot` and keep the same query. Start again if the snapshot changes. A full list or transcript can exceed the console response limit. Use the board and open the task in the GUI or TUI for the complete record and recent message excerpts.
+- `task list --board` reads one bounded page. With `--query`, text output shows matches on that page. JSON retains rows with a `matches` flag. Follow `data.next_offset` as `--offset` with `data.snapshot` as `--snapshot` and keep the same query. Start again if the snapshot changes. A full list or transcript can exceed the console response limit. Use the board to locate the task, then open it with `--detail`, the GUI or the TUI.
+- `opencomms task show <task-id> --detail --project . --json` reads the operator record, evidence, available transitions, recovery options and up to 24 recent message excerpts. Inspect `omitted_messages` and `truncated`. Use plain `task show` for the full retained transcript when it fits. The detail reader verifies the project and the SHA-256 digest of a fragmented response before returning any data. A changed snapshot requires a fresh read. If a restored record exceeds 32 MiB or 32 pages, preserve the project journal and inspect the board before acting. See [paged reads](orchestrator-api.md#tasks).
 - `assign` creates and dispatches work directly to an eligible worker. Repeat `--criterion`, `--dependency` and `--owns` for multiple values. Use `scheduler run` with selectors for an existing plan. Both `assign` and `reassign` accept `--expected-agent <identity_revision> --channel-id <channel-id> --request-id <id>`.
 - `reassign` preserves prior work. For received work, verify the previous owner has stopped before adding `--handoff-confirmed`. Review actual overlapping files before explicitly allowing an ownership conflict. Resolve any uncertain delivery first.
 - When `data.dispatch_recovery` is present, inspect the original recipient and both decision gates. Pass the exact dispatch ID and reviewed revision for the [initial assignment](engineering/v1.6.0/TASK_RECOVERY.md#initial-assignment). Keep the original host open. Never combine dispatch and handoff selectors.
