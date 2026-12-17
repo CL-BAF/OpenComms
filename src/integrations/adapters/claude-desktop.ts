@@ -18,7 +18,8 @@ export const claudeDesktopAdapter = generatedAdapter({
   capabilities: DESKTOP_CAPABILITIES,
   details: [
     "MCPB layout check only. Claude Desktop installation, authentication and message exchange remain unverified.",
-    "Review the two generated files. Use mcpb validate opencomms-claude-desktop before packing to a new file outside that folder.",
+    "Review the two generated files. Optionally run mcpb validate opencomms-claude-desktop with a trusted MCPB CLI.",
+    "Run opencomms pack claude-desktop in the selected project for a local, unsigned archive.",
     "Register a unique ID with opencomms install-member --host claude-desktop --id <member>. Configure it with the project directory in the approved extension.",
     "In Claude Desktop, open Settings > Desktop app > Extensions > Manage > Advanced settings > Install Extension. Check your organisation's policy first.",
     "Verify opencomms_join and opencomms_pull in the intended conversation. The member represents the extension instance.",

@@ -1,5 +1,9 @@
 /** Claude Desktop MCPB layout. User approval, installation and model checks happen in Desktop. */
-import { existsSync, readdirSync } from "node:fs"
+import { existsSync, lstatSync, readdirSync } from "node:fs"
+import { createHash } from "node:crypto"
+import { createPrivateFile } from "../../core/atomic-file.js"
+import { FALLBACK_VERSION } from "../../version-constants.js"
+import { desktopArchive } from "./archive.js"
 import { basename, dirname, join, parse, relative, resolve } from "node:path"
 import { readAdapterResource } from "../../cli/adapter-resources.js"
 import { applyProjectChanges, prepareOwnedFiles, projectFile, readProjectFile } from "../../integrations/owned-files.js"
@@ -19,7 +23,7 @@ export interface DesktopPackageResult {
 }
 
 export const DESKTOP_CAPABILITIES: Record<string, string> = {
-  installation: "PARTIAL (bundle layout, pack and install manually in Claude Desktop)",
+  installation: "PARTIAL (local layout and unsigned archive, install manually in Claude Desktop)",
   delivery: "PULL ONLY (tool calls, no push into conversations)",
   sessionIdentity: "UNSUPPORTED",
   existingConversationPush: "UNSUPPORTED",
@@ -146,6 +150,63 @@ export function prepareDesktopBundle(projectDir: string, action: "detect" | "ins
   return plan
 }
 
+/** Bind the operator-reviewed files to this exact build. Construct the
+ * archive only from the two matched resources, never a directory traversal.
+ * Neither a later file change nor an extra file can enter the output. */
+export function packDesktopBundle(projectDir: string) {
+  const version = FALLBACK_VERSION
+  const file = "opencomms-desktop-" + version + ".mcpb"
+  const fail = (message: string) => ({ ok: false as const, message })
+  let bytes: Buffer
+  try {
+    const source = resources()
+    const manifest = source[manifestFile]!
+    const server = source[serverEntry]!
+    if (parseManifest(manifest).manifest.version !== version)
+      return fail("Desktop resource version mismatch. Inspect this OpenComms installation before packing.")
+    checkBundleContents(projectDir, DESKTOP_BUNDLE_DIR)
+    for (const name of [manifestFile, serverEntry]) {
+      const saved = readProjectFile(projectDir, DESKTOP_BUNDLE_DIR + "/" + name)
+      if (saved === null)
+        return fail("Prepare the project files with opencomms install claude-desktop, then review them before packing.")
+      if (saved !== source[name])
+        return fail(
+          "Preserve the changed Desktop files and inspect their version with opencomms doctor before packing.",
+        )
+    }
+    bytes = desktopArchive(manifest, server)
+  } catch {
+    return fail(
+      "Inspect the project and Desktop layout. Use only the original manifest and server files from this OpenComms build.",
+    )
+  }
+  const sha256 = createHash("sha256").update(bytes).digest("hex")
+  const occupied = () => fail(file + " already exists. Inspect and preserve it before packing another copy.")
+  try {
+    if (!createPrivateFile(projectFile(projectDir, file), bytes)) return occupied()
+  } catch {
+    // During exclusive publication the other writer may still have two
+    // links. Keep projectFile's refusal and only refine this diagnostic.
+    try {
+      if (lstatSync(join(projectDir, file), { throwIfNoEntry: false })) return occupied()
+    } catch {
+      // Access to the destination could not be confirmed.
+    }
+    return fail(
+      "Could not safely create the Desktop archive. Inspect the project and target file before retrying on a filesystem supporting hard links.",
+    )
+  }
+  return {
+    ok: true as const,
+    message: "Created an unsigned local extension. Review it before manual installation in Claude Desktop.",
+    file,
+    version,
+    bytes: bytes.length,
+    sha256,
+    signed: false as const,
+  }
+}
+
 /** An explicit standalone export is independent of the project and must never acquire sidecar files. */
 function exportBundle(directory: string) {
   const root = parse(directory).root
@@ -172,7 +233,7 @@ export function buildDesktopBundle(opts: { projectDir: string; outDir?: string }
       changedFiles,
       manifestValid: true,
       warnings: [
-        "Bundle layout verified. Inspect the files before running mcpb pack <bundleDir> in a clean directory.",
+        "Bundle layout verified. Review the project files before running opencomms pack claude-desktop or using a trusted MCPB packer.",
         "Install the extension in Claude Desktop, choose a project and a unique member ID, then verify a pull.",
       ],
       capabilities: DESKTOP_CAPABILITIES,

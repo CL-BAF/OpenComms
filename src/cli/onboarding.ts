@@ -198,8 +198,9 @@ function desktopSteps(providers: Providers, id: string | undefined, pinned: bool
   } else {
     steps.push(
       "Inspect opencomms-claude-desktop/ for only manifest.json and server/main.mjs. Keep private files and prior archives outside it.",
-      "With an approved MCPB CLI, run mcpb validate opencomms-claude-desktop",
-      "After validation, replace NEW_ARCHIVE.mcpb with an unused filename outside that directory. Run mcpb pack opencomms-claude-desktop NEW_ARCHIVE.mcpb",
+      "Run opencomms pack claude-desktop to create an unsigned archive in the project root. Preserve older files before repacking.",
+      "For independent validation with an approved MCPB CLI, run mcpb validate opencomms-claude-desktop",
+      "To pack with that CLI instead, replace NEW_ARCHIVE.mcpb with an unused filename outside that directory. Run mcpb pack opencomms-claude-desktop NEW_ARCHIVE.mcpb",
     )
   }
   steps.push(

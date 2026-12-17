@@ -49,3 +49,5 @@ sea-prep.blob
 /.gemini/settings.json
 /.verification/
 /graphify-out/
+/opencomms-claude-desktop/
+/opencomms-desktop-*.mcpb

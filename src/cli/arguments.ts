@@ -64,6 +64,7 @@ const baseOptions: Record<string, Options> = {
   "install-member": { values: "host id name role session previous-session", switches: "bind-current confirm with-mcp" },
   "mcp-profile": { arguments: 1, values: "id server node" },
   install: { arguments: 1 },
+  pack: { arguments: 1, switches: "json" },
   uninstall: { arguments: 1 },
   gui: { values: "port", switches: "server no-open" },
   serve: { values: "port", switches: "server no-open" },
@@ -179,6 +180,7 @@ export function invalidArguments(argv: string[]): string | undefined {
   const max = options.arguments ?? 0
   if (positional.length > max || positional.length < (options.minArguments ?? max))
     return "Unexpected or missing argument for " + command + ". See opencomms help."
+  if (command === "pack" && positional[0] !== "claude-desktop") return "Use opencomms pack claude-desktop."
   if (command === "install-member") {
     if (seen.has("id") && seen.has("name")) return "Choose either --id or --name."
     if (seen.has("session") && seen.has("bind-current")) return "Choose either --session or --bind-current."

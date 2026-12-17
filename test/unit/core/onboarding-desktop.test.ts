@@ -56,6 +56,8 @@ test("Desktop init stages only a local MCPB layout and a separate member-only pi
   ])
     assert.equal(provider.stages[key], null)
   const steps = data.guidance.join("\n")
+  assert.match(steps, /opencomms pack claude-desktop/)
+  assert.match(steps, /unsigned archive/)
   assert.match(steps, /mcpb validate opencomms-claude-desktop/)
   assert.match(steps, /mcpb pack opencomms-claude-desktop/)
   assert.match(steps, /absolute project directory/)
@@ -130,7 +132,7 @@ test("Desktop layout and registration are independent choices, with actionable m
   writeFileSync(note, "preserve this note")
   const status = JSON.parse((await init("--status")).output)
   assert.match(status.guidance.join("\n"), /opencomms doctor/)
-  assert.doesNotMatch(status.guidance.join("\n"), /mcpb pack/)
+  assert.doesNotMatch(status.guidance.join("\n"), /mcpb pack|opencomms pack/)
   assert.equal((await init("--install", "--id", id)).code, 1)
   assert.equal(readFileSync(note, "utf8"), "preserve this note")
   assert.equal(loadMemberPin(project, id), null)
@@ -165,7 +167,10 @@ test("Desktop rejects native identities and conflicting hosts before staging or 
   const conflict = await init("--id", id, "--status")
   assert.equal(conflict.code, 1)
   assert.equal(JSON.parse(conflict.output).pin, "conflict")
-  assert.doesNotMatch(JSON.parse(conflict.output).guidance.join("\n"), /install-member|mcpb pack|opencomms_join/)
+  assert.doesNotMatch(
+    JSON.parse(conflict.output).guidance.join("\n"),
+    /install-member|mcpb pack|opencomms pack|opencomms_join/,
+  )
   assert.deepEqual(loadMemberPin(project, id), prior)
   assert.equal(existsSync(layout), false)
 })

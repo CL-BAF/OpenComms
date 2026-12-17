@@ -15,6 +15,7 @@ import { tmpdir } from "node:os"
 import { createServer } from "node:net"
 import { join, resolve } from "node:path"
 import { fileURLToPath, pathToFileURL } from "node:url"
+import { verifyArchive } from "./check-desktop-archive.mjs"
 import { smokeLinked } from "./smoke-linked.mjs"
 import { smokeConsoleHeaders } from "./console-access.mjs"
 import { createHash } from "node:crypto"
@@ -155,6 +156,15 @@ try {
     )
   }
   actions.push({ action: "MIT notice in CLI and all copied JavaScript entry points", verified: true })
+  const archive = JSON.parse(execute(["pack", "claude-desktop", "--project", project, "--json"]))
+  assert.equal(archive.ok, true)
+  assert.equal(archive.file, "opencomms-desktop-" + packageVersion + ".mcpb")
+  const bytes = readFileSync(join(project, archive.file))
+  assert.equal(archive.signed, false)
+  assert.equal(archive.sha256, createHash("sha256").update(bytes).digest("hex"))
+  assert.equal(archive.bytes, bytes.length)
+  verifyArchive(bytes, join(project, "opencomms-claude-desktop"))
+  actions.push({ action: "Unsigned Desktop archive contains only the two reviewed project resources", verified: true })
   assert.ok(existsSync(desktopMcp), "Desktop bundle must contain the MCP entry point.")
   assert.match(nodeAdapter(desktopMcp, initializeRequest), /serverInfo/)
   const probe = createServer()

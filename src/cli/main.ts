@@ -8,7 +8,7 @@ import { isSea } from "node:sea"
 import { installClaudeCode, registerProjectMember } from "../adapters/claude-code/install.js"
 import { uninstallCodex } from "../integrations/adapters/codex.js"
 import { installCodex } from "../adapters/codex/install.js"
-import { buildDesktopBundle, DESKTOP_CAPABILITIES } from "../adapters/claude-desktop/package.js"
+import { buildDesktopBundle, packDesktopBundle, DESKTOP_CAPABILITIES } from "../adapters/claude-desktop/package.js"
 import { scaffoldChatGptIntegration } from "../adapters/chatgpt/install.js"
 import { StateStore } from "../core/store.js"
 import { normalizeChannelName, status } from "../core/engine.js"
@@ -431,6 +431,9 @@ function shouldLaunchWizard(argv: string[]): boolean {
 }
 
 const installationHelp = {
+  pack:
+    "opencomms pack claude-desktop [--project <dir>] [--json]\n" +
+    "Review the layout from opencomms install claude-desktop first. Create an unsigned .mcpb in the project root without overwriting an existing file.",
   install:
     "opencomms install <opencode|claude-code|claude-desktop|codex|chatgpt|gemini-cli> [--project <dir>]\n" +
     "Configures a project integration. Use opencomms init --status before installation and opencomms doctor afterward.",
@@ -526,6 +529,15 @@ export function runCli(argv: string[]): CliResult {
       return fail("Update commands are async: await updateCommand(...) (CLI main handles this).")
     case "install":
       return guardedInstall(positional, projectDir, true)
+    case "pack": {
+      const result = packDesktopBundle(projectDir)
+      const output = tokens.includes("--json")
+        ? JSON.stringify(result)
+        : result.ok
+          ? result.message + "\n" + result.file + "  SHA-256 " + result.sha256
+          : result.message
+      return { code: result.ok ? 0 : 1, output }
+    }
     case "mcp-profile": {
       const memberId = flagValue(tokens, "--id")
       if (!memberId)
@@ -608,6 +620,7 @@ export function runCli(argv: string[]): CliResult {
           "  opencomms backup [--store state|orchestrator|both] [--project <dir>] [--json]",
           "  opencomms restore --store state|orchestrator --file <backup-name> --confirm [--project <dir>] [--json]",
           "  opencomms install <opencode|claude-code|claude-desktop|codex|chatgpt|gemini-cli> [--project <dir>]",
+          "  opencomms pack claude-desktop [--project <dir>] [--json]",
           "  opencomms install-member [--host <id>] [--id <memberId>] [--role <label>] [--bind-current | --session <nativeId>] [--project <dir>]",
           "  opencomms install-member --host <manual-profile> --id <member> --with-mcp [--project <dir>]  # stage local server and pin",
           `  opencomms mcp-profile <${MCP_PROFILE_HOSTS.join("|")}> --id <member> [--project <dir>] [--server <bundle>] [--node <executable>]  # read-only config export`,

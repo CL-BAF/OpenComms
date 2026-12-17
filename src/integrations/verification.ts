@@ -152,10 +152,10 @@ const local: Record<string, Guide & { command?: string; files: string[]; support
     transport: "Local MCPB extension",
     files: ["opencomms-claude-desktop/manifest.json", "opencomms-claude-desktop/server/main.mjs"],
     supported: ["package_extension", "send", "pull"],
-    requirements: ["Claude Desktop with extensions enabled", "An MCPB packer and the local server runtime"],
+    requirements: ["Claude Desktop with extensions enabled", "Node.js 22.14 or later for the local server"],
     trust: "Inspect the manifest and server, then approve the extension in the desktop app.",
     guidance: [
-      "Pack the generated directory as an MCPB bundle. Install it and select the intended project and member.",
+      "Review the files and run opencomms pack claude-desktop. Import the unsigned archive only if allowed and select your project and member.",
       "Verify a tool call in the intended chat. Desktop conversation discovery and lifecycle control are unavailable.",
     ],
     documentation: "https://github.com/modelcontextprotocol/mcpb",
