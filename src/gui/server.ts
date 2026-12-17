@@ -314,7 +314,7 @@ export function startGuiServer(deps: GuiDeps): Promise<GuiServerHandle> {
     if (!isExistingDirectory(candidate)) throw new Error("Project directory does not exist or is not a directory.")
     const normalized = normalizeProjectPath(candidate)
     if (!normalized) throw new Error("Choose a valid project directory.")
-    if (activeMutations > 1 || polling || serveStartup)
+    if (activeMutations > 1 || scheduling || deliveryController?.busy || serveStartup)
       throw new Error("A project operation is still pending. Wait for its outcome before switching projects.")
     if (serveChild && !serveChild.killed && serveChild.exitCode === null && normalized !== projectDir)
       throw new Error(
@@ -790,11 +790,11 @@ export function startGuiServer(deps: GuiDeps): Promise<GuiServerHandle> {
     const api = orchestratorApi
     const managed = orchestratorStore
     const resume = body.resume === true
-    if (!resume) {
-      deliveryController?.close()
-      deliveryController = null
-    }
+    // Invalidate pre-stop observations, but retain journal-only retries and
+    // late receipts. A pause must never forget an in-flight handover.
+    if (!resume) deliveryController?.setPaused(true)
     const result = await setCoordination(store, managed, resume)
+    if (resume && result.ok) deliveryController?.setPaused(false)
     broadcast("refresh", { reason: resume ? "coordination_resumed" : "coordination_stopped" })
     if (!result.ok || resume) return result
     const outcomes: Array<{ agent_id: string; ok: boolean; message: string }> = []
@@ -817,13 +817,13 @@ export function startGuiServer(deps: GuiDeps): Promise<GuiServerHandle> {
     }
   }
 
-  let polling = false
+  let scheduling: Promise<void> | null = null
   const pollManaged = async () => {
-    if (!projectDir || !store || !orchestratorStore || !orchestratorApi || closing || polling) return
+    if (!projectDir || !store || !orchestratorStore || !orchestratorApi || closing) return
     const active = orchestratorStore
     const api = orchestratorApi
     const snapshot = active.inspect()
-    if (!snapshot || snapshot.coordination?.stopped || snapshot.recovery_required) return
+    if (!snapshot || snapshot.coordination?.stopped || snapshot.recovery_required) return deliveryController?.flush()
     const schedule = snapshot.scheduler?.enabled && !snapshot.scheduler.paused
     const poll = snapshot.agents.some(
       (a) =>
@@ -832,25 +832,36 @@ export function startGuiServer(deps: GuiDeps): Promise<GuiServerHandle> {
         ["idle", "stale", "running"].includes(a.status) &&
         (a.runtime !== "opencode" || servePort > 0),
     )
-    if (!poll && !schedule) return
-    if (store.load().coordination_stopped) return
-    polling = true
-    try {
-      if (poll) {
-        deliveryController ??= createManagedDelivery({
-          store,
-          orchestrator: active,
-          runtime: (agent) => api.runtimeForAgent(agent),
-          changed: () => broadcast("refresh", { reason: "managed_delivery" }),
-          redact: (detail) =>
-            redactDiagnostic(detail, [servePassword(), resolvedServePassword(), serveAuthHeader ?? "", token]),
+    if (!poll && !schedule) return deliveryController?.flush()
+    const engine = store.load()
+    if (engine.coordination_stopped || engine.recovery_required) return deliveryController?.flush()
+    // Scheduler writes use the project lock. A host acknowledgement may take
+    // minutes and must never hold that lock or serialize subsequent ticks.
+    if (schedule && !scheduling) {
+      scheduling = api.scheduler
+        .schedule()
+        .then((result) => {
+          if (!result.ok) recordError("Automatic scheduling failed.")
         })
-        await deliveryController.tick()
-      }
-      if (schedule && !closing && active === orchestratorStore) await api.scheduler.schedule()
-    } finally {
-      polling = false
+        .catch(() => recordError("Scheduler tick failed."))
+        .finally(() => {
+          scheduling = null
+        })
     }
+    if (!poll) return deliveryController?.flush()
+    deliveryController ??= createManagedDelivery({
+      store,
+      orchestrator: active,
+      canObserve: (agent) => agent.runtime !== "opencode" || servePort > 0,
+      runtime: (agent) => api.runtimeForAgent(agent),
+      changed: () => {
+        if (!closing && active === orchestratorStore) broadcast("refresh", { reason: "managed_delivery" })
+      },
+      redact: (detail) =>
+        redactDiagnostic(detail, [servePassword(), resolvedServePassword(), serveAuthHeader ?? "", token]),
+    })
+    if (!activeMutations) deliveryController.setPaused(false)
+    await deliveryController.tick()
   }
   const managedTimer = setInterval(() => void pollManaged().catch(() => recordError("Managed poll failed.")), 1500)
   managedTimer.unref()
@@ -1215,6 +1226,8 @@ export function startGuiServer(deps: GuiDeps): Promise<GuiServerHandle> {
         }
         serveChild = null
         await Promise.all([
+          scheduling,
+          deliveryController?.shutdown().catch(() => recordError("Managed receipt storage failed during shutdown.")),
           orchestratorApi?.shutdownRuntimes().catch(() => recordError("A managed runtime did not shut down cleanly.")),
           server.listening
             ? new Promise<void>((done) => {

@@ -1299,7 +1299,12 @@ export function drainForDelivery(state: State, recipientSessionId: string, chann
 
 /** Requeue only a positively rejected in-flight handover. An acknowledgement
  * for a different recipient, or one that already committed, cannot be undone. */
-export function requeueFailedDelivery(state: State, sessionId: string, deliveredIds: string[]): void {
+export function requeueFailedDelivery(
+  state: State,
+  sessionId: string,
+  deliveredIds: string[],
+  refusal?: { at: number; retryBaseMs: number },
+): void {
   const retry = new Set<string>()
   for (const id of deliveredIds) {
     const msg = state.messages[id]
@@ -1315,7 +1320,16 @@ export function requeueFailedDelivery(state: State, sessionId: string, delivered
     delete msg.delivery_owner_pid
     delete msg.delivery_started_at
     delete state.delivered_to[id]
-    if (msg.delivery_status === "pending") retry.add(id)
+    if (msg.delivery_status === "pending") {
+      retry.add(id)
+      // The original channel delay and the host refusal both apply. Keep
+      // the later deadline on disk so another process cannot retry early.
+      if (refusal && channel)
+        channel.cooldown_until[sessionId] = Math.max(
+          channel.cooldown_until[sessionId] ?? 0,
+          refusal.at + refusal.retryBaseMs * 2 ** Math.min(Math.max(0, msg.attempts - 1), 4),
+        )
+    }
   }
   if (retry.size) restoreFifo(state, sessionId, retry)
 }
@@ -1357,12 +1371,13 @@ export function commitDelivery(
   sessionId: string,
   messageIds: string[],
   method: "push" | "spawn_push" | "pull" = "push",
+  acceptedAt = Date.now(),
 ): void {
   for (const id of messageIds) {
     const msg = state.messages[id]
     if (msg && msg.delivery_status === "in_flight" && msg.recipient_session_id === sessionId) {
       msg.delivery_status = "delivered"
-      msg.delivered_at = Date.now()
+      msg.delivered_at = acceptedAt
       msg.delivery_method = method
       state.delivered_to[id] = [sessionId]
       delete msg.delivery_owner_pid

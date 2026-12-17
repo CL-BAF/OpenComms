@@ -68,6 +68,7 @@ export function isValidMember(m: unknown, legacy = false): boolean {
     typeof m["role_prompt"] === "string" &&
     Number.isFinite(m["joined_at"]) &&
     (m["membership_id"] === undefined || hexId(m["membership_id"], 32)) &&
+    (m.managed_handover === undefined || hexId(m.managed_handover, 32)) &&
     (m["stale"] === undefined || typeof m["stale"] === "boolean") &&
     (m["host_session_id"] == null || safeKey(m["host_session_id"])) &&
     (m["stale_policy"] === undefined ||
@@ -180,6 +181,7 @@ export function validateState(
     (parsed.migrated_from_v1 !== undefined && parsed.migrated_from_v1 !== true) ||
     (parsed.emergency_pause_ids !== undefined &&
       (!Array.isArray(parsed.emergency_pause_ids) || !parsed.emergency_pause_ids.every(safeKey))) ||
+    (parsed.coordination_epoch !== undefined && !hexId(parsed.coordination_epoch, 32)) ||
     (parsed.coordination_stopped !== undefined && typeof parsed.coordination_stopped !== "boolean")
   )
     return { ok: false, reason: "invalid recovery or stop state" }
@@ -250,6 +252,7 @@ export function validateState(
 function isEmptyOperatorState(state: State): boolean {
   return (
     !state.coordination_stopped &&
+    !state.coordination_epoch &&
     Object.keys(state.messages).length === 0 &&
     Object.values(state.queues).every((queue) => queue.length === 0) &&
     Object.values(state.delivered_to).every((recipients) => recipients.length === 0) &&

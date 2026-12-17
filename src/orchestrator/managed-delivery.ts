@@ -1,11 +1,9 @@
 /** Managed-only queue delivery; linked host processes retain their own delivery controller. */
-import {
-  commitDelivery,
-  drainQueue,
-  formatUntrustedMessage,
-  markDeliveryUncertain,
-  requeueFailedDelivery,
-} from "../core/engine.js"
+import { randomBytes } from "node:crypto"
+import type { State } from "../core/types.js"
+import { drainQueue, formatUntrustedMessage, handoverRecipient } from "../core/engine.js"
+import { ownsAttempt } from "../core/delivery-lease.js"
+import { managedReceipts } from "./managed-receipts.js"
 import { recoverAbandonedDeliveries, type StateStore } from "../core/store.js"
 import type { OrchestratorState, OrchestratorStore, AgentRecord, AgentRuntimeStatus } from "./state.js"
 import { managedAgentIssue, sameManagedIdentity, RuntimeUnavailable, type AgentRuntime } from "./runtime.js"
@@ -13,6 +11,10 @@ import { taskRecipient } from "./tasks.js"
 
 export interface ManagedDeliveryDeps {
   now?: () => number
+  /** Bound passive observations and host acknowledgements separately. */
+  observationTimeoutMs?: number
+  deliveryTimeoutMs?: number
+  canObserve?: (agent: AgentRecord) => boolean
   store: StateStore
   orchestrator: OrchestratorStore
   runtime: (agent: AgentRecord) => AgentRuntime
@@ -21,11 +23,61 @@ export interface ManagedDeliveryDeps {
   redact?: (detail: string) => string
 }
 
-export function createManagedDelivery(deps: ManagedDeliveryDeps): { tick(): Promise<void>; close(): void } {
+// Other controllers share the engine lock, but never hold it while
+// waiting on a host. A completed or pruned batch still invalidates an
+// earlier idle observation. Keep just one marker per live membership.
+function observeEndpoint(state: State, endpoint: string) {
+  const routes = []
+  for (const ch of Object.values(state.channels)) {
+    const member = ch.members.find((m) => m.session_id === endpoint)
+    if (member) routes.push([ch.id, member.membership_id, member.managed_handover])
+  }
+  return JSON.stringify([state.coordination_epoch, routes])
+}
+const unsettled = (state: State, endpoint: string) =>
+  Object.values(state.messages).some(
+    (m) =>
+      m.recipient_session_id === endpoint && (m.delivery_status === "in_flight" || m.delivery_status === "uncertain"),
+  )
+
+// A handoff first journals the intent, then atomically replaces the
+// queue entry. While interrupted, the old message can still be pending.
+// Do not send it or consume an attempt until the transfer is reconciled.
+function suspendedMessages(journal: OrchestratorState) {
+  const ids = new Set<string>()
+  for (const task of journal.tasks)
+    for (const transfer of task.reassignments ?? [])
+      if (transfer.dispatch_state === "dispatching" && transfer.from_message_id) ids.add(transfer.from_message_id)
+  return ids
+}
+
+const CAPACITY = 4
+export function createManagedDelivery(deps: ManagedDeliveryDeps) {
   const now = deps.now ?? Date.now
   let stopped = false
   let next = 0
-  const active = new Set<string>()
+  let paused = false
+  let generation = 0
+  const active = new Map<string, Promise<void>>()
+  const receipts = managedReceipts(deps.store, now, deps.changed)
+  const waiters = new Set<() => void>()
+  // The adapters have their own request deadlines. This final deadline also
+  // covers an adapter that stops answering altogether. A timed out submission
+  // remains uncertain and cannot be retried by the controller.
+  async function bounded<T>(operation: () => Promise<T>, ms: number): Promise<T> {
+    let cancel!: () => void, timer!: ReturnType<typeof setTimeout>
+    const timeout = new Promise<never>((_, reject) => {
+      cancel = () => reject(new Error("Managed host did not respond. Inspect the existing session."))
+      waiters.add(cancel)
+      timer = setTimeout(cancel, ms)
+    })
+    try {
+      return await Promise.race([operation(), timeout])
+    } finally {
+      waiters.delete(cancel)
+      clearTimeout(timer)
+    }
+  }
   const retryAfter = new Map<string, { generation: number; failures: number; at: number }>()
   const backoff = (agent: AgentRecord) => {
     const prior = retryAfter.get(agent.id)
@@ -35,7 +87,7 @@ export function createManagedDelivery(deps: ManagedDeliveryDeps): { tick(): Prom
 
   // A status response is only evidence about the identity that was queried.
   const current = (state: OrchestratorState, agent: AgentRecord): AgentRecord | undefined => {
-    if (stopped || state.coordination?.stopped || state.recovery_required) return
+    if (stopped || paused || state.coordination?.stopped || state.recovery_required) return
     const fresh = state.agents.find((a) => a.id === agent.id)
     if (
       !fresh ||
@@ -49,11 +101,7 @@ export function createManagedDelivery(deps: ManagedDeliveryDeps): { tick(): Prom
     return fresh
   }
 
-  const enginePaused = () => {
-    const engine = deps.store.load()
-    return engine.coordination_stopped || engine.recovery_required
-  }
-  const observe = async (agent: AgentRecord) => {
+  const observe = async (agent: AgentRecord, epoch: number, enginePaused: () => boolean) => {
     let runtime: AgentRuntime | undefined
     const ownership = () => runtime?.ownership?.(agent)
     const external = () => ["other", "unknown"].includes(ownership() ?? "")
@@ -62,10 +110,15 @@ export function createManagedDelivery(deps: ManagedDeliveryDeps): { tick(): Prom
       if (runtime.runtime !== agent.runtime || runtime.host !== agent.host)
         throw new RuntimeUnavailable("Wrong runtime for this managed host.", "unsupported")
       if (external() || enginePaused()) return
-      const resumed = await runtime.resume(agent, { allowReconnect: false })
+      const resumed = await bounded(
+        () => runtime!.resume(agent, { allowReconnect: false }),
+        deps.observationTimeoutMs ?? 45_000,
+      )
       if (!resumed.ok) throw new RuntimeUnavailable(resumed.message)
-      if (!current(deps.orchestrator.load(), agent) || external() || enginePaused()) return
-      const status = await resumed.handle.status()
+      if (epoch !== generation || !current(deps.orchestrator.load(), agent) || external() || enginePaused()) return
+      if (resumed.handle.delivery_blocker)
+        return { status: "stale" as const, detail: resumed.handle.delivery_blocker, handle: undefined, external }
+      const status = await bounded(() => resumed.handle.status(), deps.observationTimeoutMs ?? 45_000)
       if (!["idle", "running", "stale", "stopped", "failed"].includes(status.status))
         throw new RuntimeUnavailable("Unknown host status. Inspect the managed session.")
       return { ...status, handle: resumed.handle, external }
@@ -75,8 +128,10 @@ export function createManagedDelivery(deps: ManagedDeliveryDeps): { tick(): Prom
       if (
         external() ||
         (ownership() !== "local" && agent.last_heartbeat !== null && now() - agent.last_heartbeat < 90_000)
-      )
+      ) {
+        backoff(agent)
         return
+      }
       return {
         status: "stale" as AgentRuntimeStatus,
         detail: error instanceof Error ? error.message : "Host connection failed. Reconnect the managed session.",
@@ -86,10 +141,21 @@ export function createManagedDelivery(deps: ManagedDeliveryDeps): { tick(): Prom
     }
   }
 
-  async function poll(agent: AgentRecord): Promise<boolean> {
+  async function poll(agent: AgentRecord, epoch: number): Promise<void> {
     const endpoint = (agent.member_id ?? agent.host_session_id)!
-    const observed = await observe(agent)
-    if (!observed || stopped) return false
+    const snapshot = deps.store.load()
+    if (snapshot.coordination_stopped || snapshot.recovery_required) return
+    const beforeObservation = observeEndpoint(snapshot, endpoint)
+    const epochAtStart = snapshot.coordination_epoch
+    const hadOutstanding = unsettled(snapshot, endpoint)
+    const enginePaused = (state = deps.store.load()) =>
+      !!(
+        state.coordination_stopped ||
+        state.recovery_required ||
+        observeEndpoint(state, endpoint) !== beforeObservation
+      )
+    const observed = await observe(agent, epoch, enginePaused)
+    if (!observed || epoch !== generation || stopped || paused) return
     const detail = observed.detail
       ? (deps.redact ? deps.redact(observed.detail) : observed.detail)
           .replace(/(Bearer|Basic)\s+[A-Za-z0-9+/=_-]+/gi, "$1 [REDACTED]")
@@ -102,6 +168,7 @@ export function createManagedDelivery(deps: ManagedDeliveryDeps): { tick(): Prom
       const state = deps.orchestrator.load()
       const fresh = current(state, agent)
       if (
+        epoch !== generation ||
         !fresh ||
         fresh.status !== agent.status ||
         fresh.last_heartbeat !== agent.last_heartbeat ||
@@ -120,118 +187,185 @@ export function createManagedDelivery(deps: ManagedDeliveryDeps): { tick(): Prom
       return changed
     })
     if (statusChanged) deps.changed()
-    if (statusChanged === null || !observed.handle || observed.status !== "idle" || stopped) return false
+    if (
+      statusChanged === null ||
+      !observed.handle ||
+      observed.status !== "idle" ||
+      stopped ||
+      paused ||
+      epoch !== generation
+    )
+      return
     let queueChanged = false
     const batch = await deps.store.withLock(() => {
-      const latest = current(deps.orchestrator.load(), agent)
-      if (latest?.status !== "idle" || observed.external()) return []
+      const journal = deps.orchestrator.load()
+      const latest = current(journal, agent)
+      if (epoch !== generation || latest?.status !== "idle" || observed.external()) return []
       const state = deps.store.load()
-      if (state.coordination_stopped || state.recovery_required) return []
+      if (enginePaused(state)) return []
       if (recoverAbandonedDeliveries(state).length) {
         deps.store.save(state)
         queueChanged = true
       }
-      if (!state.queues[endpoint]?.length) return []
-      if (
-        Object.values(state.messages).some(
-          (m) =>
-            m.recipient_session_id === endpoint &&
-            (m.delivery_status === "in_flight" || m.delivery_status === "uncertain"),
-        )
-      )
-        return []
+      if (!state.queues[endpoint]?.length || hadOutstanding || unsettled(state, endpoint)) return []
       const channels = new Map(Object.values(state.channels).map((c) => [c.id, c]))
       const queueSnapshot = () =>
         JSON.stringify((state.queues[endpoint] ?? []).map((id) => [id, state.messages[id]?.delivery_status]))
       const before = queueSnapshot()
+      const suspended = suspendedMessages(journal)
       const drained = drainQueue(state, endpoint, {
+        now: now(),
         canDeliver: (msg) => {
           const channel = channels.get(msg.channel_id)
-          return !!channel && channel.lifecycle === "active" && taskRecipient(state, latest, channel.name) === endpoint
+          return (
+            !suspended.has(msg.message_id) &&
+            !!channel &&
+            channel.lifecycle === "active" &&
+            taskRecipient(state, latest, channel.name) === endpoint
+          )
         },
       })
+      if (drained.length) {
+        const marker = randomBytes(16).toString("hex")
+        for (const id of new Set(drained.map((m) => m.channel_id))) {
+          const member = channels.get(id)!.members.find((m) => m.session_id === endpoint)!
+          member.managed_handover = marker
+        }
+      }
       queueChanged = before !== queueSnapshot()
       if (drained.length || queueChanged) deps.store.save(state)
-      return drained.map((message) => ({ message, name: channels.get(message.channel_id)!.name }))
+      return drained.map((message) => ({ message: { ...message }, name: channels.get(message.channel_id)!.name }))
     })
     if (queueChanged && !batch.length) deps.changed()
-    if (!batch.length) return false
-    const ids = batch.map((entry) => entry.message.message_id)
-    const latest = current(deps.orchestrator.load(), agent)
-    const engine = deps.store.load()
-    const canSubmit =
-      !engine.coordination_stopped &&
-      !engine.recovery_required &&
-      !observed.external() &&
-      latest?.status === "idle" &&
-      batch.every(({ message, name }) => {
-        const channel = engine.channels[name]
-        return (
-          channel?.id === message.channel_id &&
-          !channel.paused &&
-          channel.lifecycle === "active" &&
-          taskRecipient(engine, latest, name) === endpoint &&
-          engine.messages[message.message_id]?.delivery_status === "in_flight"
-        )
-      })
-    let outcome: "delivered" | "failed" | "uncertain" = canSubmit ? "uncertain" : "failed"
-    if (canSubmit) {
-      try {
-        const result = await observed.handle.deliver(
-          batch.map((b) => formatUntrustedMessage(b.message, b.name)).join("\n\n"),
-        )
-        if (result === "delivered" || result === "failed") outcome = result
-      } catch {
-        // A throw may be a lost acknowledgement of an accepted prompt.
-      }
-    }
-    await deps.store.withLock(() => {
-      const state = deps.store.load()
-      if (outcome === "delivered") commitDelivery(state, endpoint, ids)
-      else if (outcome === "failed") requeueFailedDelivery(state, endpoint, ids)
-      else {
-        const reason = "Managed prompt outcome uncertain. Inspect host messages before replay."
-        markDeliveryUncertain(state, endpoint, ids, reason)
-        state.errors.push({
-          at: now(),
-          message: `${reason} Managed agent ${agent.id}, messages ${ids.join(", ")}`.slice(0, 2000),
+    if (!batch.length) return
+    let outcome: "delivered" | "failed" | "uncertain" = "failed"
+    let attempted = false
+    try {
+      const journal = deps.orchestrator.load()
+      const latest = current(journal, agent)
+      const engine = deps.store.load()
+      const suspended = suspendedMessages(journal)
+      const canSubmit =
+        epoch === generation &&
+        !engine.coordination_stopped &&
+        engine.coordination_epoch === epochAtStart &&
+        !engine.recovery_required &&
+        !observed.external() &&
+        latest?.status === "idle" &&
+        batch.every(({ message, name }) => {
+          const channel = engine.channels[name]
+          const member = channel?.members.find((m) => m.session_id === endpoint)
+          const inFlight = engine.messages[message.message_id]
+          return (
+            !suspended.has(message.message_id) &&
+            channel?.id === message.channel_id &&
+            !channel.paused &&
+            channel.lifecycle === "active" &&
+            taskRecipient(engine, latest, name) === endpoint &&
+            !!member &&
+            handoverRecipient(member) === message.delivery_recipient &&
+            ownsAttempt(inFlight, message) &&
+            inFlight.delivery_recipient === message.delivery_recipient
+          )
         })
-        state.errors = state.errors.slice(-200)
+      if (canSubmit) {
+        const framed = batch.map((b) => formatUntrustedMessage(b.message, b.name)).join("\n\n")
+        attempted = true
+        outcome = "uncertain"
+        const result = await bounded(() => observed.handle!.deliver(framed), deps.deliveryTimeoutMs ?? 1_200_000)
+        if (result === "delivered" || result === "failed") outcome = result
       }
-      deps.store.save(state)
-    })
-    if (canSubmit && outcome === "failed") backoff(agent)
+    } catch {
+      // A throw before submission cannot have reached the host. Once the
+      // call begins, a missing acknowledgement is an uncertain outcome.
+    }
+    if (attempted && outcome === "failed") backoff(agent)
     else retryAfter.delete(agent.id)
-    deps.changed()
-    return true
+    await receipts.record(
+      agent.id,
+      endpoint,
+      batch.map((b) => b.message),
+      outcome,
+      attempted,
+    )
   }
 
-  return {
-    close() {
+  const close = () => {
+    if (!stopped) {
       stopped = true
+      generation++
+    }
+  }
+  async function shutdown(graceMs = 2000) {
+    close()
+    let timer: ReturnType<typeof setTimeout> | undefined
+    try {
+      const complete = Promise.allSettled([...active.values()])
+      const grace = new Promise<void>((resolve) => {
+        timer = setTimeout(resolve, graceMs)
+      })
+      await Promise.race([complete, grace])
+      for (const cancel of waiters) cancel()
+      await complete
+      await receipts.flush(true)
+    } finally {
+      if (timer) clearTimeout(timer)
+    }
+  }
+  return {
+    close,
+    shutdown,
+    get busy() {
+      return !!(active.size || receipts.size)
+    },
+    get pendingReceipts() {
+      return receipts.size
+    },
+    flush: () => receipts.flush(),
+    setPaused(value: boolean) {
+      if (paused !== value) {
+        paused = value
+        generation++
+      }
     },
     async tick() {
-      // One submitted batch per tick, up to four different sessions in
-      // parallel. A slow ACP turn cannot starve the other agents.
-      if (stopped || active.size >= 4) return
+      if (receipts.size) await receipts.flush()
+      if (stopped || paused || active.size + receipts.size >= CAPACITY) return
       const initial = deps.orchestrator.load()
       if (initial.coordination?.stopped || initial.recovery_required) return
       const agents = initial.agents
+      if (retryAfter.size) {
+        const live = new Set(agents.map((a) => a.id))
+        for (const id of retryAfter.keys()) if (!live.has(id)) retryAfter.delete(id)
+      }
       const start = next
-      for (let i = 0; i < agents.length && !stopped; i++) {
+      const started: Promise<void>[] = []
+      // Reserve each worker synchronously. Re-entrant ticks may fill free
+      // slots, never wait on a provider before checking the next worker.
+      for (let i = 0; i < agents.length && active.size + receipts.size < CAPACITY && !stopped && !paused; i++) {
         const index = (start + i) % agents.length
         const agent = agents[index]!
         const delay = retryAfter.get(agent.id)
-        if (active.has(agent.id) || (delay?.generation === agent.restart_count && delay.at > now())) continue
-        if (!current(deps.orchestrator.load(), agent)) continue
-        active.add(agent.id)
+        if (
+          active.has(agent.id) ||
+          receipts.has(agent.id) ||
+          (delay?.generation === agent.restart_count && delay.at > now())
+        )
+          continue
+        if (deps.canObserve?.(agent) === false || !current(initial, agent)) continue
         next = index + 1
-        try {
-          if (await poll(agent)) return
-        } finally {
-          active.delete(agent.id)
-        }
+        const epoch = generation
+        const work = Promise.resolve()
+          .then(() => {
+            if (epoch === generation && !stopped && !paused) return poll(agent, epoch)
+          })
+          .finally(() => active.delete(agent.id))
+        active.set(agent.id, work)
+        started.push(work)
       }
+      const results = await Promise.allSettled(started)
+      const failed = results.find((r) => r.status === "rejected")
+      if (failed) throw failed.reason
     },
   }
 }

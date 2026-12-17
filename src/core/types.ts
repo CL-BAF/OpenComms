@@ -78,6 +78,8 @@ export interface Member {
   session_id: string
   /** Fresh on each join. A local membership marker, never a provider identity or credential. */
   membership_id?: string
+  /** Last managed submission reservation. Never reuse an older idle observation after another controller delivers. */
+  managed_handover?: string
   /** Open vocabulary role label, unique within the channel. */
   role: string
   role_prompt: string
@@ -262,6 +264,8 @@ export interface State {
   schema_version: number
   project_binding?: string
   coordination_stopped?: boolean
+  /** Changes on each emergency stop and resume, even within one millisecond. */
+  coordination_epoch?: string
   /** Channel IDs paused by the stop. Names can be reused while stopped. */
   emergency_pause_ids?: string[]
   /** Written with the imported state, even if the separate migration marker was interrupted. */

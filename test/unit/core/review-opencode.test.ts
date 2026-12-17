@@ -151,6 +151,48 @@ for (const newer of ["deletion", "busy", "disposal", "rejoin"] as const) {
   })
 }
 
+test("an external stop and resume requires fresh linked idle evidence without dropping queued work", async (t) => {
+  const { setCoordination } = await import("../../../src/orchestrator/channels.js")
+  const { OrchestratorStore } = await import("../../../src/orchestrator/state.js")
+  const f = fixture(t)
+  const state = f.store.load()
+  const id = f.enqueue(state)
+  f.store.save(state)
+  const peer = new StateStore(f.dir)
+  const journal = new OrchestratorStore(f.dir, peer)
+  let prompts = 0
+  const controller = createDeliveryController({
+    store: f.store,
+    load: () => f.store.load(),
+    recordError: (message) => assert.fail(message),
+    client: {
+      session: {
+        async prompt() {
+          assert.fail("Expected the asynchronous SDK path")
+        },
+        async promptAsync() {
+          prompts++
+          return { response: { status: 204 } }
+        },
+      },
+    },
+  })
+  t.after(() => controller.dispose())
+  controller.markIdle("linked")
+  assert.equal((await setCoordination(peer, journal, false)).ok, true)
+  const stopped = peer.load()
+  assert.match(stopped.coordination_epoch!, /^[0-9a-f]{32}$/)
+  assert.equal((await setCoordination(peer, journal, true)).ok, true)
+  assert.notEqual(peer.load().coordination_epoch, stopped.coordination_epoch)
+  await controller.deliverPending("linked")
+  assert.equal(prompts, 0)
+  assert.equal(peer.load().messages[id]!.attempts, 0)
+  controller.markIdle("linked")
+  await controller.deliverPending("linked")
+  assert.equal(prompts, 1)
+  assert.equal(peer.load().messages[id]!.delivery_status, "delivered")
+})
+
 test("OpenCode deletion scopes events to the project directory and withholds stale role, tools and slash commands", async (t) => {
   const f = await lifecycle(t)
   assert.equal((await f.system()).length, 1)

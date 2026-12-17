@@ -120,6 +120,8 @@ export interface SpawnResult {
 
 /** One managed agent; delivery, interruption and stop must report host outcomes. */
 export interface AgentHandle {
+  /** Inspect and stop a previously created session even when new prompts are unavailable. */
+  readonly delivery_blocker?: string
   /** Hand one FRAMED batch to the agent (OpenComms framing, envelope intact). */
   deliver(framed: string): Promise<"delivered" | "failed" | "uncertain">
   /** Best-effort interrupt of the current turn. */

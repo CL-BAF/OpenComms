@@ -509,7 +509,14 @@ export function createOpencodeRuntime(opts: OpencodeRuntimeOptions): AgentRuntim
   }
 
   const makeHandle = (sessionId: string, directory: string, model: ReturnType<typeof parseModel>): AgentHandle => ({
+    ...(!model
+      ? {
+          delivery_blocker:
+            "No OpenCode model pin. Configure a provider/model pin and recheck the managed session before sending.",
+        }
+      : {}),
     async deliver(framed) {
+      if (!model) return "failed"
       try {
         const t = ensureTransport(directory)
         await t.prompt(sessionId, framed, model)

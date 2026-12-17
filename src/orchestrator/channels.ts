@@ -1,6 +1,6 @@
 /** The operator controls the project. Peer and plugin calls use their narrower
  * identity-scoped APIs. All writes use the same project lock and engine. */
-import { createHash } from "node:crypto"
+import { createHash, randomBytes } from "node:crypto"
 import { MAX_MEMBERS_CEILING, type Channel } from "../core/types.js"
 import { managedAgentIssue } from "./runtime.js"
 import type { ApiResult } from "./api.js"
@@ -341,6 +341,9 @@ export async function setCoordination(
     if (state.recovery_required || (resume && managed.recovery_required))
       return fail("Recovery required. Delivery remains stopped.")
     const prior = managed.coordination
+    // The engine is shared by linked and managed delivery. A controller
+    // may miss both notifications during a slow host operation.
+    state.coordination_epoch = randomBytes(16).toString("hex")
     const ids = new Set(state.emergency_pause_ids ?? prior?.paused_ids ?? [])
     if (resume) {
       if (!state.coordination_stopped && !prior?.stopped)

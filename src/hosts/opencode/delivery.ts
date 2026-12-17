@@ -5,6 +5,7 @@
  */
 import { unwatchFile, watchFile, type Stats } from "node:fs"
 import { LEGACY_HOST_ID, type Channel, type Member, type MessageEnvelope, type State } from "../../core/types.js"
+import { ownsAttempt } from "../../core/delivery-lease.js"
 import { processIsGone } from "../../core/project-lock.js"
 import {
   commitDelivery,
@@ -98,20 +99,6 @@ export function linkedRoutes(state: State, id: string, scope?: DeliveryControlle
   return routes
 }
 
-/** A completion from an earlier attempt cannot consume a later lease, even inside this PID. */
-function ownsAttempt(current: MessageEnvelope | undefined, lease: MessageEnvelope) {
-  return (
-    current?.delivery_status === "in_flight" &&
-    current.delivery_owner_pid === process.pid &&
-    current.channel_id === lease.channel_id &&
-    current.recipient_session_id === lease.recipient_session_id &&
-    current.attempts === lease.attempts &&
-    current.delivery_started_at === lease.delivery_started_at &&
-    // Removing an in-flight recipient drops the retry target but keeps the attempt.
-    (!current.delivery_recipient || current.delivery_recipient === lease.delivery_recipient)
-  )
-}
-
 type Outcome = "accepted" | "rejected" | "uncertain"
 async function submit(client: DeliveryClient, id: string, text: string): Promise<Outcome> {
   // The installed v1 SDK explicitly reports acceptance via HTTP 204 on
@@ -137,7 +124,7 @@ async function submit(client: DeliveryClient, id: string, text: string): Promise
 export function createDeliveryController(opts: DeliveryControllerOptions): DeliveryController {
   const { store, client, load, recordError } = opts
   const local = new Map<string, "unknown" | "busy" | "submitting" | "idle">()
-  const idleRoutes = new Map<string, Set<string>>()
+  const idleRoutes = new Map<string, { epoch: string | undefined; routes: Set<string> }>()
   const delivering = new Set<string>()
   const timers = new Map<string, NodeJS.Timeout>()
   let disposed = false
@@ -209,19 +196,21 @@ export function createDeliveryController(opts: DeliveryControllerOptions): Deliv
   }
   function markIdle(id: string, snapshot?: State) {
     if (disposed || !id) return
-    const current = linkedRoutes(snapshot ?? load(), id, opts.scope).filter(({ member }) => !member.stale)
+    const state = snapshot ?? load()
+    const current = linkedRoutes(state, id, opts.scope).filter(({ member }) => !member.stale)
     if (!current.length) return forget(id)
     // Hosts can report both session.status(idle) and session.idle.
     // Do not invalidate an in-progress drain for the same observation.
     const existing = idleRoutes.get(id)
     if (
       local.get(id) === "idle" &&
-      existing?.size === current.length &&
-      current.every(({ fingerprint }) => existing.has(fingerprint))
+      existing?.routes.size === current.length &&
+      existing.epoch === state.coordination_epoch &&
+      current.every(({ fingerprint }) => existing.routes.has(fingerprint))
     )
       return
     markLocal(id)
-    idleRoutes.set(id, new Set(current.map((route) => route.fingerprint)))
+    idleRoutes.set(id, { epoch: state.coordination_epoch, routes: new Set(current.map((route) => route.fingerprint)) })
     local.set(id, "idle")
   }
 
@@ -233,9 +222,15 @@ export function createDeliveryController(opts: DeliveryControllerOptions): Deliv
       const batch = await store.withLock(() => {
         if (local.get(id) !== "idle" || idleRoutes.get(id) !== approved || disposed) return null
         const state = load()
-        if (state.coordination_stopped || state.recovery_required || !state.queues[id]?.length) return null
+        if (
+          state.coordination_stopped ||
+          state.coordination_epoch !== approved.epoch ||
+          state.recovery_required ||
+          !state.queues[id]?.length
+        )
+          return null
         const channels = linkedRoutes(state, id, opts.scope)
-          .filter(({ member, fingerprint }) => !member.stale && approved.has(fingerprint))
+          .filter(({ member, fingerprint }) => !member.stale && approved.routes.has(fingerprint))
           .map(({ channel }) => channel)
         if (!channels.length) return null
         const before = state.queues[id]!.length
@@ -262,7 +257,7 @@ export function createDeliveryController(opts: DeliveryControllerOptions): Deliv
       const ownLeases = (state: State) => leases.filter((lease) => ownsAttempt(state.messages[lease.message_id], lease))
       const sameTarget = (state: State, routes: LinkedRoute[], lease: MessageEnvelope) =>
         state.messages[lease.message_id]?.delivery_recipient === lease.delivery_recipient &&
-        routes.find(({ channel, fingerprint }) => channel.id === lease.channel_id && approved.has(fingerprint))
+        routes.find(({ channel, fingerprint }) => channel.id === lease.channel_id && approved.routes.has(fingerprint))
       // A busy/delete event or stop may have arrived while waiting for the lock.
       let outcome: Outcome = "rejected"
       let attempted = false
@@ -274,6 +269,7 @@ export function createDeliveryController(opts: DeliveryControllerOptions): Deliv
           local.get(id) === "idle" &&
           idleRoutes.get(id) === approved &&
           !current.coordination_stopped &&
+          current.coordination_epoch === approved.epoch &&
           !current.recovery_required &&
           ownLeases(current).length === leases.length &&
           leases.every((lease) => {
@@ -288,13 +284,14 @@ export function createDeliveryController(opts: DeliveryControllerOptions): Deliv
       } catch {
         outcome = attempted ? "uncertain" : "rejected"
       }
+      const observedAt = Date.now()
       const persistOutcome = () =>
         store.withLock(() => {
           const state = load()
           const owned = ownLeases(state)
           if (!owned.length) return
           const ids = owned.map(({ message_id }) => message_id)
-          if (outcome === "accepted") commitDelivery(state, id, ids)
+          if (outcome === "accepted") commitDelivery(state, id, ids, "push", observedAt)
           else if (outcome === "uncertain")
             markDeliveryUncertain(
               state,
@@ -314,18 +311,8 @@ export function createDeliveryController(opts: DeliveryControllerOptions): Deliv
               delete msg.delivery_owner_pid
               delete msg.delivery_started_at
             }
-            requeueFailedDelivery(state, id, ids)
+            requeueFailedDelivery(state, id, ids, { at: observedAt, retryBaseMs: DELIVERY_RETRY_MS })
             if (attempted && local.get(id) === "submitting") local.set(id, "idle")
-            for (const mid of ids) {
-              const msg = state.messages[mid]
-              if (msg?.delivery_status !== "pending") continue
-              const channel = Object.values(state.channels).find((c) => c.id === msg.channel_id)
-              if (channel)
-                channel.cooldown_until[id] = Math.max(
-                  channel.cooldown_until[id] ?? 0,
-                  Date.now() + DELIVERY_RETRY_MS * 2 ** Math.min(msg.attempts - 1, 4),
-                )
-            }
           }
           if (outcome !== "accepted") {
             state.errors.push({

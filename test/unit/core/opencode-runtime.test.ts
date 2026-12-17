@@ -35,7 +35,7 @@ test("managed OpenCode verifies recorded identity, reads busy/idle and commits a
       env: { OPENCOMMS_ORCH_SERVE_PASSWORD: "test-only-password" },
       transport: createHttpTransport(`http://127.0.0.1:${port}`, "test-only-password"),
     })
-    const record = { host_session_id: "owned" } as AgentRecord
+    const record = { host_session_id: "owned", model: "fixture/recorded" } as AgentRecord
     const resumed = await runtime.resume(record)
     assert.equal(resumed.ok, true)
     assert.equal((await resumed.handle.status()).status, "running")
@@ -51,6 +51,44 @@ test("managed OpenCode verifies recorded identity, reads busy/idle and commits a
   } finally {
     await new Promise<void>((resolve) => server.close(() => resolve()))
   }
+})
+
+test("an unpinned legacy session is inspectable and stoppable without submitting an unpinned prompt", async () => {
+  let prompts = 0,
+    aborts = 0
+  const runtime = createOpencodeRuntime({
+    projectDir: process.cwd(),
+    port: 1,
+    env: { OPENCOMMS_ORCH_SERVE_PASSWORD: "fixture" },
+    transport: {
+      async createSession() {
+        throw new Error("unexpected create")
+      },
+      async messages() {
+        return []
+      },
+      async prompt() {
+        prompts++
+      },
+      async abort() {
+        aborts++
+      },
+      async sessionStatus() {
+        return { type: "idle" }
+      },
+      async permissionsList() {
+        return null
+      },
+      async permissionsRespond() {},
+    },
+  })
+  const resumed = await runtime.resume({ host_session_id: "existing", model: null } as AgentRecord)
+  assert.ok(resumed.ok)
+  assert.equal((await resumed.handle.status()).status, "idle")
+  assert.equal(await resumed.handle.deliver("work"), "failed")
+  assert.equal(prompts, 0)
+  await resumed.handle.abort()
+  assert.equal(aborts, 1)
 })
 
 test("managed OpenCode retains an uncertain delivery after transport loss and distinguishes rejection", async () => {
@@ -75,7 +113,7 @@ test("managed OpenCode retains an uncertain delivery after transport loss and di
       async permissionsRespond() {},
     },
   })
-  const resumed = await runtime.resume({ host_session_id: "owned" } as AgentRecord)
+  const resumed = await runtime.resume({ host_session_id: "owned", model: "fixture/recorded" } as AgentRecord)
   assert.ok(resumed.ok)
   assert.equal(await resumed.handle.deliver("assignment"), "uncertain")
   assert.equal((await resumed.handle.status()).status, "stale", "absence of a status API does not invent running")
