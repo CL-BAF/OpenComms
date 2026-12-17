@@ -62,6 +62,8 @@ export function isValidMember(m: unknown, legacy = false): boolean {
     ROLE_PATTERN.test(m["role"]) &&
     typeof m["role_prompt"] === "string" &&
     Number.isFinite(m["joined_at"]) &&
+    (m["membership_id"] === undefined ||
+      (typeof m["membership_id"] === "string" && /^[a-f0-9]{32}$/.test(m["membership_id"]))) &&
     (m["stale"] === undefined || typeof m["stale"] === "boolean") &&
     (m["host_session_id"] == null || safeKey(m["host_session_id"])) &&
     (m["stale_policy"] === undefined ||
@@ -151,6 +153,8 @@ export function isValidEnvelope(msg: unknown, id: string): boolean {
       (msg.operator_origin === undefined &&
         typeof msg.sender_endpoint === "string" &&
         /^[a-f0-9]{64}$/.test(msg.sender_endpoint))) &&
+    (msg.addressed_membership === undefined ||
+      (typeof msg.addressed_membership === "string" && /^[a-f0-9]{32}$/.test(msg.addressed_membership))) &&
     (msg.delivery_recipient === undefined ||
       (typeof msg.delivery_recipient === "string" && /^[a-f0-9]{64}$/.test(msg.delivery_recipient))) &&
     (msg.delivery_owner_pid === undefined ||

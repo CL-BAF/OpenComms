@@ -179,6 +179,7 @@ export function makeMember(
     role: input.role,
     role_prompt: input.role_prompt,
     joined_at: now,
+    membership_id: randomUUID().replaceAll("-", ""),
     stale: false,
     stale_at: null,
     host: input.host ?? "generic",
@@ -1141,7 +1142,18 @@ function enqueueMessage(state: State, input: SendInput, senderSessionId: string,
       const endpoint = parent.operator_origin ? parent.delivery_recipient : parent.sender_endpoint
       if (parent.message_type === "system" || input.broadcast || input.to !== original || recipients.length !== 1)
         return fail("Reply only to the original member. Start a new message for a different recipient or broadcast.")
-      if (endpoint !== handoverRecipient(recipients[0]!))
+      const target = recipients[0]!
+      // A follow-up before a member-only inbox has been pulled can identify
+      // that exact join. Do not infer a native binding or transport receipt.
+      const sameUnboundJoin =
+        parent.operator_origin &&
+        !endpoint &&
+        parent.attempts === 0 &&
+        parent.delivery_status === "pending" &&
+        !target.host_session_id &&
+        !!target.membership_id &&
+        parent.addressed_membership === target.membership_id
+      if (!sameUnboundJoin && endpoint !== handoverRecipient(target))
         return fail(
           "The original member's host identity changed or is unknown. Verify the roster and start a new message.",
         )
@@ -1173,7 +1185,11 @@ function enqueueMessage(state: State, input: SendInput, senderSessionId: string,
       sender_session_id: senderSessionId,
       ...(senderMember ? { sender_endpoint: handoverRecipient(senderMember) } : { operator_origin: true as const }),
       // Keep mail for a known native recipient bound even before the first attempt.
-      ...(recipient.host_session_id ? { delivery_recipient: handoverRecipient(recipient) } : {}),
+      ...(recipient.host_session_id
+        ? { delivery_recipient: handoverRecipient(recipient) }
+        : recipient.membership_id
+          ? { addressed_membership: recipient.membership_id }
+          : {}),
       sender_role: sender.role,
       recipient_session_id: recipient.session_id,
       recipient_role: recipient.role,
@@ -1363,6 +1379,8 @@ export function handoverRecipient(member: Member): string {
         member.surface,
         member.host_session_id ?? null,
         member.joined_at,
+        // v2 states without the marker retain their original digest.
+        ...(member.membership_id ? [member.membership_id] : []),
       ]),
     )
     .digest("hex")
@@ -1478,7 +1496,10 @@ export function drainQueue(
       remaining.push(id)
       continue
     }
-    if (msg.delivery_recipient && msg.delivery_recipient !== handoverRecipient(recipient)) {
+    if (
+      (msg.addressed_membership && msg.addressed_membership !== recipient.membership_id) ||
+      (msg.delivery_recipient && msg.delivery_recipient !== handoverRecipient(recipient))
+    ) {
       if (msg.attempts === 0) {
         msg.delivery_status = "rejected"
         msg.delivery_error = "Recipient changed before first delivery. Verify membership and send a new message."

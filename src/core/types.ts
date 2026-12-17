@@ -47,6 +47,8 @@ export interface MessageEnvelope {
   sender_endpoint?: string
   /** Digest of the membership and native identity at handover, required for safe replay. */
   delivery_recipient?: string
+  /** Routing membership at enqueue if no native session has been bound yet. */
+  addressed_membership?: string
   delivery_started_at?: number
   delivery_error?: string
   message_id: string
@@ -72,6 +74,8 @@ export interface MessageEnvelope {
 
 export interface Member {
   session_id: string
+  /** Fresh on each join. A local membership marker, never a provider identity or credential. */
+  membership_id?: string
   /** Open vocabulary role label, unique within the channel. */
   role: string
   role_prompt: string
