@@ -63,7 +63,7 @@ async function openDiagnosticExport() {
       (r.data.summary?.events_truncated ? " · Older entries omitted" : "") +
       "</p>" +
       '<label for="diagnosticJson">Report JSON</label><textarea readonly rows="12" id="diagnosticJson" class="mono" spellcheck="false"></textarea>' +
-      '<button type="button" id="copyReport">Copy report</button>',
+      '<button type="button" id="copyReport">Copy diagnostics</button>',
     "",
     null,
   )

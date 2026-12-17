@@ -21,6 +21,9 @@ function rememberDraft() {
   }
   form.toggleAttribute("data-unsaved", !!draft.content || !!draft.reply)
   if (draft.content || draft.to || draft.reply) {
+    // Re-rendering preserves the same draft. Edits, even a change back to the old text, create a new one.
+    const old = drafts.get(id)
+    if (old && Object.keys(draft).every((key) => old[key] === draft[key])) return
     drafts.delete(id)
     drafts.set(id, draft)
     if (drafts.size > 24) drafts.delete(drafts.keys().next().value)
@@ -311,6 +314,7 @@ async function wireTimeline(d, saved, token, same) {
     }
     const submit = async (payload, broadcast) => {
       if (sending || !compose.isConnected) return
+      const submitted = drafts.get(d.id)
       sending = true
       send.disabled = target.disabled = body.disabled = true
       outcome("")
@@ -321,6 +325,7 @@ async function wireTimeline(d, saved, token, same) {
           const draft = drafts.get(d.id)
           if (
             result.ok &&
+            draft === submitted &&
             draft?.roster === compose.dataset.roster &&
             draft.content === payload.content &&
             draft.reply === (payload.reply_to || "") &&

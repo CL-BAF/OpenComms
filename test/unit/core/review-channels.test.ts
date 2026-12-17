@@ -109,7 +109,7 @@ test("pagination retains both broadcast copies and respects the byte budget and 
 
 /** Run the actual client functions in isolation. Only the controls they bind
  * and transport results are supplied here. Layout is covered by Playwright. */
-function client(f: Awaited<ReturnType<typeof fixture>>) {
+function client(f: Awaited<ReturnType<typeof fixture>>, receipt: "matching" | "absent" | "mismatched" = "matching") {
   const controls = () => ({
     compose: {
       dataset: { channel: f.original.channel_id, roster: f.guard().expected_roster, reply: "" },
@@ -168,13 +168,20 @@ function client(f: Awaited<ReturnType<typeof fixture>>) {
         handlers.set(selector, fn),
       consoleLink: {
         checkTarget() {},
-        async request(path: string, opts: { method?: string; body?: string }) {
+        async request(path: string, opts: { method?: string; body?: string; headers?: Record<string, string> }) {
           const route = resolveAction(path, opts.method || "GET", JSON.parse(opts.body ?? "{}"))
           assert.ok(route)
           if (opts.method === "POST") {
             assert.equal(route.command, "message_send")
             requests.push(route.args)
-            return { ok: true, json: () => response }
+            const id = opts.headers?.["X-OpenComms-Operation-Id"]
+            assert.ok(id)
+            assert.equal(id, route.args.request_id)
+            return {
+              ok: true,
+              headers: { get: (key: string) => (key === "X-OpenComms-Request-Id" && receipt !== "absent" ? id : null) },
+              json: async () => ({ ...(await response), request_id: receipt === "mismatched" ? "wrong" : id }),
+            }
           }
           assert.equal(route.command, "messages_list")
           const result = f.ops.messagesList(route.args)
@@ -246,10 +253,18 @@ test("provenance uses envelope origin, retains untrusted labels and clears reply
   assert.equal(ui.requests.length, 0)
 })
 
-for (const outcome of ["accepted", "failed", "new draft", "new project"] as const) {
+for (const outcome of [
+  "accepted",
+  "failed",
+  "new draft",
+  "new project",
+  "absent",
+  "mismatched",
+  "edited back",
+] as const) {
   test("navigating during send handles the delayed response for " + outcome, async (t) => {
     const f = await fixture(t)
-    const ui = client(f)
+    const ui = client(f, outcome === "absent" || outcome === "mismatched" ? outcome : "matching")
     const form = await ui.attach()
     form.messageTarget.value = "member:first"
     form.messageBody.value = "initial draft"
@@ -265,6 +280,12 @@ for (const outcome of ["accepted", "failed", "new draft", "new project"] as cons
     if (outcome === "new draft" || outcome === "new project") {
       reopened.messageTarget.value = "member:first"
       reopened.messageBody.value = outcome === "new draft" ? "replacement" : "initial draft"
+      reopened.compose.oninput()
+    }
+    if (outcome === "edited back") {
+      reopened.messageBody.value = "initial draft plus a change"
+      reopened.compose.oninput()
+      reopened.messageBody.value = "initial draft"
       reopened.compose.oninput()
     }
     ui.release({ ok: outcome !== "failed", message: "fixture response" })
