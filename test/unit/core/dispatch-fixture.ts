@@ -51,6 +51,7 @@ export async function dispatchFixture(
   t: TestContext,
   step: "reserved" | "before" | "published" | "complete",
   scheduled = false,
+  queuedForSecond = false,
 ) {
   const projectDir = mkdtempSync(join(tmpdir(), "oc-initial-dispatch-"))
   t.after(() => rmSync(projectDir, { recursive: true, force: true }))
@@ -96,6 +97,14 @@ export async function dispatchFixture(
   }
   const first = worker("first"),
     second = worker("second")
+  if (queuedForSecond)
+    ok(
+      sendMessageAsOperator(engine, {
+        channel: route.channel,
+        to: second.member_id!,
+        content: "Existing unrelated mail",
+      }),
+    )
   queue.save(engine)
   journal.save(state)
   let sends = 0

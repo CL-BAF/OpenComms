@@ -907,7 +907,9 @@ export function startGuiServer(deps: GuiDeps): Promise<GuiServerHandle> {
         redactDiagnostic(detail, [servePassword(), resolvedServePassword(), serveAuthHeader ?? "", token]),
     })
     if (!activeMutations) deliveryController.setPaused(false)
-    await deliveryController.tick(hasSchedulingWork(snapshot, engine) ? scheduleIdle : undefined)
+    await deliveryController.tick(
+      hasSchedulingWork(snapshot, engine, Date.now(), store.projectDir) ? scheduleIdle : undefined,
+    )
   }
   const managedTimer = setInterval(() => void pollManaged().catch(() => recordError("Managed poll failed.")), 1500)
   managedTimer.unref()

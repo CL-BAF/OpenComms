@@ -3,6 +3,7 @@ import { randomBytes } from "node:crypto"
 import { drainQueue, formatUntrustedMessage, handoverRecipient } from "../core/engine.js"
 import { ownsAttempt } from "../core/delivery-lease.js"
 import { managedReceipts } from "./managed-receipts.js"
+import { protectedDispatch } from "./dispatch-recovery.js"
 import { idleCheck, initialRoutes, observeEndpoint, unsettled } from "./managed-observation.js"
 import { recoverAbandonedDeliveries, type StateStore } from "../core/store.js"
 import type { State } from "../core/types.js"
@@ -317,8 +318,12 @@ export function createManagedDelivery(deps: ManagedDeliveryDeps) {
       )
         return []
       const state = deps.store.load()
+      // An observation can outlive a scheduler crash. A new drain or
+      // abandoned-lease repair would replace the exact queue revision the
+      // operator still needs. Already attempted work must still settle.
       if (enginePaused(state)) return []
-      if (recoverAbandonedDeliveries(state).length) {
+      const held = protectedDispatch(journal, state, deps.store.projectDir)
+      if (!held && recoverAbandonedDeliveries(state).length) {
         deps.store.save(state)
         queueChanged = true
       }
@@ -327,6 +332,7 @@ export function createManagedDelivery(deps: ManagedDeliveryDeps) {
         rememberIdle(latest)
         return []
       }
+      if (held) return []
       const channels = new Map(Object.values(state.channels).map((c) => [c.id, c]))
       const queueSnapshot = () =>
         JSON.stringify((state.queues[endpoint] ?? []).map((id) => [id, state.messages[id]?.delivery_status]))

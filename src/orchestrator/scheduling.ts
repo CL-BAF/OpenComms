@@ -1,5 +1,6 @@
 /** Opt-in scheduling on the existing task journal and operator queue. No host launches or host I/O. */
 import { taskCapacityIssue } from "./journal-limits.js"
+import { protectedDispatch } from "./dispatch-recovery.js"
 import { createHash, randomBytes } from "node:crypto"
 import { resolve } from "node:path"
 import type { ApiResult, OrchestratorApiDeps } from "./api.js"
@@ -367,9 +368,15 @@ function disconnected(agent: AgentRecord | undefined, now: number) {
 
 /** A read-only hint for the managed timer. A matching message can also
  * reconcile a dispatching reservation. Recheck every proof under lock. */
-export function hasSchedulingWork(state: OrchestratorState, engine: TaskEngineSnapshot, now = Date.now()): boolean {
+export function hasSchedulingWork(
+  state: OrchestratorState,
+  engine: TaskEngineSnapshot,
+  now = Date.now(),
+  projectDir?: string,
+): boolean {
   const policy = state.scheduler
-  if (!policy?.enabled || policy.paused || stopped(state, engine)) return false
+  if (!policy?.enabled || policy.paused || stopped(state, engine) || protectedDispatch(state, engine, projectDir))
+    return false
   const due = (plan: TaskSchedule | undefined) =>
     !!plan &&
     !plan.requires_confirmation &&
@@ -526,6 +533,14 @@ function inspect(
   const byId = new Map(tasks.map((task) => [task.task_id, task]))
   const agents = new Map(state.agents.map((a) => [a.id, a]))
   const live = tasks.filter(liveTask)
+  const reserved = protectedDispatch(state, engine, projectDir)
+  const dispatchHold = reserved
+    ? {
+        task_id: reserved,
+        reason:
+          "Automatic scheduling and new managed deliveries are on hold. Inspect the interrupted assignment and its recipient before changing the queue. A queue change can prevent cancellation.",
+      }
+    : undefined
   const busy = new Set(live.map((t) => t.owner))
   for (const task of live)
     for (const handoff of task.reassignments ?? []) {
@@ -613,7 +628,9 @@ function inspect(
     const entry = queueEntry(task, fallback)
     if (!pending && !fallback) {
       if (task.execution_state === "cancelled" || task.execution_state === "verified_complete") continue
-      if (unconfirmed(task))
+      if (dispatchHold?.task_id === task.task_id)
+        hold(entry, "Review the unpublished assignment before changing the queue.")
+      else if (unconfirmed(task))
         hold(entry, "Reconcile the current delivery and confirm the outcome before any handoff or retry.")
       else if (task.execution_state === "failed")
         hold(entry, "Execution failed. Inspect evidence and scope follow-up work.")
@@ -659,6 +676,7 @@ function inspect(
       const compatible = linked.filter((a) => !assignmentIssue(task, a, projectDir, byId))
       if (
         pending &&
+        !dispatchHold &&
         !manual &&
         policy.enabled &&
         !policy.paused &&
@@ -713,6 +731,7 @@ function inspect(
   return {
     ...policy,
     policy_revision: policyRevision(policy),
+    ...(dispatchHold ? { dispatch_hold: dispatchHold } : {}),
     controller_active: controller?.active() === true,
     workers,
     emergency_stopped: stopped(state, engine),
@@ -1097,6 +1116,13 @@ export function createScheduler(deps: SchedulerDeps) {
         }
         const now = clock()
         const view = inspect(state, engine, deps.projectDir, now, deps.schedulerController, manual)
+        if (view.dispatch_hold) {
+          const message = view.dispatch_hold.reason + " Task " + view.dispatch_hold.task_id + "."
+          // A pass with no requested override can return an empty assignment
+          // list like a full queue. Never accept a requested assignment here.
+          if (manual) return schedulingHold(message)
+          return pass(message, { assignments: [], rejected: [], dispatch_hold: view.dispatch_hold })
+        }
         if (manual && !view.ready.length)
           return fail(view.blocked[0]?.reason ?? "The selected task cannot be scheduled.")
         let slots = policy.concurrency - view.active

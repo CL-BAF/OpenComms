@@ -134,6 +134,33 @@ export function dispatchRecovery(
   }
 }
 
+/** An unrelated queue replacement can consume the only proof that the
+ * original assignment never left the journal. Only hold new automatic
+ * writes while the operator still has that decision. A caller without a
+ * project root can use the exact revision as a conservative timer hint,
+ * never to authorize a decision. Re-evaluate under the shared writer lock. */
+export function protectedDispatch(
+  state: OrchestratorState,
+  engine: TaskEngineSnapshot,
+  projectDir?: string,
+): string | undefined {
+  let witness: string | null | undefined
+  for (const task of state.tasks) {
+    const checkpoint = task.dispatch_checkpoint
+    if (
+      !checkpoint?.before_revision ||
+      task.dispatch_state !== "dispatching" ||
+      (task.message_id && engine.messages[task.message_id])
+    )
+      continue
+    if (witness === undefined) witness = revisionWitness(engine)
+    if (!witness || witness !== checkpoint.before_revision) continue
+    if (projectDir === undefined || dispatchRecovery(projectDir, state, engine, task)?.cancel_unpublished.allowed)
+      return task.task_id
+  }
+  return undefined
+}
+
 const fields = new Set([
   "actor_id",
   "task_id",

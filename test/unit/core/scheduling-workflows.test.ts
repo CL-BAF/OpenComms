@@ -1184,6 +1184,25 @@ test("a contradictory refusal cannot publish an untracked assignment alongside a
   assert.equal(f.task(first.task_id).dispatch_state, "dispatching")
   assert.equal(f.task(next.task_id).dispatch_state, "planned")
   f.deps.engineSend = original
+  // A later pass cannot overwrite the only proof that the ambiguous
+  // refusal never published. Resolve that proof, then check the original
+  // isolation guarantee when the independent assignment is admitted.
+  const blocked = ok<{ assignments: Assignment[]; dispatch_hold: { task_id: string } }>(
+    await createScheduler(f.deps).schedule(),
+  )
+  assert.deepEqual(blocked.assignments, [])
+  assert.equal(blocked.dispatch_hold.task_id, first.task_id)
+  assert.deepEqual(f.channels.load().messages, {})
+  const before = f.task(first.task_id)
+  ok(
+    await f.api.recoverTask(first.task_id, {
+      actor_id: "operator",
+      decision: "cancel_unpublished",
+      confirm: true,
+      dispatch_id: before.dispatch_checkpoint!.dispatch_id,
+      expected_revision: before.revision,
+    }),
+  )
   const recovered = ok<{ assignments: Assignment[] }>(await createScheduler(f.deps).schedule())
   assert.deepEqual(
     recovered.assignments.map((a) => a.task_id),
