@@ -1,0 +1,23 @@
+# Keep the AST index scoped to the public source tree.
+.git/
+.opencomms/
+.opencode/
+.opencode-comms/
+.claude/
+.codex/
+.gemini/
+.mcp.json
+.env*
+.npm-cache/
+.build-tools/
+.verification/
+test/output/
+dist/
+dist-*/
+node_modules/
+target/
+graphify-out/
+desktop/src-tauri/binaries/
+desktop/src-tauri/gen/
+desktop/assets/
+opencomms-claude-desktop/

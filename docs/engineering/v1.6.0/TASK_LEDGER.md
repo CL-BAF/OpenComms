@@ -56,3 +56,24 @@ All IDs refer to [baseline evidence](AUDIT.md). Sales, publication, automatic me
 - HOST-04, internal OpenCode reviewer, P1. `0b93c3b` narrows idle, deleted and stale lifecycle handling to the original linked memberships and checks the attempt before recording the result. [Linked OpenCode review](REVIEW_OPENCODE.md) records the SDK and in-memory transport evidence. No OpenCode development agent participated.
 - RT-03, Codex, P1, in progress. Preserve the result of a managed delivery after temporary journal errors. A slow prompt must not monopolize scheduling or block a separate idle worker. Never deliver to an unpinned OpenCode model. Verify crash recovery, replacement and shutdown independently of linked delivery.
 - POL-01 remains pending. No exact public-checkout Claude session was visible in the host metadata at the last recheck. A request for the operator's session confirmation is outstanding. No external engineering signoff, operator acceptance or push.
+
+## Cross-controller delivery, onboarding and verification
+
+| Work | Priority | Author and review | Change and acceptance |
+| --- | --- | --- | --- |
+| CLI-04 | P1 | Internal CLI engineer, Codex integration | `b35f4da` checks destination and revision, record scope, operation aliases and read-only filters. [CLI examples and limits](CLI_CONTEXT.md) include retry requirements. |
+| HOST-05 | P1 | Internal host engineer, Codex integration | `01b4928` and `e964611` stage one project server for seven manual profile hosts and warn on policy or missing bundles. [Setup](../../guides/providers.md) requires separate client trust and a real reply. |
+| PERF-03 | P2 | Internal runtime engineer, Codex integration | `e21122b` selects terminal history once per send, keeps broadcasts atomic and reduces validation passes. [Controlled measurements](CORE_PERFORMANCE.md) retain the v1.5.0 comparison. |
+| TASK-04 | P1 | Codex, independent internal host reviewer | `000ff6a` accepts an unguarded retry for an already committed guarded operation. Contradictory targets are refused. Original destinations remain queryable after handoff. |
+| RT-03 | P1 | Codex, independent internal host reviewer | `2ea3412` preserves exact acceptance receipts, delays known retries across restarts and limits each coordinator to four simultaneous observations. The real poll loop schedules and delivers to a sibling while a host prompt is outstanding. [Managed review](MANAGED_REVIEW.md) records five additional regressions and their resolution. |
+| RT-04 | P1 | Codex, open | Provide an operator recovery path when a handoff is staged and the original queue still contains its undelivered envelope. Until a definitive record exists, no worker should receive that envelope. |
+| PERF-04 | P2 | Codex, open | Measure managed idle polling with realistic retained history. Avoid work on unchanged documents without weakening the final status and submission checks. |
+
+Internal review does not establish interoperability with the user's interactive Claude session. POL-01 and final operator review remain outstanding.
+
+## Operator surfaces and diagnostics
+
+- GUI-07, Codex, P1. `d0f2f22` enforces one inspected, unredacted permission request per allow action. A stale agent or permission revision prevents an answer. Browser receipts are verified separately from the native bridge's own request identifiers. The native host retains its own permission policy.
+- GUI-08, Codex, P2. `323866d` connects the task board to project records, scoped search, possible conflicts, evidence, append-only revisions and compact handoffs. References stay inert. Browser evidence covers matching decisions and a selected completed task with retained independent review.
+- OBS-02, internal runtime engineer, Codex integration, P2. `22fbbd2` includes bounded summary windows, queue ages, stable project-scoped references and observed transport timing. See [diagnostics and measurements](DIAGNOSTICS.md). A saved runtime state cannot establish current reachability.
+- DEV-02, Codex. Initial local AST rebuild with [Graphify](https://pypi.org/project/graphifyy/) 0.9.130 detected 394 files, 4,217 nodes and 12,139 edges in 216 communities. Eleven files yielded no code symbols. No project state, test output or host bindings appeared in source references. The local graph is generated and ignored. Use source and tests to verify behaviour.
