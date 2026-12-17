@@ -43,6 +43,7 @@ For `init`, specifying `--id` outside status and verification explicitly registe
 
 ```text
 opencomms install <host> [--project <dir>]
+opencomms pack claude-desktop [--project <dir>] [--json]
 opencomms uninstall <host> [--project <dir>]
 opencomms install-member --host <host> --id <member> [--role <label>] [--bind-current | --session <native-id>] [--project <dir>]
 opencomms install-member --host <profile> --id <member> --with-mcp [--project <dir>]
@@ -51,6 +52,7 @@ opencomms doctor [--port <number>] [--fix] [--project <dir>] [--json]
 ```
 
 - Install hosts are `opencode`, `claude-code`, `claude-desktop`, `codex`, `gemini-cli` and `chatgpt`. Follow the [capability guide](CAPABILITIES.md) for host-specific trust, reload and deployment steps. Uninstall targets the integration. Keep a private backup of project state and member pins.
+- For [Claude Desktop](CLAUDE_DESKTOP.md), `install` prepares two files. Inspect them and use `pack claude-desktop` to create a local unsigned `.mcpb` in the selected project. The command refuses changed resources and existing archives. Installation in Desktop and tool approval remain manual.
 - To change a native binding, verify the old session and the new endpoint first. `install-member` also requires `--previous-session <old-id> --confirm`. A second member can need separate host configuration. Preserve the original host's settings.
 - Manual profiles are `goose`, `cursor`, `cline`, `roo`, `continue`, `vscode-copilot` and `windsurf-cascade`. `--with-mcp` stages a project-local server and pin. `mcp-profile` prints a configuration for review. You still have to configure the chosen client and verify its tools. See [manual MCP profiles](MCP_PROFILES.md).
 - Run `doctor` before using `--fix`. Inspect proposed actions, repair supported installed integrations, then rerun `doctor`. Missing installations and member identity choices require explicit action. `--port` checks a specific local port. The `orchestrator_capacity` row shows stored tasks, context entries, superseded entries and bytes remaining. A warning starts at 90% of each limit. The `profiles` check covers local manual MCP preparation. Preserve edited files and review them before repair.

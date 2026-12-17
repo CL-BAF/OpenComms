@@ -193,3 +193,13 @@ These are engineering checks by Codex and internal agents. BOOT-01, the requeste
 ## Windows verification follow-up
 
 SAFE-01 and RC-01. An internal Codex contributor added guarded same-version reinstall and preservation tests in `04b91cb`. The lead compared them with `installer/OpenComms.iss`, reproduced missing Windows npm consumer coverage and added the two workflow gates in `9a23c32`. The opt-in PATH checks in `d8576c3` add independent digest and ownership checks. [Results](TEST_RESULTS.md#windows-release-checks-through-d8576c3) distinguish local fixtures from the unrun Windows installers. Live installation, upgrade and uninstallation still require disposable Windows profiles.
+
+## Dispatch recovery, navigation and linked identity
+
+- CORE-22, P1, internal connector engineer and Codex. `82a81f0` accepts equivalent live Windows directory spellings while rejecting other directories. Retain project, role and host identity checks. Remaining coverage includes Windows case-sensitive directories.
+- TASK-21, P1, Codex with independent internal runtime review. `128ab2c`, `f838eb7` and `2768431` preserve retry budgets, keep unpublished cancellation available across a scheduler restart and distinguish existing receipts from new automatic queue changes. A second work slot must not invalidate the original recovery option. See [the decision rules](TASK_RECOVERY.md#initial-assignment).
+- GUI-23, P2, internal interface reviewer and Codex. `c03d892` restores focus to the originating filtered task and preserves scroll without overriding later navigation.
+- LINK-14, P2, internal connector and interface engineers with Codex. `ccdb8e8`, `2768431` and `f223185` separate member registration, native binding, file setup and verification in the CLI and both operator views. Check original-session guidance only on a consistent install. No live identity was inferred. [Test evidence](TEST_RESULTS.md#assignment-holds-and-linked-setup).
+
+- PACK-11, P2, Codex with independent internal connector review. `cc4c891` adds a reproducible unsigned Desktop archive, exclusive publication, project-file checks, setup guidance and a shared byte-level reader for npm, standalone and unit verification. A concurrent publisher initially received an ambiguous filesystem error. After correction, 96 attempts on 16 projects yielded exactly one winner per project and 80 occupied-file results. [Independent reader results](CONNECTOR_VERIFICATION.md#desktop-archive-compatibility).
+- REL-11, P2, Codex. `b7f5102` extends the explicitly selected local artifact inventory to the Debian amd64 build and unsigned MCPB. Existing reports and unrelated archives must survive. No change to the published asset list.

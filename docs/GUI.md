@@ -157,6 +157,8 @@ When the recovery control is available, confirm the original operation has ended
 4. When authorised, choose **Policy**, set concurrency and retry limits, enable scheduling, clear the pause and choose **Apply policy**. **This can dispatch any eligible work in the project**, including newly added plans. **Run now** requests a scheduling pass. **Select worker** targets an existing plan when available and still checks eligibility. **Assign Task** creates a different task.
 5. Inspect the dispatched task and repeat the review process for each stage. Automatic fallback is optional and restricted to safe assignments before delivery attempts. Scheduling never creates a provider session. See [scheduler eligibility and recovery](engineering/v1.6.0/SCHEDULING.md).
 
+If **Workflows** shows **Review interrupted assignment**, open the linked task before changing the queue. The coordinator is protecting evidence that the assignment has yet to be published. New automatic passes and worker selection wait. Ready jobs can still appear in the list. Check the original recipient and inspect the decision under **Review assignment**. Existing deliveries may still settle. See [recovery evidence](engineering/v1.6.0/TASK_RECOVERY.md#initial-assignment).
+
 The scheduler checks the policy shown when you review activation. If someone changes its settings before you confirm, refresh **Workflows** and review the new policy before continuing. A saved preference never proves a worker is idle.
 
 ## Preserve the work and hand it off

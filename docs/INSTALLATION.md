@@ -15,7 +15,7 @@ For an existing installation, read [Update, repair and rollback](#update-repair-
 
 Check the source, intended platform, version and exact file name. Compare the SHA-256 digest with the single matching entry in a trusted manifest or with a separately verified build record. Stop if it is missing, duplicated or different. A checksum alone cannot establish publisher identity. See [Windows package verification](WINDOWS_RELEASE.md#check-a-download-and-upgrade).
 
-The [release workflow](../.github/workflows/publish-release.yml) prepares checksums for the portable Windows executable, two Windows installers and one Linux CLI archive. Verify local npm and Debian packages against their own build records. The desktop configuration also lists AppImage as a build target. This guide covers the tested Debian packaging path on Linux.
+The [release workflow](../.github/workflows/publish-release.yml) prepares checksums for the portable Windows executable, two Windows installers and one Linux CLI archive. Verify local npm and Debian packages against their own build records. The separate [Claude Desktop extension](CLAUDE_DESKTOP.md) is an unsigned MCPB that you can build locally with `opencomms pack claude-desktop` after inspecting its generated files. The desktop configuration also lists AppImage as a build target. This guide covers the tested Debian packaging path on Linux.
 
 ## Windows CLI
 

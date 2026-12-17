@@ -76,7 +76,7 @@ After building from a clean Git revision, select only the files actually staged 
 node scripts/record-verification.mjs --out .verification/windows-1.6.0.json --artifact windows-cli --artifact windows-installer --artifact windows-desktop
 ```
 
-The other selectors are `linux-cli`, `linux-tar` and `npm-package`. The [inventory script](../scripts/record-verification.mjs) hashes committed Git blob bytes for the listed release inputs, checks for local changes to those inputs and records the chosen artifacts separately. The local Git objects must be available and fit the 64 MiB batch limit. Use a local filesystem supporting hard links. Existing reports and `SHA256SUMS` are preserved. An observed PE certificate table does not establish trust. Record test results, build provenance and signature verification separately.
+The other selectors are `linux-cli`, `linux-tar`, `linux-desktop`, `npm-package` and `desktop-extension`. The latter Desktop selectors refer to `OpenComms Tauri Desktop GUI_1.6.0_amd64.deb` and `opencomms-desktop-1.6.0.mcpb` under `dist-release/`. Only copy reviewed local artifacts into that directory. Preparing local artifacts leaves the public release asset set unchanged. The [inventory script](../scripts/record-verification.mjs) hashes committed Git blob bytes for the listed release inputs, checks for local changes to those inputs and records the chosen artifacts separately. The local Git objects must be available and fit the 64 MiB batch limit. Use a local filesystem supporting hard links. Existing reports and `SHA256SUMS` are preserved. An observed PE certificate table does not establish trust. Record test results, build provenance and signature verification separately.
 
 ## Prepare a review
 

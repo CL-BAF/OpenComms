@@ -170,3 +170,11 @@ A file ownership entry is a literal project-relative file or directory. Paths ac
 The task envelope includes these advisory claims and dependency references for manual assignments and scheduled work. A file claim does not grant filesystem access. Conflicts are case-insensitive and respect component boundaries. Active historical claims containing `./` or repeated separators continue to match equivalent paths. A root claim or an ambiguous absolute or parent path from an old manual assignment is treated as overlapping all requested paths until its task releases ownership. Stored historical records and exact committed request fingerprints are preserved. Review the task before any manual conflict override.
 
 An isolated Windows run passed 270/270 checks across the core, task, scheduling, runtime, CLI and Git fixture suites. Added cases cover rejected path forms before writes, canonical assignment receipts, legacy spelling, explicit directory conflicts and the actual queued text.
+
+## Preserving initial assignment decisions
+
+`scheduler_status.dispatch_hold` appears only while a journalled initial assignment still has the exact queue revision and matching evidence needed for cancellation. It supplies `task_id` and `reason`. Other plans may remain eligible, but no new automatic or named selection can use a free slot. A general scheduling pass reports no assignments and returns the hold. A named request is refused. The timer and managed queue reader check again under the project writer lock. An existing delivery can still report its result.
+
+The hold is independent of the operator pause and emergency stop. Neither a policy change nor a fresh heartbeat proves publication. A change to the underlying queue can remove the cancellation evidence without confirming delivery. Recheck [recovery options](TASK_RECOVERY.md#initial-assignment) before touching that queue. A pending fallback retry also remains on hold after an explicit owner transfer. The previous attempt's evidence travels with the task.
+
+The interrupted-assignment regression set recreates the spare-slot failure, restarts the controller, checks unrelated managed delivery, checks paused and explicit choices, then verifies separate unpublished, already published and receipt-in-progress outcomes. See [verification](TEST_RESULTS.md#assignment-holds-and-linked-setup).

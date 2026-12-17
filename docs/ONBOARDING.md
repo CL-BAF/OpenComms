@@ -21,13 +21,13 @@ opencomms init --status --host claude-code --id reader --channel review --json
 ```
 
 - `--install` writes project integration files through the integration manager. Review them before granting host trust or approving hooks. If it encounters an unfamiliar configuration, inspect the original files and the doctor report before retrying.
-- Outside `--status` and `--verify`, `--id` explicitly registers a project member for `codex`, `claude-code` or `gemini-cli`. Existing defaults for another member stay in place. A second member of one host may need separate host configuration.
+- Outside `--status` and `--verify`, `--id` explicitly registers a project member for `codex`, `claude-code`, `gemini-cli` or `claude-desktop`. Desktop uses a member-only pin. Gemini can use native hook correlation separately from its member-only MCP tools. Existing defaults for another member stay in place. A second member of one host may need separate host configuration.
 - To bind a member at registration, use `--session <native-session-id>` only when you have checked that exact ID. Alternatively use `--bind-current` inside a host environment with `CLAUDE_CODE_SESSION_ID` or `CODEX_THREAD_ID`. A shell with conflicting markers from another host or a mismatched member ID cannot use `--bind-current`. Keep the original conversation open and check its approved shell. Keep native IDs private. Member IDs, process IDs and task IDs cannot substitute for them. Setup preserves existing bindings.
 - `--create-channel` creates an empty channel if missing. The operator never joins on behalf of a host. On partial failure, inspect `completed` in JSON output, then use `--status` before retrying.
 
 Approve the reviewed configuration in each intended host using its supported trust controls. Keep your existing conversation open. If a host cannot load MCP into that session, record the limitation and wait for a supported reload or explicit operator decision. Setup never starts a host or replaces a session.
 
-For OpenCode, join from the root plugin session. Claude Desktop requires importing its extension and approving MCP tools. The ChatGPT scaffold needs a separately secured HTTPS deployment. These integrations have distinct identity and delivery limits.
+For OpenCode, join from the root plugin session. For [Claude Desktop](CLAUDE_DESKTOP.md), use `opencomms init --host claude-desktop --install --id desktop-reviewer`. Review the files, then run `opencomms pack claude-desktop` to create an unsigned archive in the selected project. Importing the extension and approving tools require the Desktop app. The ChatGPT scaffold needs a separately secured HTTPS deployment. These integrations have distinct identity and delivery limits.
 
 ## Confirm a real exchange
 

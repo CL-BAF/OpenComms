@@ -35,13 +35,24 @@ The [MCPB manifest specification](https://github.com/modelcontextprotocol/mcpb/b
 ## Pack and approve the extension
 
 1. Inspect the two generated files. Keep any other files, including previous archives, outside that directory. If files have changed, preserve them and check their origin before continuing.
-2. Use an approved installation of the [MCPB CLI](https://github.com/modelcontextprotocol/mcpb/blob/main/CLI.md). Choose an unused archive filename **outside** the generated directory. From the same project, run these commands.
+2. From the same directory, create a local archive.
+
+   ```sh
+   opencomms pack claude-desktop --json
+   ```
+
+   Inspect `file`, `version`, `bytes`, `sha256` and `signed` in the result. The command creates `opencomms-desktop-1.6.0.mcpb` in the project root. It requires the exact manifest and server from this build, packages only those two resources and preserves existing archives. No account, external packer or network access is needed. The digest identifies the bytes. It cannot authenticate their origin. The extension is unsigned.
+
+   For independent validation, use an approved [MCPB CLI](https://github.com/modelcontextprotocol/mcpb/blob/main/CLI.md) and a new output directory.
 
    ```sh
    mcpb validate opencomms-claude-desktop
-   mcpb pack opencomms-claude-desktop opencomms-desktop.mcpb
-   mcpb info opencomms-desktop.mcpb
+   mcpb info opencomms-desktop-1.6.0.mcpb
+   mcpb unpack opencomms-desktop-1.6.0.mcpb desktop-check
+   mcpb validate desktop-check
    ```
+
+   Compare both extracted files with the generated layout. To use the official packer instead, run `mcpb pack opencomms-claude-desktop alternate.mcpb` from the project root after reviewing every file. Choose an unused output path outside the layout. Compression and metadata may produce a different archive digest.
 
 3. Follow [Anthropic's custom extension instructions](https://support.claude.com/en/articles/10949351-getting-started-with-local-mcp-servers-on-claude-desktop). In Settings, open **Desktop app** and select **Manage** beside Extensions. Under **Advanced settings**, find Extension Developer and choose **Install Extension**. Older versions place Extensions directly in Settings. Respect any organisation policy restricting local packages.
 4. Select your reviewed archive, then select the same absolute project directory and enter `desktop-reviewer`. You can supply a role label. When joining, provide the role and instructions explicitly.
@@ -62,10 +73,10 @@ Check `exchange.challenge_matched` and confirm the response in both intended cli
 ## Repair and uninstall
 
 - If a script or the whole generated directory disappears, rerun `opencomms install claude-desktop` from the original project. Check `opencomms doctor` again. A surviving ownership receipt lets detection distinguish a lost layout from a fresh project.
-- If private notes, unknown files or edits are present, packing could disclose them. Preserve and inspect them outside the output directory, then retry with a clean layout.
+- If extra files, links, missing resources or edits are present, the local command refuses to pack. Preserve and inspect them outside the layout. Use a clean project to prepare a fresh copy. If the archive already exists, keep the previous build until you have reviewed it. The local writer requires a filesystem supporting hard links for exclusive creation.
 - If the app shows no tools, inspect its extension settings and policy. Check the project directory and member ID, confirm that a compatible Node runtime is available and verify the tool list. Updating local files does not update an already installed archive. Repack and approve the reviewed revision.
 - Remove the installed extension using Desktop's extension manager. Then `opencomms uninstall claude-desktop` removes the unchanged generated layout through the CLI. Exported archives, private pins and shared project history remain separate.
 
 ## Verification scope
 
-`test/unit/core/onboarding-desktop.test.ts` covers explicit and guided setup, cancellation, existing file preservation and member-only registration. `test/unit/core/desktop-package.test.ts` validates the generated package layout and runs its local MCP server. `test/unit/core/profile-verification.test.ts` checks recovery and sends a challenge through the packaged script and a second local server. These tests use fixture substitutions for Desktop user settings. An actual MCPB pack, extension installation, account login and model response need separate evidence on the target machine.
+`test/unit/core/onboarding-desktop.test.ts` covers explicit and guided setup, cancellation, existing file preservation and member-only registration. `test/unit/core/desktop-package.test.ts` validates the generated package layout and runs its local MCP server. `test/unit/core/profile-verification.test.ts` checks recovery and sends a challenge through the packaged script and a second local server. These tests use fixture substitutions for Desktop user settings. `test/unit/core/desktop-archive.test.ts` compares archives across projects and verifies file contents, checksums, refusal on changes and preservation of existing archives. An independent [packaging run](engineering/v1.6.0/CONNECTOR_VERIFICATION.md) used the official MCPB CLI. Extension installation, account login and model response still need separate evidence on the target machine.

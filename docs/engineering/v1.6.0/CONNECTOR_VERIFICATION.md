@@ -48,3 +48,19 @@ On 17 December 2026 UTC, the initial focused run passed 65 checks. Source review
 A separate empty-project check used a disposable home and empty search path. `init --status`, `doctor`, the GUI integration overview and project bootstrap returned identical rows for all 16 routes. Each had six stages with all four live stages unknown and no verified operations. The ChatGPT row offered only `deployment_preflight`. The OpenCode plugin reported `inbox_preview` and omitted `pull`.
 
 [Live prerequisites](../../INTEGRATION_VERIFICATION.md#opt-in-live-verification) distinguish the separately guarded linked and managed suites. Neither ran during this review. The operator's independently reviewed candidate remains the release gate.
+
+## Desktop archive compatibility
+
+`cc4c891` adds `opencomms pack claude-desktop` for the exact two resources of this build. The writer implements the two stored files using the [MCPB format](https://github.com/modelcontextprotocol/mcpb), the [ZIP local, central and end records](https://pkware.cachefly.net/webdocs/casestudies/APPNOTE.TXT) and [Node CRC32](https://nodejs.org/download/release/v22.14.0/docs/api/zlib.html#zlibcrc32data-value). The packaging command takes no arbitrary input paths. The extension remains unsigned and the manual import requires the device policy to allow it.
+
+A network-isolated Debian x64 guest prepared the extension from a directory with spaces. The separately installed [MCPB CLI](https://github.com/modelcontextprotocol/mcpb/blob/main/CLI.md) 2.1.2 read the unsigned archive, extracted it, and accepted the manifest. Each of the two files matched the original bytes. The official packer also produced an unsigned 156,677-byte compressed archive which independently extracted to the same two files. Its dependency set was confined to the offline verification environment with install scripts disabled. The external verifier's audit reported three high and three low findings. None of its dependencies was added to OpenComms.
+
+| Input or output | Bytes | SHA-256 for this run |
+| --- | ---: | --- |
+| `manifest.json` | 2,942 | `e7c57580fc49fef8376bd4f68f46f4a829715dbe786b2f37c9be5614c53ddf25` |
+| `server/main.mjs` | 618,133 | `cce7e5cc3a0bc9ce4a533fb4cce5cd3fccd7f6a96b167db10b54ac61e3dbac18` |
+| Local stored MCPB on Debian and Windows | 621,305 | `3d15120d1d03289f4b3ac96fc5c4c4022adfd814985cb5bb48e9dede8ab1af1d` |
+
+On Windows an internal reviewer used .NET ZipFile, bsdtar 3.8.9 and Expand-Archive on a copy with a ZIP suffix. All produced the original two files. From the directory containing Unicode characters, bsdtar worked using a relative archive name. The extracted server initialized as 1.6.0, listed 26 tools and completed a synthetic member-only join, preview and pull. The manifest's featured tools are a subset of the dynamic list. Review tool permissions before use. [Desktop setup](../../CLAUDE_DESKTOP.md) covers manual approval and verification.
+
+None of these results proves actual installation in Claude Desktop, vendor authentication, an interactive model response or control of a particular conversation. A later build with different resource bytes requires its own digest.

@@ -61,7 +61,7 @@ opencomms join-command review --host claude-code
 | [Codex](docs/CODEX.md)                            | Project MCP and explicit pull                                                         | Host trust and tool discovery are required. App Server manages separate threads.      |
 | [OpenCode V1](docs/OPENCODE.md)                   | Root-session plugin and owner-side idle delivery                                      | Requires V1 from 1.18.0 to below 2. The linked plugin preserves the existing session. |
 | [Gemini CLI](docs/guides/providers.md#gemini-cli) | Project MCP and hooks                                                                 | Approve the project and check native session binding.                                 |
-| [Claude Desktop](docs/CLAUDE_DESKTOP.md)          | Local extension layout and MCP tools                                                  | Client installation and tool approval are separate. No conversation control.          |
+| [Claude Desktop](docs/CLAUDE_DESKTOP.md)          | Local unsigned MCPB archive and member-scoped MCP tools                                                  | Client installation and tool approval are separate. No conversation control.          |
 | [Manual MCP profiles](docs/MCP_PROFILES.md)       | Goose, Cursor, Cline, Roo Code, Continue, VS Code/Copilot and legacy Windsurf Cascade | Review the generated configuration and merge it in the intended client.               |
 | [ChatGPT](docs/CHATGPT.md)                        | Local configuration preflight                                                         | Requires a separately hosted authenticated HTTPS MCP service.                         |
 
