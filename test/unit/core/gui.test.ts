@@ -296,18 +296,33 @@ test("GUI: save to archived card; resume-as-new; delete is destructive", async (
     assert.equal(resumed.data.name, "design2", "name free after purge â†’ reuse")
     const detail = (await (await fetch(`${base}/api/sessions/design2/members`)).json()) as {
       ok: boolean
-      data: { lifecycle: string; compact_context?: string }
+      data: { id: string; roster_revision: string; lifecycle: string; compact_context?: string }
     }
     assert.equal(detail.data.lifecycle, "active")
     assert.match(detail.data.compact_context ?? "", /Design settled/)
 
-    const deleted = (await (
-      await fetch(`${base}/api/sessions/design2`, { method: "DELETE", body: JSON.stringify({ confirm: true }) })
-    ).json()) as {
-      ok: boolean
-      message: string
+    // The live child and parent archive share a name. The console must pin
+    // the live operation exactly, even if the same request is delivered twice.
+    const deleteTarget = async (body: Record<string, unknown>) =>
+      (await (
+        await fetch(`${base}/api/sessions/design2`, { method: "DELETE", body: JSON.stringify(body) })
+      ).json()) as { ok: boolean; message: string }
+    const ambiguous = await deleteTarget({ confirm: true })
+    assert.equal(ambiguous.ok, false)
+    assert.match(ambiguous.message, /ambiguous/i)
+    assert.ok(detail.data.id)
+    assert.ok(detail.data.roster_revision)
+    const target = {
+      confirm: true,
+      channel_id: detail.data.id,
+      expected_roster: detail.data.roster_revision,
+      expected_lifecycle: "active",
     }
+    const deleted = await deleteTarget(target)
     assert.equal(deleted.ok, true, deleted.message)
+    const replay = await deleteTarget(target)
+    assert.equal(replay.ok, false)
+    assert.match(replay.message, /lifecycle changed|identity changed/i)
     const afterLive = (await (await fetch(`${base}/api/sessions/design2/members`)).json()) as {
       ok: boolean
       data: { lifecycle: string }
