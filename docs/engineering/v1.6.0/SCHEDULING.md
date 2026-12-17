@@ -2,7 +2,7 @@
 
 ## Operator guide
 
-Scheduling starts **disabled** in new and upgraded projects. A plan is an ordinary task with a stable ID, pending dispatch and no owner. Planning can take place while scheduling is disabled. Enabling scheduling authorises dispatch of existing eligible plans and future plans to linked **managed** agents in this project. This can consume provider quota. The scheduler never creates a provider session, launches a host, resumes a disconnected process or takes ownership of a user's interactive session.
+Scheduling starts **disabled** in new and upgraded projects. A plan is an ordinary task with a stable ID, pending dispatch and no owner. Planning can take place while scheduling is disabled. Enabling scheduling authorises dispatch of existing eligible plans and future plans to **managed** agents joined to the selected project's channels. This can consume provider quota. The scheduler never creates a provider session, launches a host, resumes a disconnected process or takes ownership of a user's interactive session. Linked members keep their normal delivery path.
 
 Use the Tasks view to plan work. The Workflows view shows readiness, blockers and scheduling controls. Keep scheduling paused while reviewing new plans or changing policy. Disabling or pausing future scheduling leaves work already sent or queued in place. Use the coordination emergency stop when delivery itself must stop.
 
@@ -44,6 +44,29 @@ Use the returned `task_id` in a later plan's `dependencies` list. Each dependenc
 
 Inspect `scheduler_status` and its `ready`, `blocked`, `cycle_blocked`, `assignments`, `active` and `emergency_stopped` fields. Ready plans have eligible workers at the time of the snapshot. Pause, capacity and emergency gates still apply. Set `paused` to `false` using `scheduler_configure` to allow dispatch. `task_schedule` with an empty argument object performs one pass. Repeated passes use the same journal as automatic scheduling. A coordinator must be running to perform automatic passes.
 
+### Running the controller
+
+The browser console, desktop sidecar and TUI run the same managed delivery controller while open. To use the scriptable scheduling commands, start `opencomms gui --server --project .` in the intended project and leave it running. In another terminal for that project, use `opencomms scheduler status --project . --json` to inspect the local console. If it cannot be verified, check `OPENCOMMS_ORCH_API_PORT` and the selected project. The CLI authenticates to the running console. Including `--project .` checks that its selected project matches the current directory. A process with only a saved project snapshot cannot enable automatic dispatch or run a scheduling pass.
+
+Review the plan and quota implications before running `opencomms scheduler enable --project . --concurrency 2 --fallback off`. This command starts automatic dispatch immediately. Use `opencomms scheduler pause --project .` and `opencomms scheduler resume --project .` for temporary holds or `opencomms scheduler disable --project .` to turn scheduling off. `opencomms scheduler run --project .` requests one additional pass while enabled and unpaused. A successful pass can queue zero tasks. Inspect the returned assignments and blocked reasons.
+
+The controller polls every 1.5 seconds with up to four concurrent managed observations or deliveries. It rotates across workers, backs off failed observations and never reconnects a disconnected host during a poll. When scheduling is enabled and work is pending, an idle reply triggers a pass without waiting on a slow sibling's acknowledgement. The next eligible delivery poll can pick up a queued assignment. These intervals are scheduling opportunities, with no delivery deadline or guarantee of execution.
+
+`controller_active` reports whether the scheduler belongs to a running project controller. Each entry in `workers` gives `agent_id`, `identity_revision` and `availability`. Match both identifiers to the current agent record before displaying its status. Treat a mismatch as unknown and refresh. Readiness still depends on the task's project, channel and other requirements.
+
+| Availability  | Meaning and next step                                                                                                                                                                                                                   |
+| ------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `idle`        | The controller has a current idle observation, matching local process ownership, and no conflicting workload. Inspect task requirements if still blocked.                                                                               |
+| `busy`        | The worker is running, has an assignment or has outstanding delivery work. Check the task and delivery records.                                                                                                                         |
+| `unknown`     | The current controller lacks a qualifying observation. A check can still be in progress, or another controller may own the process. Check that the intended host and controller are running together.                                   |
+| `unavailable` | The managed endpoint cannot be used, for example after a stop, stale heartbeat, failure or loss of the owned OpenCode service. Inspect provider status and reconcile any pending work before explicitly recovering the managed session. |
+
+On restart the durable policy and task journal survive. Idle observations belong to one controller and start empty. Each worker needs a fresh passive check. Closing the controller prevents a pending pass from dispatching after it acquires the project lock. Already published messages remain in the queue. A different running controller with its own workers can still act under the saved policy. To hold scheduling across controllers, pause it before closing.
+
+A pause or stop that wins the project lock blocks the background pass without generating a false GUI error. Explicit requests still receive a refusal. Genuine storage and dispatch failures remain visible in diagnostics. Delivered assignments alone do not trigger fallback passes. Both planned work and fallback transfers wait for the retry deadline and respect the attempt cap and required confirmations before waking the scheduler.
+
+The controller checks ownership again when a status reply arrives. Losing ownership during a poll invalidates even an idle reply. Before handing a leased batch to the host, the controller rechecks the worker's heartbeat, current transport and ownership, coordination epoch and observation age. If these checks fail before submission, the controller withholds the batch and accounts for its leases. Ambiguous results after submission remain uncertain.
+
 | Setting         | Default | Behaviour                                                                                                                       |
 | --------------- | ------- | ------------------------------------------------------------------------------------------------------------------------------- |
 | `enabled`       | false   | Grants project-local scheduling authority.                                                                                      |
@@ -55,7 +78,7 @@ Inspect `scheduler_status` and its `ready`, `blocked`, `cycle_blocked`, `assignm
 
 ## Selection and recovery
 
-The scheduler checks the original channel ID and current channel state. Archiving and recreating a name cannot inherit a queued plan. Workers need a local managed runtime, exact session and member binding, matching project or validated worktree, an idle status with a heartbeat at most 90 seconds old, and no conflicting active work, queued messages or unresolved handoffs. Unsupported and unknown capabilities cannot satisfy requirements. A worker's model pin must exactly match any `required_model`. Capabilities describe adapter support and the recorded configuration. They provide no independent proof of vendor authentication.
+The scheduler checks the original channel ID and current channel state. Archiving and recreating a name cannot inherit a queued plan. Workers need a local managed runtime, exact session and member binding, matching project or validated worktree, an idle status with a heartbeat at most 90 seconds old, and no conflicting active work, queued messages or unresolved handoffs. The controller also requires a matching idle observation less than 30 seconds old, measured from the start of that poll. The next observation retires the previous sample before waiting for the host. A changed worker revision, heartbeat, channel membership, handover, coordination epoch or shared OpenCode process invalidates the sample. Both automatic and manual scheduling recheck the observation before publishing. Unsupported and unknown capabilities cannot satisfy requirements. A worker's model pin must exactly match any `required_model`. Capabilities describe adapter support and the recorded configuration. They provide no independent proof of vendor authentication.
 
 Tasks are considered by descending priority from 100 to 0, then by planning time and task ID. The default priority is 50. Ownership paths must be project-relative. An overlapping file or directory prevents automatic assignment while an active task holds it. Unassigned plans do not hold files. File ownership remains advisory outside the scheduler.
 
@@ -110,10 +133,29 @@ Run the local integration tests from the source root.
 
 ```sh
 npm run build:test
-node --test --test-concurrency=1 dist-test/test/unit/core/scheduling-workflows.test.js dist-test/test/unit/core/tasks.test.js
+node --test --test-concurrency=1 dist-test/test/unit/core/scheduler-lifecycle.test.js dist-test/test/unit/core/scheduling-workflows.test.js dist-test/test/unit/core/tasks.test.js
 ```
 
 These tests use real disposable state stores with deterministic clocks and local channel operations. Host status and failures are controlled fixtures. The suite covers concurrent scheduling, interrupted queue publication, known refusals, ambiguous handoffs, stale workers, dependency cycles, workflow validation, selection, fallback and backup recovery. Vendor availability and paid model behaviour require separate, authorised verification.
+
+### Controller lifecycle regression evidence
+
+In an isolated Windows build with Node 22.14.0, substituting the four controller and scheduler modules from `9490691` reproduced ten failures. Three restarted controllers assigned from saved idle records without a resident worker. Four dispatched before current running, failed, stale or stopped observations were applied. Another published after shutdown had begun while waiting on the project lock. The remaining two accepted store-only enablement and published after the fixture withdrew its idle confirmation during reservation.
+
+Additional fixtures reproduced nine failures around the final delivery check, redundant fallback passes and diagnostics during a pause. Three more reproduced the loss and reacquisition of ownership during an idle poll. Finally, two refused handoffs each triggered three unnecessary scheduling passes while waiting for confirmation or the retry deadline. These cases were run before and after their respective changes.
+
+The revised build passed 188 checks across `scheduler-lifecycle`, `scheduling-workflows`, `task-recovery`, `review-runtime-scheduling`, `managed-delivery`, `managed-idle`, `managed-review` and `tasks`. The lifecycle suite uses the actual controller timer callback with controlled turns. It also verifies delivery to a current idle owner, unchanged linked mail, independent controllers, observation expiry, shared process replacement and CLI guidance on failed console verification. The long-acknowledgement fixture uses the real interval.
+
+The task smoke workload declared deterministic fixture workers. Four competing writers recovered two envelopes on a clean run, one envelope plus one held reservation after an interruption before publication, and two envelopes after an interruption following publication. The idle workloads took zero writer locks during unchanged observations with 2, 4, 8 and 16 workers. Heartbeat renewal still acquired locks. These smoke runs check queue and lock behaviour. They do not measure provider latency or verify a live session.
+
+Run both checks after building the test tree.
+
+```sh
+node scripts/benchmark-tasks.mjs dist-test/src --smoke
+node scripts/benchmark-idle.mjs dist-test/src --smoke
+```
+
+### Earlier scheduler regressions
 
 In a Windows regression run, the expanded scheduling suite reproduced 19 failures in 36 cases against the `f4b06b0` orchestrator with the updated engine's named correlation limit. The revised orchestrator passed all 36. A broader isolated build based on `c591177` with the same engine and revised scheduler passed 256 checks in 15 suites covering assignments, recovery, channel identity, CLI, MCP, managed fixtures and task context. The duplicate-queue case separately confirmed store rejection and then supplied a contradictory in-memory snapshot. Refusals after staging and changes to a previous envelope were deliberately injected at the dispatch callback.
 

@@ -25,6 +25,7 @@ import {
 } from "../../../src/orchestrator/state.js"
 import { OrchestratorApi, type OrchestratorApiDeps, type ApiResult } from "../../../src/orchestrator/api.js"
 import { createScheduler, cycleBlockedTasks } from "../../../src/orchestrator/scheduling.js"
+import { fixtureSchedulerController } from "./scheduler-fixture.js"
 import { managedRevision } from "../../../src/orchestrator/runtime.js"
 import { MAX_TASKS, type TaskRecord } from "../../../src/orchestrator/tasks.js"
 import { workflowStages, workflowSummaries } from "../../../src/orchestrator/workflows.js"
@@ -115,8 +116,10 @@ function fixture(t: TestContext) {
   store.save(state)
   channels.save(engine)
   const counts = { sends: 0 }
+  const observations = fixtureSchedulerController(state.agents)
   const deps: OrchestratorApiDeps & { now: () => number } = {
     projectDir,
+    schedulerController: observations.controller,
     now: () => now.time,
     servePassword: () => "fixture-private-token",
     servePort: () => 0,
@@ -182,6 +185,7 @@ function fixture(t: TestContext) {
     now,
     deps,
     builder,
+    observations,
     reviewer,
     researcher,
     configure,
@@ -1054,8 +1058,10 @@ test("real acknowledged outcomes stop ranking after a different managed generati
   const order = () => ok<Summary>(createScheduler(f.deps).status()).ready[0]!.eligible_agents
   assert.deepEqual(order(), [f.reviewer.id, f.builder.id])
   await f.update(f.builder.id, { restart_count: 1 })
+  f.observations.observe({ ...f.builder, restart_count: 1 })
   assert.deepEqual(order(), [f.builder.id, f.reviewer.id])
   await f.update(f.builder.id, { restart_count: 0 })
+  f.observations.observe(f.builder)
   const current = f.channels.load()
   current.channels.team!.members.find((m) => m.session_id === f.builder.member_id)!.joined_at += 100
   f.channels.save(current)

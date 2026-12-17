@@ -22,6 +22,7 @@ import {
   type OrchestratorState,
 } from "../../../src/orchestrator/state.js"
 import { OrchestratorApi, type ApiResult, type OrchestratorApiDeps } from "../../../src/orchestrator/api.js"
+import { fixtureSchedulerController } from "./scheduler-fixture.js"
 import type { TaskRecord, TaskReassignment } from "../../../src/orchestrator/tasks.js"
 import { taskReceipt } from "../../../src/orchestrator/task-board.js"
 import { dispatchBridgeCommand } from "../../../src/orchestrator/bridge.js"
@@ -98,6 +99,7 @@ async function interrupted(
   journal.save(state)
   const counts = { sends: 0, queueWrites: 0, journalWrites: 0 }
   const deps: OrchestratorApiDeps = {
+    schedulerController: fixtureSchedulerController(state.agents).controller,
     projectDir,
     servePassword: () => "fixture-serve-credential",
     serveModel: () => undefined,

@@ -32,7 +32,7 @@ import {
 import { createOpencodeRuntime, parseModel, resolveOpencodeBinary } from "./runtimes/opencode.js"
 import { createCodexRuntime, type CodexRuntime } from "./runtimes/codex.js"
 import { identifier as codexIdentifier } from "./runtimes/codex-transport.js"
-import { assignmentIssue, createScheduler } from "./scheduling.js"
+import { assignmentIssue, createScheduler, type SchedulerController } from "./scheduling.js"
 import { appendContext, browseContext, memberTaskAccess, type ContextScope } from "./context.js"
 import { createAcpRuntime } from "./runtimes/acp.js"
 import { createManagedWorktree } from "./worktrees.js"
@@ -80,6 +80,8 @@ export { agentWorktreeDir }
 
 export interface OrchestratorApiDeps {
   projectDir: string
+  /** In-memory authority of the active project controller. Never supplied by an API caller. */
+  schedulerController?: SchedulerController
   /** In-memory ONLY: never persisted, never returned, never logged. */
   servePassword: () => string
   serveModel: () => string | undefined

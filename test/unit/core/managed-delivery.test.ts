@@ -218,6 +218,7 @@ test("the live coordinator schedules and delivers new work while a different pro
         ),
         host: "acp",
         runtime: "acp",
+        ownership: () => "local",
       })
       await until(() => slow.length > 0, "the first timer tick must enter managed delivery")
       const plan = await api.scheduler.plan({

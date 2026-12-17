@@ -40,6 +40,7 @@ import {
   type ActionCapability,
 } from "./contracts.js"
 import { createManagedDelivery } from "../orchestrator/managed-delivery.js"
+import { hasSchedulingWork, isSchedulingHold } from "../orchestrator/scheduling.js"
 import type { ApiResult } from "../orchestrator/api.js"
 import { dispatchBridgeCommand, type BridgeCoreDeps } from "../orchestrator/bridge.js"
 import { channelOperations, rosterRevision, setCoordination } from "../orchestrator/channels.js"
@@ -215,6 +216,13 @@ export function startGuiServer(deps: GuiDeps): Promise<GuiServerHandle> {
     )
     return new OrchestratorApi({
       projectDir: local.projectDir,
+      schedulerController: {
+        active: () => !closing && store === local && orchestratorStore === orch,
+        availability: (agent, engine) => {
+          if (agent.runtime === "opencode" && !ownedServe()) return "unavailable"
+          return deliveryController?.availability(agent, engine as State) ?? "unknown"
+        },
+      },
       servePassword: resolvedServePassword,
       serveModel,
       servePort: () => servePort,
@@ -828,41 +836,43 @@ export function startGuiServer(deps: GuiDeps): Promise<GuiServerHandle> {
   }
 
   let scheduling: Promise<void> | null = null
+  const ownedServe = () => servePort > 0 && !!serveChild && !serveChild.killed && serveChild.exitCode === null
   const pollManaged = async () => {
     if (!projectDir || !store || !orchestratorStore || !orchestratorApi || closing) return
     const active = orchestratorStore
     const api = orchestratorApi
     const snapshot = active.inspect()
     if (!snapshot || snapshot.coordination?.stopped || snapshot.recovery_required) return deliveryController?.flush()
-    const schedule = snapshot.scheduler?.enabled && !snapshot.scheduler.paused
     const poll = snapshot.agents.some(
       (a) =>
         a.host_session_id &&
         !a.lifecycle_operation &&
         ["idle", "stale", "running"].includes(a.status) &&
-        (a.runtime !== "opencode" || servePort > 0),
+        (a.runtime !== "opencode" || ownedServe()),
     )
-    if (!poll && !schedule) return deliveryController?.flush()
+    if (!poll) return deliveryController?.flush()
     const engine = store.load()
     if (engine.coordination_stopped || engine.recovery_required) return deliveryController?.flush()
-    // Scheduler writes use the project lock. A host acknowledgement may take
-    // minutes and must never hold that lock or serialize subsequent ticks.
-    if (schedule && !scheduling) {
-      scheduling = api.scheduler
-        .schedule()
-        .then((result) => {
-          if (!result.ok) recordError("Automatic scheduling failed.")
+    // Coalesce idle replies in this turn, without waiting for a slow sibling
+    // or assigning from saved heartbeats before the first observation.
+    const scheduleIdle = () => {
+      if (scheduling || closing || active !== orchestratorStore) return
+      scheduling = new Promise<void>((resolve) => setImmediate(resolve))
+        .then(async () => {
+          if (closing || active !== orchestratorStore) return
+          const result = await api.scheduler.schedule()
+          if (!result.ok && !isSchedulingHold(result)) recordError("Automatic scheduling failed.")
         })
         .catch(() => recordError("Scheduler tick failed."))
         .finally(() => {
           scheduling = null
         })
     }
-    if (!poll) return deliveryController?.flush()
     deliveryController ??= createManagedDelivery({
       store,
       orchestrator: active,
-      canObserve: (agent) => agent.runtime !== "opencode" || servePort > 0,
+      canObserve: (agent) => agent.runtime !== "opencode" || ownedServe(),
+      observationSource: (agent) => (agent.runtime === "opencode" ? serveChild : undefined),
       runtime: (agent) => api.runtimeForAgent(agent),
       changed: () => {
         if (!closing && active === orchestratorStore) broadcast("refresh", { reason: "managed_delivery" })
@@ -871,7 +881,7 @@ export function startGuiServer(deps: GuiDeps): Promise<GuiServerHandle> {
         redactDiagnostic(detail, [servePassword(), resolvedServePassword(), serveAuthHeader ?? "", token]),
     })
     if (!activeMutations) deliveryController.setPaused(false)
-    await deliveryController.tick()
+    await deliveryController.tick(hasSchedulingWork(snapshot, engine) ? scheduleIdle : undefined)
   }
   const managedTimer = setInterval(() => void pollManaged().catch(() => recordError("Managed poll failed.")), 1500)
   managedTimer.unref()

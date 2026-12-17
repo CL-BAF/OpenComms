@@ -44,9 +44,18 @@ import {
   type WorkflowStage,
 } from "./workflows.js"
 
+export type SchedulingAvailability = "idle" | "busy" | "unknown" | "unavailable"
+
+/** Passive checks only. Never reconnect a host or await provider I/O inside a project lock. */
+export interface SchedulerController {
+  active(): boolean
+  availability(agent: AgentRecord, engine: TaskEngineSnapshot): SchedulingAvailability
+}
+
 export interface SchedulerDeps extends Pick<
   OrchestratorApiDeps,
   | "projectDir"
+  | "schedulerController"
   | "withLock"
   | "loadOrchestrator"
   | "saveOrchestrator"
@@ -67,6 +76,34 @@ const fail = (message: string, code = "invalid_request", data?: unknown): ApiRes
   ...(data === undefined ? {} : { data }),
 })
 const pass = (message: string, data: unknown): ApiResult => ({ ok: true, message, data })
+const schedulingHold = (message: string) => fail(message, "temporarily_unavailable", { reason: "scheduling_held" })
+/** Only policy or shutdown races are routine for background passes. Keep storage
+ * failures and refused dispatches visible even with the same transport code. */
+export function isSchedulingHold(result: ApiResult) {
+  return (
+    !result.ok &&
+    result.code === "temporarily_unavailable" &&
+    !!result.data &&
+    typeof result.data === "object" &&
+    "reason" in result.data &&
+    result.data.reason === "scheduling_held"
+  )
+}
+const needsController = () =>
+  schedulingHold("Start opencomms gui --server in the intended project and wait for its managed worker observations.")
+function observed(
+  controller: SchedulerController | undefined,
+  agent: AgentRecord,
+  engine: TaskEngineSnapshot,
+): SchedulingAvailability {
+  if (!controller?.active()) return "unknown"
+  try {
+    return controller.availability(agent, engine)
+  } catch {
+    // A failed ownership read is no substitute for a local idle observation.
+    return "unknown"
+  }
+}
 const unique = (items: string[]) => [...new Set(items)]
 const taskId = () => "tsk_" + randomBytes(12).toString("hex")
 const fingerprint = (input: unknown) => createHash("sha256").update(JSON.stringify(input)).digest("hex")
@@ -315,6 +352,39 @@ function disconnected(agent: AgentRecord | undefined, now: number) {
   )
 }
 
+/** A read-only hint for the managed timer. A matching message can also
+ * reconcile a dispatching reservation. Recheck every proof under lock. */
+export function hasSchedulingWork(state: OrchestratorState, engine: TaskEngineSnapshot, now = Date.now()): boolean {
+  const policy = state.scheduler
+  if (!policy?.enabled || policy.paused || stopped(state, engine)) return false
+  const due = (plan: TaskSchedule | undefined) =>
+    !!plan &&
+    !plan.requires_confirmation &&
+    plan.attempts < policy.max_attempts &&
+    (plan.retry_at === null || plan.retry_at <= now)
+  if (state.tasks.some((t) => t.execution_state === "ready" && t.dispatch_state === "planned" && due(t.schedule)))
+    return true
+  if (!policy.fallback) return false
+  const workers = new Map(state.agents.map((a) => [a.id, a]))
+  return state.tasks.some((task) => {
+    if (
+      !due(task.schedule) ||
+      !task.owner ||
+      !task.message_id ||
+      (task.execution_state !== "assigned" &&
+        !(task.execution_state === "ready" && task.dispatch_state === "dispatching"))
+    )
+      return false
+    const envelope = engine.messages[task.message_id]
+    return (
+      envelope?.delivery_status === "pending" &&
+      envelope.attempts === 0 &&
+      !envelope.delivery_recovered &&
+      disconnected(workers.get(task.owner), now)
+    )
+  })
+}
+
 /** Only a positively identified, never-drained operator envelope can move automatically. */
 function movable(task: TaskRecord, engine: TaskEngineSnapshot, owner: AgentRecord | undefined): boolean {
   // A recovered assignment is an explicit operator decision. Preserve its
@@ -428,6 +498,7 @@ function inspect(
   engine: TaskEngineSnapshot,
   projectDir: string,
   now: number,
+  controller: SchedulerController | undefined,
   manual?: Override,
 ) {
   const policy = policyFor(state)
@@ -449,34 +520,41 @@ function inspect(
       unavailable.add(message.recipient_session_id)
   }
   const local = state.nodes.find((n) => n.kind === "local" && n.id === state.local_node_id)
-  const idle =
-    local?.status === "online"
-      ? state.agents.filter((agent) => {
-          const endpoint = agent.member_id ?? agent.host_session_id
-          if (
-            !endpoint ||
-            agent.lifecycle_operation ||
-            agent.status !== "idle" ||
-            !heartbeat(agent, now) ||
-            busy.has(agent.id) ||
-            unavailable.has(endpoint) ||
-            engine.queues?.[endpoint]?.length ||
-            managedAgentIssue(state, agent, projectDir)
-          )
-            return false
-          const caps = managedCapabilities(agent.host)
-          return (
-            caps.push === "supported" &&
-            caps.identity === "supported" &&
-            caps.status === "supported" &&
-            !requiredCapabilityIssue(
-              agent.host,
-              agent.required_capabilities,
-              resolve(agent.worktree) !== resolve(projectDir),
-            )
-          )
-        })
-      : []
+  const availability = (agent: AgentRecord): SchedulingAvailability => {
+    const endpoint = agent.member_id ?? agent.host_session_id
+    if (
+      local?.status !== "online" ||
+      !endpoint ||
+      agent.lifecycle_operation ||
+      !["idle", "running"].includes(agent.status) ||
+      !heartbeat(agent, now) ||
+      managedAgentIssue(state, agent, projectDir)
+    )
+      return "unavailable"
+    if (
+      agent.status === "running" ||
+      busy.has(agent.id) ||
+      unavailable.has(endpoint) ||
+      engine.queues?.[endpoint]?.length
+    )
+      return "busy"
+    return observed(controller, agent, engine)
+  }
+  const workers = state.agents.map((agent) => ({
+    agent_id: agent.id,
+    identity_revision: managedRevision(agent),
+    availability: availability(agent),
+  }))
+  const idle = state.agents.filter((agent, i) => {
+    if (workers[i]!.availability !== "idle") return false
+    const caps = managedCapabilities(agent.host)
+    return (
+      caps.push === "supported" &&
+      caps.identity === "supported" &&
+      caps.status === "supported" &&
+      !requiredCapabilityIssue(agent.host, agent.required_capabilities, resolve(agent.worktree) !== resolve(projectDir))
+    )
+  })
   const perChannel = new Map<string, AgentRecord[]>()
   const constraints = indexTaskConstraints(tasks)
   const cycles = cycleBlockedTasks(tasks)
@@ -595,7 +673,7 @@ function inspect(
       if (!entry.eligible_agents.length)
         hold(
           entry,
-          "No eligible idle agent. Check the channel link, heartbeat, workload, role, model and required capabilities.",
+          "No eligible idle agent. Check the local controller, current managed session, channel link, heartbeat, workload, role, model and required capabilities.",
         )
       else ready.push(entry)
     }
@@ -608,6 +686,8 @@ function inspect(
   )
   return {
     ...policy,
+    controller_active: controller?.active() === true,
+    workers,
     emergency_stopped: stopped(state, engine),
     active: live.length,
     ready,
@@ -648,9 +728,11 @@ function performDispatch(
       saveChannelEngineState: (s) => deps.saveChannelEngineState(s),
       servePassword: deps.servePassword?.bind(deps),
       engineSend: (...args) =>
-        heartbeat(agent, clock())
-          ? deps.engineSend(...args)
-          : { ok: false, message: "Worker heartbeat expired before dispatch. Verify the managed connection." },
+        !heartbeat(agent, clock())
+          ? { ok: false, message: "Worker heartbeat expired before dispatch. Verify the managed connection." }
+          : observed(deps.schedulerController, agent, engine) !== "idle"
+            ? { ok: false, message: "Worker idle observation expired before dispatch. Verify the managed connection." }
+            : deps.engineSend(...args),
     }
   plan.attempts = 0
   plan.last_agent_id = agent.id
@@ -805,7 +887,7 @@ export function createScheduler(deps: SchedulerDeps) {
       const { state, engine } = snapshot()
       if (state.recovery_required || engine.recovery_required)
         return fail("Recover the project before checking scheduler status.")
-      return pass("Scheduler status.", inspect(state, engine, deps.projectDir, clock()))
+      return pass("Scheduler status.", inspect(state, engine, deps.projectDir, clock(), deps.schedulerController))
     },
     workflows(): ApiResult {
       const { state, engine } = snapshot()
@@ -829,6 +911,7 @@ export function createScheduler(deps: SchedulerDeps) {
           return fail("Resolve project recovery before changing scheduler settings.")
         if (stopped(state, engine) && next.enabled && !next.paused)
           return fail("Resume coordination before enabling automatic dispatch.")
+        if (next.enabled && !next.paused && !deps.schedulerController?.active()) return needsController()
         state.scheduler = next
         note(
           state,
@@ -856,9 +939,12 @@ export function createScheduler(deps: SchedulerDeps) {
         const state = deps.loadOrchestrator()
         const policy = policyFor(state)
         if (!policy.enabled || policy.paused)
-          return fail(policy.enabled ? "Scheduling is paused." : "Scheduling is disabled.", "temporarily_unavailable")
+          return schedulingHold(policy.enabled ? "Scheduling is paused." : "Scheduling is disabled.")
         const { engine } = snapshot(state)
-        if (stopped(state, engine)) return fail("Emergency stop or recovery is active.", "temporarily_unavailable")
+        if (state.recovery_required || engine.recovery_required)
+          return fail("Emergency stop or recovery is active.", "temporarily_unavailable")
+        if (stopped(state, engine)) return schedulingHold("Emergency stop or recovery is active.")
+        if (!deps.schedulerController?.active()) return needsController()
         let manual: Override | undefined
         if (Object.keys(body).length) {
           const task = state.tasks.find((t) => t.task_id === body.task_id)
@@ -878,7 +964,7 @@ export function createScheduler(deps: SchedulerDeps) {
           manual = { task_id: task.task_id, agent_id: body.agent_id, expected_revision: task.revision }
         }
         const now = clock()
-        const view = inspect(state, engine, deps.projectDir, now, manual)
+        const view = inspect(state, engine, deps.projectDir, now, deps.schedulerController, manual)
         if (manual && !view.ready.length)
           return fail(view.blocked[0]?.reason ?? "The selected task cannot be scheduled.")
         let slots = policy.concurrency - view.active
@@ -904,9 +990,17 @@ export function createScheduler(deps: SchedulerDeps) {
           if (selected.size >= policy.concurrency) break
           if (!entry.fallback && slots <= 0) continue
           const attemptAt = clock()
-          const id = entry.eligible_agents.find((a) => !selected.has(a) && heartbeat(workers.get(a)!, attemptAt))
+          const id = entry.eligible_agents.find((a) => {
+            const worker = workers.get(a)!
+            return (
+              !selected.has(a) &&
+              heartbeat(worker, attemptAt) &&
+              observed(deps.schedulerController, worker, engine) === "idle"
+            )
+          })
           if (!id) {
-            if (manual) return fail("Worker heartbeat expired. Refresh and select an eligible agent.")
+            if (manual)
+              return fail("Worker heartbeat or idle observation expired. Refresh and select an eligible agent.")
             continue
           }
           const task = state.tasks.find((t) => t.task_id === entry.task_id)!

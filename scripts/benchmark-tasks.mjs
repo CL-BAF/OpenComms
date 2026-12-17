@@ -59,6 +59,23 @@ function fixture(projectDir, team, mode) {
   let waiting = 0
   const { scheduler } = new OrchestratorApi({
     projectDir,
+    // Simulate exactly the fixture workers seeded below, including in each
+    // competing child. This measures storage, not a live host observation.
+    schedulerController: {
+      active: () => true,
+      availability: (agent) =>
+        agent.worktree === projectDir &&
+        agent.host === "opencode" &&
+        agent.runtime === "opencode" &&
+        agent.member_id === "managed_" + agent.id &&
+        /^Worker [0-9]+$/.test(agent.name) &&
+        Number(agent.name.slice(7)) < team &&
+        agent.role === "Engineer " + agent.name.slice(7) &&
+        agent.host_session_id === "native-" + agent.name.slice(7) &&
+        agent.restart_count === 0
+          ? "idle"
+          : "unknown",
+    },
     projectId: () => projectDir,
     servePassword: () => "",
     servePort: () => 0,

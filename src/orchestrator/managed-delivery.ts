@@ -5,8 +5,17 @@ import { ownsAttempt } from "../core/delivery-lease.js"
 import { managedReceipts } from "./managed-receipts.js"
 import { idleCheck, initialRoutes, observeEndpoint, unsettled } from "./managed-observation.js"
 import { recoverAbandonedDeliveries, type StateStore } from "../core/store.js"
+import type { State } from "../core/types.js"
 import type { OrchestratorState, OrchestratorStore, AgentRecord, AgentRuntimeStatus } from "./state.js"
-import { managedAgentIssue, sameManagedIdentity, RuntimeUnavailable, type AgentRuntime } from "./runtime.js"
+import {
+  managedAgentIssue,
+  managedRevision,
+  sameManagedIdentity,
+  RuntimeUnavailable,
+  type AgentRuntime,
+  type RuntimeOwnership,
+} from "./runtime.js"
+import type { SchedulingAvailability } from "./scheduling.js"
 import { taskRecipient } from "./tasks.js"
 
 export interface ManagedDeliveryDeps {
@@ -15,6 +24,8 @@ export interface ManagedDeliveryDeps {
   observationTimeoutMs?: number
   deliveryTimeoutMs?: number
   canObserve?: (agent: AgentRecord) => boolean
+  /** Optional process identity for a replaceable shared transport, never persisted. */
+  observationSource?: (agent: AgentRecord) => object | null | undefined
   store: StateStore
   orchestrator: OrchestratorStore
   runtime: (agent: AgentRecord) => AgentRuntime
@@ -39,6 +50,7 @@ function suspendedMessages(journal: OrchestratorState) {
 }
 
 const CAPACITY = 4
+const IDLE_LIFETIME_MS = 30_000
 export function createManagedDelivery(deps: ManagedDeliveryDeps) {
   const now = deps.now ?? Date.now
   let stopped = false
@@ -46,6 +58,19 @@ export function createManagedDelivery(deps: ManagedDeliveryDeps) {
   let paused = false
   let generation = 0
   const active = new Map<string, Promise<void>>()
+  // Never persist idle evidence. A restart or another project controller
+  // must observe its own worker, even if the journal heartbeat is recent.
+  const samples = new Map<
+    string,
+    {
+      at: number
+      revision: string
+      heartbeat: number | null
+      fingerprint: string
+      source: object | null | undefined
+      ownership: () => RuntimeOwnership | undefined
+    }
+  >()
   const receipts = managedReceipts(deps.store, now, deps.changed)
   const waiters = new Set<() => void>()
   // The adapters have their own request deadlines. This final deadline also
@@ -91,12 +116,17 @@ export function createManagedDelivery(deps: ManagedDeliveryDeps) {
   const observe = async (agent: AgentRecord, epoch: number, enginePaused: () => boolean) => {
     let runtime: AgentRuntime | undefined
     const ownership = () => runtime?.ownership?.(agent)
-    const external = () => ["other", "unknown"].includes(ownership() ?? "")
+    let initialOwner: RuntimeOwnership | undefined
+    const external = () => {
+      const owner = ownership()
+      return owner === "other" || owner === "unknown" || owner !== initialOwner
+    }
     try {
       runtime = deps.runtime(agent)
       if (runtime.runtime !== agent.runtime || runtime.host !== agent.host)
         throw new RuntimeUnavailable("Wrong runtime for this managed host.", "unsupported")
-      if (external() || enginePaused()) return
+      initialOwner = ownership()
+      if (initialOwner === "other" || initialOwner === "unknown" || enginePaused()) return
       const resumed = await bounded(
         () => runtime!.resume(agent, { allowReconnect: false }),
         deps.observationTimeoutMs ?? 45_000,
@@ -108,7 +138,7 @@ export function createManagedDelivery(deps: ManagedDeliveryDeps) {
       const status = await bounded(() => resumed.handle.status(), deps.observationTimeoutMs ?? 45_000)
       if (!["idle", "running", "stale", "stopped", "failed"].includes(status.status))
         throw new RuntimeUnavailable("Unknown host status. Inspect the managed session.")
-      return { ...status, handle: resumed.handle, external }
+      return { ...status, handle: resumed.handle, external, ownership }
     } catch (error) {
       // A process-local miss is not evidence that another controller disconnected.
       // A fresh heartbeat also protects coordinators predating durable process claims.
@@ -128,7 +158,50 @@ export function createManagedDelivery(deps: ManagedDeliveryDeps) {
     }
   }
 
-  const heartbeatDue = (agent: AgentRecord) => now() - (agent.last_heartbeat ?? 0) >= 30_000
+  const heartbeatDue = (agent: AgentRecord) => now() - (agent.last_heartbeat ?? 0) >= IDLE_LIFETIME_MS
+  function availability(agent: AgentRecord, state: State): SchedulingAvailability {
+    if (
+      stopped ||
+      paused ||
+      state.coordination_stopped ||
+      state.recovery_required ||
+      deps.canObserve?.(agent) === false ||
+      !agent.host_session_id ||
+      agent.lifecycle_operation ||
+      !["idle", "running"].includes(agent.status)
+    ) {
+      samples.delete(agent.id)
+      return "unavailable"
+    }
+    if (agent.status === "running" || receipts.has(agent.id)) return "busy"
+    const sample = samples.get(agent.id)
+    if (!sample || active.has(agent.id)) return "unknown"
+    const age = now() - sample.at
+    const endpoint = agent.member_id ?? agent.host_session_id
+    if (
+      age < 0 ||
+      age >= IDLE_LIFETIME_MS ||
+      sample.heartbeat !== agent.last_heartbeat ||
+      sample.source !== deps.observationSource?.(agent) ||
+      sample.revision !== managedRevision(agent) ||
+      sample.fingerprint !== observeEndpoint(state, endpoint)
+    ) {
+      samples.delete(agent.id)
+      return "unknown"
+    }
+    // OpenCode owns one shared serve. Its validated local transport uses
+    // "vacant" per session, while ACP and Codex claim individual workers.
+    let owner: RuntimeOwnership | undefined
+    try {
+      owner = sample.ownership()
+      if (agent.runtime === "opencode" ? owner === "vacant" && deps.canObserve?.(agent) === true : owner === "local")
+        return "idle"
+    } catch {
+      owner = "unknown"
+    }
+    samples.delete(agent.id)
+    return !owner || owner === "unknown" ? "unknown" : "unavailable"
+  }
   async function poll(
     agent: AgentRecord,
     epoch: number,
@@ -137,17 +210,25 @@ export function createManagedDelivery(deps: ManagedDeliveryDeps) {
   ): Promise<void> {
     const route = routes.get(agent.id)
     if (!route) return
+    const source = deps.observationSource?.(agent)
+    const sameTransport = () => deps.canObserve?.(agent) !== false && source === deps.observationSource?.(agent)
     const endpoint = (agent.member_id ?? agent.host_session_id)!
     const enginePaused = (state = deps.store.load()) =>
       !!(
         state.coordination_stopped ||
         state.recovery_required ||
+        !sameTransport() ||
         observeEndpoint(state, endpoint) !== route.fingerprint
       )
     // A sibling may start work between the shared sample and this worker's
     // resume. A lease seen before either host call invalidates this idle
     // sample even if it settles before the queue lock is available.
     let hadOutstanding = route.outstanding
+    const at = now()
+    const freshObservation = () => {
+      const age = now() - at
+      return age >= 0 && age < IDLE_LIFETIME_MS && sameTransport()
+    }
     const observed = await observe(agent, epoch, () => {
       const state = deps.store.load()
       if (enginePaused(state)) return true
@@ -155,6 +236,21 @@ export function createManagedDelivery(deps: ManagedDeliveryDeps) {
       return false
     })
     if (!observed || epoch !== generation || stopped || paused) return
+    if (observed.status === "idle" && !freshObservation()) return
+    const rememberIdle = (fresh: AgentRecord) => {
+      // A claim lost during the status lookup invalidates the reply. A
+      // later reacquisition must not resurrect it before the first read.
+      if (epoch !== generation || stopped || paused || !observed.handle || observed.external() || !freshObservation())
+        return
+      samples.set(agent.id, {
+        at,
+        source,
+        revision: managedRevision(agent),
+        heartbeat: fresh.last_heartbeat,
+        fingerprint: route.fingerprint,
+        ownership: observed.ownership,
+      })
+    }
     const detail = observed.detail
       ? (deps.redact ? deps.redact(observed.detail) : observed.detail)
           .replace(/(Bearer|Basic)\s+[A-Za-z0-9+/=_-]+/gi, "$1 [REDACTED]")
@@ -173,7 +269,8 @@ export function createManagedDelivery(deps: ManagedDeliveryDeps) {
       (await stillIdle(agent, endpoint)) &&
       !heartbeatDue(agent)
     )
-      return
+      return rememberIdle(agent)
+    let recordedHeartbeat = agent.last_heartbeat
     const statusChanged = await deps.orchestrator.withLock(() => {
       const state = deps.orchestrator.load()
       const fresh = current(state, agent)
@@ -194,6 +291,7 @@ export function createManagedDelivery(deps: ManagedDeliveryDeps) {
         if (observed.status !== "stale") fresh.last_heartbeat = now()
         deps.orchestrator.save(state)
       }
+      recordedHeartbeat = fresh.last_heartbeat
       return changed
     })
     if (statusChanged) deps.changed()
@@ -210,14 +308,25 @@ export function createManagedDelivery(deps: ManagedDeliveryDeps) {
     const batch = await deps.store.withLock(() => {
       const journal = deps.orchestrator.load()
       const latest = current(journal, agent)
-      if (epoch !== generation || latest?.status !== "idle" || observed.external()) return []
+      if (
+        epoch !== generation ||
+        latest?.status !== "idle" ||
+        latest.last_heartbeat !== recordedHeartbeat ||
+        !freshObservation() ||
+        observed.external()
+      )
+        return []
       const state = deps.store.load()
       if (enginePaused(state)) return []
       if (recoverAbandonedDeliveries(state).length) {
         deps.store.save(state)
         queueChanged = true
       }
-      if (!state.queues[endpoint]?.length || hadOutstanding || unsettled(state, endpoint)) return []
+      if (hadOutstanding || unsettled(state, endpoint)) return []
+      if (!state.queues[endpoint]?.length) {
+        rememberIdle(latest)
+        return []
+      }
       const channels = new Map(Object.values(state.channels).map((c) => [c.id, c]))
       const queueSnapshot = () =>
         JSON.stringify((state.queues[endpoint] ?? []).map((id) => [id, state.messages[id]?.delivery_status]))
@@ -255,13 +364,13 @@ export function createManagedDelivery(deps: ManagedDeliveryDeps) {
       const latest = current(journal, agent)
       const engine = deps.store.load()
       const suspended = suspendedMessages(journal)
-      const canSubmit =
+      const unchangedBatch =
         epoch === generation &&
         !engine.coordination_stopped &&
         engine.coordination_epoch === route.epoch &&
         !engine.recovery_required &&
-        !observed.external() &&
         latest?.status === "idle" &&
+        latest.last_heartbeat === recordedHeartbeat &&
         batch.every(({ message, name }) => {
           const channel = engine.channels[name]
           const member = channel?.members.find((m) => m.session_id === endpoint)
@@ -278,8 +387,10 @@ export function createManagedDelivery(deps: ManagedDeliveryDeps) {
             inFlight.delivery_recipient === message.delivery_recipient
           )
         })
-      if (canSubmit) {
-        const framed = batch.map((b) => formatUntrustedMessage(b.message, b.name)).join("\n\n")
+      // The lease write may outlive a process, heartbeat or authority.
+      // Recheck after framing, immediately before initiating the host call.
+      const framed = unchangedBatch ? batch.map((b) => formatUntrustedMessage(b.message, b.name)).join("\n\n") : null
+      if (framed !== null && !observed.external() && freshObservation()) {
         attempted = true
         outcome = "uncertain"
         const result = await bounded(() => observed.handle!.deliver(framed), deps.deliveryTimeoutMs ?? 1_200_000)
@@ -303,6 +414,7 @@ export function createManagedDelivery(deps: ManagedDeliveryDeps) {
   const close = () => {
     if (!stopped) {
       stopped = true
+      samples.clear()
       generation++
     }
   }
@@ -325,6 +437,7 @@ export function createManagedDelivery(deps: ManagedDeliveryDeps) {
   return {
     close,
     shutdown,
+    availability,
     get busy() {
       return !!(active.size || receipts.size)
     },
@@ -335,18 +448,21 @@ export function createManagedDelivery(deps: ManagedDeliveryDeps) {
     setPaused(value: boolean) {
       if (paused !== value) {
         paused = value
+        samples.clear()
         generation++
       }
     },
-    async tick() {
+    async tick(onIdle?: () => void) {
       if (receipts.size) await receipts.flush()
       if (stopped || paused || active.size + receipts.size >= CAPACITY) return
       const initial = deps.orchestrator.load()
       if (initial.coordination?.stopped || initial.recovery_required) return
       const agents = initial.agents
-      if (retryAfter.size) {
+      if (retryAfter.size || samples.size) {
         const live = new Set(agents.map((a) => a.id))
         for (const id of retryAfter.keys()) if (!live.has(id)) retryAfter.delete(id)
+        for (const [id, sample] of samples)
+          if (!live.has(id) || now() - sample.at >= IDLE_LIFETIME_MS) samples.delete(id)
       }
       const start = next
       const started: Promise<void>[] = []
@@ -368,6 +484,7 @@ export function createManagedDelivery(deps: ManagedDeliveryDeps) {
         if (deps.canObserve?.(agent) === false || !current(initial, agent)) continue
         next = index + 1
         selected.push(agent)
+        samples.delete(agent.id)
         const epoch = generation
         const work = Promise.resolve()
           .then(() => {
@@ -376,6 +493,9 @@ export function createManagedDelivery(deps: ManagedDeliveryDeps) {
             return poll(agent, epoch, routes, stillIdle)
           })
           .finally(() => active.delete(agent.id))
+          .then(() => {
+            if (!stopped && !paused && epoch === generation && samples.has(agent.id)) onIdle?.()
+          })
         active.set(agent.id, work)
         started.push(work)
       }

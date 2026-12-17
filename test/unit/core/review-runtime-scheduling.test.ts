@@ -14,6 +14,7 @@ import {
 } from "../../../src/core/engine.js"
 import type { State } from "../../../src/core/types.js"
 import { OrchestratorApi } from "../../../src/orchestrator/api.js"
+import { fixtureSchedulerController } from "./scheduler-fixture.js"
 import { OrchestratorStore, newAgentId, type AgentRecord } from "../../../src/orchestrator/state.js"
 
 async function setup(t: TestContext) {
@@ -68,6 +69,7 @@ async function setup(t: TestContext) {
   orchestrator.save(work)
   const api = new OrchestratorApi({
     projectDir,
+    schedulerController: fixtureSchedulerController(work.agents).controller,
     servePassword: () => "",
     servePort: () => 0,
     serveModel: () => undefined,
