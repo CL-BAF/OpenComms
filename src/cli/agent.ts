@@ -4,7 +4,11 @@
  */
 
 import { randomUUID } from "node:crypto"
+import { realpathSync, statSync } from "node:fs"
 import { consoleRequest, exitCodeForStatus } from "./console-client.js"
+import { lifecycleChoice, matchesLifecycleReceipt } from "../gui/lifecycle-receipt.js"
+import { validAgentRevision } from "./input.js"
+import { sameWorktree } from "../core/project-path.js"
 import { managedCodexEvidence } from "../integrations/verification.js"
 import { clean } from "../tui/text.js"
 
@@ -56,6 +60,78 @@ function jsonEnvelope(payload: ApiResponse): string {
 const publicId = (value: unknown): value is string =>
   typeof value === "string" && /^[A-Za-z0-9_-]{1,128}$/.test(value) && clean(value) === value
 
+const managedId = (value: unknown): value is string => typeof value === "string" && /^agt_[0-9a-f]{24}$/.test(value)
+const inspectFirst =
+  "Inspect the original host and unfinished work first. Recovery marks the agent failed locally and never contacts the host or replays work."
+type Recovery = {
+  kind: "create" | "stop" | "restart"
+  operation_id: string
+  at: number
+  revision: string
+  eligible: boolean
+  reason: string
+}
+type InspectedAgent = Record<string, unknown> & { lifecycle_recovery?: Recovery | null }
+
+function validRecovery(agent: Record<string, unknown>, value: unknown): value is Recovery {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false
+  const v = value as Partial<Recovery>
+  if (v.eligible === true && !lifecycleChoice(agent)) return false
+  // The list omits the original create request ID. Cross-check any raw
+  // booking fields which the console does include against its projection.
+  const booking = agent.lifecycle_operation as Record<string, unknown> | null | undefined
+  if (v.kind === "create") {
+    if (
+      agent.status !== "starting" ||
+      booking != null ||
+      (agent.operation_id !== undefined && agent.operation_id !== v.operation_id) ||
+      (agent.created_at !== undefined && agent.created_at !== v.at)
+    )
+      return false
+  } else if (
+    booking !== undefined &&
+    (!booking || booking.kind !== v.kind || booking.id !== v.operation_id || booking.at !== v.at)
+  )
+    return false
+  return (
+    managedId(agent.id) &&
+    (agent.mode === undefined || agent.mode === "managed") &&
+    typeof agent.identity_revision === "string" &&
+    validAgentRevision(agent.identity_revision) &&
+    (v.kind === "create" || v.kind === "stop" || v.kind === "restart") &&
+    publicId(v.operation_id) &&
+    typeof v.at === "number" &&
+    Number.isSafeInteger(v.at) &&
+    v.at >= 0 &&
+    typeof v.revision === "string" &&
+    validAgentRevision(v.revision) &&
+    typeof v.eligible === "boolean" &&
+    typeof v.reason === "string" &&
+    !!v.reason.trim()
+  )
+}
+
+function recoveryLines(agent: InspectedAgent): string[] {
+  const pending = agent.lifecycle_recovery
+  if (!pending) return []
+  return [
+    "Interrupted " + pending.kind + " " + pending.operation_id + " at " + pending.at + " (Unix ms)",
+    ...(pending.eligible
+      ? [
+          inspectFirst,
+          "From the selected project root, after inspection, run",
+          "opencomms agent recover " +
+            agent.id +
+            " --expected-agent " +
+            agent.identity_revision +
+            " --expected-operation " +
+            pending.revision +
+            " --confirm",
+        ]
+      : ["Recovery held. " + clean(pending.reason)]),
+  ]
+}
+
 function currentHealth(agent: Record<string, unknown>): string {
   const evidence = managedCodexEvidence(agent)
   return [
@@ -65,15 +141,19 @@ function currentHealth(agent: Record<string, unknown>): string {
   ].join(" ")
 }
 
-function agentRecord(value: unknown): value is Record<string, unknown> {
+function agentRecord(value: unknown): value is InspectedAgent {
   if (!value || typeof value !== "object" || Array.isArray(value)) return false
   const agent = value as Record<string, unknown>
-  return ["id", "name", "host", "role", "status", "node_id"].every(
-    (field) => typeof agent[field] === "string" && !!agent[field].trim() && !/[\x00-\x1f\x7f-\x9f]/.test(agent[field]),
+  return (
+    (agent.lifecycle_recovery == null || validRecovery(agent, agent.lifecycle_recovery)) &&
+    ["id", "name", "host", "role", "status", "node_id"].every(
+      (field) =>
+        typeof agent[field] === "string" && !!agent[field].trim() && !/[\x00-\x1f\x7f-\x9f]/.test(agent[field]),
+    )
   )
 }
 
-function renderAgentsList(agents: Array<Record<string, unknown>>): string {
+function renderAgentsList(agents: InspectedAgent[]): string {
   if (agents.length === 0) return "No agents."
   const lines: string[] = []
   for (const a of agents) {
@@ -83,14 +163,16 @@ function renderAgentsList(agents: Array<Record<string, unknown>>): string {
         `${String(a["id"])} ${String(a["name"])} | ${String(a["role"])} (${String(a["host"])}) | ` +
           `${String(a["status"])} | node=${String(a["node_id"])}${model} | managed ${currentHealth(a)}`,
       ),
+      ...recoveryLines(a),
     )
   }
   return lines.join("\n")
 }
 
-function renderAgent(a: Record<string, unknown>): string {
+function renderAgent(a: InspectedAgent): string {
   const fields: Array<[string, unknown]> = [
     ["id", a["id"]],
+    ["identity_revision", a["identity_revision"]],
     ["name", a["name"]],
     ["status", a["status"]],
     ["role", a["role"]],
@@ -108,6 +190,7 @@ function renderAgent(a: Record<string, unknown>): string {
   return fields
     .filter(([, v]) => v !== undefined && v !== null)
     .map(([k, v]) => `${k}: ${clean(v)}`)
+    .concat(recoveryLines(a))
     .join("\n")
 }
 
@@ -119,6 +202,11 @@ function preValidate(sub: string, tokens: string[]): { ok: true; positional?: st
     for (const name of ["--name", "--host", "--role", "--prompt", "--model", "--request-id", "--node"]) values.add(name)
   }
   if (sub === "stop") flags.add("--force")
+  if (sub === "recover") {
+    flags.add("--confirm")
+    values.add("--expected-agent")
+    values.add("--expected-operation")
+  }
   const seen = new Set<string>()
   const positions: string[] = []
   for (let i = 1; i < tokens.length; i++) {
@@ -158,6 +246,22 @@ function preValidate(sub: string, tokens: string[]): { ok: true; positional?: st
       }
       return { ok: true }
     }
+    case "recover": {
+      if (
+        positions.length !== 1 ||
+        !managedId(positions[0]) ||
+        !seen.has("--confirm") ||
+        !validAgentRevision(flagValue(tokens, "--expected-agent") ?? "") ||
+        !validAgentRevision(flagValue(tokens, "--expected-operation") ?? "")
+      )
+        return {
+          ok: false,
+          usage:
+            inspectFirst +
+            "\nopencomms agent recover <agent_id> --expected-agent <identity_revision> --expected-operation <revision> --confirm [--project <dir>] [--json]",
+        }
+      return { ok: true, positional: positions[0] }
+    }
     case "stop":
     case "restart":
     case "status": {
@@ -170,9 +274,134 @@ function preValidate(sub: string, tokens: string[]): { ok: true; positional?: st
     default:
       return {
         ok: false,
-        usage: "Usage: opencomms agent <list|create|stop|restart|status> [args] [--project <dir>] [--json]",
+        usage: "Usage: opencomms agent <list|create|stop|restart|status|recover> [args] [--project <dir>] [--json]",
       }
   }
+}
+
+/** Pin the project and console before reading the original operation. Both
+ * requests also run the console's own challenge and workspace epoch check.
+ * The server rechecks the two reviewed revisions under the project lock. */
+async function recoverAgent(id: string, tokens: string[], projectDirFlag?: string): Promise<AgentCliResult> {
+  const asJson = tokens.includes("--json")
+  const expected_agent = flagValue(tokens, "--expected-agent")!
+  const expected_operation = flagValue(tokens, "--expected-operation")!
+  const projectFlag = flagValue(tokens, "--project")
+  const port = process.env.OPENCOMMS_ORCH_API_PORT
+  const deps = injectedDeps
+  function failure(status: number, message: string, code?: unknown, request_id?: unknown, outcome?: "uncertain") {
+    const request = publicId(request_id) ? request_id : undefined
+    const safeCode = typeof code === "string" && /^[a-z_]{1,64}$/.test(code) ? code : undefined
+    return fail(
+      exitCodeForStatus(status),
+      asJson
+        ? JSON.stringify({ ok: false, code: safeCode, message, request_id: request, outcome })
+        : message + (request ? "\nRequest " + request : ""),
+    )
+  }
+  const stale = () =>
+    failure(
+      409,
+      "The project, agent or pending operation changed. Run opencomms agent status " +
+        id +
+        " and inspect the original host again.",
+      "snapshot_changed",
+    )
+  let project: string
+  try {
+    project = realpathSync.native(projectDirFlag ?? projectFlag ?? process.cwd())
+    if (!statSync(project).isDirectory()) return failure(400, "Select an existing project directory with --project.")
+    if (projectFlag && !sameWorktree(realpathSync.native(projectFlag), project)) return stale()
+  } catch {
+    return failure(400, "Select an accessible project directory with --project.")
+  }
+  const view = await consoleRequest("/api/orchestrator/agents/" + id, undefined, project, deps)
+  if (view.status !== 200 || !view.payload.ok)
+    return failure(view.status, clean(view.payload.message ?? "Cannot verify agent status."), view.payload.code)
+  const agent = view.payload.data
+  if (
+    view.payload.outcome !== undefined ||
+    view.payload.code !== undefined ||
+    !agentRecord(agent) ||
+    agent.id !== id ||
+    agent.identity_revision !== expected_agent ||
+    agent.lifecycle_recovery?.revision !== expected_operation
+  )
+    return stale()
+  const pending = agent.lifecycle_recovery
+  if (!pending.eligible) return failure(409, "Recovery held. " + clean(pending.reason), "temporarily_unavailable")
+  try {
+    if (
+      port !== process.env.OPENCOMMS_ORCH_API_PORT ||
+      !sameWorktree(project, realpathSync.native(projectDirFlag ?? projectFlag ?? project))
+    )
+      return stale()
+  } catch {
+    return stale()
+  }
+
+  const { status, payload } = await consoleRequest(
+    "/api/orchestrator/agents/recover",
+    {
+      method: "POST",
+      body: { agent_id: id, expected_agent, expected_operation, confirm: true },
+    },
+    project,
+    deps,
+  )
+  if (!payload.ok && payload.outcome !== "uncertain")
+    return failure(
+      status,
+      clean(payload.message ?? "The console refused the recovery."),
+      payload.code,
+      payload.request_id,
+    )
+
+  // The HTTP request ID identifies this decision. The operation ID in the
+  // receipt must identify the original interrupted create, stop or restart.
+  const data = payload.data as Record<string, unknown> | undefined
+  if (
+    status !== 200 ||
+    !payload.ok ||
+    payload.outcome !== undefined ||
+    payload.code !== undefined ||
+    !data ||
+    !matchesLifecycleReceipt(id, pending, data)
+  )
+    return failure(
+      status,
+      "Recovery outcome uncertain. Inspect the original host, project events and opencomms agent status " +
+        id +
+        " before deciding whether to retry.",
+      "response_unavailable",
+      payload.request_id,
+      "uncertain",
+    )
+
+  const message =
+    "Agent " +
+    id +
+    " marked failed after interrupted " +
+    pending.kind +
+    " " +
+    pending.operation_id +
+    ". The original host outcome remains unknown. Recovery never contacts the host or replays work."
+  return ok(
+    asJson
+      ? JSON.stringify({
+          ok: true,
+          message,
+          request_id: payload.request_id,
+          data: {
+            agent_id: id,
+            operation_id: pending.operation_id,
+            kind: pending.kind,
+            status: data.status,
+            recovered: true,
+          },
+        })
+      : message,
+  )
 }
 
 /** Project selection remains with the console. An explicit CLI project must match. */
@@ -273,6 +502,8 @@ export async function runAgentCommand(tokens: string[], projectDirFlag?: string)
         return fail(exitCodeForStatus(status), payload.message ?? `agent restart failed (HTTP ${status})`)
       return ok(String(payload.message ?? `Agent ${agentId} restarted.`))
     }
+    case "recover":
+      return recoverAgent(pre.positional!, tokens, projectDirFlag)
     case "status": {
       const agentId = (pre as { ok: true; positional?: string }).positional ?? ""
       const { status, payload } = await callApi(`/api/orchestrator/agents/${encodeURIComponent(agentId)}`)
@@ -285,6 +516,6 @@ export async function runAgentCommand(tokens: string[], projectDirFlag?: string)
       return ok(asJson ? jsonEnvelope(payload) : renderAgent(payload.data))
     }
     default:
-      return fail(2, "Usage: opencomms agent <list|create|stop|restart|status> [args] [--json]")
+      return fail(2, "Usage: opencomms agent <list|create|stop|restart|status|recover> [args] [--json]")
   }
 }

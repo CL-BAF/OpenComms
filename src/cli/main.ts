@@ -632,7 +632,9 @@ export function runCli(argv: string[]): CliResult {
           "  opencomms uninstall-self --confirm   # remove only files tracked by the Windows wizard",
           `  opencomms join-command <session> [--host <${JOIN_HOSTS.join("|")}>]`,
           "  opencomms update [--check] [--json]  # GitHub release check, in-place update for Linux x86_64 standalone only",
-          "  opencomms agent <list|create|stop|restart|status> [...]  # orchestrator CLI (console must be running)",
+          "  opencomms agent <list|create|stop|restart|status|recover> [...]  # orchestrator CLI (console must be running)",
+          "  opencomms agent recover <agent_id> --expected-agent <identity_revision> --expected-operation <revision> --confirm [--project <dir>] [--json]",
+          "    Inspect the original host and agent status first. Recovery marks the agent failed locally and never contacts the host or replays work.",
           "  opencomms uninstall <host> [--project <dir>]",
         ].join("\n"),
       )

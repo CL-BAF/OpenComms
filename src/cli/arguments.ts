@@ -25,6 +25,7 @@ const agentOptions: Record<string, Options> = {
   status: { arguments: 1 },
   stop: { arguments: 1, switches: "force" },
   restart: { arguments: 1 },
+  recover: { arguments: 1, values: "expected-agent expected-operation", switches: "confirm" },
   create: { values: "name host role prompt model node request-id", switches: "isolated-worktree" },
 }
 const taskOptions: Record<string, Options> = {
