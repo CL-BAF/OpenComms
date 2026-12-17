@@ -2,10 +2,9 @@
  * mutations go through the same locked operations as the operator console. */
 import { ArchiveStore } from "../core/archive.js"
 import { cleanDisplayLine as clean } from "../core/display.js"
-import { normalizeChannelName } from "../core/engine.js"
 import { StateStore } from "../core/store.js"
 import type { Member, Channel } from "../core/types.js"
-import { channelOperations, rosterRevision } from "../orchestrator/channels.js"
+import { channelOperations, rosterRevision, selectOperatorSession } from "../orchestrator/channels.js"
 import { OrchestratorStore } from "../orchestrator/state.js"
 import { sessionPositionals } from "./arguments.js"
 import { channelSelectionIssue, positiveDecimal } from "./input.js"
@@ -152,8 +151,7 @@ export async function runSession(tokens: string[], projectDir: string) {
       }
       const changed = () =>
         failure("Channel identity changed. Inspect the current roster or select a saved archive ID.")
-      const key = normalizeChannelName(name)
-      const ch = Object.hasOwn(state.channels, key) ? state.channels[key] : undefined
+      const { live: ch, saved: archive } = selectOperatorSession(state, archives, name, channel_id)
       if (ch) {
         if (channel_id && ch.id !== channel_id) return changed()
         const detail = {
@@ -173,7 +171,6 @@ export async function runSession(tokens: string[], projectDir: string) {
           ),
         ])
       }
-      const archive = archives.get(key) ?? archives.findByName(key)
       if (!archive) return failure("No live or archived session matches the requested name or ID.")
       if (channel_id && archive.channel_id !== channel_id) return changed()
       const detail = {

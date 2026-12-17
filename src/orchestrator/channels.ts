@@ -9,22 +9,23 @@ import type { OrchestratorStore } from "./state.js"
 import { recoverAbandonedDeliveries, type StateStore } from "../core/store.js"
 import { processIsGone } from "../core/project-lock.js"
 import { type State, type MessageEnvelope } from "../core/types.js"
-import type { ArchiveStore } from "../core/archive.js"
+import type { ArchiveStore, SessionArchive } from "../core/archive.js"
 import {
   buildSessionArchive,
   createSessionAsOperator,
   changeSessionLimits,
   commitSessionSave,
   deleteSession,
+  deleteSavedArchive,
   deliveryRetryBlocker,
   editLinkedRole,
-  handoverRecipient,
   lifecycleRefusal,
   normalizeChannelName,
   operatorReplyMember,
   removeMemberAsOperator,
   resolveUncertainDelivery,
   resumeSession,
+  rosterRevision,
   sendOperatorMessage,
   setSessionPausedAsOperator,
 } from "../core/engine.js"
@@ -142,28 +143,61 @@ function unresolvedPage(state: State, args: Args): ApiResult {
   }
 }
 
-/** Optimistic guard for a reviewed roster. An ID alone can be re-used by a new
- * native session. Ignore message traffic while an operator is composing. */
-export function rosterRevision(channel: Channel): string {
-  return createHash("sha256")
-    .update(
-      JSON.stringify([
-        channel.id,
-        channel.members.map((m) => [handoverRecipient(m), m.role, m.role_prompt, m.delivery_mode, m.stale]),
-      ]),
-    )
-    .digest("hex")
+export { rosterRevision }
+
+/** A channel name may also be an archive ID. Unscoped name reads keep their
+ * live-first behaviour. Only an exact, matching archive ID can override a live
+ * name, never a stale pin for an earlier channel with the same ordinary name.
+ * Callers must still compare the selected ID to any supplied precondition. */
+export function selectOperatorSession(
+  state: State,
+  archives: ArchiveStore | null | undefined,
+  selector: string,
+  pin?: unknown,
+) {
+  const key = normalizeChannelName(selector)
+  const live = retainedChannel(state, key)
+  if (typeof pin === "string" && pin !== live?.id && normalizeChannelName(pin) === key) {
+    const saved = archives?.get(pin)
+    if (saved) return { live: undefined, saved }
+  }
+  if (live) return { live, saved: null }
+  const raw = selector.trim()
+  const saved = archives?.get(raw) ?? (raw === key ? null : archives?.get(key)) ?? archives?.findByName(key) ?? null
+  return { live, saved }
 }
 
 export function channelOperations(store: StateStore, archives: ArchiveStore, orchestrator: OrchestratorStore) {
-  async function write(args: Args, mutate: (state: State, channel: string) => ApiResult) {
+  async function write(
+    args: Args,
+    mutate: (state: State, channel: string, saved: SessionArchive | null) => ApiResult,
+    target: "live" | "resume" | "delete" = "live",
+  ) {
     return store.withLock(() => {
       const state = store.load()
       if (state.recovery_required) return fail("Restore a verified state backup before editing the project.")
-      const channel = name(args)
+      const selector = text(args.channel ?? args.name).trim()
+      const channel = normalizeChannelName(selector)
       if (args.name !== undefined && args.channel !== undefined && args.name !== args.channel)
         return fail("Conflicting channel targets.")
-      const live = retainedChannel(state, channel)
+      const { live, saved } =
+        target === "live"
+          ? { live: retainedChannel(state, channel), saved: null }
+          : selectOperatorSession(state, archives, selector, args.channel_id)
+      if (target !== "live" && args.channel_id === undefined && (live || saved)) {
+        // Replaying a bare archive ID after deletion must not hit a different
+        // live channel or another archive that later reused the ID as a name.
+        // Include the legacy IDs still accepted by ArchiveStore.
+        const unresolvedId =
+          /^chn_[a-z0-9_-]{1,64}$/.test(channel) && saved?.channel_id !== selector && saved?.channel_id !== channel
+        if (
+          unresolvedId ||
+          (target === "delete" && archives.list().some((a) => a.name === channel && a.channel_id !== saved?.channel_id))
+        )
+          return fail(
+            "Ambiguous session target. Inspect the session list and specify the exact channel ID and lifecycle.",
+          )
+      }
       if (live) {
         const refusal = lifecycleRefusal(live, "perform a live operation")
         if (refusal) return fail(refusal)
@@ -173,7 +207,7 @@ export function channelOperations(store: StateStore, archives: ArchiveStore, orc
           return fail("The channel lifecycle changed. Review the current channel or saved archive before continuing.")
       }
       if (args.channel_id !== undefined) {
-        const actual = live?.id ?? (archives.get(channel) ?? archives.findByName(channel))?.channel_id
+        const actual = live?.id ?? saved?.channel_id
         if (!actual || args.channel_id !== actual)
           return fail("Channel identity changed. Refresh and verify the current members.")
       }
@@ -183,8 +217,10 @@ export function channelOperations(store: StateStore, archives: ArchiveStore, orc
       }
       const recovered = recoverAbandonedDeliveries(state)
       if (recovered.length) store.save(state)
-      const result = mutate(state, channel)
-      if (result.ok) store.save(state)
+      const result = mutate(state, channel, saved)
+      // After removing an archive, a redundant state write could fail and
+      // make the operator believe the deletion had not taken place.
+      if (result.ok && !(target === "delete" && saved)) store.save(state)
       return result
     })
   }
@@ -238,8 +274,7 @@ export function channelOperations(store: StateStore, archives: ArchiveStore, orc
       if (state.recovery_required) return fail("Channel history is unavailable until recovery.")
       if (body.channel === "@unresolved") return unresolvedPage(state, body)
       const key = name(body)
-      const live = retainedChannel(state, key)
-      const saved = !live ? (archives.get(key) ?? archives.findByName(key)) : null
+      const { live, saved } = selectOperatorSession(state, archives, text(body.channel ?? body.name), body.channel_id)
       if (!live && !saved) return fail("Choose a channel or archive.")
       if (body.channel_id !== undefined && body.channel_id !== (live?.id ?? saved?.channel_id))
         return fail("Channel identity changed. Refresh the timeline.")
@@ -388,38 +423,40 @@ export function channelOperations(store: StateStore, archives: ArchiveStore, orc
         }
       }),
     sessionResume: (body: Args) =>
-      write(body, (state, channel) => {
-        const archive = archives.get(channel) ?? archives.findByName(channel)
-        if (!archive || (body.channel_id !== undefined && archive.channel_id !== body.channel_id))
-          return fail("No saved session matches this selection. Review the archive ID.")
-        return resumeSession(state, {
-          archive,
-          new_name: text(body.new_name) || null,
-          project_id: "gui-local-project",
-          worktree: store.projectDir,
-        })
-      }),
+      write(
+        body,
+        (state, _channel, archive) => {
+          if (!archive) return fail("No saved session matches this selection. Review the archive ID.")
+          return resumeSession(state, {
+            archive,
+            new_name: text(body.new_name) || null,
+            project_id: "gui-local-project",
+            worktree: store.projectDir,
+          })
+        },
+        "resume",
+      ),
     sessionDelete: (body: Args) =>
-      write(body, (state, channel) => {
-        const decision = deleteSession(state, {
-          channel,
-          session_id: null,
-          confirm: body.confirm === true,
-          operator: true,
-        })
-        if (!decision.ok) return decision
-        const { phase, channel_id: id } = decision.data as { phase: string; channel_id: string }
-        if (phase === "live") {
+      write(
+        body,
+        (state, channel, saved) => {
+          const authority = { confirm: body.confirm === true, operator: true }
+          if (saved) {
+            const decision = deleteSavedArchive({ channel: saved.channel_id, ...authority })
+            if (!decision.ok) return decision
+            return archives.delete(saved.channel_id)
+              ? { ok: true, message: "Saved session deleted." }
+              : fail("Archive unavailable.")
+          }
+          const decision = deleteSession(state, { channel, ...authority })
+          if (!decision.ok) return decision
+          const { phase, channel_id: id } = decision.data as { phase: string; channel_id: string }
+          if (phase !== "live") return fail("Archive unavailable.")
           commitSessionSave(state, id)
           return { ok: true, message: "Live session deleted." }
-        }
-        const archive = archives.get(id) ?? archives.findByName(id)
-        return archive &&
-          (body.channel_id === undefined || archive.channel_id === body.channel_id) &&
-          archives.delete(archive.channel_id)
-          ? { ok: true, message: "Saved session deleted." }
-          : fail("Archive unavailable.")
-      }),
+        },
+        "delete",
+      ),
     setSessionPaused: (body: Args, paused: boolean) =>
       write(body, (state, channel) => {
         const result = setSessionPausedAsOperator(state, { channel, paused })

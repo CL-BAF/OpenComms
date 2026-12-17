@@ -43,7 +43,7 @@ import { createManagedDelivery } from "../orchestrator/managed-delivery.js"
 import { hasSchedulingWork, isSchedulingHold } from "../orchestrator/scheduling.js"
 import type { ApiResult } from "../orchestrator/api.js"
 import { dispatchBridgeCommand, type BridgeCoreDeps } from "../orchestrator/bridge.js"
-import { channelOperations, rosterRevision, setCoordination } from "../orchestrator/channels.js"
+import { channelOperations, rosterRevision, selectOperatorSession, setCoordination } from "../orchestrator/channels.js"
 import { diagnosticExport, logDiagnostic } from "../core/diagnostics.js"
 import { consoleProof, newConsoleKey, validateClient, requestObject } from "./access.js"
 import { managedAgentIssue, managedRevision } from "../orchestrator/runtime.js"
@@ -595,8 +595,7 @@ export function startGuiServer(deps: GuiDeps): Promise<GuiServerHandle> {
 
   const sessionDetailPayload = (name: string, channelId?: string): ApiResult => {
     const state = load()
-    const key = normalizeChannelName(name)
-    const live = Object.hasOwn(state.channels, key) ? state.channels[key] : undefined
+    const { live, saved: archive } = selectOperatorSession(state, archives, name, channelId)
     if (live && live.lifecycle !== "active")
       return {
         ok: false,
@@ -660,7 +659,6 @@ export function startGuiServer(deps: GuiDeps): Promise<GuiServerHandle> {
           })),
         },
       }
-    const archive = archives?.get(name) ?? archives?.findByName(name)
     if (archive && (!channelId || archive.channel_id === channelId)) {
       // Scoped callers page history separately, keeping the roster within the native frame limit.
       const { messages, members, ...summary } = archive
