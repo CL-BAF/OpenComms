@@ -2,6 +2,39 @@
 import { readFileSync } from "node:fs"
 import { documentRevision } from "../core/atomic-file.js"
 import { parseJsonDocument } from "../core/json-document.js"
+import { safeKey } from "../core/identity.js"
+
+/** Never round a selector or interpret it as hexadecimal or exponent notation. */
+export function positiveDecimal(value: string | undefined): number | undefined {
+  if (!value || !/^[1-9][0-9]{0,15}$/.test(value)) return
+  const n = Number(value)
+  return Number.isSafeInteger(n) ? n : undefined
+}
+
+export function validAgentRevision(value: string): boolean {
+  return /^[a-f0-9]{64}$/.test(value)
+}
+
+/** Retain opaque legacy channel IDs as well as current chn_ identifiers. */
+export function validChannelIdentity(value: unknown): boolean {
+  return safeKey(value) && value.length <= 200 && value === value.trim()
+}
+
+/** The HTTP receipt and the durable task operation must identify the same write.
+ * Never interpolate a rejected identifier into an operator diagnostic. */
+export function requestIdIssue(...values: unknown[]): string | undefined {
+  const supplied = values.filter((value) => value !== undefined)
+  for (const id of supplied) {
+    if (
+      typeof id !== "string" ||
+      !/^[A-Za-z0-9_-]{1,128}$/.test(id) ||
+      /\b(?:sk-[a-z0-9_-]{8,}|gh[pousr]_[a-z0-9_-]{8,}|github_pat_[a-z0-9_-]+|AKIA[A-Z0-9]{16})/i.test(id)
+    )
+      return "Use a public request ID of 1–128 letters, digits, underscores or hyphens."
+  }
+  if (new Set(supplied).size > 1)
+    return "Conflicting request IDs. Use the same value for --request-id, request_id and operation_id."
+}
 
 export const readCliText = (file: string) => {
   const before = documentRevision(file, 512 * 1024)

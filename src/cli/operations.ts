@@ -1,6 +1,6 @@
 /** Scriptable operator actions share the authenticated console and its project checks. */
 import { randomUUID } from "node:crypto"
-import { readCliText } from "./input.js"
+import { positiveDecimal, readCliText, requestIdIssue, validAgentRevision, validChannelIdentity } from "./input.js"
 import { parseJsonDocument } from "../core/json-document.js"
 import { consoleRequest, exitCodeForStatus } from "./console-client.js"
 
@@ -13,7 +13,7 @@ const routes = {
   "scheduler pause": ["/api/orchestrator/scheduler", ""],
   "scheduler resume": ["/api/orchestrator/scheduler", ""],
   "scheduler disable": ["/api/orchestrator/scheduler", ""],
-  "scheduler run": ["/api/orchestrator/tasks/schedule", "task agent revision"],
+  "scheduler run": ["/api/orchestrator/tasks/schedule", "task agent revision expected-agent"],
   "workspace changes": ["/api/workspace/changes", ""],
   "message list": ["", "channel search limit before-id"],
   "message send": ["", "channel to broadcast text file reply-to"],
@@ -53,16 +53,28 @@ export async function runOperation(argv: string[]) {
       } catch {
         return invalid("Use a single UTF-8 JSON object up to 512 KiB with unique keys.")
       }
-      if (args["request-id"] && body.request_id !== undefined && body.request_id !== args["request-id"])
-        return invalid("Conflicting request IDs.")
-      body.request_id = args["request-id"] ?? body.request_id ?? randomUUID()
+      const issue = requestIdIssue(args["request-id"], body.request_id, body.operation_id)
+      if (issue) return invalid(issue)
+      if (body.channel_id !== undefined && !validChannelIdentity(body.channel_id))
+        return invalid("Use the exact channel identity for channel_id.")
+      // The scheduler journals request_id. Collapse the transport alias before
+      // deriving the HTTP receipt so retries cannot create another plan.
+      body.request_id = args["request-id"] ?? body.request_id ?? body.operation_id ?? randomUUID()
+      delete body.operation_id
       break
     }
     case "scheduler enable": {
       body = { enabled: true, paused: false }
-      if (args.concurrency) body.concurrency = Number(args.concurrency)
-      if (args["retry-ms"]) body.retry_base_ms = Number(args["retry-ms"])
-      if (args.attempts) body.max_attempts = Number(args.attempts)
+      for (const [flag, field] of Object.entries({
+        concurrency: "concurrency",
+        "retry-ms": "retry_base_ms",
+        attempts: "max_attempts",
+      })) {
+        if (args[flag] === undefined) continue
+        const value = positiveDecimal(args[flag])
+        if (value === undefined) return invalid("Use a positive decimal integer for --" + flag + ".")
+        body[field] = value
+      }
       if (args.fallback) {
         if (!["on", "off"].includes(args.fallback)) return invalid("Use --fallback on or off.")
         body.fallback = args.fallback === "on"
@@ -79,10 +91,15 @@ export async function runOperation(argv: string[]) {
       body = { enabled: false }
       break
     case "scheduler run": {
-      if (args.task || args.agent || args.revision) {
+      const expected = args["expected-agent"]
+      if (args.task || args.agent || args.revision || expected) {
         if (!args.task || !args.agent || !args.revision)
           return invalid("An override requires --task, --agent and --revision.")
-        body = { task_id: args.task, agent_id: args.agent, expected_revision: Number(args.revision) }
+        const revision = positiveDecimal(args.revision)
+        if (revision === undefined) return invalid("Use the current positive decimal task revision for --revision.")
+        if (expected !== undefined && !validAgentRevision(expected))
+          return invalid("Copy the agent's identity_revision from agent list --json for --expected-agent.")
+        body = { task_id: args.task, agent_id: args.agent, expected_revision: revision, expected_agent: expected }
       } else body = {}
       break
     }
@@ -133,7 +150,7 @@ export async function runOperation(argv: string[]) {
     }
   }
   const { payload, status } = await consoleRequest(path, body ? { method: "POST", body } : undefined, args.project)
-  const output = body?.request_id ? { ...payload, operation_id: body.request_id } : payload
+  const output = body?.request_id ? { ...payload, operation_id: payload.request_id ?? body.request_id } : payload
   return {
     code: payload.ok && status === 200 ? 0 : exitCodeForStatus(status),
     output: JSON.stringify(output, null, json ? undefined : 2),

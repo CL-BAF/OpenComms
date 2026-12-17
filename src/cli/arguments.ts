@@ -31,7 +31,10 @@ const taskOptions: Record<string, Options> = {
   list: {},
   plan: { values: "record-file request-id" },
   show: { arguments: 1, minArguments: 0, values: "id" },
-  assign: { values: "agent title body channel request-id scope", repeated: "criterion dependency owns" },
+  assign: {
+    values: "agent title body channel request-id scope expected-agent channel-id",
+    repeated: "criterion dependency owns",
+  },
   transition: {
     arguments: 1,
     minArguments: 0,
@@ -40,7 +43,7 @@ const taskOptions: Record<string, Options> = {
   reassign: {
     arguments: 1,
     minArguments: 0,
-    values: "id agent revision reason request-id channel",
+    values: "id agent revision reason request-id channel expected-agent channel-id",
     switches: "allow-ownership-conflict handoff-confirmed",
   },
   context: {

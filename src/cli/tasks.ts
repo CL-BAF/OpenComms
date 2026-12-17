@@ -1,8 +1,8 @@
 /** Loopback clients for task, member and session operations. */
 
 import { consoleRequest, exitCodeForStatus } from "./console-client.js"
-import { taskPositionals } from "./arguments.js"
-import { readTaskInput } from "./input.js"
+import { invalidArguments, taskPositionals } from "./arguments.js"
+import { positiveDecimal, readTaskInput, requestIdIssue, validAgentRevision, validChannelIdentity } from "./input.js"
 import { randomUUID } from "node:crypto"
 
 export interface TaskCliResult {
@@ -24,6 +24,21 @@ function flagValue(tokens: string[], name: string): string | undefined {
 
 function invalid(argv: string[], message: string) {
   return fail(2, argv.includes("--json") ? JSON.stringify({ ok: false, message }) : message)
+}
+
+function destination(action: "assign" | "reassign", argv: string[]) {
+  const syntax = invalidArguments(["task", action, ...argv])
+  if (syntax) return invalid(argv, syntax)
+  const requestId = flagValue(argv, "--request-id") ?? randomUUID()
+  const issue = requestIdIssue(requestId)
+  if (issue) return invalid(argv, issue)
+  const expected = flagValue(argv, "--expected-agent")
+  if (expected !== undefined && !validAgentRevision(expected))
+    return invalid(argv, "Copy the agent's identity_revision from agent list --json for --expected-agent.")
+  const channelId = flagValue(argv, "--channel-id")
+  if (channelId !== undefined && !validChannelIdentity(channelId))
+    return invalid(argv, "Use the exact channel identity for --channel-id.")
+  return { request_id: requestId, expected_agent: expected, channel_id: channelId }
 }
 
 export interface TaskDeps {
@@ -61,6 +76,8 @@ export async function taskList(argv: string[]): Promise<TaskCliResult> {
 }
 
 export async function taskAssign(argv: string[]): Promise<TaskCliResult> {
+  const target = destination("assign", argv)
+  if ("code" in target) return target
   const agentId = flagValue(argv, "--agent")
   const title = flagValue(argv, "--title")
   const body = flagValue(argv, "--body")
@@ -73,18 +90,17 @@ export async function taskAssign(argv: string[]): Promise<TaskCliResult> {
   if (missing.length > 0) {
     return invalid(
       argv,
-      `task assign requires: ${missing.join(", ")}\nUsage: opencomms task assign --agent <id> --title <t> --body <text> --channel <ch> [--json]`,
+      `task assign requires: ${missing.join(", ")}\nUsage: opencomms task assign --agent <id> --title <t> --body <text> --channel <ch> [--expected-agent <identity_revision>] [--channel-id <id>] [--request-id <id>] [--json]`,
     )
   }
   const asJson = argv.includes("--json")
-  const requestId = flagValue(argv, "--request-id") ?? randomUUID()
   const repeated = (flag: string): string[] =>
     argv.flatMap((token, i) => (token === flag && argv[i + 1] ? [argv[i + 1]!] : []))
   const { status, payload } = await fetchJson(argv, "/api/orchestrator/tasks/assign", {
     method: "POST",
     body: {
       agent_id: agentId,
-      request_id: requestId,
+      ...target,
       task: {
         title,
         body,
@@ -96,6 +112,7 @@ export async function taskAssign(argv: string[]): Promise<TaskCliResult> {
       },
     },
   })
+  const requestId = payload.request_id ?? target.request_id
   if (asJson)
     return {
       code: status === 200 && payload.ok ? 0 : exitCodeForStatus(status),
@@ -121,10 +138,12 @@ export async function taskShow(argv: string[]): Promise<TaskCliResult> {
 
 /** Human operator transition; evidence/review JSON files avoid shell quoting. */
 export async function taskTransition(argv: string[]): Promise<TaskCliResult> {
+  const syntax = invalidArguments(["task", "transition", ...argv])
+  if (syntax) return invalid(argv, syntax)
   const id = flagValue(argv, "--id") ?? taskPositionals("transition", argv)[0]
   const state = flagValue(argv, "--state")
-  const revision = Number(flagValue(argv, "--revision"))
-  if (!id || !state || !Number.isInteger(revision) || revision < 1)
+  const revision = positiveDecimal(flagValue(argv, "--revision"))
+  if (!id || !state || revision === undefined)
     return invalid(
       argv,
       "Usage: opencomms task transition <task_id> --state <state> --revision <n> [--blocker <reason>] [--evidence-file <json>] [--review-file <json>] [--json]",
@@ -161,29 +180,31 @@ export async function taskTransition(argv: string[]): Promise<TaskCliResult> {
 }
 
 export async function taskReassign(argv: string[]): Promise<TaskCliResult> {
+  const target = destination("reassign", argv)
+  if ("code" in target) return target
   const id = flagValue(argv, "--id") ?? taskPositionals("reassign", argv)[0]
   const agent = flagValue(argv, "--agent"),
     reason = flagValue(argv, "--reason")
-  const revision = Number(flagValue(argv, "--revision"))
-  if (!id || !agent || !reason || !Number.isInteger(revision) || revision < 1)
+  const revision = positiveDecimal(flagValue(argv, "--revision"))
+  if (!id || !agent || !reason || revision === undefined)
     return invalid(
       argv,
-      "Usage: opencomms task reassign <task_id> --agent <id> --reason <context> --revision <n> [--channel <existing>] [--handoff-confirmed] [--allow-ownership-conflict] [--request-id <id>] [--json]",
+      "Usage: opencomms task reassign <task_id> --agent <id> --reason <context> --revision <n> [--channel <existing>] [--expected-agent <identity_revision>] [--channel-id <id>] [--handoff-confirmed] [--allow-ownership-conflict] [--request-id <id>] [--json]",
     )
-  const requestId = flagValue(argv, "--request-id") ?? randomUUID()
   const { status, payload } = await fetchJson(argv, `/api/orchestrator/tasks/${encodeURIComponent(id)}/reassign`, {
     method: "POST",
     body: {
       actor_id: "operator",
       agent_id: agent,
       expected_revision: revision,
-      request_id: requestId,
+      ...target,
       reason,
       channel: flagValue(argv, "--channel"),
       handoff_confirmed: argv.includes("--handoff-confirmed"),
       allow_ownership_conflict: argv.includes("--allow-ownership-conflict"),
     },
   })
+  const requestId = payload.request_id ?? target.request_id
   return {
     code: payload.ok && status === 200 ? 0 : exitCodeForStatus(status),
     output: argv.includes("--json")
@@ -193,10 +214,14 @@ export async function taskReassign(argv: string[]): Promise<TaskCliResult> {
 }
 
 export async function taskContext(argv: string[]): Promise<TaskCliResult> {
+  const syntax = invalidArguments(["task", "context", ...argv])
+  if (syntax) return invalid(argv, syntax)
   const sub = taskPositionals("context", argv)[0] ?? "list"
   let path = "/api/orchestrator/context"
   let init: { method?: string; body?: unknown } | undefined
   if (sub === "handoff" || sub === "list") {
+    if (argv.includes("--record-file"))
+      return invalid(argv, "Use --record-file only with task context add. Choose read filters for list or handoff.")
     if (sub === "handoff") path += "/handoff"
     const params = new URLSearchParams()
     for (const [flag, key] of Object.entries({
@@ -217,11 +242,21 @@ export async function taskContext(argv: string[]): Promise<TaskCliResult> {
     if (argv.includes("--history")) params.set("include_history", "true")
     if (params.size) path += "?" + params
   } else if (sub === "add") {
+    // A read filter such as --task cannot scope an outgoing record. Dropping
+    // it here would silently turn a task-specific note into a project record.
+    if (argv.some((token) => token.startsWith("--") && !["--record-file", "--project", "--json"].includes(token)))
+      return invalid(
+        argv,
+        "Use filters only with list or handoff. For task context add, set task_id and other metadata in the JSON record.",
+      )
     const file = flagValue(argv, "--record-file")
     if (!file) return invalid(argv, "Usage: opencomms task context add --record-file <context.json>")
     try {
       const record = readTaskInput(file)
-      if (Array.isArray(record)) throw new Error()
+      if (!record || typeof record !== "object" || Array.isArray(record)) throw new Error()
+      const { request_id, operation_id } = record as Record<string, unknown>
+      const issue = requestIdIssue(request_id, operation_id)
+      if (issue) return invalid(argv, issue)
       init = { method: "POST", body: record }
     } catch {
       return invalid(argv, "Cannot read context JSON. Use one UTF-8 object with unique keys up to 512 KiB.")
