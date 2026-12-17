@@ -200,12 +200,14 @@ opencomms task show <task-id>
 opencomms task assign --agent <agent-id> --channel <name> --title <text> --body <text> [--scope <text>] [--criterion <text>] [--dependency <task-id>] [--owns <path>]
 opencomms task transition <task-id> --state <state> --revision <n> [--blocker <reason>] [--evidence-file <json>] [--review-file <json>] [--criteria-file <json>] [--artifacts-file <json>]
 opencomms task reassign <task-id> --agent <agent-id> --revision <n> --reason <text> [--channel <name>] [--handoff-confirmed] [--allow-ownership-conflict]
+opencomms task recover <task-id> --dispatch-id <id> --revision <n> --decision cancel_unpublished|confirm_queued --confirm
 opencomms task recover <task-id> --handoff-request <id> --revision <n> --decision restore_previous|confirm_queued --confirm
 ```
 
 - `task list` returns `data.tasks`. `task show` returns `data.task`, `data.messages` and `data.recovery`. Read the current positive decimal `data.task.revision` before a change. Commands taking a positional task ID also accept `--id <task-id>` in its place.
 - `assign` creates and dispatches work directly to an eligible worker. Repeat `--criterion`, `--dependency` and `--owns` for multiple values. Use `scheduler run` with selectors for an existing plan. Both `assign` and `reassign` accept `--expected-agent <identity_revision> --channel-id <channel-id> --request-id <id>`.
 - `reassign` preserves prior work. For received work, verify the previous owner has stopped before adding `--handoff-confirmed`. Review actual overlapping files before explicitly allowing an ownership conflict. Resolve any uncertain delivery first.
+- When `data.dispatch_recovery` is present, inspect the original recipient and both decision gates. Pass the exact dispatch ID and reviewed revision for the [initial assignment](engineering/v1.6.0/TASK_RECOVERY.md#initial-assignment). Keep the original host open. Never combine dispatch and handoff selectors.
 - When `data.recovery` is present, a queued projection can still represent an interrupted handoff. Inspect both endpoints. Use `recover` only with the exact handoff request ID, current revision and an allowed decision. If neither decision is available, leave the task on hold. See [interrupted handoffs](engineering/v1.6.0/TASK_RECOVERY.md).
 
 Keep execution state separate from delivery state. A typical task goes from `ready` through `assigned`, `running` and `review` to `verified_complete`. The backend checks each transition. `blocked` and `failed` need an actionable `--blocker`. Review feedback of `changes_requested` allows a return to `running`. `cancelled` is terminal. Verify the worker has actually stopped before starting other work.

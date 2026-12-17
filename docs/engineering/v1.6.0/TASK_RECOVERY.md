@@ -1,4 +1,31 @@
-# RT-04 · Interrupted task handoffs
+# Recover interrupted task assignments and handoffs
+
+## Initial assignment
+
+An operator assignment or scheduler pass can stop after reserving a task, after staging its message or just after publishing the channel queue. The journal keeps a distinct dispatch ID for that attempt. It binds the initial task and recipient to the pre-publication queue version and the staged envelope when one exists. The operator sees the decision and supporting identifiers. Linked members cannot perform recovery.
+
+1. Inspect the original workspace and receiving host before acting. Leave the journals intact. A published message may already be deliverable. Stopping delivery can change the channel file and invalidate proof that the queue was untouched. Prioritise a necessary stop over preserving a recovery option.
+2. Use `opencomms task show <task-id> --project . --json`. If `data.dispatch_recovery` is present, match its owner, channel lifetime, message ID if present, dispatch ID and expected revision against the original operation. Read both reasons. A queued display can coexist with an outstanding decision.
+3. Select only a decision whose `allowed` field is true. If neither is available, preserve the journals, inspect the original host and resolve outstanding transport evidence. A missing message, a stopped worker or a stale session alone proves nothing about publication.
+4. Reinspect the task after the operation. If the response was lost, repeat only the **identical** decision on the original dispatch ID and expected revision. The durable resolution names the operator, decision, old and new revision and time. A replay returns that same receipt without another event or revision change.
+
+| Decision | Required evidence | Effect |
+| --- | --- | --- |
+| `cancel_unpublished` | The exact queue file revision predating publication, unchanged staged task and owner, no matching message, correlation, queue entry or retained outcome | Records a cancelled task and failed dispatch. Dependants still require verified work. |
+| `confirm_queued` | The original unattempted message appears once on the intended queue with matching immutable fields, endpoint and correlation, and no delivery outcome | Records the assignment as sent and queued. The current owner stays assigned. Automatic fallback cannot replace that reviewed assignment. |
+
+Use only the applicable command. Substitute the returned IDs and revision.
+
+```sh
+opencomms task recover <task-id> --dispatch-id <dispatch-id> --revision <n> --decision cancel_unpublished --confirm --project .
+opencomms task recover <task-id> --dispatch-id <dispatch-id> --revision <n> --decision confirm_queued --confirm --project .
+```
+
+In **Tasks**, use **Review assignment** in the browser or desktop. In the TUI use `4`, select the task, inspect the recovery record with `i`, return with Esc and use `a`. Review all identifiers and type `recover` to confirm. Either surface checks the original revision again. Neither decision publishes, retries, acknowledges or executes a message. Neither accepts the work.
+
+An assignment already attempted follows [transport recovery](../../PROTOCOL.md#delivery-and-recovery). A live pending assignment prevents saving or deleting its channel. Successful delivery, failure, rejection, withdrawal on close and expiry can survive history rotation or channel retirement as a compact outcome keyed by the immutable assignment digest. A qualifying reply retains its first acknowledgement time and reply ID. These receipts contain no message text and do not prove completion. Older projects can lack this evidence. A changed or restored channel file can prevent proof of non-publication even after an unrelated write. Keep ambiguous attempts on hold.
+
+## Interrupted transfers
 
 A handoff reserves a request ID, stages the new assignment in the task journal, publishes the channel snapshot, then records success in the journal. The channel update withdraws the original pending message and adds its replacement atomically. A crash between those writes may leave the task marked `dispatching`.
 
