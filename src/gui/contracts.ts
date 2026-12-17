@@ -17,6 +17,7 @@ export const ACTION_ROUTES = [
   { method: "POST", path: "/api/orchestrator/agents/create", command: "agent_create" },
   { method: "POST", path: "/api/orchestrator/agents/stop", command: "agent_stop" },
   { method: "POST", path: "/api/orchestrator/agents/restart", command: "agent_restart" },
+  { method: "POST", path: "/api/orchestrator/agents/recover", command: "agent_recover" },
   { method: "POST", path: "/api/orchestrator/agents/link", command: "agent_link" },
   { method: "GET", path: "/api/orchestrator/agents/:agent_id/permissions", command: "permissions_list" },
   {

@@ -56,6 +56,7 @@ const ALLOWED_COMMANDS: &[&str] = &[
     "emergency_stop",
     "agent_stop",
     "agent_restart",
+    "agent_recover",
     "task_assign",
     "task_transition",
     "task_reassign",

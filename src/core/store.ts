@@ -562,6 +562,23 @@ export class StateStore {
       return { ok: false, reason: "document belongs to a different project" }
     return result
   }
+  /** Inspect eligibility for operator recovery without migration or extra
+   * copies of a rejected channel journal. Absence is a valid empty project. */
+  requiresRecovery(): boolean {
+    try {
+      const state = loadDocument(
+        this.file,
+        this.validate,
+        () => ({ ...emptyState(), recovery_required: true }),
+        undefined,
+        "inspect",
+      )
+      return state?.recovery_required === true
+    } catch {
+      return true
+    }
+  }
+
   load(): State {
     const notice = this.migrateFromLegacyIfPresent()
     const state = loadDocument(this.file, this.validate, (reason, kind) => {

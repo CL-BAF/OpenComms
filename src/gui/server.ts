@@ -247,6 +247,7 @@ export function startGuiServer(deps: GuiDeps): Promise<GuiServerHandle> {
       feed,
       projectId: () => null,
       loadChannelEngineState: () => local.load(),
+      channelRecoveryRequired: () => local.requiresRecovery(),
       engineSend: (s, input) =>
         sendMessageAsOperator(s as State, {
           channel: input.channel,
@@ -347,10 +348,14 @@ export function startGuiServer(deps: GuiDeps): Promise<GuiServerHandle> {
       normalized !== projectDir &&
       orchestratorStore
         ?.inspect()
-        ?.agents.some((a) => ["acp", "codex"].includes(a.runtime) && ["running", "idle", "starting"].includes(a.status))
+        ?.agents.some(
+          (a) =>
+            ["acp", "codex"].includes(a.runtime) &&
+            (a.lifecycle_operation || ["running", "idle", "starting"].includes(a.status)),
+        )
     )
       throw new Error(
-        "Stop managed ACP and Codex agents before switching projects. Their processes belong to this coordinator.",
+        "Stop managed ACP and Codex agents before switching projects. Inspect interrupted operations in Agents before retrying.",
       )
     if (isInsideInstallDirectory(normalized))
       throw new Error("Choose a coding project outside the OpenComms installation folder.")
@@ -1221,7 +1226,8 @@ export function startGuiServer(deps: GuiDeps): Promise<GuiServerHandle> {
       ? 200
       : (route.command === "tasks_list" || route.command === "task_get") && result.code === "response_unavailable"
         ? 413
-        : route.command === "scheduler_configure" && result.code === "snapshot_changed"
+        : (route.command === "scheduler_configure" || route.command === "agent_recover") &&
+            result.code === "snapshot_changed"
           ? 409
           : result.message.startsWith("Owner approval")
             ? 403

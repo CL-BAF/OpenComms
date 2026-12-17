@@ -156,6 +156,7 @@ export function buildOrchestratorApi(projectDir: string, store: StateStore): Orc
     loadOrchestrator: () => orchStore.load(),
     saveOrchestrator: (s) => orchStore.save(s),
     loadChannelEngineState: () => store.load(),
+    channelRecoveryRequired: () => store.requiresRecovery(),
     engineSend: (state, input, senderSessionId) => channelSend(state, input, senderSessionId),
     saveChannelEngineState: (state) => store.save(state as State),
     feed,

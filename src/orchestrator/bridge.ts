@@ -59,6 +59,7 @@ export const BRIDGE_COMMANDS = [
   "emergency_stop",
   "agent_stop",
   "agent_restart",
+  "agent_recover",
   "task_assign",
   "task_transition",
   "task_reassign",
@@ -400,6 +401,8 @@ async function dispatchResolvedCommand(
       return api.stopAgent(req.args)
     case "agent_restart":
       return api.restartAgent(req.args)
+    case "agent_recover":
+      return api.recoverAgent(req.args)
     case "task_assign":
       return deps.guiWrites.taskAssign?.(req.args) ?? api.assignTask(req.args)
     case "task_get": {

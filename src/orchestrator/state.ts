@@ -145,6 +145,8 @@ export interface AgentRecord {
   required_capabilities?: string[]
   /** Routing identity for managed links. The provider's own ID is kept separately. */
   member_id?: string
+  /** Owning coordinator for a pending create, stop or restart. Absence is never evidence of exit. */
+  lifecycle_owner_pid?: number
   lifecycle_operation?: { id: string; kind: "stop" | "restart"; at: number }
 }
 
@@ -316,6 +318,11 @@ function isValidAgent(a: unknown): boolean {
     a["channel_ids"].every((id: unknown) => typeof id === "string" && id.length <= 200) &&
     (a["member_id"] === undefined ||
       (validMemberId(a["member_id"]) && /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/.test(a["member_id"]))) &&
+    (a["lifecycle_owner_pid"] === undefined ||
+      ((a.status === "starting" || a.lifecycle_operation !== undefined) &&
+        Number.isSafeInteger(a.lifecycle_owner_pid) &&
+        Number(a.lifecycle_owner_pid) > 0 &&
+        Number(a.lifecycle_owner_pid) <= 0x7fffffff)) &&
     (a["lifecycle_operation"] === undefined ||
       (isRecord(a["lifecycle_operation"]) &&
         typeof a["lifecycle_operation"].id === "string" &&
@@ -655,6 +662,7 @@ export class OrchestratorStore {
           if (agent.status !== "stopped" || agent.lifecycle_operation) {
             agent.status = "stopped"
             delete agent.lifecycle_operation
+            delete agent.lifecycle_owner_pid
             agent.status_detail = "Restored backup. Verify the host before explicitly resuming."
           }
         pushEvent(state, {

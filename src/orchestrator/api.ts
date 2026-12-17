@@ -42,6 +42,7 @@ import { createAcpRuntime } from "./runtimes/acp.js"
 import { createManagedWorktree } from "./worktrees.js"
 import { boardConflictPreviews, taskActivity, taskBoardPage, type BoardConflicts } from "./task-board.js"
 import { taskTranscript } from "./task-transcript.js"
+import { lifecycleRecovery, recoverLifecycle } from "./lifecycle-recovery.js"
 import { dispatchRecovery, reconcileDispatch } from "./dispatch-recovery.js"
 import { handoffRecovery, reconcileTask } from "./task-recovery.js"
 import { managedCapabilities, requiredCapabilityIssue } from "./managed-capabilities.js"
@@ -111,6 +112,7 @@ export interface OrchestratorApiDeps {
   ensureOpenCode?: () => Promise<{ ok: boolean; message: string }>
   /** Task dispatch uses the operator send path and existing engine invariants. */
   loadChannelEngineState: () => TaskEngineSnapshot
+  channelRecoveryRequired?: () => boolean
   engineSend: TaskEngineSend
   saveChannelEngineState: (state: unknown) => void
   /** CA override; production derives it from projectDir. */
@@ -575,12 +577,30 @@ export class OrchestratorApi {
     return pass("Local runtime configuration. Availability alone does not verify a session.", entries)
   }
 
+  private readonly inspectOwnership = (agent: AgentRecord) =>
+    this.runtimeForHost(agent.runtime, agent.model, agent.worktree).ownership?.(agent)
+
+  /** At most one passive channel inspection per projection, only when
+   * a pending operation would otherwise offer intervention. */
+  private recoveryProjection(state: OrchestratorState) {
+    let unavailable: boolean | undefined
+    return (agent: AgentRecord) => {
+      const view = lifecycleRecovery(state, agent, this.deps.projectDir, this.inspectOwnership)
+      if (!view?.eligible) return view
+      unavailable ??= this.deps.channelRecoveryRequired?.() ?? !!this.deps.loadChannelEngineState().recovery_required
+      return unavailable
+        ? { ...view, eligible: false, reason: "Recover the channel journal before resolving a managed operation." }
+        : view
+    }
+  }
+
   listAgents(): ApiResult {
     return this.projectAgents(this.deps.loadOrchestrator())
   }
 
   /** Use a validated read-only snapshot when no owner state should be created. */
   projectAgents(state: OrchestratorState): ApiResult {
+    const recovery = this.recoveryProjection(state)
     const secrets = [this.deps.servePassword()]
     return pass("ok", {
       agents: state.agents.map((a) => ({
@@ -608,6 +628,7 @@ export class OrchestratorApi {
         host_session_id: a.host_session_id,
         member_id: a.member_id ?? null,
         lifecycle_operation: a.lifecycle_operation ?? null,
+        lifecycle_recovery: recovery(a),
         created_at: a.created_at,
         restart_count: a.restart_count,
       })),
@@ -810,6 +831,7 @@ export class OrchestratorApi {
         node_id: node.id,
         worktree,
         status: "starting",
+        lifecycle_owner_pid: process.pid,
         host_session_id: null,
         member_id: `managed_${id}`,
         spawn_cmd_redacted: redactValue(spawnRedacted, secrets),
@@ -843,7 +865,10 @@ export class OrchestratorApi {
         await this.deps.withLock(() => {
           const state = this.deps.loadOrchestrator()
           const rec = state.agents.find((agent) => agent.id === spawnedId.id)
-          if (rec) rec.status = "failed"
+          if (rec && rec.status === "starting" && rec.lifecycle_owner_pid === process.pid) {
+            rec.status = "failed"
+            delete rec.lifecycle_owner_pid
+          }
           this.deps.saveOrchestrator(state)
           return 0
         })
@@ -961,6 +986,7 @@ export class OrchestratorApi {
             : null)
       if (restartId && rec.host_session_id && rec.host_session_id !== agent.host_session_id) rec.restart_count += 1
       rec.status = failure ? "failed" : "running"
+      if (!restartId) delete rec.lifecycle_owner_pid
       rec.status_detail = failure ? redactValue(failure, secrets).slice(0, 2000) : null
       this.deps.saveOrchestrator(state)
       if (failure) return { ...fail(rec.status_detail!), code: "temporarily_unavailable" }
@@ -998,8 +1024,11 @@ export class OrchestratorApi {
     const agent = state.agents.find((a) => a.id === agentId)
     if (!agent) return fail(`Unknown agent "${agentId}".`)
     const secrets = [this.deps.servePassword()]
+    const { lifecycle_owner_pid: _owner, ...publicAgent } = agent
     return pass("ok", {
-      ...agent,
+      ...publicAgent,
+      identity_revision: managedRevision(agent),
+      lifecycle_recovery: this.recoveryProjection(state)(agent),
       spawn_cmd_redacted: redactValue(agent.spawn_cmd_redacted, secrets),
     })
   }
@@ -1043,6 +1072,7 @@ export class OrchestratorApi {
         return fail("Cannot verify managed runtime ownership. Inspect the host configuration.")
       }
       rec.lifecycle_operation = operation
+      rec.lifecycle_owner_pid = process.pid
       this.deps.saveOrchestrator(state)
       return { agent: structuredClone(rec) }
     })
@@ -1137,6 +1167,7 @@ export class OrchestratorApi {
           if (reservations.size && sameManagedIdentity(rec, agent))
             replacementRoutes(this.deps, state, agent, "restore", reservations)
           delete rec.lifecycle_operation
+          delete rec.lifecycle_owner_pid
           this.deps.saveOrchestrator(state)
         }
       })
@@ -1149,6 +1180,17 @@ export class OrchestratorApi {
 
   async restartAgent(body: Record<string, unknown>): Promise<ApiResult> {
     return this.lifecycle(body, "restart")
+  }
+  /** A local operator may close an abandoned booking, never a live process. */
+  async recoverAgent(body: Record<string, unknown>): Promise<ApiResult> {
+    return this.deps.withLock(() => {
+      const state = this.deps.loadOrchestrator()
+      if (state.recovery_required || this.deps.loadChannelEngineState().recovery_required)
+        return fail("Recover the project state before changing a managed operation.")
+      const result = recoverLifecycle(state, body, this.deps.projectDir, this.inspectOwnership)
+      if (result.ok) this.deps.saveOrchestrator(state)
+      return result
+    })
   }
   /** GET /api/orchestrator/events?since= */
   listEvents(since: number): ApiResult {

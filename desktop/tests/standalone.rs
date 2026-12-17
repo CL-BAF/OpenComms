@@ -31,6 +31,35 @@ fn channels(project: &Path) -> Value {
     document["channels"].take()
 }
 
+// Only in the disposable test project, between two coordinator launches.
+// Preserve the real journal version, project and local-node identity.
+fn interrupted_creation(project: &Path) -> String {
+    let mut process = std::process::Command::new(std::env::var_os("OPENCOMMS_TEST_NODE").unwrap());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        process.creation_flags(0x08000000); // CREATE_NO_WINDOW
+    }
+    let mut child = process.args(["-e", "process.exit(0)"]).spawn().unwrap();
+    let pid = child.id();
+    assert!(child.wait().unwrap().success());
+    let file = project.join(".opencomms").join("orchestrator.json");
+    let mut state: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+    let id = "agt_0123456789abcdef01234567";
+    assert_eq!(state["agents"], json!([]));
+    state["agents"] = json!([{
+        "id": id, "name": "Interrupted", "host": "acp", "runtime": "acp",
+        "node_id": state["local_node_id"], "worktree": project,
+        "role": "Worker", "role_prompt": "Local fixture", "model": null,
+        "status": "starting", "host_session_id": "fixture-identity",
+        "spawn_cmd_redacted": "fixture", "member_id": "managed_fixture",
+        "designated": null, "channel_ids": [], "created_at": 1234,
+        "last_heartbeat": null, "restart_count": 0, "lifecycle_owner_pid": pid
+    }]);
+    fs::write(file, serde_json::to_vec(&state).unwrap()).unwrap();
+    id.into()
+}
+
 #[test]
 fn standalone_bridge_persists_only_authorized_workspace_changes_and_stops_cleanly() {
     let fixture = storage::tests::Fixture::new();
@@ -84,12 +113,14 @@ fn standalone_bridge_persists_only_authorized_workspace_changes_and_stops_cleanl
         "session_create",
         json!({"name":"two","__workspace_epoch":second_epoch}),
     );
+    assert_eq!(data(&queue, "agents_list", json!({}))["agents"], json!([]));
     assert!(queue.shutdown());
     assert_eq!(channels(&first), initial_channels);
     let final_channels = channels(&second);
     assert_eq!(final_channels.as_object().unwrap().len(), 1);
     assert_eq!(final_channels["two"]["members"], json!([]));
 
+    let agent_id = interrupted_creation(&second);
     let restarted = launch();
     let workspace = data(&restarted, "workspace_state", json!({}));
     assert_eq!(workspace["current_project"], json!(second));
@@ -100,6 +131,37 @@ fn standalone_bridge_persists_only_authorized_workspace_changes_and_stops_cleanl
         json!({"name":"unexpected","__workspace_epoch":second_epoch}),
     );
     assert_eq!(stale["ok"], false);
+    assert_eq!(channels(&second), final_channels);
+    let agents = data(&restarted, "agents_list", json!({}));
+    let agent = &agents["agents"][0];
+    assert_eq!(agent["id"], agent_id);
+    assert_eq!(agent["lifecycle_recovery"]["eligible"], true);
+    assert!(agent.get("lifecycle_owner_pid").is_none());
+    let mut decision = json!({
+        "__workspace_epoch": workspace["project_epoch"], "agent_id": agent_id,
+        "expected_agent": agent["identity_revision"],
+        "expected_operation": agent["lifecycle_recovery"]["revision"],
+        "confirm": false
+    });
+    assert_eq!(
+        call(&restarted, "agent_recover", decision.clone())["ok"],
+        false
+    );
+    decision["confirm"] = json!(true);
+    let receipt = data(&restarted, "agent_recover", decision.clone());
+    assert_eq!(receipt["agent_id"], agent_id);
+    assert_eq!(receipt["recovered"], true);
+    assert_eq!(receipt["kind"], "create");
+    assert_eq!(
+        call(&restarted, "agent_recover", decision)["code"],
+        "snapshot_changed"
+    );
+    let final_agents = data(&restarted, "agents_list", json!({}));
+    let retained = &final_agents["agents"][0];
+    assert_eq!(retained["status"], "failed");
+    assert_eq!(retained["host_session_id"], "fixture-identity");
+    assert_eq!(retained["member_id"], "managed_fixture");
+    assert!(retained["lifecycle_recovery"].is_null());
     assert_eq!(channels(&second), final_channels);
     assert!(restarted.shutdown());
     assert!(!install.join(".opencomms").exists());
