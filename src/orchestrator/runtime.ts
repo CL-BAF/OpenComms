@@ -32,23 +32,35 @@ export function agentWorktreeDir(projectDir: string, agentId: string): string {
   return join(projectDir, ".opencomms", "agents", agentId, "worktree")
 }
 
+function managedIdentity(agent: AgentRecord) {
+  return [
+    agent.id,
+    agent.node_id,
+    agent.host,
+    agent.runtime,
+    agent.host_session_id,
+    agent.member_id,
+    agent.worktree,
+    agent.role,
+    agent.role_prompt,
+    agent.model,
+    agent.restart_count,
+    agent.created_at,
+    agent.lifecycle_operation?.id,
+  ]
+}
+
+/** Optimistic precondition for a local operator reviewing a specific agent. */
+export function managedRevision(agent: AgentRecord): string {
+  return createHash("sha256")
+    .update(JSON.stringify(managedIdentity(agent)))
+    .digest("hex")
+}
+
 /** Reject a stale runtime lookup even when the host reused its native session ID. */
 export function sameManagedIdentity(a: AgentRecord, b: AgentRecord): boolean {
-  return (
-    a.id === b.id &&
-    a.node_id === b.node_id &&
-    a.host === b.host &&
-    a.runtime === b.runtime &&
-    a.host_session_id === b.host_session_id &&
-    a.member_id === b.member_id &&
-    a.worktree === b.worktree &&
-    a.role === b.role &&
-    a.role_prompt === b.role_prompt &&
-    a.model === b.model &&
-    a.restart_count === b.restart_count &&
-    a.created_at === b.created_at &&
-    a.lifecycle_operation?.id === b.lifecycle_operation?.id
-  )
+  const right = managedIdentity(b)
+  return managedIdentity(a).every((value, index) => value === right[index])
 }
 
 /** Fail closed before a local factory, host, or managed queue sees an untrusted record. */

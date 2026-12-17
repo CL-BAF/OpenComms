@@ -200,7 +200,7 @@ var openProjectModal = async function () {
 var openNewModal = function () {
   modal(
     "New session",
-    '<p class="settings-note">This action creates an OpenComms channel. Connect existing sessions or explicitly create a managed agent from Team.</p><div class="field"><label for="sessionName">Session name</label><input id="sessionName" name="name" type="text" maxlength="64" pattern="[A-Za-z0-9][A-Za-z0-9_-]*" required placeholder="feature-review" /><div class="field-help">Letters, digits, hyphens and underscores.</div></div><div class="field"><label for="maxMembers">Maximum members</label><input id="maxMembers" name="max_members" type="number" min="2" max="32" value="8" required /></div><div class="field"><label>Workspace for this session<select name="worktree_agent_id"><option value="">Selected project source tree</option>' +
+    '<p class="settings-note">This action creates an OpenComms channel. Connect existing sessions or explicitly create a managed agent from Agents.</p><div class="field"><label for="sessionName">Session name</label><input id="sessionName" name="name" type="text" maxlength="64" pattern="[A-Za-z0-9][A-Za-z0-9_-]*" required placeholder="feature-review" /><div class="field-help">Letters, digits, hyphens and underscores.</div></div><div class="field"><label for="maxMembers">Maximum members</label><input id="maxMembers" name="max_members" type="number" min="2" max="32" value="8" required /></div><div class="field"><label>Workspace for this session<select name="worktree_agent_id"><option value="">Selected project source tree</option>' +
       Object.keys(capabilityData.agents || {})
         .filter(function (id) {
           return capabilityData.agents[id].worktree !== projectLabel()
@@ -359,42 +359,6 @@ var openRemoveModal = function (name, id, role, channel_id, expected_roster) {
       closeModal()
       toast(x.message)
       openDetail(name)
-    },
-  )
-}
-var openConfirmStopModal = function (id, name) {
-  modal(
-    "Stop agent",
-    '<p class="settings-note">Stop <strong>' +
-      esc(name) +
-      '</strong>? The runtime process is stopped via the orchestrator; the agent record is kept and marked stopped (nothing is deleted).</p><div class="notice">POST /api/orchestrator/agents/stop</div><p class="form-error"></p>',
-    "Stop agent",
-    async function () {
-      var x = await api("/api/orchestrator/agents/stop", { method: "POST", body: JSON.stringify({ agent_id: id }) })
-      if (!x.ok) {
-        formError(x.message)
-        return
-      }
-      closeModal()
-      toast(x.message)
-      renderTeam()
-    },
-  )
-}
-var openRestartModal = function (id) {
-  modal(
-    "Restart agent",
-    '<p class="settings-note">Restart this agent. The orchestrator resumes the persisted session (identity adopted, host_session_id unchanged) or marks the record from real state when resume fails.</p><div class="notice">POST /api/orchestrator/agents/restart</div><p class="form-error"></p>',
-    "Restart agent",
-    async function () {
-      var x = await api("/api/orchestrator/agents/restart", { method: "POST", body: JSON.stringify({ agent_id: id }) })
-      if (!x.ok) {
-        formError(x.message)
-        return
-      }
-      closeModal()
-      toast(x.message)
-      renderTeam()
     },
   )
 }

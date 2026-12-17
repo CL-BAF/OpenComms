@@ -14,7 +14,7 @@ import {
 } from "../core/engine.js"
 import { ArchiveStore, buildArchiveContext } from "../core/archive.js"
 import { StateStore, emptyState } from "../core/store.js"
-import type { State } from "../core/types.js"
+import type { State, MessageEnvelope, DeliveryStatus } from "../core/types.js"
 import { GUI_HTML } from "./ui.js"
 import { joinCommandFor } from "../cli/join-command.js"
 import {
@@ -45,7 +45,7 @@ import { dispatchBridgeCommand, type BridgeCoreDeps } from "../orchestrator/brid
 import { channelOperations, rosterRevision, setCoordination } from "../orchestrator/channels.js"
 import { diagnosticExport, logDiagnostic } from "../core/diagnostics.js"
 import { consoleProof, newConsoleKey, validateClient, requestObject } from "./access.js"
-import { managedAgentIssue } from "../orchestrator/runtime.js"
+import { managedAgentIssue, managedRevision } from "../orchestrator/runtime.js"
 
 const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "::1"])
 
@@ -70,6 +70,20 @@ function browseForDirectory(): Promise<string | null> {
 export function memberState(member: { stale: boolean }, queueLength: number): "Queued" | "Unknown" | "Offline" {
   if (member.stale) return "Offline"
   return queueLength > 0 ? "Queued" : "Unknown"
+}
+
+/** Roster views only need routing metadata. Never duplicate conversation bodies
+ * or host arguments into the overview. */
+function latestHandover(message?: MessageEnvelope) {
+  if (!message) return null
+  return {
+    message_id: message.message_id,
+    sender_role: message.sender_role,
+    recipient_role: message.recipient_role,
+    provenance: message.operator_origin ? "operator" : message.message_type === "system" ? "notice" : "untrusted_peer",
+    delivery_status: message.delivery_status,
+    correlation_id: message.correlation_id,
+  }
 }
 
 export interface GuiDeps {
@@ -397,10 +411,14 @@ export function startGuiServer(deps: GuiDeps): Promise<GuiServerHandle> {
   const sessionsPayload = () => {
     const state = load()
     const currentArchives = archives
-    const recent = new Map<string, number>(),
+    const recent = new Map<string, MessageEnvelope>(),
+      delivery = new Map<string, Partial<Record<DeliveryStatus, number>>>(),
       queued = new Map<string, Map<string, number>>()
     for (const m of Object.values(state.messages)) {
-      recent.set(m.channel_id, Math.max(recent.get(m.channel_id) ?? 0, m.timestamp))
+      if ((recent.get(m.channel_id)?.timestamp ?? -1) <= m.timestamp) recent.set(m.channel_id, m)
+      const counts = delivery.get(m.channel_id) ?? {}
+      counts[m.delivery_status] = (counts[m.delivery_status] ?? 0) + 1
+      delivery.set(m.channel_id, counts)
     }
     for (const [id, q] of Object.entries(state.queues)) {
       const counts = new Map<string, number>()
@@ -430,6 +448,8 @@ export function startGuiServer(deps: GuiDeps): Promise<GuiServerHandle> {
         agents: c.members.map((m) => ({
           session_id: m.session_id,
           role: m.role,
+          joined_at: m.joined_at,
+          stale_at: m.stale_at,
           host: m.host,
           delivery_mode: m.delivery_mode,
           surface: m.surface,
@@ -440,7 +460,9 @@ export function startGuiServer(deps: GuiDeps): Promise<GuiServerHandle> {
           queued_messages: queued.get(m.session_id)?.get(c.id) ?? 0,
           state: memberState(m, queued.get(m.session_id)?.get(c.id) ?? 0),
         })),
-        last_activity: recent.get(c.id) ?? null,
+        last_activity: recent.get(c.id)?.timestamp ?? null,
+        delivery: delivery.get(c.id) ?? {},
+        latest: latestHandover(recent.get(c.id)),
       }))
     return {
       ok: true,
@@ -565,17 +587,49 @@ export function startGuiServer(deps: GuiDeps): Promise<GuiServerHandle> {
     const live = Object.hasOwn(state.channels, key) ? state.channels[key] : undefined
     if (live && channelId && live.id !== channelId)
       return { ok: false, message: "Channel identity changed. Review the current roster before continuing." }
+    // Identity-scoped calls use the compact roster. The full record (including
+    // role instructions) remains available via the unscoped local read.
+    const present = <T extends { role_prompt: string }>(member: T) => {
+      if (!channelId) return member
+      const { role_prompt = "", ...fields } = member
+      return {
+        ...fields,
+        role_prompt_preview: role_prompt
+          .slice(0, 4096)
+          .replace(/[\uD800-\uDBFF]$/, "")
+          .replace(/[\uD800-\uDFFF]/gu, "\uFFFD"),
+        role_prompt_truncated: role_prompt.length > 4096,
+      }
+    }
     const parent = live?.parent_channel_id ? archives?.get(live.parent_channel_id) : null
     if (live)
       return {
         ok: true,
         message: "ok",
         data: {
-          ...live,
+          ...(channelId
+            ? {
+                id: live.id,
+                channel_id: live.id,
+                name: live.name,
+                lifecycle: live.lifecycle,
+                worktree: live.worktree,
+                description: live.description,
+                parent_channel_id: live.parent_channel_id,
+                created_at: live.created_at,
+                max_members: live.max_members,
+                paused: live.paused,
+                paused_at: live.paused_at,
+                max_hops: live.max_hops,
+                rate_limit: live.rate_limit,
+                budgets: live.budgets,
+                delivered_total: live.delivered_total,
+              }
+            : live),
           roster_revision: rosterRevision(live),
           compact_context: parent ? buildArchiveContext(parent, live.name) : undefined,
           agents: live.members.map((member) => ({
-            ...member,
+            ...present(member),
             operating_mode: member.surface === "api" ? "managed" : "linked",
             endpoint_capabilities: effectiveEndpointCapabilities(member),
             queued_messages: (state.queues[member.session_id] ?? []).filter(
@@ -591,17 +645,17 @@ export function startGuiServer(deps: GuiDeps): Promise<GuiServerHandle> {
     const archive = archives?.get(name) ?? archives?.findByName(name)
     if (archive && (!channelId || archive.channel_id === channelId)) {
       // Scoped callers page history separately, keeping the roster within the native frame limit.
-      const { messages, ...summary } = archive
+      const { messages, members, ...summary } = archive
       return {
         ok: true,
         message: "ok",
         data: {
           ...summary,
-          ...(!channelId ? { messages } : {}),
+          ...(!channelId ? { messages, members } : {}),
           lifecycle: "saved",
           compact_context: buildArchiveContext(archive, archive.name),
           agents: archive.members.map((member) => ({
-            ...member,
+            ...present(member),
             endpoint_capabilities: effectiveEndpointCapabilities(member),
             state: "Offline",
           })),
@@ -626,6 +680,8 @@ export function startGuiServer(deps: GuiDeps): Promise<GuiServerHandle> {
         managed = activeOrchestrator.load()
       const agent = managed.agents.find((a) => a.id === body["agent_id"])
       if (!agent?.host_session_id) return { ok: false, message: "Choose a managed agent with a verified host session." }
+      if (body.expected_agent !== undefined && body.expected_agent !== managedRevision(agent))
+        return { ok: false, message: "Managed session changed. Review the agent before linking." }
       const issue = managedAgentIssue(managed, agent, activeStore.projectDir)
       if (issue) return { ok: false, message: issue, code: "unsupported" }
       if (agent.node_id !== managed.local_node_id)
@@ -636,6 +692,8 @@ export function startGuiServer(deps: GuiDeps): Promise<GuiServerHandle> {
       if (!channel) return { ok: false, message: "Create the OpenComms session before linking this managed agent." }
       if (body.channel_id !== undefined && body.channel_id !== channel.id)
         return { ok: false, message: "Channel identity changed. Refresh before linking." }
+      if (body.expected_roster !== undefined && body.expected_roster !== rosterRevision(channel))
+        return { ok: false, message: "The roster changed. Review the channel members before linking." }
       if (agent.worktree !== channel.worktree)
         return {
           ok: false,

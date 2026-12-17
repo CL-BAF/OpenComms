@@ -1,187 +1,326 @@
+/** Local overview joins independent, fallible reads. No permission requests, model probing or host launches. */
 export const OVERVIEW = String.raw`
-var renderOverview = async function () {
-  var token = viewToken
-  renderShell()
-  if (!app.workspace || !app.workspace.current_project) {
-    emptyProject()
-    return
-  }
-  var ag = await api("/api/orchestrator/agents")
-  var trust = await api("/api/orchestrator/trust")
-  var boot = await api("/api/integrations/bootstrap")
-  var taskPage = await api("/api/orchestrator/tasks")
-  if (token !== viewToken || app.route !== "overview" || app.detail) return
-  var overviewTasks = (taskPage.ok && taskPage.data.tasks) || []
-  var h = '<div class="detail-wrap">'
-  if (boot.ok && boot.data && boot.data.integration !== "current") {
-    var bootMeta = {
-      absent: ["–", "Install OpenComms in this project", "install"],
-      outdated: ["△", "Update the OpenComms project integration", "update"],
-      broken: ["✗", "Repair the OpenComms project integration", "repair"],
-      incompatible: ["✗", "Repair the project integration marker", "repair"],
-      migration_required: ["↻", "Project state migrates automatically on next plugin load", "continue"],
-    }
-    var bm = bootMeta[boot.data.integration] || ["?", "Project integration needs attention", "continue"]
-    h +=
-      '<div class="notice" style="border-color:var(--' +
-      (bm[2] === "continue" ? "ok" : "warn") +
-      ');display:flex;justify-content:space-between;align-items:center;gap:12px"><span><strong>Project integration:</strong> ' +
-      esc(boot.data.message) +
-      "</span>" +
-      (bm[2] === "continue" ? "" : '<button class="small" id="bootAction">' + esc(bm[1]) + "</button>") +
-      "</div>"
-  }
-  if (!ag.ok) {
-    if (refreshQueued) {
-      toast(ag.message)
-      return
-    }
-    h +=
-      '<div class="surface-disabled"><span class="waits">Request unavailable</span><div>The roster request failed. Inspect the error and reconnect or open Diagnostics.</div><p class="muted" style="margin:0">' +
-      esc(ag.message || "Request failed.") +
-      "</p></div>"
-  } else {
-    var agents = (ag.data && ag.data.agents) || []
-    var lead = agents.filter(function (a) {
-      return a.designated === "lead"
-    })
-    if (lead.length === 0) {
-      h +=
-        '<div class="surface-disabled"><span class="waits">No designated Lead</span><div>Agents exist (' +
-        esc(String(agents.length)) +
-        ') but none carries <code>designated:"lead"</code>. OpenComms renders an honest error state rather than guessing which agent leads.</div></div>'
-    } else if (lead.length > 1) {
-      h +=
-        '<div class="surface-disabled"><span class="waits">Contract violation</span><div>' +
-        esc(String(lead.length)) +
-        ' agents claim <code>designated:"lead"</code> (exactly one per project is allowed). Refusing to display an arbitrary one.</div></div>'
-    } else {
-      var L = lead[0]
-      h +=
-        '<section class="panel lead-card"><h3>Lead</h3><div class="overview"><div><div class="kv-label">Name</div><div class="kv-value">' +
-        esc(L.name || "(unnamed)") +
-        '<span class="lead-chip">Lead</span></div></div><div><div class="kv-label">Status</div><div class="kv-value">' +
-        statePill(L.status) +
-        '</div></div><div><div class="kv-label">Runtime / host</div><div class="kv-value">' +
-        esc([L.runtime, L.host].filter(Boolean).join(" · ") || "Not reported") +
-        '</div></div><div><div class="kv-label">Node</div><div class="kv-value">' +
-        esc(L.node_id || "local") +
-        '</div></div><div><div class="kv-label">Channels</div><div class="kv-value">' +
-        esc((L.channel_ids || []).join(", ") || "None") +
-        '</div></div><div><div class="kv-label">Last heartbeat</div><div class="kv-value">' +
-        esc(L.last_heartbeat ? new Date(L.last_heartbeat).toLocaleString() : "Not yet") +
-        '</div></div></div><details class="tech"><summary>Spawn command (redacted)</summary><div class="command">' +
-        esc(L.spawn_cmd_redacted || "Not reported") +
-        "</div></details></section>"
-    }
-    h +=
-      '<section class="panel"><h3>Team at a glance <span class="muted">(' +
-      esc(String(agents.length)) +
-      ')</span></h3><div class="agents" id="teamStrip">' +
-      (agents.length
-        ? agents
-            .map(function (a) {
-              var task = overviewTasks.find(function (t) {
-                return t.agent_id === a.id && !["verified_complete", "failed", "cancelled"].includes(t.execution_state)
-              })
-              return (
-                '<div class="agent"><div class="agent-row"><div><div class="agent-role">' +
-                esc(a.name || "(unnamed)") +
-                (a.designated === "lead" ? '<span class="lead-chip">Lead</span>' : "") +
-                '</div><div class="agent-identity">' +
-                esc(
-                  "Managed · " +
-                    hostName(a.host) +
-                    " · " +
-                    (a.model || "model unknown") +
-                    " · " +
-                    (a.node_id || "local"),
-                ) +
-                '</div></div><div class="agent-actions">' +
-                (typeof task !== "undefined" && task
-                  ? "<span>" +
-                    esc(task.title + " · " + task.execution_state + (task.blocker ? " · " + task.blocker : "")) +
-                    "</span>"
-                  : "") +
-                statePill(a.status) +
-                (a.status_detail ? '<span class="muted">' + esc(a.status_detail) + "</span>" : "") +
-                "</div></div></div>"
-              )
-            })
-            .join("")
-        : '<div class="empty">No managed agents yet. Use Team to explicitly create one, or Sessions to link existing sessions.</div>') +
-      "</div></section>"
-  }
-  var t = trust.ok ? trust.data || {} : null
-  var pending = (t && t.pending_requests) || []
-  h +=
-    '<section class="panel"><h3>Owner inbox</h3>' +
-    (pending.length
-      ? '<div class="agents">' +
-        pending
-          .map(function (p) {
-            var cap = p.capabilities || {}
-            var capText = [
-              typeof cap.max_agents === "number" ? "max agents: " + cap.max_agents : "",
-              Array.isArray(cap.runtimes) && cap.runtimes.length ? "runtimes: " + cap.runtimes.join(", ") : "",
-              cap.headless === true ? "headless" : "",
-            ]
-              .filter(Boolean)
-              .join(" · ")
-            return (
-              '<div class="agent"><div class="agent-row"><div><div class="agent-role">Node approval request' +
-              (p.name ? ": " + esc(p.name) : "") +
-              '</div><div class="agent-identity">' +
-              esc(
-                [p.node_id || p.id || "(unknown id)", p.platform ? "platform: " + p.platform : ""]
-                  .filter(Boolean)
-                  .join(" · "),
-              ) +
-              "</div>" +
-              (capText ? '<div class="agent-identity">' + esc(capText) + "</div>" : "") +
-              (p.requested_at
-                ? '<div class="agent-identity">requested: ' + esc(new Date(p.requested_at).toLocaleString()) + "</div>"
-                : "") +
-              '</div><div class="agent-actions"><button class="small" data-approve="' +
-              esc(p.node_id || p.id || "") +
-              '">Review…</button></div></div></div>'
-            )
-          })
-          .join("")
-      : '<div class="empty">No pending owner approvals. Remote nodes appear here only after an explicit pairing request — never auto-discovered.</div>') +
-    (t
-      ? '<details class="tech" style="margin-top:8px"><summary>Approved nodes</summary><div class="muted" style="margin-top:6px">' +
-        esc(
-          (t.approved_nodes || [])
-            .map(function (n) {
-              return n.name || n.id
-            })
-            .join(", ") || "Local node only",
-        ) +
-        "</div></details>"
+function taskMeter(tasks, known) {
+  const bins = [
+    ["queued", "Queued"],
+    ["running", "Running"],
+    ["blocked", "Blocked"],
+    ["review", "In review"],
+    ["verified_complete", "Verified"],
+    ["failed", "Failed"],
+    ["cancelled", "Cancelled"],
+  ]
+  const totals = new Map(bins.map(([state]) => [state, tasks.filter((t) => taskGroup(t) === state).length]))
+  return (
+    '<section id="taskMeter" class="task-meter" aria-label="Task totals">' +
+    bins
+      .filter(([state]) => (state !== "cancelled" && state !== "failed") || totals.get(state) > 0)
+      .map(
+        ([state, title]) =>
+          '<button data-total="' +
+          state +
+          '" type="button"><span class="meter-name"><i class="pip ' +
+          state +
+          '"></i>' +
+          title +
+          "</span><strong>" +
+          (known ? totals.get(state) : "—") +
+          "</strong></button>",
+      )
+      .join("") +
+    (tasks.length
+      ? '<div class="meter-track" aria-hidden="true">' +
+        bins
+          .filter(([s]) => totals.get(s))
+          .map(([s]) => '<span class="pip ' + s + '" style="flex:' + totals.get(s) + '"></span>')
+          .join("") +
+        "</div>"
       : "") +
     "</section>"
-  h += "</div>"
-  $("#view").innerHTML = h
-  var bootBtn = $("#bootAction")
-  if (bootBtn) {
-    bootBtn.onclick = function () {
-      renderRoute("settings-integrations")
-    }
-  }
-  document.querySelectorAll("[data-approve]").forEach(function (el) {
-    var nid = el.getAttribute("data-approve")
-    var req = (pending || []).find(function (p) {
-      return (p.node_id || p.id) === nid
+  )
+}
+function recentMessages(channels, available) {
+  const sorted = channels
+    .filter((c) => c.latest)
+    .sort((a, b) => b.last_activity - a.last_activity)
+    .slice(0, 5)
+  if (!available) return '<p class="muted">Channel data unavailable</p>'
+  if (!sorted.length) return '<p class="quiet">Messages will appear here after the first exchange.</p>'
+  return sorted
+    .map((c) => {
+      const m = c.latest
+      return (
+        '<div class="digest-row"><div class="grow">' +
+        channelLink(c.name, c.id, icon("sessions") + esc(c.name)) +
+        '<div class="secondary">' +
+        (m.provenance === "operator"
+          ? "Local operator"
+          : m.provenance === "notice"
+            ? "System notice"
+            : "Untrusted peer · " + esc(m.sender_role)) +
+        " → " +
+        esc(m.recipient_role) +
+        '</div></div><div class="digest-end">' +
+        deliveryBadge(m.delivery_status) +
+        '<time title="' +
+        esc(stamp(c.last_activity)) +
+        '">' +
+        esc(ago(c.last_activity)) +
+        "</time></div></div>"
+      )
     })
-    if (req) {
-      el.onclick = function () {
-        openNodeApprovalModal(nid, req)
-      }
-    } else {
-      el.disabled = true
-      el.title = "Approval request changed. Refresh the roster."
-    }
+    .join("")
+}
+function compactRoster(rows, complete) {
+  const sample = rows
+    .slice()
+    .sort((a, b) => b.active.length - a.active.length || b.waiting - a.waiting)
+    .slice(0, 6)
+  return (
+    '<div id="teamStrip">' +
+    (sample
+      .map((row) => {
+        const id = row.managed ? row.a.id : row.memberships[0].member.session_id
+        const channel = row.memberships[0]?.channel
+        const task = row.active[0]
+        return (
+          '<div class="digest-row"><span class="avatar" aria-hidden="true">' +
+          esc(Array.from(row.name || "?")[0].toUpperCase()) +
+          '</span><div class="grow"><button class="link agent-name" data-agent-ref="' +
+          esc(id) +
+          '">' +
+          esc(row.name) +
+          "</button>" +
+          (row.a.designated === "lead" ? '<span class="lead-chip">Lead</span>' : "") +
+          '<div class="secondary">' +
+          esc([row.mode, hostName(row.host), row.model].join(" · ")) +
+          "</div>" +
+          (task
+            ? taskRef(task.task_id, task.title)
+            : channel
+              ? channelLink(channel.name, channel.id, icon("sessions") + esc(channel.name))
+              : "") +
+          '</div><div class="digest-end">' +
+          statePill(row.status) +
+          "<span>" +
+          esc(row.transport === "Unknown" ? "Presence unknown" : row.transport) +
+          "</span>" +
+          (row.waiting ? "<span>" + row.waiting + " queued</span>" : "") +
+          "</div></div>"
+        )
+      })
+      .join("") ||
+      (!complete
+        ? '<p class="quiet">Roster unavailable</p>'
+        : notice(
+            "No agents yet",
+            "Link an existing session from its channel, or create an authorised managed agent.",
+            jump("team", "Open agents"),
+          ))) +
+    "</div>"
+  )
+}
+function overviewTasks(tasks, known) {
+  if (!known) return '<p class="quiet">Task data unavailable</p>'
+  const work = tasks
+    .filter((t) => !terminalTask(t))
+    .sort((a, b) => (b.updated_at || 0) - (a.updated_at || 0))
+    .slice(0, 6)
+  return (
+    work
+      .map(
+        (t) =>
+          '<div class="digest-row"><div class="grow">' +
+          taskRef(t.task_id, t.title) +
+          '<div class="secondary">' +
+          esc(
+            t.blocker ||
+              [t.owner || "Unassigned", t.channel && "#" + t.channel, ago(t.updated_at)].filter(Boolean).join(" · "),
+          ) +
+          "</div></div>" +
+          statusTag(taskGroup(t), taskGroup(t) === "blocked" ? "Blocked" : words(t.execution_state)) +
+          "</div>",
+      )
+      .join("") ||
+    '<p class="quiet">' +
+      (tasks.length
+        ? "No active work. The task board retains completed and cancelled work."
+        : "Plan dependencies or assign a task from the task board.") +
+      "</p>"
+  )
+}
+function overviewControls(agents, requests, known) {
+  const seen = agents.filter((a) => Number.isInteger(a.health?.pending_approvals))
+  const pending = seen.reduce((n, a) => n + a.health.pending_approvals, 0)
+  const unknown = agents.length - seen.length
+  return (
+    '<div class="digest-row"><div class="grow"><strong>Host permissions</strong><div class="secondary">' +
+    esc(
+      !known
+        ? "Agent data unavailable"
+        : !agents.length
+          ? "No managed agents"
+          : (seen.length ? pending + " pending" : "") +
+            (unknown ? (seen.length ? " · " : "") + unknown + " unchecked" : ""),
+    ) +
+    "</div></div>" +
+    jump("approvals", "Inspect") +
+    "</div>" +
+    '<div class="digest-row"><div class="grow"><strong>Node pairing</strong><div class="secondary">' +
+    (requests ? requests.length + " pending" : "Trust data unavailable") +
+    "</div></div>" +
+    jump("nodes", "Nodes") +
+    "</div>" +
+    (requests || [])
+      .map(
+        (p, i) =>
+          '<div class="digest-row"><div class="grow">' +
+          esc(p.name || p.node_id || p.id) +
+          '<div class="secondary">' +
+          esc([p.platform, ago(p.requested_at)].filter(Boolean).join(" · ")) +
+          '</div></div><button class="small" data-pair="' +
+          i +
+          '">Review…</button></div>',
+      )
+      .join("")
+  )
+}
+function overviewHealth(live, valid, policy, boot, agents, managedKnown) {
+  const count = (key) => live.reduce((n, c) => n + (c.delivery?.[key] || 0), 0)
+  const failed = count("failed") + count("stale") + count("rejected")
+  const configs = boot.data?.connectors || []
+  const reported = agents.filter((a) => Number.isSafeInteger(a.health?.usage?.total_tokens))
+  const one = (label, value) => smallLabel(label, valid ? value : "Unknown")
+  return (
+    '<div class="health-lines">' +
+    smallLabel(
+      "Coordination",
+      capabilityData.coordination_stopped == null
+        ? "Unknown"
+        : capabilityData.coordination_stopped
+          ? "Stopped"
+          : "Enabled",
+    ) +
+    smallLabel("Scheduler", policy.ok ? queueState(policy.data) : "Unknown") +
+    one("Channels", live.length + " open · " + live.filter((c) => c.paused).length + " paused") +
+    one("Delivery", count("pending") + " queued · " + count("in_flight") + " in flight") +
+    one("Uncertain", count("uncertain")) +
+    one("Failed, stale or rejected", failed) +
+    '</div><div class="sub-rule"></div><div class="health-lines">' +
+    smallLabel(
+      "Configured connectors",
+      boot.ok ? configs.filter((c) => c.stages.configuration_validated === true).length : "Unknown",
+    ) +
+    smallLabel(
+      "Runtimes verified reachable",
+      boot.ok ? configs.filter((c) => c.stages.runtime_reachable === true).length : "Unknown",
+    ) +
+    smallLabel(
+      "Model exchanges verified",
+      boot.ok ? configs.filter((c) => c.stages.model_communication_verified === true).length : "Unknown",
+    ) +
+    (managedKnown && reported.length
+      ? reported
+          .map((a) => smallLabel(a.name + " · reported tokens", displayCount(a.health.usage.total_tokens)))
+          .join("")
+      : smallLabel("Token usage", "Unknown")) +
+    '</div><p class="secondary">Delivery counts cover retained messages. Presence and usage require host evidence.</p>'
+  )
+}
+async function renderOverview() {
+  const token = viewToken
+  const [ag, sessions, list, boot, trust, policy] = await Promise.all([
+    api("/api/orchestrator/agents"),
+    api("/api/sessions"),
+    api("/api/orchestrator/tasks"),
+    api("/api/integrations/bootstrap"),
+    api("/api/orchestrator/trust"),
+    api(schedulerPath),
+  ])
+  if (token !== viewToken || app.route !== "overview") return
+  const agents = ag.ok ? ag.data.agents : [],
+    live = sessions.ok ? sessions.data.live : [],
+    tasks = list.ok ? list.data.tasks : []
+  const pending = trust.ok ? trust.data?.pending_requests || [] : null
+  const roster = projectRoster(agents, live, tasks)
+  const leads = agents.filter((a) => a.designated === "lead")
+  const leadText =
+    leads.length === 1
+      ? "Managed lead · " + leads[0].name
+      : leads.length > 1
+        ? "Multiple designated leads. Check the project state."
+        : agents.length
+          ? "No designated lead"
+          : "Project workspace"
+  const active = tasks.filter((t) => !terminalTask(t))
+  updateCounter("team", roster.length)
+  updateCounter("tasks", active.length)
+  updateCounter("sessions", live.length)
+  updateCounter("nodes", pending?.length)
+  updateCounter(
+    "approvals",
+    agents.reduce((n, a) => n + (a.health?.pending_approvals || 0), 0),
+  )
+  const issues = requestIssues([
+    ["Managed agents", ag],
+    ["Channels", sessions],
+    ["Tasks", list],
+    ["Integrations", boot],
+    ["Trust", trust],
+    ["Scheduling", policy],
+  ])
+  let h =
+    '<div class="toolbar"><div><h2>' +
+    esc(cleanName(projectLabel())) +
+    "</h2><p>" +
+    esc(leadText) +
+    '</p></div><div class="detail-actions"><button id="planFromOverview">' +
+    icon("tasks") +
+    'Plan a task</button><button class="primary" id="channelFromOverview">' +
+    icon("add") +
+    "New channel</button></div></div>" +
+    issues
+  if (boot.ok && boot.data.integration !== "current")
+    h +=
+      '<div class="setup-line">' +
+      icon(boot.data.integration === "absent" ? "integrations" : "warn") +
+      '<div class="grow">' +
+      esc(boot.data.message) +
+      '</div><button id="bootAction" class="small">Integrations' +
+      icon("arrow") +
+      "</button></div>"
+  h +=
+    taskMeter(tasks, list.ok) +
+    '<div class="digest"><div><section class="panel">' +
+    sectionTitle("Agents", "team", "Manage") +
+    compactRoster(roster, sessions.ok && ag.ok) +
+    '</section><section class="panel">' +
+    sectionTitle("Work in progress", "tasks", "Task board") +
+    overviewTasks(tasks, list.ok) +
+    '</section><section class="panel">' +
+    sectionTitle("Latest per channel", "sessions", "Channels") +
+    recentMessages(live, sessions.ok) +
+    "</section></div>" +
+    '<div><section class="panel">' +
+    sectionTitle("Coordination health", "settings-diagnostics", "Diagnostics") +
+    overviewHealth(live, sessions.ok, policy, boot, agents, ag.ok) +
+    '</section><section class="panel">' +
+    sectionTitle("Approvals") +
+    overviewControls(agents, pending, ag.ok) +
+    "</section></div></div>"
+  $("#view").innerHTML = h
+  wireJumps()
+  bindAll("[data-total]", (el) => {
+    taskFilter = el.dataset.total
+    renderRoute("tasks")
   })
+  bindAll("[data-agent-ref]", (el) => visitAgent(el.dataset.agentRef))
+  bindAll("[data-pair]", (el) => {
+    const p = pending[Number(el.dataset.pair)]
+    openNodeApprovalModal(p.node_id || p.id, p)
+  })
+  $("#channelFromOverview").onclick = openNewModal
+  $("#planFromOverview").onclick = () => openPlan(false)
+  if ($("#bootAction")) $("#bootAction").onclick = () => renderRoute("settings-integrations")
 }
 `

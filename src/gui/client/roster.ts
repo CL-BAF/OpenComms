@@ -1,254 +1,384 @@
+/** Display recorded membership separately from observed presence, task execution and lifecycle authority. */
 export const ROSTER = String.raw`
-var hostName = function (h) {
-  return (
-    {
-      opencode: "OpenCode",
-      "claude-code": "Claude Code",
-      codex: "Codex",
-      "gemini-cli": "Gemini CLI",
-      "claude-desktop": "Claude Desktop",
-      chatgpt: "ChatGPT",
-    }[h] || h
-  )
+const hostNames = {
+  opencode: "OpenCode",
+  "claude-code": "Claude Code",
+  codex: "Codex",
+  "gemini-cli": "Gemini CLI",
+  "claude-desktop": "Claude Desktop",
+  chatgpt: "ChatGPT",
+  acp: "ACP",
 }
-var capabilities = function (c) {
+function hostName(h) {
+  return Object.hasOwn(hostNames, h) ? hostNames[h] : h || "Host unknown"
+}
+function capabilities(c) {
   return c
     ? Object.keys(c)
-        .filter(function (k) {
-          return c[k]
-        })
-        .join(", ")
+        .filter((k) => c[k] === true || c[k] === "supported")
+        .map(words)
+        .join(", ") || "None reported"
     : "Not reported"
 }
-var statePill = function (state) {
-  var s = String(state || "").toLowerCase()
-  var cls =
-    {
-      running: "running",
-      idle: "idle",
-      starting: "starting",
-      stale: "stale",
-      stopped: "stopped",
-      failed: "failed",
-      offline: "offline",
-      working: "working",
-    }[s] || ""
-  return '<span class="pill ' + cls + '">' + esc(String(state || "Unknown")) + "</span>"
+function statePill(state) {
+  const s = String(state || "").toLowerCase()
+  const className = ["running", "idle", "starting", "stale", "stopped", "failed", "offline", "working"].includes(s)
+    ? s
+    : ""
+  return '<span class="pill ' + className + '">' + esc(words(state)) + "</span>"
 }
-var openCreateAgentModal = async function () {
-  var token = viewToken,
-    epoch = projectEpoch
-  var nodes = await api("/api/orchestrator/nodes")
-  if (epoch !== projectEpoch || token !== viewToken) return
-  var localNode = ((nodes.ok && nodes.data && nodes.data.nodes) || []).find(function (n) {
-    return n.kind === "local"
-  })
-  if (!localNode) {
-    toast(nodes.message || "The local node is unavailable. Inspect Diagnostics.")
-    return
-  }
-  var rt = await api("/api/orchestrator/nodes/" + encodeURIComponent(localNode.id) + "/runtimes")
-  if (epoch !== projectEpoch || token !== viewToken) return
-  var rows = rt.ok && Array.isArray(rt.data) ? rt.data : []
-  var runtimes = rows.filter(function (r) {
-    return (
-      r.available &&
-      (!r.requires_model ||
-        (r.providers || []).some(function (p) {
-          return p.models && p.models.length
-        }))
-    )
-  })
-  if (!runtimes.length) {
-    modal(
-      "Create agent",
-      '<p>No configured managed runtime with the required model information is available.</p><pre class="context">' +
-        esc(rt.ok ? JSON.stringify(rows, null, 2) : rt.message) +
-        "</pre><p>Install OpenCode and configure OPENCOMMS_ORCH_SERVE_MODEL, or configure OPENCOMMS_ACP_COMMAND with an argv array for a compatible agent. Linked hosts can join an existing Session.</p>",
-      "Create agent",
-      null,
-    )
-    return
-  }
-  modal(
-    "Create agent",
-    '<p>Launch an explicitly managed agent in the selected source tree. The chosen host keeps its own permissions.</p><div class="field"><label>Name<input name="name" required maxlength="64" pattern="[A-Za-z0-9][A-Za-z0-9_-]*" /></label></div><div class="field"><label>Role<input name="role" required maxlength="32" pattern="[A-Za-z][A-Za-z0-9 _-]*" /></label></div><div class="field"><label>Role prompt<textarea name="role_prompt" required maxlength="4000"></textarea></label></div><div class="field"><label>Runtime<select name="host" id="agentHost">' +
-      runtimes
-        .map(function (r) {
-          return '<option value="' + esc(r.runtime) + '">' + esc(r.runtime) + "</option>"
-        })
-        .join("") +
-      '</select></label></div><div id="agentModelPicker"></div><label><input name="isolated_worktree" type="checkbox" ' +
-      (isolationAllowed() ? "" : 'disabled title="' + esc(isolationReason()) + '"') +
-      ' /> Create an isolated Git worktree from this project’s current HEAD</label><p class="field-help">' +
-      (isolationAllowed() ? "" : esc(isolationReason()) + " ") +
-      'Managed agents only. The existing source tree and linked sessions remain where they are. Create a session scoped to the worktree after launch.</p><p class="form-error"></p>',
-    "Create agent",
-    async function (fd) {
-      var host = String(fd.get("host")),
-        runtime = runtimes.find(function (r) {
-          return r.runtime === host
-        })
-      var body = {
-        name: String(fd.get("name") || "").trim(),
-        role: String(fd.get("role") || "").trim(),
-        role_prompt: String(fd.get("role_prompt") || "").trim(),
-        host: host,
-        isolated_worktree: fd.get("isolated_worktree") === "on",
-      }
-      if (runtime.requires_model) {
-        body.model = String(fd.get("model") || "")
-        if (!body.model) {
-          formError("Select a verified provider/model pin.")
-          return
-        }
-      }
-      var x = await api("/api/orchestrator/agents/create", { method: "POST", body: JSON.stringify(body) })
-      if (!x.ok) {
-        formError(x.message)
-        return
-      }
-      closeModal()
-      toast(x.message)
-      renderTeam()
-    },
+let agentFocus = "",
+  agentFilter = "",
+  agentMode = "all"
+projectResets.add(() => {
+  agentFocus = ""
+  agentFilter = ""
+  agentMode = "all"
+})
+function visitAgent(id) {
+  agentFocus = id
+  agentFilter = ""
+  agentMode = "all"
+  return renderRoute("team")
+}
+function agentLinks(row) {
+  return (
+    row.memberships
+      .map(
+        ({ channel: c, member: m }) =>
+          '<div class="digest-row"><div class="grow">' +
+          channelLink(c.name, c.id, icon("sessions") + esc(c.name)) +
+          '<div class="secondary">' +
+          esc(
+            m.role +
+              " · " +
+              words(m.delivery_mode) +
+              " · " +
+              (m.stale ? "Stale" : plural(m.queued_messages || 0, "queued message")),
+          ) +
+          "</div></div>" +
+          (c.latest ? '<span class="secondary">Latest · ' + esc(ago(c.last_activity)) + "</span>" : "") +
+          "</div>",
+      )
+      .join("") || '<p class="quiet">No current membership has been verified.</p>'
   )
-  var modelPicker = function () {
-    var r = runtimes.find(function (x) {
-      return x.runtime === $("#agentHost").value
-    })
-    var options = []
-    ;(r.providers || []).forEach(function (p) {
-      ;(p.models || []).forEach(function (m) {
-        options.push(m)
-      })
-    })
-    $("#agentModelPicker").innerHTML = r.requires_model
-      ? '<div class="field"><label>Model<select name="model" required><option value="">Choose a model…</option>' +
-        options
-          .map(function (m) {
-            return '<option value="' + esc(m) + '">' + esc(m) + "</option>"
-          })
-          .join("") +
-        "</select></label></div>"
-      : '<p class="muted">Model selection and telemetry are controlled by this ACP host. OpenComms does not invent a model catalogue.</p>'
-  }
-  $("#agentHost").onchange = modelPicker
-  modelPicker()
 }
-var renderTeam = async function () {
-  var token = viewToken
-  renderShell()
-  if (!app.workspace || !app.workspace.current_project) {
-    emptyProject()
-    return
+function agentUsage(a) {
+  const u = a.health?.usage
+  if (!u) return kv("Token usage", "Unknown")
+  return [
+    "total_tokens",
+    "input_tokens",
+    "output_tokens",
+    "cached_input_tokens",
+    "cache_write_input_tokens",
+    "reasoning_output_tokens",
+  ]
+    .map((key) => kv(words(key), displayCount(u[key])))
+    .join("")
+}
+function agentControls(row, i, channels) {
+  const a = row.a
+  if (!row.managed)
+    return row.unowned
+      ? '<p class="secondary">No matching managed identity. Inspect its channel and originating coordinator.</p>'
+      : '<p class="secondary">Edit the role or disconnect in the channel. This session stays under host control.</p>'
+  const blocked = a.lifecycle_operation || a.status === "starting"
+  const lead = a.designated === "lead"
+  const buttons = []
+  const reasons = new Set()
+  const button = (key, label, code, reason) => {
+    const why = reason || (!allowed(code) ? capabilityReason(code) : "")
+    if (why) reasons.add(why)
+    buttons.push(
+      '<button class="small ' +
+        (key === "stop" ? "danger" : "") +
+        '" data-' +
+        key +
+        '="' +
+        i +
+        '"' +
+        (why ? ' disabled title="' + esc(why) + '"' : "") +
+        ">" +
+        esc(label) +
+        "</button>",
+    )
   }
-  var ag = await api("/api/orchestrator/agents")
-  if (token !== viewToken || app.route !== "team" || app.detail) return
-  if (!ag.ok) {
-    if (refreshQueued) {
-      toast(ag.message)
-      return
+  const live = ["running", "idle"].includes(a.status) && a.host_session_id
+  if (!a.control_issue && !blocked) {
+    if (live) {
+      const eligible = channels.some(
+        (c) => c.worktree === a.worktree && !c.agents.some((m) => m.session_id === (a.member_id || a.host_session_id)),
+      )
+      button(
+        "link-agent",
+        "Link channel",
+        "agent_link",
+        eligible ? "" : "A new link requires another channel in the agent’s workspace.",
+      )
+      button(
+        "host-permissions",
+        "Permissions",
+        "permissions_list",
+        a.permission_capability?.state === "supported"
+          ? ""
+          : a.permission_capability?.reason || "Inspect approvals on the host.",
+      )
     }
-    renderShell()
-    $("#view").innerHTML =
-      '<div class="toolbar"><div><h2>Team</h2><p>Managed agents: lifecycle, status and placement.</p></div></div><div class="surface-disabled"><span class="waits">Request unavailable</span><div>Agent lifecycle request failed. Check the coordinator connection and Diagnostics.</div><p class="muted" style="margin:0">' +
-      esc(ag.message || "Request failed.") +
-      "</p></div>"
-    return
+    if (!lead) {
+      if (a.host_session_id) button("restart", "Resume session", "agent_restart")
+      if (a.status !== "stopped") button("stop", "Stop", "agent_stop")
+    }
   }
-  var agents = (ag.data && ag.data.agents) || []
-  await loadCapabilities()
-  if (token !== viewToken || app.route !== "team") return
-  var canMutate = allowed("agent_create")
-  var h =
-    '<div class="toolbar"><div><h2>Team</h2><p>Managed agents: lifecycle, status and placement.</p></div><button id="teamTemplatesBtn">Saved templates</button><button id="createAgentBtn" ' +
-    (canMutate ? "" : 'disabled title="' + esc(capabilityReason("agent_create")) + '"') +
-    '>Create Agent</button></div><div class="grid" style="grid-template-columns:1fr">'
-  if (!agents.length)
-    h +=
-      '<div class="empty">No managed agents yet. Create a managed OpenCode agent, then link it to a session before assigning work.</div>'
-  agents.forEach(function (a) {
-    var identity =
-      "Managed · " + hostName(a.host || "") + " · " + (a.model || "model unknown") + " · " + (a.node_id || "local")
-    var isLead = a.designated === "lead"
-    h +=
-      '<div class="agent" data-agent="' +
-      esc(a.id || "") +
-      '"><div class="agent-row"><div><div class="agent-role">' +
-      esc(a.name || "(unnamed)") +
-      (a.designated === "lead" ? '<span class="lead-chip">Lead</span>' : "") +
-      '</div><div class="agent-identity">role: ' +
-      esc(a.role || "—") +
-      " · " +
-      esc(identity) +
-      '</div></div><div class="agent-actions">' +
-      statePill(a.status) +
-      '<button class="small" data-link-agent="' +
-      esc(a.id) +
-      '">Link session</button><button class="small" data-host-permissions="' +
-      esc(a.id) +
-      '">Permissions</button>' +
-      (canMutate && !isLead
-        ? '<button class="small" data-restart="' +
-          esc(a.id || "") +
-          '">Restart</button><button class="small danger" data-stop="' +
-          esc(a.id || "") +
-          '">Stop</button>'
-        : "") +
-      '</div></div><details class="tech"><summary>Technical details</summary><div class="tech-grid"><div><span class="kv-label">Agent id</span><div>' +
-      esc(a.id || "—") +
-      '</div></div><div><span class="kv-label">Host session</span><div>' +
-      esc(a.host_session_id || "Not exposed") +
-      '</div></div><div><span class="kv-label">Channels</span><div>' +
-      esc((a.channel_ids || []).join(", ") || "None") +
-      '</div></div><div><span class="kv-label">Last heartbeat</span><div>' +
-      esc(a.last_heartbeat ? new Date(a.last_heartbeat).toLocaleString() : "Not yet") +
-      '</div></div><div><span class="kv-label">Spawn command (redacted)</span><div>' +
-      esc(a.spawn_cmd_redacted || "Not reported") +
-      "</div></div></div></details></div>"
-  })
-  h +=
-    '</div><div class="notice" id="mutationNotice">' +
-    (canMutate
-      ? "Managed actions use negotiated capabilities; each operation is validated by the coordinator. Host authentication may still be required."
-      : "Managed actions unavailable. Reconnect, select a project and check Diagnostics.") +
+  if (a.control_issue) reasons.add(a.control_issue)
+  if (blocked) reasons.add("A lifecycle operation is unresolved. Inspect the recorded session before taking action.")
+  if (lead) reasons.add("The designated lead is protected from individual stop and restart actions.")
+  if (!a.host_session_id) reasons.add("Host session unknown. Explicit replacement requires operator approval.")
+  return (
+    '<div class="detail-actions">' +
+    buttons.join("") +
+    "</div>" +
+    Array.from(reasons)
+      .map((reason) => '<p class="secondary">' + esc(reason) + "</p>")
+      .join("")
+  )
+}
+function agentDetails(row, i, channels) {
+  const a = row.a,
+    managed = row.managed
+  const worktree = managed ? a.worktree : row.memberships[0].channel.worktree
+  const connection = managed ? a.health?.detail || a.status_detail : null
+  const work = row.active
+    .map(
+      (t) =>
+        '<div class="digest-row">' +
+        taskRef(t.task_id, t.title) +
+        statusTag(taskGroup(t), words(t.execution_state)) +
+        "</div>",
+    )
+    .join("")
+  return (
+    '<div class="agent-detail">' +
+    (connection ? '<p class="notice">' + esc(connection) + "</p>" : "") +
+    '<div class="agent-part"><div><h3>Identity</h3><div class="tech-grid">' +
+    (managed ? kv("Managed agent", a.id) + kv("Node", a.node_id) : kv("Surface", a.surface)) +
+    kv("OpenComms member", managed ? a.member_id || row.memberships[0]?.member.session_id : a.session_id) +
+    kv("Host session", a.host_session_id || "Not exposed") +
+    kv("Workspace", worktree) +
+    (managed
+      ? kv("Last heartbeat", stamp(a.last_heartbeat)) +
+        kv("Restarts", a.restart_count) +
+        kv("Model pin", a.model || "None recorded") +
+        kv("Host-reported model", a.health?.model || "Unknown") +
+        kv("Active turn", a.health?.active_turn_id || "Unknown")
+      : kv("Joined", stamp(a.joined_at))) +
+    "</div></div><div><h3>Memberships</h3>" +
+    agentLinks(row) +
+    (work ? "<h3>Current tasks</h3>" + work : "") +
+    "</div></div>" +
+    '<div class="agent-detail-lines">' +
+    kv(
+      managed ? "Runtime capabilities" : "Endpoint capabilities",
+      capabilities(managed ? a.capabilities : a.endpoint_capabilities),
+    ) +
+    (managed ? '<div class="tech-grid">' + agentUsage(a) + kv("Cost", "Unknown") + "</div>" : "") +
+    "</div>" +
+    agentControls(row, i, channels) +
+    (managed
+      ? '<details class="tech" id="execution-' +
+        esc(a.id) +
+        '"><summary>Technical details</summary><div class="tech-grid">' +
+        kv("Runtime", hostName(a.runtime)) +
+        kv("Required capabilities", (a.required_capabilities || []).map(words).join(", ") || "None") +
+        kv("Lifecycle", a.lifecycle_operation?.kind || "No pending change") +
+        '</div><div class="command">' +
+        esc(a.spawn_cmd_redacted || "Launch command unavailable") +
+        "</div></details>"
+      : "") +
     "</div>"
-  $("#view").innerHTML = h
-  $("#teamTemplatesBtn").onclick = function () {
-    renderRoute("team-templates")
-  }
-  document.querySelectorAll("[data-link-agent]").forEach(function (el) {
-    el.onclick = function () {
-      openAgentLinkModal(el.getAttribute("data-link-agent"))
-    }
-  })
-  document.querySelectorAll("[data-host-permissions]").forEach(function (el) {
-    el.onclick = function () {
-      openPermissions(el.getAttribute("data-host-permissions"))
-    }
-  })
-  if (canMutate) {
-    var cb = $("#createAgentBtn")
-    if (cb) cb.onclick = openCreateAgentModal
-    document.querySelectorAll("[data-stop]").forEach(function (el) {
-      el.onclick = function () {
-        var id = el.getAttribute("data-stop")
-        var a = (agents || []).find(function (x) {
-          return x.id === id
-        })
-        if (a && a.designated === "lead") {
-          toast("The designated Lead cannot be stopped (server enforces this).")
-          return
-        }
-        openConfirmStopModal(id, a && a.name ? a.name : id)
+  )
+}
+function agentCard(row, i, channels) {
+  const a = row.a,
+    id = row.managed ? a.id : a.session_id
+  const name = esc(row.name)
+  const detailId =
+    (row.managed ? "managed-" : "linked-") +
+    encodeURIComponent([id, row.managed ? "" : row.memberships[0].channel.id].join("/"))
+  return (
+    '<details class="agent-inspect" id="' +
+    esc(detailId) +
+    '" data-agent="' +
+    esc(id) +
+    '"><summary class="agent-info"><span class="avatar" aria-hidden="true">' +
+    esc(Array.from(row.name || "?")[0].toUpperCase()) +
+    "</span>" +
+    '<span class="agent-title"><strong>' +
+    name +
+    "</strong>" +
+    (a.designated === "lead" ? '<span class="lead-chip">Lead</span>' : "") +
+    '<span class="secondary">' +
+    esc(row.mode + (row.managed ? " · " + row.role : "")) +
+    "</span></span>" +
+    '<span class="agent-runtime"><strong>' +
+    esc(hostName(row.host)) +
+    '</strong><span class="secondary">' +
+    esc(row.model) +
+    "</span></span>" +
+    '<span class="agent-work">' +
+    esc(row.active.length ? plural(row.active.length, "active task") : plural(row.memberships.length, "channel")) +
+    '<span class="secondary">' +
+    esc(plural(row.waiting, "queued message")) +
+    "</span></span>" +
+    '<span class="agent-state">' +
+    statePill(row.status) +
+    '<span class="secondary">' +
+    esc(row.transport === "Unknown" ? "Presence unknown" : row.transport) +
+    "</span></span>" +
+    icon("down") +
+    "</summary>" +
+    agentDetails(row, i, channels) +
+    "</details>"
+  )
+}
+
+async function renderTeam() {
+  const token = viewToken
+  const [ag, sessions, list] = await Promise.all([
+    api("/api/orchestrator/agents"),
+    api("/api/sessions"),
+    api("/api/orchestrator/tasks"),
+    loadCapabilities(),
+  ])
+  if (token !== viewToken || app.route !== "team") return
+  const channels = sessions.ok ? sessions.data.live : []
+  const rows = projectRoster(ag.ok ? ag.data.agents : [], channels, list.ok ? list.data.tasks : [])
+  const issues = requestIssues([
+    ["Managed agents", ag],
+    ["Channels", sessions],
+    ["Tasks", list],
+  ])
+  updateCounter("team", rows.length)
+  const canCreate = allowed("agent_create")
+  $("#view").innerHTML =
+    '<div class="toolbar"><div><h2>Project roster <span class="count">' +
+    rows.length +
+    '</span></h2><p>Linked sessions stay with their host. The coordinator controls only managed sessions.</p></div><div class="detail-actions"><button id="teamTemplatesBtn">Team templates</button><button id="connectLinked">Link existing</button><button class="primary" id="createAgentBtn" ' +
+    (canCreate ? "" : 'disabled title="' + esc(capabilityReason("agent_create")) + '"') +
+    ">" +
+    icon("add") +
+    "Create agent</button></div></div>" +
+    issues +
+    '<div class="mode-control"><div class="tabbar" aria-label="Agent mode">' +
+    ["all", "linked", "managed"]
+      .map(
+        (k) =>
+          '<button data-agent-mode="' +
+          k +
+          '" aria-pressed="' +
+          (agentMode === k) +
+          '" class="' +
+          (agentMode === k ? "active" : "") +
+          '">' +
+          k[0].toUpperCase() +
+          k.slice(1) +
+          "</button>",
+      )
+      .join("") +
+    '</div><div class="grow"></div><label class="sr-only" for="agentSearch">Search agents, channels and models</label><input type="search" id="agentSearch" placeholder="Search agents, channels and models" maxlength="256" value="' +
+    esc(agentFilter) +
+    '"></div>' +
+    '<div id="agentRows" class="agent-rows"></div><div id="mutationNotice" class="secondary">' +
+    esc(
+      canCreate
+        ? "A linked membership does not establish host presence. Expand a row for identity, capabilities and available controls."
+        : capabilityReason("agent_create"),
+    ) +
+    "</div>"
+  function listRows() {
+    const q = agentFilter.toLowerCase()
+    const filtered = rows.filter(
+      (r) =>
+        (agentMode === "all" || (r.managed || r.unowned ? "managed" : "linked") === agentMode) &&
+        [
+          r.name,
+          r.role,
+          r.host,
+          hostName(r.host),
+          r.model,
+          r.mode,
+          r.status,
+          r.a.id,
+          r.a.host_session_id,
+          r.a.member_id,
+          ...r.memberships.flatMap((m) => [m.channel.name, m.member.session_id, m.member.role]),
+        ]
+          .join(" ")
+          .toLowerCase()
+          .includes(q),
+    )
+    const panel = $("#agentRows")
+    panel.innerHTML =
+      filtered.map((r, i) => agentCard(r, i, channels)).join("") ||
+      (rows.length
+        ? notice("No matching agents", "Change the mode or search term.")
+        : issues
+          ? notice("Roster incomplete", "Check the failed requests above.")
+          : notice(
+              "Connect an existing session",
+              "Create or choose a channel, then use the join instructions in the original host session.",
+              jump("sessions", "Choose a channel"),
+            ))
+    wireJumps(panel)
+    const rowButton = (key, fn) =>
+      bindAll("[data-" + key + "]", (el) => fn(filtered[Number(el.getAttribute("data-" + key))].a), panel)
+    rowButton("stop", (a) => confirmLifecycle(a, "stop"))
+    rowButton("restart", (a) => confirmLifecycle(a, "restart"))
+    rowButton("host-permissions", (a) => openPermissions(a.id, a.identity_revision))
+    rowButton("link-agent", (a) => openAgentLinkModal(a, channels))
+    if (agentFocus) {
+      const target = qAll("details[data-agent]", panel).find((el) => el.dataset.agent === agentFocus)
+      if (target) {
+        target.open = true
+        target.querySelector("summary").focus()
       }
-    })
-    document.querySelectorAll("[data-restart]").forEach(function (el) {
-      el.onclick = function () {
-        openRestartModal(el.getAttribute("data-restart"))
-      }
-    })
+      agentFocus = ""
+    }
   }
+  $("#teamTemplatesBtn").onclick = () => renderRoute("team-templates")
+  $("#createAgentBtn").onclick = openCreateAgentModal
+  $("#connectLinked").onclick = () => {
+    if (!sessions.ok) return toast(sessions.message)
+    if (!channels.length) return openNewModal()
+    modal(
+      "Link an existing session",
+      '<p>Choose the channel to open its host-specific join instructions. Keep your existing terminal and project open.</p><label class="field">Channel<select required name="channel">' +
+        channels
+          .map((c) => '<option value="' + esc(c.id) + '">' + esc("#" + c.name + " · " + c.worktree) + "</option>")
+          .join("") +
+        "</select></label>",
+      "View join instructions",
+      async (fd) => {
+        const c = channels.find((c) => c.id === fd.get("channel"))
+        if (!c) return formError("Select an active channel.")
+        closeModal()
+        await visitChannel(c.name, c.id)
+        $("#hostSel")?.focus()
+      },
+    )
+  }
+  bindAll("[data-agent-mode]", (el) => {
+    agentMode = el.dataset.agentMode
+    qAll("[data-agent-mode]").forEach((b) => {
+      b.classList.toggle("active", b === el)
+      b.setAttribute("aria-pressed", String(b === el))
+    })
+    listRows()
+  })
+  $("#agentSearch").oninput = (e) => {
+    agentFilter = e.currentTarget.value
+    listRows()
+  }
+  listRows()
 }
 `

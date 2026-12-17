@@ -23,6 +23,7 @@ import { listEvents, type OrchestratorFeed } from "./events.js"
 import {
   agentWorktreeDir,
   managedAgentIssue,
+  managedRevision,
   sameManagedIdentity,
   RuntimeUnavailable,
   type AgentRuntime,
@@ -193,6 +194,16 @@ function replacementRoutes(
   }
   if (changed) deps.saveChannelEngineState(engine)
   return null
+}
+
+function staleAgent(body: Record<string, unknown>, agent: AgentRecord): boolean {
+  return body.expected_agent !== undefined && body.expected_agent !== managedRevision(agent)
+}
+const changedAgent = () => fail("Managed session changed. Reload the agent and verify its identity.")
+function approvalRevision(agent: AgentRecord, permission: { permission_id: string; request: unknown }) {
+  return createHash("sha256")
+    .update(JSON.stringify([managedRevision(agent), permission.permission_id, permission.request]))
+    .digest("hex")
 }
 
 export function permissionCapability(
@@ -524,6 +535,8 @@ export class OrchestratorApi {
         role: a.role,
         runtime: a.runtime,
         mode: "managed",
+        identity_revision: managedRevision(a),
+        control_issue: managedAgentIssue(state, a, this.deps.projectDir),
         capabilities: managedCapabilities(a.runtime),
         health: a.runtime === "codex" && !this.deps.createRuntime ? this.codex().health(a.id) : null,
         status: a.status,
@@ -952,6 +965,7 @@ export class OrchestratorApi {
       const rec = state.agents.find((a) => a.id === agentId)
       if (!rec || !sameManagedIdentity(rec, before) || rec.status !== before.status)
         return fail("Agent changed while waiting for the lifecycle lock. Reload its identity.")
+      if (staleAgent(body, rec)) return changedAgent()
       if (rec.designated === "lead")
         return fail(
           `The designated Lead cannot be ${kind === "stop" ? "stopped" : "restarted"}; the owner controls the built-in Lead.`,
@@ -1481,7 +1495,11 @@ export class OrchestratorApi {
         detail: `runtime "${agent.runtime}" exposes no permission API`,
       })
     }
-    return pass("ok", { supported: true, pending })
+    return pass("ok", {
+      supported: true,
+      identity_revision: managedRevision(agent),
+      pending: pending.map((p) => ({ ...p, request_revision: approvalRevision(agent, p) })),
+    })
   }
 
   /**
@@ -1500,12 +1518,25 @@ export class OrchestratorApi {
     if (!agent) return fail(`Unknown agent "${agentId}".`)
     const capability = permissionCapability(agent, state.local_node_id)
     if (capability.state !== "supported") return { ...fail(capability.reason!), code: capability.state }
+    if (staleAgent(body, agent)) return changedAgent()
     if (!agent.host_session_id) return fail(`Agent ${agent.name} has no live session.`)
     const resumed = await this.permissionHandle(state, agent)
     if (!("handle" in resumed)) return resumed
-    if (!resumed.handle.permissionsRespond) return fail(`Runtime "${agent.runtime}" exposes no permission API.`)
+    if (
+      !resumed.handle.permissionsRespond ||
+      (body.expected_permission !== undefined && !resumed.handle.permissionsDrain)
+    )
+      return fail(`Runtime "${agent.runtime}" exposes no permission API.`)
     const issue = this.permissionIssue(agent)
     if (issue) return issue
+    if (body.expected_permission !== undefined) {
+      const pending = await resumed.handle.permissionsDrain!().catch(() => null)
+      const matched = pending?.filter((p) => p.permission_id === permissionId)
+      if (matched?.length !== 1 || body.expected_permission !== approvalRevision(agent, matched[0]!))
+        return fail("The permission request changed or expired. Review the current request before answering.")
+      const changed = this.permissionIssue(agent)
+      if (changed) return changed
+    }
     const result = await resumed.handle
       .permissionsRespond(permissionId, response, () => !this.permissionIssue(agent))
       .catch(() => ({
@@ -1675,6 +1706,9 @@ export class OrchestratorApi {
         currentAgent.host_session_id === null
       )
         return fail("Agent changed or disconnected; reload and reconnect before assigning work.")
+      if (staleAgent(body, currentAgent) || !sameManagedIdentity(currentAgent, agent)) return changedAgent()
+      if (body.channel_id !== undefined && body.channel_id !== channelState.channels?.[channel]?.id)
+        return fail("Channel identity changed. Review the assignment before continuing.")
       const currentNode = fresh.nodes.find((n) => n.id === currentAgent.node_id)
       if (!currentNode) return fail("Agent node is unavailable; reconnect before assigning work.")
       if (currentNode.kind !== "local" || currentAgent.node_id !== fresh.local_node_id)
@@ -1889,6 +1923,7 @@ export class OrchestratorApi {
       const agent = state.agents.find((a) => a.id === agentId)
       if (!agent || agent.lifecycle_operation || !["running", "idle"].includes(agent.status) || !agent.host_session_id)
         return fail("Choose a running or idle agent with a live linked host session.")
+      if (staleAgent(body, agent)) return changedAgent()
       const node = state.nodes.find((n) => n.id === agent.node_id)
       if (!node) return fail("Destination agent node is unavailable.")
       if (node.kind !== "local" || node.id !== state.local_node_id)

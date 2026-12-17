@@ -106,6 +106,11 @@ export class CodexApprovals {
     private readonly notify: (kind: "permission_requested" | "permission_resolved") => void,
   ) {}
 
+  /** Keep the overview independent of the detailed, operator-only permission API. */
+  count(): number {
+    return this.pending.size
+  }
+
   observe(method: string, params: Row): void {
     if (method === "serverRequest/resolved" && rpcId(params.requestId)) {
       for (const [ref, entry] of this.pending) if (entry.native === params.requestId) this.forget(ref)

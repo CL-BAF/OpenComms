@@ -10,26 +10,6 @@ var lines = function (value) {
     })
     .filter(Boolean)
 }
-var openAgentLinkModal = function (id) {
-  modal(
-    "Link managed agent",
-    '<p>This links the existing managed host identity to an OpenComms session. Create the session first; the workspace and role must match.</p><div class="field"><label>Session name<input name="channel" required maxlength="64" /></label></div><p class="form-error"></p>',
-    "Link agent",
-    async function (fd) {
-      var x = await api("/api/orchestrator/agents/link", {
-        method: "POST",
-        body: JSON.stringify({ agent_id: id, channel: String(fd.get("channel") || "").trim() }),
-      })
-      if (!x.ok) {
-        formError(x.message)
-        return
-      }
-      closeModal()
-      toast(x.message)
-      renderTeam()
-    },
-  )
-}
 var openEmergencyModal = function () {
   var isStopped = capabilityData.coordination_stopped
   modal(

@@ -137,6 +137,9 @@ function renderAgent(a, saved, index) {
     kv("Surface", a.surface) +
     kv("Capabilities", capabilities(a.endpoint_capabilities) || "Unknown") +
     (saved ? "" : kv("Queued messages", a.queued_messages ?? 0)) +
+    (a.role_prompt_preview
+      ? kv("Untrusted role instructions" + (a.role_prompt_truncated ? " (excerpt)" : ""), a.role_prompt_preview)
+      : "") +
     "</div></details>" +
     (saved
       ? ""

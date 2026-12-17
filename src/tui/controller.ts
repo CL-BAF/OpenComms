@@ -203,6 +203,7 @@ export class TuiController {
   notice = ""
   error = false
   private inspected?: Map<string, unknown>
+  private permissionRevisions = new Map<string, string>()
   private lastRevision?: string
   private settings?: ReturnType<typeof preferences>
   private preferenceError = ""
@@ -353,9 +354,23 @@ export class TuiController {
         (this.detail.name === name ? this.detail.id : undefined)
       if (!live || !id) throw new Error("Channel identity unavailable. Refresh before continuing.")
       args.channel_id = id
-      if (live.roster_revision && action.command !== "agent_link") {
+      if (live.roster_revision) {
         args.expected_lifecycle = "active"
         args.expected_roster = live.roster_revision
+      }
+    }
+    if (
+      action.command &&
+      ["agent_link", "agent_stop", "agent_restart", "permission_respond", "task_assign", "task_reassign"].includes(
+        action.command,
+      )
+    ) {
+      const agent = entries(this.data.agents_list?.agents).find((a) => a.id === args.agent_id)
+      if (agent?.identity_revision) args.expected_agent = agent.identity_revision
+      if (action.command === "task_assign") {
+        const channel = object(args.task).channel
+        const current = entries(this.data.sessions_list?.live).find((c) => c.name === channel)
+        if (current?.id) args.channel_id = current.id
       }
     }
     if (action.command && readCommands.has(action.command)) {
@@ -368,11 +383,13 @@ export class TuiController {
       const data = object(result.data)
       if (action.command === "permissions_list") {
         this.inspected = new Map()
+        this.permissionRevisions.clear()
         const pending = entries(data.pending)
         for (const p of pending) {
           const id = text(p.permission_id, "")
           if (!id || id !== p.permission_id || pending.filter((v) => v.permission_id === id).length !== 1) continue
           this.inspected.set(id, structuredClone(p.request))
+          if (typeof p.request_revision === "string") this.permissionRevisions.set(id, p.request_revision)
         }
       }
       return this.info(action.title, infoFor(action, data))
@@ -380,6 +397,7 @@ export class TuiController {
     if (action.command === "permission_respond") {
       const id = String(args.permission_id)
       if (!this.inspected?.has(id)) throw new Error("Inspect the current request first.")
+      if (this.permissionRevisions.has(id)) args.expected_permission = this.permissionRevisions.get(id)
       const preview = permissionView(this.inspected.get(id), clean)
       if (args.response === "allow" && !preview.allow)
         throw new Error("This request is missing a complete preview. Only denial is available.")

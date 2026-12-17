@@ -1625,6 +1625,7 @@ test("orchestrator api M2: permissionsDrain surface is operator-only and honest 
   try {
     const store = new OrchestratorStore(dir)
     let respondCalls = 0
+    let reviewedTool = "bash"
     const assigned = new Map<string, string>()
     // Both create and resume handles must retain host permission methods.
     const deps = {
@@ -1633,7 +1634,7 @@ test("orchestrator api M2: permissionsDrain surface is operator-only and honest 
         fakeRuntime(assigned, {
           handleExtras: {
             async permissionsDrain() {
-              return [{ permission_id: "perm_1", request: { tool: "bash" } }]
+              return [{ permission_id: "perm_1", request: { tool: reviewedTool } }]
             },
             async permissionsRespond(permissionId: string, response: string) {
               respondCalls++
@@ -1649,7 +1650,11 @@ test("orchestrator api M2: permissionsDrain surface is operator-only and honest 
 
     const list = await api.listPermissions(data.id)
     assert.ok(list.ok, list.message)
-    const listData = list.data as { supported: boolean; pending: Array<{ permission_id: string; request: unknown }> }
+    const listData = list.data as {
+      supported: boolean
+      identity_revision: string
+      pending: Array<{ permission_id: string; request: unknown; request_revision: string }>
+    }
     assert.equal(listData.supported, true)
     assert.equal(listData.pending.length, 1)
     assert.equal(listData.pending[0]?.permission_id, "perm_1")
@@ -1658,7 +1663,23 @@ test("orchestrator api M2: permissionsDrain surface is operator-only and honest 
     assert.equal(badResponse.ok, false)
     assert.match(badResponse.message, /allow" or "deny/)
 
-    const allowed = await api.respondPermission(data.id, "perm_1", { response: "allow" })
+    const answer = {
+      response: "allow",
+      expected_agent: listData.identity_revision,
+      expected_permission: listData.pending[0]!.request_revision,
+    }
+    assert.match(answer.expected_agent, /^[a-f0-9]{64}$/)
+    assert.match(answer.expected_permission, /^[a-f0-9]{64}$/)
+    reviewedTool = "changed"
+    const changed = await api.respondPermission(data.id, "perm_1", answer)
+    assert.equal(changed.ok, false)
+    assert.match(changed.message, /changed or expired/)
+    reviewedTool = "bash"
+    assert.equal((await api.respondPermission(data.id, "perm_1", { ...answer, expected_agent: "prior" })).ok, false)
+    assert.equal((await api.stopAgent({ agent_id: data.id, expected_agent: "prior" })).ok, false)
+    assert.equal((await api.restartAgent({ agent_id: data.id, expected_agent: "prior" })).ok, false)
+    assert.equal(respondCalls, 0)
+    const allowed = await api.respondPermission(data.id, "perm_1", answer)
     assert.ok(allowed.ok, allowed.message)
     assert.equal(respondCalls, 1)
     const events = api.listEvents(0)

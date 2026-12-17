@@ -222,7 +222,31 @@ test("GUI/native: operator assignment in a three-member channel targets the work
         ownership: ["src/entity"],
       },
     }
-    const assigned = await invoke(native, "task_assign", assignment)
+    const snapshot = (await invoke(native, "agents_list")).data as {
+      agents: Array<{ id: string; identity_revision: string }>
+    }
+    const identity = snapshot.agents.find((a) => a.id === agent.id)!.identity_revision
+    assert.match(identity, /^[a-f0-9]{64}$/)
+    const channelId = new StateStore(dir).load().channels.work!.id
+    const refused = await invoke(native, "task_assign", { ...assignment, expected_agent: "stale" })
+    assert.equal(refused.ok, false)
+    assert.match(refused.message, /Managed session changed/)
+    const staleChannel = await invoke(native, "task_assign", { ...assignment, channel_id: "old" })
+    assert.equal(staleChannel.ok, false)
+    assert.match(staleChannel.message, /Channel identity changed/)
+    const staleLink = await invoke(native, "agent_link", {
+      agent_id: agent.id,
+      channel: "work",
+      expected_agent: "stale",
+    })
+    assert.equal(staleLink.ok, false)
+    assert.match(staleLink.message, /Managed session changed/)
+    assert.equal(Object.values(new StateStore(dir).load().messages).length, 0)
+    const assigned = await invoke(native, "task_assign", {
+      ...assignment,
+      expected_agent: identity,
+      channel_id: channelId,
+    })
     assert.equal(assigned.ok, true, assigned.message)
     const replay = await http(handle, "/api/orchestrator/tasks/assign", "POST", assignment)
     assert.equal(replay.payload.ok, true, replay.payload.message)

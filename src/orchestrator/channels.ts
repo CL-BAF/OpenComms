@@ -39,7 +39,7 @@ export function rosterRevision(channel: Channel): string {
     .update(
       JSON.stringify([
         channel.id,
-        channel.members.map((m) => [handoverRecipient(m), m.role, m.delivery_mode, m.stale]),
+        channel.members.map((m) => [handoverRecipient(m), m.role, m.role_prompt, m.delivery_mode, m.stale]),
       ]),
     )
     .digest("hex")

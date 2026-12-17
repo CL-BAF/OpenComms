@@ -199,6 +199,45 @@ async function channelWorkflow(page, store, channel, fixture, prefix) {
   await page.locator("#commandSearch").press("Enter")
   await page.locator("#newBtnInline").waitFor()
 }
+async function rosterWorkflow(page, fixture, prefix, orchestrator) {
+  await page.locator('[data-nav="overview"]').click()
+  await page.locator("#teamStrip").waitFor()
+  const worker = page.locator('[data-agent-ref="' + fixture.id + '"]')
+  await worker.waitFor()
+  const verified = orchestrator.load().tasks.filter((t) => t.execution_state === "verified_complete").length
+  assert.ok(verified > 0)
+  assert.equal(await page.locator('[data-total="verified_complete"] strong').innerText(), String(verified))
+  assert.match(await page.locator("#teamStrip").innerText(), /Presence unknown/i)
+  assert.match(await page.locator(".health-lines").last().innerText(), /Token usage\s*Unknown/i)
+  await noPageOverflow(page, "overview")
+  await page.screenshot({ path: ".verification/" + prefix + "-overview.png", fullPage: true })
+  await page.setViewportSize({ width: 382, height: 800 })
+  await noPageOverflow(page, "overview mobile")
+  await page.screenshot({ path: ".verification/" + prefix + "-mobile-overview.png", fullPage: true })
+  await worker.click()
+  const selected = page.locator('details[data-agent="' + fixture.id + '"][open]')
+  await selected.waitFor()
+  assert.ok((await selected.innerText()).includes(fixture.sessions[1]))
+  assert.ok((await selected.innerText()).includes("host_" + fixture.sessions[1]))
+  await noPageOverflow(page, "agent mobile")
+  await page.setViewportSize({ width: 1400, height: 900 })
+  await noPageOverflow(page, "agent")
+  await page.screenshot({ path: ".verification/" + prefix + "-agent.png", fullPage: true })
+  await selected.locator("[data-restart]").click()
+  await page.locator("#modalForm").waitFor()
+  assert.ok((await page.locator("#modalForm").innerText()).includes("host_" + fixture.sessions[1]))
+  await page.locator("#modalCancel").click()
+  await page.locator('[data-agent-mode="linked"]').click()
+  await page.locator("#agentSearch").fill(fixture.sessions[0])
+  assert.equal(await page.locator("details[data-agent]").count(), 1)
+  await page.locator("details[data-agent] > summary").click()
+  assert.equal(await page.locator("[data-stop], [data-restart]").count(), 0)
+  await page.locator("#agentSearch").fill("")
+  await page.locator('[data-agent-mode="all"]').click()
+  await page.locator("#connectLinked").click()
+  await page.getByRole("button", { name: "View join instructions", exact: true }).click()
+  await page.locator("#hostSel").waitFor()
+}
 async function transitionTask(page, state, fill) {
   await page.locator("#taskUpdate").click()
   await page.locator('#modalForm [name="state"]').selectOption(state)
@@ -501,6 +540,7 @@ try {
     await page.locator("#taskSearch").waitFor()
     assert.equal(await page.locator('#taskSearch input[name="query"]').inputValue(), taskTitle)
     await channelWorkflow(page, store, channel, fixture, prefix)
+    await rosterWorkflow(page, fixture, prefix, orchestrator)
     await orchestrator.withLock(() => {
       const state = orchestrator.load()
       for (let i = 0; i < 130; i++)
@@ -596,6 +636,9 @@ try {
         "broadcast requires review and creates one envelope per member",
         "timeline search and details",
         "channel mobile layout and keyboard palette",
+        "overview totals, channel metadata and unknown usage",
+        "roster lookup, identity and managed controls remain separate",
+        "managed resume cancelled and linked setup opens join instructions",
         "pagination cursor refresh",
         "context query refresh",
         "emergency pause",

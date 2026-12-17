@@ -82,6 +82,7 @@ export interface CodexHealth {
   model: string | null
   usage: CodexUsage | null
   active_turn_id: string | null
+  pending_approvals: number | null
   detail: string
 }
 export interface CodexThreadSummary {
@@ -421,6 +422,7 @@ class ManagedThread implements AgentHandle {
       model: this.model,
       usage: this.usage ? { ...this.usage } : null,
       active_turn_id: this.turnId ?? null,
+      pending_approvals: this.ready && this.rpc.alive ? this.approvals.count() : null,
       detail:
         this.detail ??
         (this.modelVerified ? "Managed model response verified." : "No completed managed model response verified yet."),
@@ -706,6 +708,7 @@ export function createCodexRuntime(options: CodexRuntimeOptions): CodexRuntime {
       model: null,
       usage: null,
       active_turn_id: null,
+      pending_approvals: null,
       detail: validated
         ? "Native executable validated. Launch or resume a managed agent to test connectivity."
         : "Set OPENCOMMS_CODEX_APP_SERVER_BIN to the absolute native Codex executable. Shell wrappers are unsupported.",
