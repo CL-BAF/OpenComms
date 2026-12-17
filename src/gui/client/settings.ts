@@ -96,94 +96,127 @@ var renderIntegrations = async function () {
     }
   })
 }
-var renderDiagnostics = async function () {
-  var token = viewToken
-  renderShell()
-  var r = await api("/api/diagnostics")
-  if (token !== viewToken || app.route !== "settings-diagnostics" || app.detail) return
-  if (!r.ok) {
-    if (refreshQueued) {
-      toast(r.message)
-      return
-    }
-    $("#view").innerHTML = '<div class="empty">' + esc(r.message) + "</div>"
-    return
-  }
-  var d = r.data,
-    rows = [
-      ["OpenComms version", d.version],
-      ["Selected project", d.project || "None selected"],
-      ["State file", d.state_file || "Not active"],
-      ["State status", d.state_exists ? "Present" : "Not created yet"],
-      ["State schema", d.state_schema],
-      ["Archive directory", d.archive_directory || "Not active"],
-      ["Archive status", d.archive_exists ? "Present" : "Not created yet"],
-      ["GUI backend", d.backend],
-      ["Loopback port", d.port],
-      ["App config", d.app_config],
+
+function settingsTabs(current) {
+  return (
+    '<div class="tabbar" aria-label="Settings">' +
+    [
+      ["main", "General"],
+      ["integrations", "Integrations"],
+      ["diagnostics", "Diagnostics"],
     ]
-  var h =
-    '<div class="toolbar"><div><h2>Diagnostics</h2><p>Local health and storage details. Credentials and provider secrets are never included.</p></div><button id="copyDiag">Copy diagnostics</button></div><div class="panel"><div class="diagnostic-list">'
-  rows.forEach(function (row) {
-    h +=
-      '<div class="diagnostic-row"><div class="diagnostic-key">' +
-      esc(row[0]) +
-      '</div><div class="diagnostic-value">' +
-      esc(row[1]) +
-      "</div></div>"
-  })
-  h +=
-    '</div></div><div class="panel"><h3>Recent OpenComms errors</h3><div class="context">' +
-    esc(
-      (d.errors || [])
-        .map(function (e) {
-          return new Date(e.at).toLocaleString() + "  " + e.message
-        })
-        .join("\n") || "No recent errors.",
-    ) +
-    "</div></div>"
-  $("#view").innerHTML = h
-  $("#copyDiag").onclick = async function () {
-    var text = rows
-      .map(function (x) {
-        return x[0] + ": " + x[1]
-      })
-      .join("\n")
+      .map(
+        ([key, label]) =>
+          '<button type="button" data-tab="' +
+          key +
+          '" aria-pressed="' +
+          (key === current) +
+          '" class="' +
+          (key === current ? "active" : "") +
+          '">' +
+          label +
+          "</button>",
+      )
+      .join("") +
+    "</div>"
+  )
+}
+function wireSettingsTabs() {
+  bindAll("[data-tab]", (el) =>
+    renderRoute(
+      { integrations: "settings-integrations", diagnostics: "settings-diagnostics" }[el.dataset.tab] || "settings",
+    ),
+  )
+}
+function renderSettings() {
+  renderShell()
+  const check = (key, label, hint) =>
+    '<label class="pref-toggle"><input type="checkbox" name="' +
+    key +
+    '" ' +
+    (prefs[key] ? "checked" : "") +
+    "><span><strong>" +
+    label +
+    "</strong><small>" +
+    hint +
+    "</small></span></label>"
+  const speeds = [
+    [1500, "1.5 seconds"],
+    [2500, "2.5 seconds"],
+    [5000, "5 seconds"],
+    [15000, "15 seconds"],
+    [0, "Manual refresh"],
+  ]
+  const refreshHint = invokeNative
+    ? "The desktop checks for changes at this interval while visible."
+    : "The browser receives local events. Shorter intervals group fewer events per refresh."
+  const updateText =
+    capabilityData.updates?.recovery ||
+    "Check the package source and use the documented installation procedure to upgrade."
+  $("#view").innerHTML =
+    settingsTabs("main") +
+    '<div class="toolbar"><div><h2>Settings</h2><p>Display preferences stay with this browser or desktop profile.</p></div></div>' +
+    '<div class="health-layout" id="settingsBody"><form id="displayPreferences" class="panel"><h3>Display</h3>' +
+    check("contrast", "Higher contrast", "Increase text and border contrast.") +
+    check("compact", "Compact layout", "Reduce spacing in lists and panels.") +
+    '<label>Refresh interval<select name="refresh">' +
+    speeds
+      .map(
+        ([value, label]) =>
+          '<option value="' + value + '" ' + (value === prefs.refresh ? "selected" : "") + ">" + label + "</option>",
+      )
+      .join("") +
+    "</select></label>" +
+    '<p class="secondary">' +
+    refreshHint +
+    " Manual refresh leaves coordination running.</p>" +
+    '<div class="section-head"><button type="reset" class="ghost">Restore defaults</button><span id="displayResult" role="status"></span></div></form>' +
+    '<section class="panel"><h3>Project</h3><p class="selected-project mono">' +
+    esc(app.workspace?.current_project || "No project selected") +
+    "</p><p>Recent folders are stored in the app profile. Channel history, tasks and archives stay with the selected project.</p>" +
+    '<button id="settingsProject">Choose project</button><h3>Coordination limits</h3><p>Set channel budgets, maximum hops and send rates in a channel. Review scheduler limits in Workflows.</p>' +
+    '<div class="detail-actions">' +
+    jump("sessions", "Channels") +
+    jump("workflows", "Workflows") +
+    "</div></section>" +
+    '<section class="panel" id="updatesStatus"><h3>Updates</h3><p class="settings-note">GUI application updates are unavailable on this surface.</p><p>' +
+    esc(updateText) +
+    "</p></section>" +
+    '<section class="panel"><h3>Local access</h3><p>' +
+    (invokeNative
+      ? "The native shell uses a local sidecar and named operations."
+      : "The browser session uses an authenticated loopback connection.") +
+    ' Integration trust and model permissions remain with the host.</p><div class="detail-actions">' +
+    jump("settings-integrations", "Integration setup") +
+    jump("settings-diagnostics", "Local diagnostics") +
+    "</div></section></div>"
+  const form = $("#displayPreferences")
+  function apply() {
+    const data = new FormData(form)
+    prefs.contrast = data.has("contrast")
+    prefs.compact = data.has("compact")
+    const value = Number(data.get("refresh"))
+    if (speeds.some((s) => s[0] === value)) prefs.refresh = value
+    applyDisplay()
+    consoleLink.configureRefresh()
     try {
-      await navigator.clipboard.writeText(text)
-      toast("Diagnostics copied")
-    } catch (e) {
-      toast("Copy failed — select the values manually")
+      localStorage.setItem("opencomms.display", JSON.stringify(prefs))
+      $("#displayResult").textContent = "Saved on this device."
+    } catch {
+      $("#displayResult").textContent = "Storage unavailable. Applied for this session."
     }
   }
-}
-var wireSettingsTabs = function () {
-  document.querySelectorAll("[data-tab]").forEach(function (el) {
-    el.onclick = function () {
-      var tab = el.getAttribute("data-tab")
-      document.querySelectorAll("[data-tab]").forEach(function (b) {
-        b.classList.toggle("active", b === el)
-      })
-      renderRoute(
-        tab === "integrations" ? "settings-integrations" : tab === "diagnostics" ? "settings-diagnostics" : "settings",
-      )
-    }
-  })
-}
-var renderSettings = function () {
-  renderShell()
-  $("#view").innerHTML =
-    '<div class="tabbar"><button class="active" data-tab="main">General</button><button data-tab="integrations">Integrations</button><button data-tab="diagnostics">Diagnostics</button></div><div id="settingsBody"></div>'
-  var body = $("#settingsBody")
-  if (!body) return
-  body.innerHTML =
-    '<div class="panel"><h3>Workspace</h3><p class="settings-note">OpenComms remembers recent and last-selected project directories in the per-user app configuration shown in Diagnostics. Channel state, archives and message history remain project-local.</p><button id="settingsProject">Change current project</button></div><div class="panel" id="updatesStatus"><h3>Updates</h3><p class="settings-note">GUI application updates are unavailable on this surface.</p><p>' +
-    esc(
-      (capabilityData.updates && capabilityData.updates.recovery) ||
-        "Run opencomms update from the CLI after reviewing its target.",
-    ) +
-    '</p></div><div class="panel"><h3>Security boundary</h3><p class="settings-note">The backend binds to loopback only, validates Host and browser write origins, and never sends provider credentials to this UI.</p></div>'
+  form.onchange = apply
+  form.onsubmit = (e) => e.preventDefault()
+  form.onreset = (e) => {
+    e.preventDefault()
+    form.elements.contrast.checked = false
+    form.elements.compact.checked = false
+    form.elements.refresh.value = "2500"
+    apply()
+  }
   $("#settingsProject").onclick = openProjectModal
   wireSettingsTabs()
+  wireJumps()
 }
 `

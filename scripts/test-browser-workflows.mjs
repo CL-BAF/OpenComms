@@ -7,6 +7,7 @@ import { pathToFileURL } from "node:url"
 import { startGuiServer } from "../dist/gui/server.js"
 import { OrchestratorStore, newAgentId, pushEvent } from "../dist/orchestrator/state.js"
 import { newTaskId } from "../dist/orchestrator/api.js"
+import { logDiagnostic } from "../dist/core/diagnostics.js"
 import { StateStore } from "../dist/core/store.js"
 import { joinChannel, sendMessage } from "../dist/core/engine.js"
 import { dispatchBridgeCommand } from "../dist/orchestrator/bridge.js"
@@ -239,6 +240,110 @@ async function rosterWorkflow(page, fixture, prefix, orchestrator) {
   await page.getByRole("button", { name: "View join instructions", exact: true }).click()
   await page.locator("#hostSel").waitFor()
 }
+async function diagnosticsWorkflow(page, orchestrator, prefix, fixture) {
+  await page.locator("#logPause").click()
+  assert.equal(await page.locator("#logPause").getAttribute("aria-pressed"), "true")
+  const start = await page.evaluate(() => activityCursor)
+  await appendEvent(orchestrator, prefix + " retained after pause --token fixtureHiddenCredential")
+  await refresh(page)
+  assert.equal(await page.evaluate(() => activityCursor), start)
+  await page.locator("#logPause").click()
+  await page.waitForFunction((seq) => activityCursor > seq, start)
+  await page.locator("#logSearch").fill(prefix + " retained")
+  await page.locator("#logRows [data-event]").first().waitFor()
+  assert.doesNotMatch(await page.locator("#logRows").innerText(), /fixtureHiddenCredential/)
+  assert.match(await page.locator("#logRows").innerText(), /REDACTED/)
+  await page.locator("#logFilters [type=reset]").click()
+  assert.ok(
+    logDiagnostic(project, {
+      component: "gui",
+      level: "error",
+      code: "request_failed",
+      agent_id: fixture.id,
+      correlation_id: prefix + "-diagnostic-fixture",
+    }),
+  )
+  await page.locator('[data-log-tab="errors"]').click()
+  await page.locator("#view .queue-stats").waitFor()
+  const row = await page.evaluate(() =>
+    logReport.errors.find((e) => e.component === "gui" && e.agent_id && e.correlation_id),
+  )
+  assert.ok(row?.event_id)
+  assert.notEqual(row.agent_id, fixture.id)
+  await page.locator("#log-level").selectOption("error")
+  await page.locator("#log-component").selectOption("gui")
+  await page.locator("#log-agent").selectOption(row.agent_id)
+  await page.locator("#logSearch").fill(row.correlation_id)
+  assert.equal(await page.locator("#logRows [data-event]").count(), 1)
+  await page.locator("#logRows summary").first().click()
+  assert.ok((await page.locator("#logRows").innerText()).includes(row.correlation_id))
+  await noPageOverflow(page, "filtered activity")
+  await page.setViewportSize({ width: 375, height: 800 })
+  await noPageOverflow(page, "filtered mobile activity")
+  const strip = page.getByRole("group", { name: "Delivery timing and queue counts" })
+  assert.ok(await strip.evaluate((el) => el.scrollWidth > el.clientWidth && el.offsetHeight <= 130))
+  assert.ok(
+    await page
+      .locator("#logRows summary")
+      .first()
+      .evaluate((el) => el.getBoundingClientRect().top < innerHeight),
+  )
+  await page.screenshot({ path: ".verification/" + prefix + "-errors.png" })
+  await strip.evaluate((el) => (el.scrollLeft = el.scrollWidth))
+  await refresh(page)
+  assert.ok(await strip.evaluate((el) => el.scrollLeft > 0))
+  assert.equal(await page.locator("#logRows details[open]").count(), 1)
+  await page.setViewportSize({ width: 1400, height: 900 })
+  await page.locator('[data-log-tab="events"]').click()
+  await page.locator('[data-log-tab="events"][aria-pressed="true"]').waitFor()
+  await page.screenshot({ path: ".verification/" + prefix + "-activity.png" })
+  await page.locator("#logExport").click()
+  const data = await page.locator("#diagnosticJson").inputValue()
+  const report = JSON.parse(data)
+  assert.equal(report.schema_version, 1)
+  assert.ok(report.queues.retained > 0)
+  assert.ok(report.errors.some((e) => e.correlation_id === row.correlation_id))
+  for (const value of [
+    fixture.id,
+    prefix + "-diagnostic-fixture",
+    "fixtureHiddenCredential",
+    "project with spaces",
+    "retained after pause",
+  ])
+    assert.ok(!data.includes(value))
+  await page.locator("#modalCancel").click()
+  await page.locator("#auditBtn").click()
+  await page.locator("#auditToken").fill("invalid-test-fixture")
+  await page.getByRole("button", { name: "Open audit log", exact: true }).click()
+  await page
+    .locator('#modalForm [role="alert"]')
+    .filter({ hasText: /approval required/ })
+    .waitFor()
+  assert.equal(await page.locator("#auditToken").inputValue(), "")
+  await page.locator("#modalCancel").click()
+}
+async function displayWorkflow(page, prefix) {
+  const prefs = page.locator("#displayPreferences")
+  await prefs.locator('[name="contrast"]').check()
+  await prefs.locator('[name="compact"]').check()
+  await prefs.locator('[name="refresh"]').selectOption("0")
+  assert.equal(await page.evaluate(() => document.documentElement.matches(".contrast.compact")), true)
+  assert.deepEqual(await page.evaluate(() => JSON.parse(localStorage.getItem("opencomms.display"))), {
+    contrast: true,
+    compact: true,
+    refresh: 0,
+  })
+  await page.locator('[data-tab="diagnostics"]').click()
+  await page.locator("#copyDiag").waitFor()
+  await noPageOverflow(page, "high contrast diagnostics")
+  await page.screenshot({ path: ".verification/" + prefix + "-diagnostics.png" })
+  await page.locator('[data-tab="main"]').click()
+  assert.equal(await prefs.locator('[name="refresh"]').inputValue(), "0")
+  await prefs.getByRole("button", { name: "Restore defaults" }).click()
+  assert.equal(await page.evaluate(() => document.documentElement.matches(".contrast, .compact")), false)
+  assert.equal(await prefs.locator('[name="refresh"]').inputValue(), "2500")
+}
+
 async function projectMemoryWorkflow(page, orchestrator, prefix, completed) {
   const form = page.locator("#modalForm")
   const field = (key) => form.locator('[name="' + key + '"]')
@@ -780,6 +885,7 @@ try {
       .getByText("GUI application updates are unavailable on this surface.", { exact: true })
       .waitFor()
     assert.match(await page.locator("#updatesStatus").innerText(), /opencomms update.*CLI/)
+    await displayWorkflow(page, prefix)
     await page.locator('[data-tab="integrations"]').click()
     await page.locator(".integration-row").first().waitFor()
     const onboardingRows = await page.locator(".integration-row").allInnerTexts()
@@ -1050,6 +1156,7 @@ try {
     assert.ok((await page.evaluate(() => activityCursor)) > cursor)
     assert.ok((await page.evaluate(() => activityRows.length)) > count)
     assert.equal(await page.evaluate(() => new Set(activityRows.map((e) => e.seq)).size === activityRows.length), true)
+    await diagnosticsWorkflow(page, orchestrator, prefix, fixture)
     await page.locator('[data-nav="context"]').click()
     await page.locator("#addContext").click()
     await page.locator('#modalForm [name="title"]').fill(prefix + " finding")
@@ -1123,6 +1230,11 @@ try {
         "plan and cancel from filtered board with explicit confirmation",
         "task to Git workspace navigation",
         "pagination cursor refresh",
+        "persistent display preferences, manual refresh and default reset",
+        "pause display without interrupting project events",
+        "diagnostic severity, component, agent and correlation filtering",
+        "content-free export uses project-specific references",
+        "owner audit rejects and clears invalid confirmation",
         "context query refresh",
         "task scope, tag filters and conflict hints",
         "append-only revisions, verified references and history links",

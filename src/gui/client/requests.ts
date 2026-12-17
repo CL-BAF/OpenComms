@@ -183,8 +183,7 @@ var loadCapabilities = async function () {
   if (epoch !== projectEpoch || read !== capabilityRead) return x
   if (x.ok) {
     if (capabilityData.instance_id && capabilityData.instance_id !== x.data.instance_id) {
-      activityRows = []
-      activityCursor = 0
+      clearActivity()
     }
     capabilityData = x.data
     renderShell()

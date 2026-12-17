@@ -142,8 +142,6 @@ const routeUtilities = new Set(["settings", "settings-diagnostics"])
 async function display(route, manual) {
   if (renderedProject !== app.workspace?.project_epoch) {
     renderedProject = app.workspace?.project_epoch
-    activityRows = []
-    activityCursor = 0
     taskFilter = ""
     selectedSessionTab = "live"
     projectResets.forEach((reset) => reset())
