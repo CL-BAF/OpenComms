@@ -5,13 +5,26 @@ A handoff reserves a request ID, stages the new assignment in the task journal, 
 ## Operator procedure
 
 1. Stop competing activity if needed. Inspect the original project and task, both owners and both delivery histories. Keep the existing coordinator, memberships and project journals intact.
-2. Read `OrchestratorApi.getTask` as the local operator. Its `data.recovery` is null when no interrupted transfer remains. Otherwise it reports the handoff request ID, current task revision, source and target agents, both message IDs and the reason for each available decision. A read can already show the published assignment as queued while its final journal update is outstanding.
+2. Read `OrchestratorApi.getTask` as the local operator. Its `data.recovery` is null when no interrupted transfer remains. Otherwise it reports the handoff request ID, current task revision, source and target agents, both message IDs and the reason for each available decision. A read can already show the published assignment as queued while its final journal update is outstanding. Both sides of a checkpointed transfer stay on hold. A pending recovery descriptor takes precedence over the displayed queue state.
 3. Verify the evidence independently. Select only the available decision. If neither is available, keep the task on hold. A missing queue, an absent worker or a failed process does not establish that the work never ran.
 4. Confirm the decision once. Inspect the resulting owner, task history and handoff receipt. A stopped coordinator stays stopped. Existing queues remain unchanged. Once coordination is active, the normal controller can deliver the selected original or replacement assignment.
 
+## Operator controls
+
+- In **Tasks** in the browser or desktop console, open the task. Expand **Owners and delivery IDs** and review the recorded evidence. Choose **Review recovery** if available, verify both routes and select the confirmation checkbox before submitting.
+- In the terminal, open **Tasks** with `4`, inspect the selected task with `i` and use Tab to reach **Recovery**. Close the reader with Esc, open actions with `a` and look for **Restore previous owner** or **Confirm queued replacement**. The confirmation word is `recover`.
+- For the scriptable CLI, run the following against the same running project console. Replace each placeholder. Inspect `data.recovery` in the first response. Use the exact handoff request ID and revision displayed there. Choose only the decision marked `allowed`. Omit the second command entirely when neither decision is available.
+
+```text
+opencomms task show <task_id> --project <dir> --json
+opencomms task recover <task_id> --project <dir> --handoff-request <id> --revision <n> --decision <restore_previous|confirm_queued> --confirm --json
+```
+
+A delivery-level retry, rejection or acceptance after backup restoration does not release a staged transfer. It may invalidate the pristine queue proof for both choices. Preserve the state and original host evidence for manual reconciliation if this happens. A retry of an identical handoff request can retrieve a proven queued receipt with an on-hold message. It cannot approve recovery. Avoid starting work from a projected assignment while recovery is pending.
+
 ## Operator API
 
-The trusted operator boundary supplies `actor_id`. A peer cannot invoke recovery or provide an actor on the operator's behalf. Member-scoped `getTask` responses do not include the recovery descriptor. An authenticated transport request ID and an operation ID, when present, are distinct from the original handoff request ID.
+The console route is `POST /api/orchestrator/tasks/<task_id>/recover`. The equivalent named native command is `task_recover`. The trusted operator boundary supplies `actor_id`. A peer cannot invoke recovery or provide an actor on the operator's behalf. Member-scoped `getTask` responses do not include the recovery descriptor. An authenticated transport request ID and an operation ID, when present, are distinct from the original handoff request ID.
 
 ```ts
 await api.recoverTask(taskId, {
@@ -51,3 +64,9 @@ The initial multi-suite run exposed a context projection missing the queue snaps
 Isolated compilation used `node node_modules/typescript/bin/tsc -p tsconfig.test.json --outDir test/output/task-recovery/checks --pretty false`. Node 22.14.0 on Windows then ran 20 compiled test files with `--test-concurrency=3`, disposable profile directories, and host spawning and the wizard disabled. The final run passed **274/274** with no skips. This verifies local backend and fixture behavior. It supplies no authenticated provider, packaged desktop, or live operator-session evidence.
 
 The regression set under `test/unit/core` comprised `task-recovery.test.ts`, `managed-review.test.ts`, `managed-delivery.test.ts`, `review-runtime.test.ts`, `review-runtime-scheduling.test.ts`, `review-opencode.test.ts`, `runtime-ownership.test.ts`, `opencode-runtime.test.ts`, `opencode-owner-delivery.test.ts`, `linked-delivery-cleanup.test.ts`, `tasks.test.ts`, `review-board.test.ts`, `scheduling-workflows.test.ts`, `gui-upgrade.test.ts`, `review-channels.test.ts`, `review-context.test.ts`, `mcp-principal.test.ts`, `context-history.test.ts`, `context-transports.test.ts`, `orchestrator.test.ts`.
+
+### Interrupted publication under unrelated writes
+
+The independent Codex review reproduced eight failures across thirteen additional regression cases. Read projections reflected a queued replacement, and a subsequent unrelated plan could persist those projections without a decision, event or revision change. An idle worker could also deliver the proposed replacement first. Journal writers now retain the exact staged record. The scheduler reserves both owners, managed delivery holds both message IDs and ordinary task changes and owner replacement remain blocked. Only explicit reconciliation commits the pending decision. Existing uncheckpointed transfers retain the original publication evidence rules.
+
+The corrected Windows build passed 291/291 cases across 21 focused files with no skips. The new cases checked unrelated writes, missing correlation history, worker and operator transitions, a second handoff, concurrent plan and recovery, repeated identical requests, automatic fallback and managed ticks before and after confirmation. Synthetic managed handles recorded zero attempts during a hold and one acceptance on the confirmed route. Thirteen additional cases passed in the separate review. The review also checked nine pairs of repeated requests for unchanged journals and operation counts. These checks did not contact vendor sessions.

@@ -23,14 +23,18 @@ export interface ManagedDeliveryDeps {
   redact?: (detail: string) => string
 }
 
-// A handoff first journals the intent, then atomically replaces the
-// queue entry. While interrupted, the old message can still be pending.
-// Do not send it or consume an attempt until the transfer is reconciled.
+// A crash can leave either side of the atomic queue replacement pending.
+// Keep both on hold until recovery. Transfers without checkpoints retain
+// their legacy positive-publication handling for the new envelope.
 function suspendedMessages(journal: OrchestratorState) {
   const ids = new Set<string>()
-  for (const task of journal.tasks)
-    for (const transfer of task.reassignments ?? [])
-      if (transfer.dispatch_state === "dispatching" && transfer.from_message_id) ids.add(transfer.from_message_id)
+  for (const task of journal.tasks) {
+    for (const transfer of task.reassignments ?? []) {
+      if (transfer.dispatch_state !== "dispatching") continue
+      if (transfer.from_message_id) ids.add(transfer.from_message_id)
+      if (transfer.checkpoint && transfer.message_id) ids.add(transfer.message_id)
+    }
+  }
   return ids
 }
 

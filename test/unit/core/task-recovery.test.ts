@@ -13,6 +13,7 @@ import {
 import { StateStore, validateState } from "../../../src/core/store.js"
 import { backupDocument } from "../../../src/core/document.js"
 import { setCoordination } from "../../../src/orchestrator/channels.js"
+import { createManagedDelivery } from "../../../src/orchestrator/managed-delivery.js"
 import type { State } from "../../../src/core/types.js"
 import {
   OrchestratorStore,
@@ -495,6 +496,213 @@ test("a task without a persisted replacement checkpoint cannot be recovered from
     f.unchanged()
   }
 })
+
+type HandoffInspection = Inspection & { transitions: string[]; handoff: boolean }
+type Interrupted = Awaited<ReturnType<typeof interrupted>>
+
+function journalTask(f: Interrupted) {
+  const task = f.journal.load().tasks.find((t) => t.task_id === f.id)
+  assert.ok(task)
+  return task
+}
+
+function assertHeld(f: Interrupted, reviewed: Inspection["recovery"]) {
+  assert.deepEqual(journalTask(f), f.staged, "the exact staged checkpoint must survive")
+  const detail = ok<HandoffInspection>(f.api.getTask(f.id, true))
+  assert.deepEqual(detail.recovery, reviewed, "inspection must retain the pending decision")
+  assert.deepEqual(detail.transitions, [], "only recovery may change an interrupted handoff")
+  assert.equal(detail.handoff, false)
+  assert.equal(
+    f.journal.load().events.some((e) => e.type === "task_handoff_recovered" && e.task_id === f.id),
+    false,
+  )
+}
+
+for (const step of ["before", "published"] as const) {
+  const phase = step === "before" ? "before" : "after"
+  test(
+    "an unrelated plan and assignment preserve the exact handoff " + phase + " publication until explicit recovery",
+    async (t) => {
+      const f = await interrupted(t, step)
+      const reviewed = f.inspect(true)!
+      assert.equal(reviewed[step === "before" ? "restore_previous" : "confirm_queued"].allowed, true)
+      ok(await f.api.scheduler.plan({ channel: "build", description: "Unrelated plan." }))
+      assertHeld(f, reviewed)
+      f.unchanged()
+      ok(
+        await f.api.assignTask({
+          agent_id: f.source.id,
+          request_id: "other-assignment",
+          task: { channel: "build", title: "Other work", body: "Independent assignment." },
+        }),
+      )
+      assertHeld(f, reviewed)
+      const before = f.channels.load()
+      const result = ok<Recovery>(await f.api.recoverTask(f.id, f.body))
+      assert.equal(result.replayed, false)
+      assert.equal(result.reassignment.resolution?.decision, f.body.decision)
+      assert.equal(result.task.revision, f.staged.revision + 1)
+      assert.deepEqual(journalTask(f), result.task)
+      assert.equal(f.inspect(), null)
+      assert.deepEqual(f.channels.load(), before)
+    },
+  )
+
+  for (const action of ["worker report", "cancellation", "new handoff"] as const)
+    test("pending handoff " + phase + " publication blocks a " + action, async (t) => {
+      const f = await interrupted(t, step)
+      const reviewed = f.inspect(true)!
+      assert.equal(reviewed[step === "before" ? "restore_previous" : "confirm_queued"].allowed, true)
+      const revision = { expected_revision: f.staged.revision }
+      const result =
+        action === "new handoff"
+          ? await f.api.reassignTask(f.id, {
+              ...f.transfer,
+              ...revision,
+              agent_id: f.source.id,
+              request_id: "another",
+              handoff_confirmed: true,
+            })
+          : await f.api.transitionTask(f.id, {
+              ...revision,
+              actor_id: action === "worker report" ? f.target.id : "operator",
+              state: action === "worker report" ? "running" : "cancelled",
+            })
+      assert.equal(result.ok, false, action + " must not settle the pending handoff")
+      assertHeld(f, reviewed)
+      assert.equal(f.counts.journalWrites, f.before.journalWrites)
+      f.unchanged()
+    })
+}
+
+test("a missing publication correlation holds both decisions even across unrelated mutations", async (t) => {
+  const f = await interrupted(t, "published")
+  const point = f.receipt.checkpoint!
+  await f.channels.update((s) => {
+    const channel = s.channels.build!
+    channel.processed_correlations = channel.processed_correlations.filter((id) => id !== point.proposed_correlation_id)
+  })
+  const before = f.channels.load()
+  const reviewed = f.inspect(true)!
+  assert.equal(reviewed.restore_previous.allowed, false)
+  assert.equal(reviewed.confirm_queued.allowed, false)
+  assert.equal((await f.api.recoverTask(f.id, f.body)).ok, false)
+  ok(await f.api.scheduler.plan({ channel: "build", description: "Independent work." }))
+  assertHeld(f, reviewed)
+  assert.equal(
+    (
+      await f.api.transitionTask(f.id, {
+        actor_id: "operator",
+        expected_revision: f.staged.revision,
+        state: "cancelled",
+      })
+    ).ok,
+    false,
+  )
+  assert.equal((await f.api.recoverTask(f.id, f.body)).ok, false)
+  assertHeld(f, reviewed)
+  assert.equal(f.counts.sends, f.before.sends)
+  assert.deepEqual(f.channels.load(), before)
+})
+
+test("a concurrent plan cannot consume the operator's reviewed handoff receipt", async (t) => {
+  const f = await interrupted(t, "published")
+  const second = new OrchestratorApi({ ...f.deps })
+  const [planned, recovered] = await Promise.all([
+    second.scheduler.plan({ channel: "build", description: "New work in another coordinator." }),
+    f.api.recoverTask(f.id, f.body),
+  ])
+  ok(planned)
+  const confirmed = ok<Recovery>(recovered)
+  assert.equal(confirmed.resolution, "confirmed_queued")
+  assert.equal(confirmed.replayed, false)
+  const state = f.journal.load()
+  assert.equal(state.tasks.length, 2)
+  assert.equal(state.events.filter((e) => e.type === "task_handoff_recovered").length, 1)
+  assert.deepEqual(journalTask(f), confirmed.task)
+  f.unchanged()
+})
+
+test("automatic fallback cannot supersede a published handoff awaiting operator recovery", async (t) => {
+  const f = await interrupted(t, "published", "scheduled")
+  await f.journal.update((s) => {
+    s.agents[0]!.status = "idle"
+    s.agents[0]!.last_heartbeat = Date.now()
+    s.agents[1]!.status = "stale"
+  })
+  const reviewed = f.inspect(true)!
+  assert.equal(reviewed.confirm_queued.allowed, true, reviewed.confirm_queued.reason)
+  const status = ok<{ ready: { task_id: string }[] }>(f.api.scheduler.status())
+  assert.equal(
+    status.ready.some((entry) => entry.task_id === f.id),
+    false,
+  )
+  assert.deepEqual(ok<{ assignments: unknown[] }>(await f.api.scheduler.schedule()).assignments, [])
+  assertHeld(f, reviewed)
+  f.unchanged()
+})
+
+for (const step of ["before", "published"] as const) {
+  const phase = step === "before" ? "before" : "after"
+  test(
+    "managed delivery waits for recovery " + phase + " publication and accepts exactly one selected envelope",
+    async (t) => {
+      const f = await interrupted(t, step)
+      const selected = step === "before" ? f.original : f.staged
+      const id = selected.message_id!
+      const view = f.inspect(true)!
+      const accepted: { agent: string; body: string }[] = []
+      const controller = createManagedDelivery({
+        store: f.channels,
+        orchestrator: f.journal,
+        changed() {},
+        runtime: () => ({
+          host: "opencode",
+          runtime: "opencode",
+          detect: () => ({ available: true }),
+          create: async () => {
+            throw new Error("No runtime creation in this fixture.")
+          },
+          shutdownNode: async () => {},
+          resume: async (agent) => ({
+            ok: true,
+            handle: {
+              status: async () => ({ status: "idle" }),
+              deliver: async (body) => {
+                accepted.push({ agent: agent.id, body })
+                return "delivered"
+              },
+              abort: async () => {},
+              stop: async () => {},
+            },
+          }),
+        }),
+      })
+      try {
+        await controller.tick()
+        await controller.tick()
+        assert.equal(accepted.length, 0)
+        const pending = f.channels.load().messages[id]!
+        assert.equal(pending.attempts, 0)
+        assert.equal(pending.delivery_status, "pending")
+        assertHeld(f, view)
+        const result = ok<Recovery>(await f.api.recoverTask(f.id, f.body))
+        assert.equal(result.task.message_id, id)
+        await controller.tick()
+        await controller.tick()
+        assert.equal(accepted.length, 1)
+        assert.equal(accepted[0]!.agent, selected.owner)
+        assert.ok(accepted[0]!.body.includes(f.id))
+        const after = f.channels.load()
+        assert.equal(after.messages[id]?.attempts, 1)
+        assert.equal(after.messages[id]?.delivery_status, "delivered")
+        assert.deepEqual(after.delivered_to[id], [selected.recipient_session_id])
+      } finally {
+        await controller.shutdown()
+      }
+    },
+  )
+}
 
 test("only a local operator confirming the exact handoff revision may decide, and peers have no recovery descriptor", async (t) => {
   const f = await interrupted(t, "published")

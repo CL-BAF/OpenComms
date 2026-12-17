@@ -14,7 +14,7 @@ import { managedCapabilities, requiredCapabilityIssue } from "./managed-capabili
 import {
   MAX_TASKS,
   MAX_TASK_REASSIGNMENTS,
-  taskViews,
+  journalTasks,
   taskRecipient,
   unattemptedAssignment,
   hasDeliveryDecision,
@@ -720,7 +720,7 @@ export function createScheduler(deps: SchedulerDeps) {
   const clock = deps.now ?? Date.now
   function snapshot(state = deps.loadOrchestrator()) {
     const engine = deps.loadChannelEngineState()
-    state.tasks = taskViews(state.tasks, engine.messages, state.agents, state.local_node_id, engine)
+    state.tasks = journalTasks(state, engine)
     return { state, engine }
   }
   const write = async (fn: () => ApiResult): Promise<ApiResult> => {

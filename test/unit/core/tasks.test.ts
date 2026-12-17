@@ -646,7 +646,12 @@ test("handoff recovery after persisted queue but interrupted final save uses its
     assert.equal(recovered.execution_state, "assigned")
     assert.equal(recovered.reassignments![0]!.dispatch_state, "sent")
     assert.equal(recovered.blocker, null)
-    assert.ok((await f.api.reassignTask(id, request)).ok)
+    const before = f.store.load()
+    const replay = await f.api.reassignTask(id, request)
+    assert.ok(replay.ok, replay.message)
+    assert.match(replay.message, /on hold for operator recovery/i)
+    assert.equal((replay.data as { replayed: boolean }).replayed, true)
+    assert.deepEqual(f.store.load(), before)
     assert.equal(f.sends(), 2)
   } finally {
     f.cleanup()

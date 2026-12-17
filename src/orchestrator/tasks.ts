@@ -1030,6 +1030,13 @@ function publishedHandoff(
     : queueHasExactly(engine, message.message_id, null)
 }
 
+/** A queue snapshot can prove publication for readers. A writer must keep
+ * the exact staged record, including its digest and prior ownership, until
+ * the operator decision is committed. Never persist a read projection. */
+export function journalTasks(state: OrchestratorState, engine: TaskEngineSnapshot): TaskRecord[] {
+  return taskViews(state.tasks ?? [], engine.messages, state.agents, state.local_node_id, engine, "journal")
+}
+
 /** Legacy acknowledgement carries no evidence about execution. Never mark it complete. */
 export function taskViews(
   stored: readonly TaskRecord[],
@@ -1037,6 +1044,7 @@ export function taskViews(
   agents: readonly { id: string; member_id?: string; host_session_id: string | null }[],
   localNodeId?: string,
   engine?: TaskEngineSnapshot,
+  projection: "read" | "journal" = "read",
 ): TaskRecord[] {
   const tasks = stored.map((t) => structuredClone(t))
   const byId = new Map(tasks.map((t) => [t.task_id, t]))
@@ -1100,6 +1108,7 @@ export function taskViews(
       tasks.push(task)
       byId.set(taskId, task)
     }
+    if (projection === "journal" && task.reassignments?.some((r) => r.checkpoint)) continue
     // A marker cannot replace the durable recipient/owner of a task.
     if (task.recipient_session_id !== msg.recipient_session_id || task.message_id !== msg.message_id) continue
     if (task.channel_id !== undefined && task.channel_id !== msg.channel_id) continue
