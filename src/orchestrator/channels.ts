@@ -1,6 +1,7 @@
 /** The operator controls the project. Peer and plugin calls use their narrower
  * identity-scoped APIs. All writes use the same project lock and engine. */
-import { MAX_MEMBERS_CEILING } from "../core/types.js"
+import { createHash } from "node:crypto"
+import { MAX_MEMBERS_CEILING, type Channel } from "../core/types.js"
 import { managedAgentIssue } from "./runtime.js"
 import type { ApiResult } from "./api.js"
 import type { OrchestratorStore } from "./state.js"
@@ -14,6 +15,7 @@ import {
   commitSessionSave,
   deleteSession,
   editLinkedRole,
+  handoverRecipient,
   normalizeChannelName,
   removeMemberAsOperator,
   resolveUncertainDelivery,
@@ -30,17 +32,41 @@ function active(state: State, key: string) {
   return Object.hasOwn(state.channels, key) ? state.channels[key] : undefined
 }
 
+/** Optimistic guard for a reviewed roster. An ID alone can be re-used by a new
+ * native session. Ignore message traffic while an operator is composing. */
+export function rosterRevision(channel: Channel): string {
+  return createHash("sha256")
+    .update(
+      JSON.stringify([
+        channel.id,
+        channel.members.map((m) => [handoverRecipient(m), m.role, m.delivery_mode, m.stale]),
+      ]),
+    )
+    .digest("hex")
+}
+
 export function channelOperations(store: StateStore, archives: ArchiveStore, orchestrator: OrchestratorStore) {
   async function write(args: Args, mutate: (state: State, channel: string) => ApiResult) {
     return store.withLock(() => {
       const state = store.load()
       if (state.recovery_required) return fail("Restore a verified state backup before editing the project.")
       const channel = name(args)
+      if (args.name !== undefined && args.channel !== undefined && args.name !== args.channel)
+        return fail("Conflicting channel targets.")
+      if (args.expected_lifecycle !== undefined) {
+        if (!args.channel_id || args.expected_lifecycle !== (active(state, channel) ? "active" : "saved"))
+          return fail("The channel lifecycle changed. Review the current channel or saved archive before continuing.")
+      }
       if (args.channel_id !== undefined) {
         const live = active(state, channel)
         const actual = live?.id ?? (archives.get(channel) ?? archives.findByName(channel))?.channel_id
         if (!actual || args.channel_id !== actual)
           return fail("Channel identity changed. Refresh and verify the current members.")
+      }
+      if (args.expected_roster !== undefined) {
+        const live = active(state, channel)
+        if (!live || !args.channel_id || args.expected_roster !== rosterRevision(live))
+          return fail("The roster changed. Refresh and review the members and their host sessions before continuing.")
       }
       const recovered = recoverAbandonedDeliveries(state)
       if (recovered.length) store.save(state)
@@ -168,6 +194,18 @@ export function channelOperations(store: StateStore, archives: ArchiveStore, orc
           return fail("broadcast must be boolean.")
         if (body.broadcast === true ? body.to !== undefined : !live.members.some((m) => m.session_id === body.to))
           return fail("Choose one exact member ID or explicitly select broadcast.")
+        // A roster may change while the operator is reading a broadcast preview.
+        if (body.expected_recipients !== undefined) {
+          const expected = body.expected_recipients
+          const current = live.members.filter((m) => !m.stale).map((m) => m.session_id)
+          if (
+            body.broadcast !== true ||
+            !Array.isArray(expected) ||
+            current.length !== expected.length ||
+            current.some((id) => !expected.includes(id))
+          )
+            return fail("The recipients changed. Review the current roster before broadcasting.")
+        }
         if (body.reply_to !== undefined && typeof body.reply_to !== "string")
           return fail("Use the original message ID.")
         if (
@@ -186,13 +224,18 @@ export function channelOperations(store: StateStore, archives: ArchiveStore, orc
         })
       }),
     deliveryResolve: (body: Args) =>
-      write(body, (state) =>
-        resolveUncertainDelivery(state, {
-          message_id: text(body.message_id),
+      write(body, (state) => {
+        const id = text(body.message_id)
+        if (body.channel_id !== undefined && state.messages[id]?.channel_id !== body.channel_id)
+          return fail("Delivery belongs to a different channel. Refresh the timeline.")
+        if (body.expected_attempts !== undefined && state.messages[id]?.attempts !== body.expected_attempts)
+          return fail("The delivery attempt changed. Verify the latest host outcome before deciding.")
+        return resolveUncertainDelivery(state, {
+          message_id: id,
           decision: body.decision as "accepted" | "retry" | "reject",
           confirm: body.confirm === true,
-        }),
-      ),
+        })
+      }),
     memberRole: (body: Args) =>
       write(body, (state, channel) =>
         editLinkedRole(state, {
@@ -226,7 +269,8 @@ export function channelOperations(store: StateStore, archives: ArchiveStore, orc
     sessionResume: (body: Args) =>
       write(body, (state, channel) => {
         const archive = archives.get(channel) ?? archives.findByName(channel)
-        if (!archive) return fail("No saved session matches this selection.")
+        if (!archive || (body.channel_id !== undefined && archive.channel_id !== body.channel_id))
+          return fail("No saved session matches this selection. Review the archive ID.")
         return resumeSession(state, {
           archive,
           new_name: text(body.new_name) || null,
@@ -255,7 +299,9 @@ export function channelOperations(store: StateStore, archives: ArchiveStore, orc
           return { ok: true, message: "Live session deleted." }
         }
         const archive = archives.get(id) ?? archives.findByName(id)
-        return archive && archives.delete(archive.channel_id)
+        return archive &&
+          (body.channel_id === undefined || archive.channel_id === body.channel_id) &&
+          archives.delete(archive.channel_id)
           ? { ok: true, message: "Saved session deleted." }
           : fail("Archive unavailable.")
       }),

@@ -42,7 +42,7 @@ import {
 import { createManagedDelivery } from "../orchestrator/managed-delivery.js"
 import type { ApiResult } from "../orchestrator/api.js"
 import { dispatchBridgeCommand, type BridgeCoreDeps } from "../orchestrator/bridge.js"
-import { channelOperations, setCoordination } from "../orchestrator/channels.js"
+import { channelOperations, rosterRevision, setCoordination } from "../orchestrator/channels.js"
 import { diagnosticExport, logDiagnostic } from "../core/diagnostics.js"
 import { consoleProof, newConsoleKey, validateClient, requestObject } from "./access.js"
 import { managedAgentIssue } from "../orchestrator/runtime.js"
@@ -415,6 +415,7 @@ export function startGuiServer(deps: GuiDeps): Promise<GuiServerHandle> {
       .map((c) => ({
         id: c.id,
         channel_id: c.id,
+        roster_revision: rosterRevision(c),
         name: c.name,
         worktree: c.worktree,
         rate_limit: c.rate_limit,
@@ -558,10 +559,12 @@ export function startGuiServer(deps: GuiDeps): Promise<GuiServerHandle> {
     }
   }
 
-  const sessionDetailPayload = (name: string): ApiResult => {
+  const sessionDetailPayload = (name: string, channelId?: string): ApiResult => {
     const state = load()
     const key = normalizeChannelName(name)
     const live = Object.hasOwn(state.channels, key) ? state.channels[key] : undefined
+    if (live && channelId && live.id !== channelId)
+      return { ok: false, message: "Channel identity changed. Review the current roster before continuing." }
     const parent = live?.parent_channel_id ? archives?.get(live.parent_channel_id) : null
     if (live)
       return {
@@ -569,6 +572,7 @@ export function startGuiServer(deps: GuiDeps): Promise<GuiServerHandle> {
         message: "ok",
         data: {
           ...live,
+          roster_revision: rosterRevision(live),
           compact_context: parent ? buildArchiveContext(parent, live.name) : undefined,
           agents: live.members.map((member) => ({
             ...member,
@@ -584,13 +588,16 @@ export function startGuiServer(deps: GuiDeps): Promise<GuiServerHandle> {
           })),
         },
       }
-    const archive = archives?.findByName(name) ?? archives?.get(name)
-    if (archive)
+    const archive = archives?.get(name) ?? archives?.findByName(name)
+    if (archive && (!channelId || archive.channel_id === channelId)) {
+      // Scoped callers page history separately, keeping the roster within the native frame limit.
+      const { messages, ...summary } = archive
       return {
         ok: true,
         message: "ok",
         data: {
-          ...archive,
+          ...summary,
+          ...(!channelId ? { messages } : {}),
           lifecycle: "saved",
           compact_context: buildArchiveContext(archive, archive.name),
           agents: archive.members.map((member) => ({
@@ -600,6 +607,7 @@ export function startGuiServer(deps: GuiDeps): Promise<GuiServerHandle> {
           })),
         },
       }
+    }
     return { ok: false, message: `No live or archived session matches "${name}".` }
   }
 

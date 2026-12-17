@@ -1136,6 +1136,16 @@ function enqueueMessage(state: State, input: SendInput, senderSessionId: string,
   if (input.reply_to) {
     const parent = state.messages[input.reply_to]
     if (!parent || parent.channel_id !== channel.id) return fail("The reply target does not exist on this channel.")
+    if (operator) {
+      const original = parent.operator_origin ? parent.recipient_session_id : parent.sender_session_id
+      const endpoint = parent.operator_origin ? parent.delivery_recipient : parent.sender_endpoint
+      if (parent.message_type === "system" || input.broadcast || input.to !== original || recipients.length !== 1)
+        return fail("Reply only to the original member. Start a new message for a different recipient or broadcast.")
+      if (endpoint !== handoverRecipient(recipients[0]!))
+        return fail(
+          "The original member's host identity changed or is unknown. Verify the roster and start a new message.",
+        )
+    }
     {
       correlationId = parent.correlation_id
       hopCount = parent.hop_count + 1

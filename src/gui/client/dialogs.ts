@@ -242,20 +242,26 @@ var openNewModal = function () {
       }
       closeModal()
       toast(x.message)
-      renderSessions()
+      selectedSessionTab = "live"
+      renderRoute("sessions")
     },
   )
   $("#sessionName").focus()
 }
-var openSaveModal = function (name) {
+var openSaveModal = function (name, channel_id, expected_roster) {
   modal(
     "Save session",
-    '<p class="settings-note">Save ends the live session and writes an archive containing the description, final roster, structured summary and retained OpenComms messages. Save is not Delete; the archive remains available to resume.</p><div class="field"><label for="saveSummary">Structured summary</label><textarea id="saveSummary" name="summary" maxlength="2000" placeholder="Purpose, decisions, completed work, known issues…"></textarea></div><p class="form-error"></p>',
+    '<p class="settings-note">Save ends the live session and writes an archive containing the description, final roster, structured summary and retained OpenComms messages. You can resume from this archive later.</p><div class="field"><label for="saveSummary">Structured summary</label><textarea id="saveSummary" name="summary" maxlength="2000" placeholder="Purpose, decisions, completed work, known issues…"></textarea></div><p class="form-error"></p>',
     "Save session",
     async function (fd) {
       var x = await api("/api/sessions/" + encodeURIComponent(name) + "/save", {
         method: "POST",
-        body: JSON.stringify({ summary: String(fd.get("summary") || "") }),
+        body: JSON.stringify({
+          channel_id,
+          expected_roster,
+          expected_lifecycle: "active",
+          summary: String(fd.get("summary") || ""),
+        }),
       })
       if (!x.ok) {
         formError(x.message)
@@ -268,7 +274,7 @@ var openSaveModal = function (name) {
     },
   )
 }
-var openResumeModal = function (name, summary) {
+var openResumeModal = function (name, summary, channel_id) {
   modal(
     "Resume saved session",
     '<p class="settings-note">Resume creates a new active OpenComms session linked to the saved archive. It does not reopen or create any provider-native session.</p><div class="notice">Source archive: <strong>' +
@@ -283,9 +289,9 @@ var openResumeModal = function (name, summary) {
         formError("Use letters, digits, hyphens and underscores only.")
         return
       }
-      var x = await api("/api/sessions/" + encodeURIComponent(name) + "/resume", {
+      var x = await api("/api/sessions/" + encodeURIComponent(channel_id || name) + "/resume", {
         method: "POST",
-        body: JSON.stringify({ new_name: newName }),
+        body: JSON.stringify({ channel_id, expected_lifecycle: "saved", new_name: newName }),
       })
       if (!x.ok) {
         formError(x.message)
@@ -298,7 +304,7 @@ var openResumeModal = function (name, summary) {
     },
   )
 }
-var openDeleteModal = function (name, saved) {
+var openDeleteModal = function (name, saved, channel_id, expected_roster) {
   modal(
     "Delete session",
     '<p class="settings-note">This permanently removes the ' +
@@ -306,9 +312,14 @@ var openDeleteModal = function (name, saved) {
       '. It does not terminate, delete or alter any native provider process.</p><div class="notice" style="border-color:var(--bad)">This action cannot be undone and the session will no longer provide future context.</div><p class="form-error"></p>',
     "Delete permanently",
     async function () {
-      var x = await api("/api/sessions/" + encodeURIComponent(name), {
+      var x = await api("/api/sessions/" + encodeURIComponent(saved ? channel_id : name), {
         method: "DELETE",
-        body: JSON.stringify({ confirm: true }),
+        body: JSON.stringify({
+          channel_id,
+          expected_roster,
+          expected_lifecycle: saved ? "saved" : "active",
+          confirm: true,
+        }),
       })
       if (!x.ok) {
         formError(x.message)
@@ -321,7 +332,7 @@ var openDeleteModal = function (name, saved) {
     },
   )
 }
-var openRemoveModal = function (name, id, role) {
+var openRemoveModal = function (name, id, role, channel_id, expected_roster) {
   modal(
     "Remove agent",
     '<p class="settings-note">Remove <strong>' +
@@ -333,7 +344,13 @@ var openRemoveModal = function (name, id, role) {
     async function () {
       var x = await api("/api/sessions/" + encodeURIComponent(name) + "/members/remove", {
         method: "POST",
-        body: JSON.stringify({ target_session_id: id, confirm: true }),
+        body: JSON.stringify({
+          channel_id,
+          expected_roster,
+          expected_lifecycle: "active",
+          target_session_id: id,
+          confirm: true,
+        }),
       })
       if (!x.ok) {
         formError(x.message)

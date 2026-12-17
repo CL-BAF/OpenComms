@@ -17,7 +17,7 @@ const routes = {
   "workspace changes": ["/api/workspace/changes", ""],
   "message list": ["", "channel search limit before-id"],
   "message send": ["", "channel to broadcast text file reply-to"],
-  "message resolve": ["", "id decision confirm"],
+  "message resolve": ["", "id decision confirm attempts"],
 } as const
 
 type Command = keyof typeof routes
@@ -100,6 +100,7 @@ export async function runOperation(argv: string[]) {
       } else {
         if (!!args.to === !!args.broadcast || !!args.text === !!args.file)
           return invalid("Choose --to <member> or --broadcast, and --text or --file.")
+        if (args.broadcast && args["reply-to"]) return invalid("Choose a single original recipient for a reply.")
         let content = args.text
         try {
           if (args.file) content = readCliText(args.file)
@@ -121,7 +122,13 @@ export async function runOperation(argv: string[]) {
           "Verify delivery with the host first. Provide --id <message> --decision accepted|retry|reject --confirm.",
         )
       path = "/api/deliveries/" + args.id + "/resolve"
-      body = { confirm: true, decision: args.decision }
+      if (args.attempts && !/^(0|[1-9][0-9]{0,5})$/.test(args.attempts))
+        return invalid("Use the attempt count from message list.")
+      body = {
+        confirm: true,
+        decision: args.decision,
+        ...(args.attempts ? { expected_attempts: Number(args.attempts) } : {}),
+      }
       break
     }
   }

@@ -7,7 +7,7 @@ import { pathToFileURL } from "node:url"
 import { startGuiServer } from "../dist/gui/server.js"
 import { OrchestratorStore, newAgentId, pushEvent } from "../dist/orchestrator/state.js"
 import { StateStore } from "../dist/core/store.js"
-import { joinChannel } from "../dist/core/engine.js"
+import { joinChannel, sendMessage } from "../dist/core/engine.js"
 import { dispatchBridgeCommand } from "../dist/orchestrator/bridge.js"
 import { VERSION } from "../dist/version.js"
 
@@ -99,6 +99,106 @@ async function refresh(page) {
   })
 }
 
+async function noPageOverflow(page, label) {
+  const report = await page.evaluate(() => ({
+    document: document.documentElement.scrollWidth,
+    viewport: window.innerWidth,
+  }))
+  assert.ok(report.document <= report.viewport + 1, label + " overflow " + JSON.stringify(report))
+}
+async function channelWorkflow(page, store, channel, fixture, prefix) {
+  const { sessions } = fixture
+  const peerText = "Peer fixture <strong>Check the build</strong> & preserve the summary"
+  await store.update((s) => {
+    const sent = sendMessage(s, { channel, to: sessions[2], content: peerText }, sessions[0])
+    assert.ok(sent.ok, sent.message)
+  })
+  await page.locator('[data-nav="sessions"]').click()
+  await page.locator('[data-open="' + channel + '"]').click()
+  await page.getByText(peerText, { exact: true }).waitFor()
+  const row = page.locator("article.message").filter({ hasText: peerText })
+  assert.equal(await row.locator(".message-body strong").count(), 0)
+  assert.match(await row.innerText(), /Untrusted peer/i)
+  await page.locator("#channelLimits").click()
+  await page.locator('#modalForm [name="max_hops"]').fill("12")
+  await page.getByRole("button", { name: "Update limits", exact: true }).click()
+  await page.locator("#modalForm").waitFor({ state: "detached" })
+  assert.equal(store.load().channels[channel].max_hops, 12)
+  await page.locator('[data-role-index="0"]').click()
+  await page.locator("#roleName").fill("Release lead")
+  await page.getByRole("button", { name: "Save role", exact: true }).click()
+  await page.locator("#modalForm").waitFor({ state: "detached" })
+  assert.equal(store.load().channels[channel].members[0].role, "Release lead")
+  await page.locator("#pauseBtn").click()
+  await page.getByRole("button", { name: "Resume", exact: true }).waitFor()
+  assert.equal(await page.locator("#sendMessage").count(), 0)
+  await page.locator("#pauseBtn").click()
+  await page.locator("#messageBody").waitFor()
+  const replyContent = "I will verify the build outputs for " + prefix
+  await row.getByRole("button", { name: "Reply", exact: true }).click()
+  assert.equal(await page.locator("#messageTarget").inputValue(), "member:" + sessions[0])
+  await page.locator("#messageBody").fill(replyContent)
+  await page.locator("#refreshBtn").click()
+  await page.waitForFunction(() => !refreshQueued)
+  assert.equal(await page.locator("#messageBody").inputValue(), replyContent)
+  await page.locator("#sendMessage").click()
+  await page.getByText(replyContent, { exact: true }).waitFor()
+  const current = Object.values(store.load().messages).filter((m) => m.channel_id === store.load().channels[channel].id)
+  const received = current.find((m) => m.content === replyContent),
+    parent = current.find((m) => m.content === peerText)
+  assert.equal(received.operator_origin, true)
+  assert.equal(received.reply_to, parent.message_id)
+  assert.equal(received.correlation_id, parent.correlation_id)
+  assert.equal(received.recipient_session_id, sessions[0])
+  assert.equal(received.delivery_status, "pending")
+  const broadcast = "Review the release checklist for " + prefix
+  await page.locator("#messageTarget").selectOption("broadcast")
+  await page.locator("#messageBody").fill(broadcast)
+  await page.locator("#sendMessage").click()
+  await page.locator("#modalForm .target-list").waitFor()
+  assert.equal(Object.values(store.load().messages).filter((m) => m.content === broadcast).length, 0)
+  const broadcastButton = page.locator("#modalForm").getByRole("button", { name: "Broadcast", exact: true })
+  // A concurrent operator can edit a role without changing the member IDs.
+  await store.update((s) => {
+    s.channels[channel].members[2].role = "Verification"
+  })
+  await broadcastButton.click()
+  await page.locator("#modalForm .form-error").filter({ hasText: "roster changed" }).waitFor()
+  assert.equal(Object.values(store.load().messages).filter((m) => m.content === broadcast).length, 0)
+  await page.locator("#modalCancel").click()
+  await page.locator("#refreshBtn").click()
+  await page.waitForFunction(() => !refreshQueued && document.querySelector("#messageTarget")?.value === "")
+  assert.equal(await page.locator("#messageBody").inputValue(), broadcast)
+  await page.locator("#messageTarget").selectOption("broadcast")
+  await page.locator("#sendMessage").click()
+  await page.locator("#modalForm .target-list").filter({ hasText: "Verification" }).waitFor()
+  await broadcastButton.click()
+  await page.locator("#modalForm").waitFor({ state: "detached" })
+  await page.getByText(broadcast, { exact: true }).nth(2).waitFor()
+  const copies = Object.values(store.load().messages).filter((m) => m.content === broadcast)
+  assert.equal(copies.length, 3)
+  assert.deepEqual(copies.map((m) => m.recipient_session_id).sort(), sessions.slice().sort())
+  assert.equal(new Set(copies.map((m) => m.correlation_id)).size, 1)
+  await page.locator("#messageQuery").fill(parent.correlation_id)
+  await page.locator("#messageQuery").press("Enter")
+  await page.locator("#clearSearch").waitFor()
+  assert.equal(await page.locator("article.message").count(), 2)
+  await page.locator("article.message").first().locator("summary").click()
+  await noPageOverflow(page, "channel")
+  await page.screenshot({ path: ".verification/" + prefix + "-timeline.png", fullPage: true })
+  await page.setViewportSize({ width: 382, height: 800 })
+  await noPageOverflow(page, "mobile channel")
+  await page.screenshot({ path: ".verification/" + prefix + "-mobile-channel.png", fullPage: true })
+  await page.locator("#navToggle").click()
+  await page.locator("#projectBtn").waitFor()
+  await page.keyboard.press("Escape")
+  assert.equal(await page.locator("#navToggle").getAttribute("aria-expanded"), "false")
+  await page.setViewportSize({ width: 1400, height: 900 })
+  await page.keyboard.press("Control+k")
+  await page.locator("#commandSearch").fill("Channels")
+  await page.locator("#commandSearch").press("Enter")
+  await page.locator("#newBtnInline").waitFor()
+}
 async function transitionTask(page, state, fill) {
   await page.locator("#taskUpdate").click()
   await page.locator('#modalForm [name="state"]').selectOption(state)
@@ -400,6 +500,7 @@ try {
     await page.locator("#taskBack").click()
     await page.locator("#taskSearch").waitFor()
     assert.equal(await page.locator('#taskSearch input[name="query"]').inputValue(), taskTitle)
+    await channelWorkflow(page, store, channel, fixture, prefix)
     await orchestrator.withLock(() => {
       const state = orchestrator.load()
       for (let i = 0; i < 130; i++)
@@ -487,6 +588,14 @@ try {
         "unverified completion rejected",
         "criterion evidence and independent review completion",
         "task filter and detail refresh",
+        "limits, linked roles and channel pause",
+        "escaped peer content and untrusted labeling",
+        "draft retained across manual refresh",
+        "targeted reply retains provenance and correlation",
+        "concurrent roster edits invalidate review and preserve text",
+        "broadcast requires review and creates one envelope per member",
+        "timeline search and details",
+        "channel mobile layout and keyboard palette",
         "pagination cursor refresh",
         "context query refresh",
         "emergency pause",

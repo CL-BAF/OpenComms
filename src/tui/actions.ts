@@ -132,7 +132,12 @@ function channelActions(scope: Scope, channel: Field | undefined, join: Action):
             decision === "retry"
               ? "The receiver may already have acted. A retry can duplicate work."
               : "Reconcile the message with the receiving host first.",
-          args: () => ({ message_id: row.message_id, decision, confirm: true }),
+          args: () => ({
+            message_id: row.message_id,
+            decision,
+            confirm: true,
+            ...(typeof row.attempts === "number" ? { expected_attempts: row.attempts } : {}),
+          }),
         })
       }
     }
@@ -156,7 +161,12 @@ function channelActions(scope: Scope, channel: Field | undefined, join: Action):
           title: "Restore archive",
           command: "session_resume",
           fields: [input("new_name", "New channel name", true)],
-          args: (values) => ({ name: row.channel_id, ...values }),
+          args: (values) => ({
+            name: row.channel_id,
+            channel_id: row.channel_id,
+            expected_lifecycle: "saved",
+            ...values,
+          }),
           warning: "Creates a fresh channel. Members must rejoin.",
         },
       )
@@ -208,7 +218,8 @@ function channelActions(scope: Scope, channel: Field | undefined, join: Action):
         key: "b",
         command: "message_send",
         fields: [input("content", "Message")],
-        warning: "This sends to every eligible channel member.",
+        warning: "Broadcast to " + ids.length + " active members. Confirm the roster before sending.",
+        review: ids,
         args: (values) => ({ channel: name, broadcast: true, ...values }),
       },
     )

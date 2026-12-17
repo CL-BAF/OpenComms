@@ -8,6 +8,7 @@ import { ACCESS_SCRIPT } from "./transport.js"
 import { drawIcon, brand, paths } from "./graphics.js"
 import { FORMS } from "./client/layout-forms.js"
 import { RESPONSIVE } from "./client/layout-responsive.js"
+import { CHANNEL_STYLES } from "./client/layout-channels.js"
 import { THEME } from "./client/theme.js"
 import { REQUESTS } from "./client/requests.js"
 import { DIALOGS } from "./client/dialogs.js"
@@ -18,6 +19,7 @@ import { NODES } from "./client/nodes.js"
 import { OVERVIEW } from "./client/overview.js"
 import { ROSTER } from "./client/roster.js"
 import { SETTINGS } from "./client/settings.js"
+import { TIMELINE } from "./client/timeline.js"
 import { SHELL } from "./client/shell.js"
 import { PLANNING } from "./client/planning.js"
 import { WORKSPACE } from "./client/workspace.js"
@@ -89,6 +91,7 @@ const client = [
   SETTINGS,
   PLANNING,
   WORKSPACE,
+  TIMELINE,
   SHELL,
   "consoleLink.connect()",
 ].join(";\n")
@@ -101,7 +104,7 @@ export const GUI_HTML = String.raw`<!doctype html>
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <meta name="color-scheme" content="dark">
 <title>OpenComms</title>
-<style>${THEME}${FORMS}${RESPONSIVE}</style>
+<style>${THEME}${FORMS}${CHANNEL_STYLES}${RESPONSIVE}</style>
 </head>
 <body>
 <a href="#view" class="skip-link">Skip to content</a>

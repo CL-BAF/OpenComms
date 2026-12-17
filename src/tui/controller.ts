@@ -353,6 +353,10 @@ export class TuiController {
         (this.detail.name === name ? this.detail.id : undefined)
       if (!live || !id) throw new Error("Channel identity unavailable. Refresh before continuing.")
       args.channel_id = id
+      if (live.roster_revision && action.command !== "agent_link") {
+        args.expected_lifecycle = "active"
+        args.expected_roster = live.roster_revision
+      }
     }
     if (action.command && readCommands.has(action.command)) {
       this.modal = undefined

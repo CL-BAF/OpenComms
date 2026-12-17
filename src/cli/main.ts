@@ -783,7 +783,7 @@ export function runCli(argv: string[]): CliResult {
           "  opencomms workspace changes [--project <dir>] [--json]",
           "  opencomms message list --channel <name> [--search <text>] [--limit <n>]",
           "  opencomms message send --channel <name> (--to <member> | --broadcast) (--text <message> | --file <file>)",
-          "  opencomms message resolve --id <message> --decision accepted|retry|reject --confirm",
+          "  opencomms message resolve --id <message> --decision accepted|retry|reject --confirm [--attempts <count>]",
           "  opencomms members remove <channel> <member> --confirm [--project <dir>] [--json]",
           "  opencomms gui [--project <dir>] [--port <port>] [--server]  # embedded HTML console",
           "  opencomms bridge [--project <dir>]  # native GUI stdio sidecar",

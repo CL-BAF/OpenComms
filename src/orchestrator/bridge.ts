@@ -110,7 +110,7 @@ export interface BridgeDeps {
   guiReads: {
     sessions: () => ApiResult
     sessionMembers: (name: string) => ApiResult
-    sessionDetail?: (name: string) => ApiResult
+    sessionDetail?: (name: string, channelId?: string) => ApiResult
     sessionJoinCommand?: (name: string, host: string, role: string) => ApiResult
     capabilities?: () => ApiResult
     workspaceState: () => ApiResult
@@ -307,7 +307,10 @@ async function dispatchResolvedCommand(deps: BridgeCoreDeps, req: BridgeRequest)
     case "session_detail": {
       const name = stringArg(req.args, "name")
       if (!name) return invalid("session_detail requires args.name")
-      return deps.guiReads.sessionDetail?.(name) ?? unavailable("session_detail")
+      return (
+        deps.guiReads.sessionDetail?.(name, stringArg(req.args, "channel_id") || undefined) ??
+        unavailable("session_detail")
+      )
     }
     case "session_join_command": {
       const name = stringArg(req.args, "name")
@@ -323,7 +326,10 @@ async function dispatchResolvedCommand(deps: BridgeCoreDeps, req: BridgeRequest)
     case "session_members": {
       const name = typeof req.args["name"] === "string" ? req.args["name"] : ""
       if (!name) return { ok: false, message: "session_members requires args.name" }
-      return deps.guiReads.sessionDetail?.(name) ?? deps.guiReads.sessionMembers(name)
+      return (
+        deps.guiReads.sessionDetail?.(name, stringArg(req.args, "channel_id") || undefined) ??
+        deps.guiReads.sessionMembers(name)
+      )
     }
     case "workspace_state":
       return deps.guiReads.workspaceState()
