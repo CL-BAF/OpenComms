@@ -3,6 +3,7 @@ import { MAX_ORCHESTRATOR_EVENTS } from "../orchestrator/state.js"
 import type { Call, Fields } from "./backend.js"
 import { clean } from "./text.js"
 import { readBoard } from "./task-pages.js"
+import { recoveryPage, recoveryPageSize, unresolved } from "./recovery.js"
 
 export const views = [
   "Overview",
@@ -88,6 +89,23 @@ export async function snapshot(call: Call, selection: Selection) {
     return object(response.data)
   }
   result.capabilities = await read("capabilities")
+  const cursor = selection.pages?.at(-1)
+  if (timeline === unresolved) {
+    if (stateOf(result, "messages_list").state !== "supported") {
+      result.issues.push("Recovery list unavailable. Check the selected project and coordinator.")
+      return result
+    }
+    const page = recoveryPage(
+      await read("messages_list", {
+        channel: unresolved,
+        limit: recoveryPageSize,
+        ...(typeof cursor === "string" ? { before_id: cursor } : {}),
+      }),
+    )
+    if (page) result.messages_list = page
+    else if (!result.issues.length) result.issues.push("Incomplete recovery page. Refresh before deciding.")
+    return result
+  }
   const wanted = (...list: View[]) => list.includes(view)
   if (wanted("Overview", "Agents", "Channels", "Tasks", "Settings", "Workflows"))
     result.sessions_list = await read("sessions_list")
@@ -110,7 +128,6 @@ export async function snapshot(call: Call, selection: Selection) {
   if (wanted("Workflows")) result.workflows_list = await read("workflows_list")
   if (wanted("Integrations")) result.integrations_overview = await read("integrations_overview")
   if (wanted("Settings")) result.workspace_state = await read("workspace_state")
-  const cursor = selection.pages?.at(-1)
   if (wanted("Context"))
     result.context_list = await read("context_list", {
       ...(search ? { query: search } : {}),

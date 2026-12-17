@@ -17,6 +17,8 @@ import {
   pageInfo,
   selectedDetail,
   snapshot,
+  stateOf,
+  strings,
   text,
   views,
   type Selection,
@@ -28,6 +30,7 @@ import { clean } from "./text.js"
 import { permissionView } from "../gui/permission-view.js"
 import { readTask } from "./task-pages.js"
 import { TaskReader } from "./task-reader.js"
+import { unresolved } from "./recovery.js"
 
 export type Modal =
   | { kind: "reader"; reader: TaskReader }
@@ -74,7 +77,8 @@ const help = [
   "I   Inspect task records     O   Open a workflow stage",
   "Task reader · Tab / Shift+Tab sections   ← → records   ↑ ↓ scroll",
   "Activity · P pause or resume display   T trace IDs   E errors",
-  "History and Context · [ older page   ] newer page   L latest",
+  "Channels · D unresolved project deliveries, even if the channel is gone",
+  "History, unresolved and Context · [ older page   ] newer page   L latest",
   "Esc   Cancel, clear filters or leave history     Q   Quit",
   "Ctrl+C   Exit     !   Emergency stop or resume (confirmation required)",
   "",
@@ -195,6 +199,7 @@ export class TuiController {
   private inspected?: Map<string, unknown>
   private permissionRevisions = new Map<string, string>()
   private lastRevision?: string
+  private nextLeaseCheck = 0
   private settings?: ReturnType<typeof preferences>
   private preferenceError = ""
   constructor(
@@ -234,10 +239,16 @@ export class TuiController {
   }
   get heading() {
     if (this.selection.view === "Activity") return this.activityPaused ? "Activity · paused" : "Activity · live"
+    const page = pageInfo(this.selection, this.data)
+    if (this.selection.timeline === unresolved)
+      return (
+        "Unresolved deliveries" +
+        (page ? " · page " + page.number : "") +
+        (this.data.messages_list ? " · " + text(this.data.messages_list.total) + " held" : "")
+      )
     const title = this.selection.timeline
       ? "#" + this.selection.timeline + (this.selection.archived ? " · archive" : " · history")
       : this.selection.view
-    const page = pageInfo(this.selection, this.data)
     return page
       ? title + " · page " + page.number + (page.total === undefined ? "" : " · " + page.total + " matches")
       : title
@@ -257,10 +268,17 @@ export class TuiController {
   async refresh(force = true, selectedTask?: string) {
     if (this.inputIssue || this.modal || (!force && this.activityPaused)) return false
     const signature = revision(this.project, this.selection.view === "Integrations")
-    if (!force && signature === this.lastRevision) return false
+    // A delivery owner can exit without touching the project file. Only
+    // recheck unchanged snapshots while the visible page needs a live lease.
+    const leaseDue =
+      this.selection.timeline === unresolved &&
+      performance.now() >= this.nextLeaseCheck &&
+      entries(this.data.messages_list?.messages).some((m) => m.delivery_status === "in_flight" && m.owner_lost !== true)
+    if (!force && signature === this.lastRevision && !leaseDue) return false
     this.lastRevision = signature
     if (this.selection.view === "Settings") this.prefs = this.readSettings()
     this.data = await snapshot(this.backend.call, this.selection)
+    if (this.selection.timeline === unresolved) this.nextLeaseCheck = performance.now() + 5000
     return this.rebuild(selectedTask)
   }
   private async refilter() {
@@ -268,7 +286,10 @@ export class TuiController {
   }
   private async rebuild(selectedTask?: string) {
     const follow =
-      this.focus === "list" && this.index === 0 && (this.selection.view === "Activity" || this.selection.timeline)
+      this.focus === "list" &&
+      this.index === 0 &&
+      this.selection.timeline !== unresolved &&
+      (this.selection.view === "Activity" || this.selection.timeline)
     const previous = selectedTask ?? (follow ? undefined : this.row?.id)
     const query = this.selection.search.toLowerCase()
     this.rows = buildRows(this.selection, this.data, this.prefs, this.project).filter((row) => {
@@ -283,7 +304,12 @@ export class TuiController {
         )
           return false
       }
-      if (!query || this.selection.view === "Context" || this.selection.timeline) return true
+      if (
+        !query ||
+        this.selection.view === "Context" ||
+        (this.selection.timeline && this.selection.timeline !== unresolved)
+      )
+        return true
       if (this.selection.view === "Tasks" && row.value.matches === true) return true
       return [row.title, row.subtitle, row.badge, row.id, ...row.details({})].some((v) =>
         clean(v).toLowerCase().includes(query),
@@ -325,7 +351,7 @@ export class TuiController {
       view,
       search: "",
       timeline,
-      ...(timeline
+      ...(timeline && timeline !== unresolved
         ? {
             channelId: text(this.row?.value.id, text(this.row?.value.channel_id, text(this.detail.id, ""))),
             archived: this.row?.value.archived === true,
@@ -366,6 +392,7 @@ export class TuiController {
       return
     }
     if (action.local === "history") return this.go("Channels", text(this.row?.value.name))
+    if (action.local === "unresolved") return this.go("Channels", unresolved)
     if (action.local === "older" || action.local === "newer" || action.local === "latest") {
       const pages = this.selection.pages?.slice() ?? []
       if (action.local === "older") {
@@ -409,7 +436,11 @@ export class TuiController {
       if (!live?.id) throw new Error("Channel identity unavailable. Refresh before continuing.")
       args.channel_id = live.id
     }
-    if (action.command && channelWrites.has(action.command)) {
+    if (
+      action.command &&
+      channelWrites.has(action.command) &&
+      !(action.command === "delivery_resolve" && this.selection.timeline === unresolved)
+    ) {
       const name = args.channel ?? args.name
       const live = entries(this.data.sessions_list?.live).find((c) => c.name === name)
       const id =
@@ -486,7 +517,24 @@ export class TuiController {
       return
     }
     if (!action.command) throw new Error("Action unavailable.")
-    if (args.channel_id && channelWrites.has(action.command)) {
+    if (action.command === "delivery_resolve" && this.selection.timeline === unresolved) {
+      const reviewed = this.row?.value
+      // No channel lookup. Its original lifetime can be absent, or a new
+      // channel may have taken its name. Recheck only this metadata page.
+      await this.refresh()
+      const fresh = this.row?.value
+      if (
+        !reviewed ||
+        !fresh ||
+        !fresh.message_id ||
+        args.message_id !== fresh.message_id ||
+        args.expected_attempts !== fresh.attempts ||
+        JSON.stringify(reviewed) !== JSON.stringify(fresh) ||
+        !strings(fresh.allowed_decisions).includes(String(args.decision)) ||
+        stateOf(this.data, "delivery_resolve").state !== "supported"
+      )
+        throw new Error("Delivery changed or is unavailable. Refresh and verify the original host before deciding.")
+    } else if (args.channel_id && channelWrites.has(action.command)) {
       const latest = await this.backend.call("session_detail", { name: args.channel ?? args.name })
       if (!latest.ok || object(latest.data).id !== args.channel_id)
         throw new Error("Channel changed. Refresh before continuing.")
@@ -564,7 +612,7 @@ export class TuiController {
     } else if (modal.kind === "search") {
       if (name === "return") {
         this.selection.search = modal.input.trim()
-        this.selection.pages = undefined
+        if (this.selection.timeline !== unresolved) this.selection.pages = undefined
         this.modal = undefined
         await this.refilter()
       } else modal.input = edited(modal.input, key, 200)
@@ -621,7 +669,7 @@ export class TuiController {
         if (this.focus === "details") this.focus = "list"
         else if (this.selection.search || Object.keys(this.filters).length) {
           this.selection.search = ""
-          this.selection.pages = undefined
+          if (this.selection.timeline !== unresolved) this.selection.pages = undefined
           this.filters = {}
           await this.refilter()
         } else if (this.selection.timeline) await this.go("Channels")

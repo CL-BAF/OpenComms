@@ -1,5 +1,6 @@
 import type { TuiController } from "./controller.js"
 import { pageInfo, text, views } from "./data.js"
+import { unresolved } from "./recovery.js"
 import { clean, fit, width, wrap } from "./text.js"
 
 export const minColumns = 36
@@ -78,6 +79,7 @@ export function render(model: TuiController, columns: number, rows: number, colo
   }
 
   const modal = model.modal
+  const recovery = model.selection.timeline === unresolved
   const room = h - 5
   let footer = " A actions   / search   ↵ inspect   R refresh   ? help   Q quit"
   const scrim = (title: string, tone: Tone = "accent") => screen.push(line(" " + title, tone))
@@ -114,7 +116,7 @@ export function render(model: TuiController, columns: number, rows: number, colo
     }
     footer = " ↑↓ select   Enter open   Esc cancel"
   } else if (modal?.kind === "search") {
-    scrim("Search " + model.heading)
+    scrim(recovery ? "Search this page of held deliveries" : "Search " + model.heading)
     body([inputLine(modal.input, w - 2), "", "Enter applies the filter. Esc keeps the previous search."], 0)
     footer = " Enter apply   Ctrl+U clear   Esc cancel"
   } else if (modal?.kind === "form") {
@@ -194,6 +196,15 @@ export function render(model: TuiController, columns: number, rows: number, colo
         ? " · filtered"
         : ""
     const listHeader = ` ${model.heading}  ${model.rows.length ? model.index + 1 : 0}/${model.rows.length}${filter}`
+    const empty = !recovery
+      ? " No matching items. A opens actions."
+      : !model.data.messages_list
+        ? " Recovery unavailable. Refresh."
+        : model.selection.search
+          ? " No matches on this page."
+          : model.selection.pages?.length
+            ? " No older records. L for latest."
+            : " No unresolved deliveries."
     const detailHeader = (model.focus === "details" ? "> " : "  ") + (model.row?.title ?? "Details")
     const scrollLabel = details.length > room ? ` ${model.scroll + 1}/${details.length} ` : ""
     const detailCell = () =>
@@ -211,7 +222,7 @@ export function render(model: TuiController, columns: number, rows: number, colo
       const tone = selected && model.focus === "list" ? "focus" : selected ? "accent" : "normal"
       let list = ""
       if (!onlyDetail) {
-        if (!item) list = cell(!i ? " No matching items. A opens actions." : "", left)
+        if (!item) list = cell(!i ? empty : "", left)
         else if (i % rowHeight === 0) {
           const badge = fit(item.badge, Math.min(18, Math.floor(left * 0.42)))
           list =
@@ -225,7 +236,8 @@ export function render(model: TuiController, columns: number, rows: number, colo
           (split || onlyDetail ? cell(" " + (details[model.scroll + i] ?? ""), right) : ""),
       )
     }
-    const quick = model.palette
+    const palette = model.palette
+    const quick = palette
       .filter((a) => a.key && !a.local?.match(/help|refresh/) && a.key !== "!")
       .slice(0, 2)
       .map((a) => a.key!.toUpperCase() + " " + a.title)
@@ -234,11 +246,20 @@ export function render(model: TuiController, columns: number, rows: number, colo
     else if (quick) footer = " A actions   / search   " + quick + "   ? help"
     if (model.selection.timeline) footer = " Esc back   A actions   / search   " + quick
     const page = pageInfo(model.selection, model.data)
-    if (page)
+    if (recovery) {
+      const more = (page?.next ? " [ older" : "") + (page && page.number > 1 ? " ] newer  L latest" : "")
+      footer =
+        model.focus === "details" && model.row
+          ? " ↑↓ scroll  ← list  A actions  Esc back"
+          : more
+            ? " A actions" + more + "  Enter details  / filter page  Esc back"
+            : " A actions" + (model.row ? "  Enter details" : "") + "  Esc back  / filter page  R refresh"
+    } else if (page)
       footer =
         (page.next === undefined ? "" : " [ older  ") +
         (page.number > 1 ? " ] newer   L latest  " : "") +
         " A actions   / search   Esc back"
+    if (w < 60 && palette.some((a) => a.local === "unresolved")) footer = " D Unresolved deliveries  A actions"
   }
   const status =
     model.notice ||

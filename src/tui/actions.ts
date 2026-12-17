@@ -17,6 +17,7 @@ import {
   type View,
 } from "./data.js"
 import type { Row } from "./rows.js"
+import { unresolved } from "./recovery.js"
 import { clean } from "./text.js"
 
 export interface Field {
@@ -39,6 +40,7 @@ export interface Action {
     | "refresh"
     | "filter"
     | "history"
+    | "unresolved"
     | "preferences"
     | "inspect"
     | "stage"
@@ -49,7 +51,7 @@ export interface Action {
   fields?: Field[]
   warning?: string
   review?: string[]
-  confirm?: "yes" | "delete" | "authorize" | "accept" | "retry" | "recover"
+  confirm?: "yes" | "delete" | "authorize" | "accept" | "reject" | "retry" | "recover"
   args?: (values: Fields) => Fields
 }
 const input = (name: string, label: string, optional = false, initial = ""): Field => ({
@@ -150,7 +152,11 @@ function channelActions(scope: Scope, channel: Field | undefined, join: Action):
         ["retry", "Retry uncertain message"],
         ["reject", "Reject uncertain message"],
       ] as const) {
-        if (decision === "retry" && row.retry_blocker !== null) continue
+        if (
+          decision === "retry" &&
+          (row.retry_blocker !== null || scope.data.capabilities?.coordination_stopped === true)
+        )
+          continue
         actions.push({
           title: description,
           command: "delivery_resolve",
@@ -521,8 +527,36 @@ function operations(scope: Scope): Action[] {
   switch (selection.view) {
     case "Overview":
       return row?.jump ? [{ title: "Open " + row.jump, target: row.jump as View, key: "o" }] : []
-    case "Channels":
-      return channelActions(scope, channel, join)
+    case "Channels": {
+      if (selection.timeline === unresolved) {
+        const choices = strings(current?.allowed_decisions)
+        const decisions: Action[] = []
+        for (const decision of ["accepted", "reject"] as const) {
+          if (!choices.includes(decision)) continue
+          const accept = decision === "accepted"
+          decisions.push({
+            title: accept ? "Record transport acceptance" : "Reject unresolved delivery",
+            confirm: accept ? "accept" : "reject",
+            command: "delivery_resolve",
+            warning: accept
+              ? "Confirm only after verifying the original host accepted this exact handover. This does not accept a task."
+              : "Verify the original host first. Rejection ends delivery and cannot undo work already performed.",
+            review: row?.details({}),
+            args: () => ({
+              message_id: current?.message_id,
+              expected_attempts: current?.attempts,
+              decision,
+              confirm: true,
+            }),
+          })
+        }
+        return decisions
+      }
+      const list = channelActions(scope, channel, join)
+      if (stateOf(scope.data, "messages_list").state === "supported")
+        list.unshift({ title: "Unresolved deliveries", key: "d", local: "unresolved" })
+      return list
+    }
     case "Agents":
       return agentActions(scope, channel, join)
     case "Tasks":

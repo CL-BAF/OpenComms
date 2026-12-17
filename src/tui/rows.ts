@@ -1,7 +1,19 @@
 import type { Fields, Preferences } from "./backend.js"
 import { dispatchAvailability, queueState } from "../gui/contracts.js"
-import { date, entries, linkedRows, object, strings, taskSummary, text, type Snapshot, type Selection } from "./data.js"
+import {
+  date,
+  entries,
+  linkedRows,
+  object,
+  stateOf,
+  strings,
+  taskSummary,
+  text,
+  type Snapshot,
+  type Selection,
+} from "./data.js"
 import { clean, fit } from "./text.js"
+import { unresolved } from "./recovery.js"
 
 export interface Row {
   id: string
@@ -52,6 +64,52 @@ export function messageDetails(m: Fields) {
     text(m.content),
     ...(m.truncated ? ["Excerpt only. Check the original channel message."] : []),
   ]
+}
+
+function recoveryRows(data: Snapshot): Row[] {
+  const enabled = stateOf(data, "delivery_resolve").state === "supported"
+  return entries(data.messages_list?.messages).map((m, index) => {
+    const id = key(m, "message_id")
+    const origin =
+      m.provenance === "operator"
+        ? "Local operator"
+        : m.provenance === "notice"
+          ? "System notice"
+          : m.provenance === "untrusted_peer"
+            ? "Untrusted peer"
+            : "Unknown origin"
+    const decisions = enabled ? strings(m.allowed_decisions) : []
+    const waiting = m.delivery_status === "in_flight" && m.owner_lost !== true
+    const advice =
+      !id || m.attempts === null
+        ? "Read only. The exact message ID or attempt is unavailable."
+        : waiting
+          ? "Wait for the delivery owner. Press R to refresh."
+          : !decisions.length
+            ? "Read only. No decision is authorised for this record."
+            : "Verify the original host. Leave unknown outcomes on hold."
+    return row(
+      id || "withheld-" + index,
+      id ? "…" + id.slice(-10) + " · #" + text(m.attempts, "?") : "ID withheld",
+      text(m.channel_lifecycle) + " channel · " + origin,
+      text(m.delivery_status),
+      m,
+      () => [
+        advice,
+        "Message · " + (id || "withheld"),
+        "Attempt · " + text(m.attempts) + "   Status · " + text(m.delivery_status),
+        "Channel · " + text(m.channel_id, "withheld") + " · " + text(m.channel_lifecycle),
+        "Correlation · " + text(m.correlation_id, "withheld"),
+        origin + " · metadata only",
+        "Created · " + date(m.timestamp),
+        "Handover started · " + date(m.delivery_started_at),
+        ...(m.reason ? [text(m.reason)] : []),
+        ...(m.retry_blocker && m.retry_blocker !== m.reason ? [text(m.retry_blocker)] : []),
+        ...(data.capabilities?.coordination_stopped === true ? ["Coordination remains stopped."] : []),
+        "No retry or resend in this view.",
+      ],
+    )
+  })
 }
 
 function runtimeDetails(agent: Fields) {
@@ -450,7 +508,9 @@ export function healthLines(data: Snapshot) {
     "Delivered · " + text(queues.delivered) + "   rejected · " + text(queues.rejected),
     "Oldest pending · " +
       (queues.oldest_pending_ms === null
-        ? "none"
+        ? queues.pending === 0
+          ? "none"
+          : "unknown"
         : queues.oldest_pending_ms === undefined
           ? "unknown"
           : text(queues.oldest_pending_ms) + " ms"),
@@ -458,6 +518,7 @@ export function healthLines(data: Snapshot) {
 }
 
 export function buildRows(selection: Selection, data: Snapshot, prefs: Preferences, project: string): Row[] {
+  if (selection.timeline === unresolved) return recoveryRows(data)
   if (selection.timeline)
     return entries(data.messages_list?.messages)
       .reverse()
