@@ -30,7 +30,14 @@ Compression=lzma2
 SolidCompression=yes
 WizardStyle=modern
 ChangesEnvironment=yes
+; Both checks are necessary. Installation mode alone still permits 32-bit hosts.
+#if VER >= EncodeVer(6, 3, 0)
+ArchitecturesAllowed=x64compatible
+ArchitecturesInstallIn64BitMode=x64compatible
+#else
+ArchitecturesAllowed=x64
 ArchitecturesInstallIn64BitMode=x64
+#endif
 ; Keep upgrades clean and do not use an elevation-only install mode.
 UsePreviousAppDir=yes
 CloseApplications=no
@@ -62,6 +69,7 @@ const
   EnvKey = 'Environment';
   MarkerKey = 'Software\OpenComms';
   MarkerValue = 'AddedPathByInstaller';
+  CreatedMarkerValue = 'CreatedPathByInstaller';
   InnoKey = 'Software\Microsoft\Windows\CurrentVersion\Uninstall\{B1E8B7CF-4A9D-4E16-9D3B-0000C0A22026}_is1';
 
 function GetInstallAttributes(Path: String): Longint;
@@ -138,29 +146,81 @@ begin
   end;
 end;
 
-procedure AddUserPath;
+{ Enumerate first so an unsupported or unreadable value is never treated as absent. }
+function ReadUserPath(var Existing: String; var Present: Boolean): Boolean;
 var
-  Existing, Parts: String;
+  Names: TArrayOfString;
+  I: Integer;
 begin
-  if not RegQueryStringValue(HKCU, EnvKey, 'Path', Existing) then Existing := '';
-  Parts := Existing;
-  if not PathContains(Existing, ExpandConstant('{app}')) then begin
-    if Parts <> '' then Parts := Parts + ';';
-    Parts := Parts + ExpandConstant('{app}');
-    if RegWriteExpandStringValue(HKCU, EnvKey, 'Path', Parts) then
-      RegWriteStringValue(HKCU, MarkerKey, MarkerValue, ExpandConstant('{app}'));
+  Result := False;
+  Existing := '';
+  Present := False;
+  if not RegGetValueNames(HKCU, EnvKey, Names) then Exit;
+  for I := 0 to GetArrayLength(Names) - 1 do begin
+    if CompareText(Names[I], 'Path') = 0 then begin
+      Present := True;
+      Result := RegQueryStringValue(HKCU, EnvKey, 'Path', Existing);
+      Exit;
+    end;
   end;
+  Result := True;
+end;
+
+function UserPathUnchanged(Original: String; HadPath: Boolean): Boolean;
+var
+  Current: String;
+  Present: Boolean;
+begin
+  Result := False;
+  if not ReadUserPath(Current, Present) then Exit;
+  Result := (Present = HadPath) and (Current = Original);
+end;
+
+function AddUserPath: Boolean;
+var
+  Existing, Parts, Marker: String;
+  HadPath, Recorded: Boolean;
+begin
+  Result := False;
+  if not ReadUserPath(Existing, HadPath) then Exit;
+  if PathContains(Existing, ExpandConstant('{app}')) then begin
+    Result := True;
+    Exit;
+  end;
+  if RegValueExists(HKCU, MarkerKey, MarkerValue) or
+     RegValueExists(HKCU, MarkerKey, CreatedMarkerValue) then Exit;
+
+  Parts := Existing;
+  if Parts <> '' then Parts := Parts + ';';
+  Parts := Parts + ExpandConstant('{app}');
+  if HadPath then begin
+    Marker := MarkerValue;
+    Recorded := RegWriteStringValue(HKCU, MarkerKey, MarkerValue, ExpandConstant('{app}'));
+  end else begin
+    Marker := CreatedMarkerValue;
+    Recorded := RegWriteStringValue(HKCU, MarkerKey, CreatedMarkerValue, ExpandConstant('{app}'));
+  end;
+  if not Recorded then Exit;
+  { RegWriteStringValue preserves an existing REG_EXPAND_SZ as well as REG_SZ. }
+  if UserPathUnchanged(Existing, HadPath) then
+    Result := RegWriteStringValue(HKCU, EnvKey, 'Path', Parts);
+  if not Result then RegDeleteValue(HKCU, MarkerKey, Marker);
 end;
 
 procedure RemoveUserPath;
 var
-  Existing, Cleaned, Part: String;
+  Existing, Original, Cleaned, Part, OwnedPath, Marker: String;
   Separator: Integer;
-  Kept, Removed: Boolean;
+  Kept, Removed, HadPath: Boolean;
 begin
-  if not RegQueryStringValue(HKCU, MarkerKey, MarkerValue, Part) then Exit;
-  if not PathEquals(Part, ExpandConstant('{app}')) then Exit;
-  if not RegQueryStringValue(HKCU, EnvKey, 'Path', Existing) then Exit;
+  Marker := MarkerValue;
+  if not RegQueryStringValue(HKCU, MarkerKey, Marker, OwnedPath) then begin
+    Marker := CreatedMarkerValue;
+    if not RegQueryStringValue(HKCU, MarkerKey, Marker, OwnedPath) then Exit;
+  end;
+  if not PathEquals(OwnedPath, ExpandConstant('{app}')) then Exit;
+  if not ReadUserPath(Existing, HadPath) then Exit;
+  Original := Existing;
   Cleaned := '';
   Kept := False;
   Removed := False;
@@ -173,7 +233,7 @@ begin
       Part := Existing;
       Existing := '';
     end;
-    if (not Removed) and (Part = ExpandConstant('{app}')) then
+    if (not Removed) and (Part = OwnedPath) then
       Removed := True
     else begin
       if Kept then Cleaned := Cleaned + ';';
@@ -181,13 +241,25 @@ begin
       Kept := True;
     end;
   until Separator = 0;
-  if Removed then RegWriteExpandStringValue(HKCU, EnvKey, 'Path', Cleaned);
-  RegDeleteValue(HKCU, MarkerKey, MarkerValue);
+  if Removed then begin
+    if not UserPathUnchanged(Original, HadPath) then Exit;
+    if (Marker = CreatedMarkerValue) and (not Kept) then begin
+      if not RegDeleteValue(HKCU, EnvKey, 'Path') then Exit;
+    end else begin
+      if not RegWriteStringValue(HKCU, EnvKey, 'Path', Cleaned) then Exit;
+    end;
+  end;
+  RegDeleteValue(HKCU, MarkerKey, Marker);
 end;
 
 procedure CurStepChanged(CurStep: TSetupStep);
 begin
-  if (CurStep = ssPostInstall) and WizardIsTaskSelected('addtopath') then AddUserPath;
+  if (CurStep = ssPostInstall) and WizardIsTaskSelected('addtopath') then begin
+    if not AddUserPath then begin
+      Log('Could not safely add the OpenComms directory to the user PATH.');
+      SuppressibleMsgBox('OpenComms was installed. The user PATH could not be updated safely. Check the user environment and existing installer records.', mbInformation, MB_OK, IDOK);
+    end;
+  end;
 end;
 
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);

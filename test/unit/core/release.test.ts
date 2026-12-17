@@ -39,6 +39,41 @@ test("Windows installer definition is per-user, GUI-safe, and project-state pres
   assert.match(launcher, /opencomms\.exe/)
 })
 
+test("Inno Setup gates the x64 CLI and keeps install mode aligned with supported hosts", () => {
+  const setup = readFileSync(join(repoRoot, "installer", "OpenComms.iss"), "utf8").replaceAll("\r\n", "\n")
+  assert.match(
+    setup,
+    /#if VER >= EncodeVer\(6, 3, 0\)\nArchitecturesAllowed=x64compatible\nArchitecturesInstallIn64BitMode=x64compatible\n#else\nArchitecturesAllowed=x64\nArchitecturesInstallIn64BitMode=x64\n#endif/,
+  )
+  assert.match(setup, /Name: "addtopath";.*Flags: unchecked/)
+  assert.match(setup, /WizardIsTaskSelected\('addtopath'\) then begin\s+if not AddUserPath then/)
+})
+
+test("the Inno script records ownership before changing PATH and preserves the user's registry type", () => {
+  const source = readFileSync(join(repoRoot, "installer", "OpenComms.iss"), "utf8")
+  const read = source.slice(source.indexOf("function ReadUserPath"), source.indexOf("function UserPathUnchanged"))
+  const add = source.slice(source.indexOf("function AddUserPath"), source.indexOf("procedure RemoveUserPath"))
+  const remove = source.slice(source.indexOf("procedure RemoveUserPath"), source.indexOf("procedure CurStepChanged"))
+  assert.match(read, /if not RegGetValueNames\(HKCU, EnvKey, Names\) then Exit;/)
+  assert.match(read, /Present := True;\s+Result := RegQueryStringValue\(HKCU, EnvKey, 'Path', Existing\);/)
+  assert.match(add, /if not ReadUserPath\(Existing, HadPath\) then Exit;/)
+  assert.match(add, /if PathContains\(Existing, ExpandConstant\('\{app\}'\)\) then begin\s+Result := True;\s+Exit;/)
+  assert.match(add, /if HadPath then begin\s+Marker := MarkerValue;[\s\S]+else begin\s+Marker := CreatedMarkerValue;/)
+  assert.match(
+    add,
+    /if not Recorded then Exit;[\s\S]*if UserPathUnchanged\(Existing, HadPath\) then\s+Result := RegWriteStringValue\(HKCU, EnvKey, 'Path', Parts\);/,
+  )
+  assert.match(add, /if not Result then RegDeleteValue\(HKCU, MarkerKey, Marker\);/)
+  assert.match(remove, /if not PathEquals\(OwnedPath, ExpandConstant\('\{app\}'\)\) then Exit;/)
+  assert.match(remove, /if \(not Removed\) and \(Part = OwnedPath\) then/)
+  assert.match(
+    remove,
+    /if not UserPathUnchanged\(Original, HadPath\) then Exit;\s+if \(Marker = CreatedMarkerValue\) and \(not Kept\) then begin\s+if not RegDeleteValue\(HKCU, EnvKey, 'Path'\) then Exit;/,
+  )
+  assert.match(remove, /if not RegWriteStringValue\(HKCU, EnvKey, 'Path', Cleaned\) then Exit;/)
+  assert.doesNotMatch(source, /RegWriteExpandStringValue|RegDeleteKey|\bHKLM\b/i)
+})
+
 test("npm CLI has an executable shebang and resolves POSIX bin symlinks", () => {
   const entry = readFileSync(join(repoRoot, "src", "cli", "main.ts"), "utf8")
   assert.match(entry, /^#!\/usr\/bin\/env node\r?\n/)
