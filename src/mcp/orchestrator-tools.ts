@@ -28,17 +28,9 @@ const largeList = toPayload({
 function listTasks(api: OrchestratorApi, args: Record<string, unknown>, identity?: TaskIdentity): ToolPayload {
   const keys = Object.keys(args)
   if (!keys.length) {
-    const result = api.listTasks({}, identity)
-    // Avoid constructing a journal-sized string. Only reject a definite
-    // overflow here. The final frame includes the request ID and JSON escaping.
-    if (result.ok) {
-      let left = MAX_REPLY_BYTES
-      for (const task of (result.data as { tasks: TaskRecord[] }).tasks) {
-        left -= Buffer.byteLength(JSON.stringify(task))
-        if (left < 0) return largeList
-      }
-    }
-    return toPayload(result)
+    // The stdio server also checks the escaped frame including the request ID.
+    const result = api.listTasks({}, identity, "mcp", MAX_REPLY_BYTES)
+    return result.code === "response_unavailable" ? largeList : toPayload(result)
   }
   const { offset, snapshot } = args
   if (

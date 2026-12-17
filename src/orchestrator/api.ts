@@ -1885,7 +1885,12 @@ export class OrchestratorApi {
     })
     return { state, engineState, tasks: views, constraints, project }
   }
-  listTasks(args: Record<string, unknown> = {}, scope?: ContextScope, transport?: "mcp"): ApiResult {
+  listTasks(
+    args: Record<string, unknown> = {},
+    scope?: ContextScope,
+    transport?: "mcp",
+    fullListBytes?: number,
+  ): ApiResult {
     const { tasks, engineState, state, constraints, project } = this.taskSnapshot()
     if (engineState.recovery_required || state.recovery_required)
       return fail("Recover the project state before reading tasks.")
@@ -1903,7 +1908,28 @@ export class OrchestratorApi {
         clean: (value) => displayEvent(value, secrets),
       })
     }
-    return pass("ok", { tasks: visible.map((t) => project(t)) })
+    if (fullListBytes === undefined) return pass("ok", { tasks: visible.map((t) => project(t)) })
+
+    // Count the complete visible JSON before transport redaction and framing.
+    // Overlapping claims can add millions of IDs. Stop projecting on the
+    // first row that cannot fit, without returning an incomplete list.
+    const rows: ReturnType<typeof project>[] = []
+    const result = pass("ok", { tasks: rows })
+    const tooLarge = {
+      ok: false,
+      code: "response_unavailable",
+      message:
+        "The full task list exceeds the response limit. Use view=board and pass each next_offset as offset with its snapshot, or run opencomms task list --board.",
+    }
+    let remaining = fullListBytes - Buffer.byteLength(JSON.stringify(result))
+    if (!Number.isSafeInteger(remaining) || remaining < 0) return tooLarge
+    for (const task of visible) {
+      const row = project(task)
+      remaining -= Buffer.byteLength(JSON.stringify(row)) + (rows.length ? 1 : 0)
+      if (remaining < 0) return tooLarge
+      rows.push(row)
+    }
+    return result
   }
 
   getTask(taskId: string, detail = false, scope?: ContextScope): ApiResult {

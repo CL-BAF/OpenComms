@@ -227,7 +227,7 @@ export async function dispatchBridgeCommand(
   else if (!["scheduler_configure", "task_schedule"].includes(req.cmd))
     req = { ...req, args: { request_id: req.id, operation_id: req.args["request_id"] ?? req.id, ...req.args } }
   const dispatch = async () => {
-    const result = await dispatchResolvedCommand(deps, req)
+    const result = await dispatchResolvedCommand(deps, req, component)
     const normalized = deps.normalizeResult?.(result) ?? result
     if (req.cmd === "task_get" && req.args.view === "detail") return taskDetailPage(normalized, req.args)
     if (
@@ -266,7 +266,11 @@ export async function dispatchBridgeCommand(
   }
 }
 
-async function dispatchResolvedCommand(deps: BridgeCoreDeps, req: BridgeRequest): Promise<ApiResult> {
+async function dispatchResolvedCommand(
+  deps: BridgeCoreDeps,
+  req: BridgeRequest,
+  component: "desktop" | "tui" | "gui",
+): Promise<ApiResult> {
   const api = deps.api
   switch (req.cmd) {
     case "messages_list":
@@ -311,7 +315,9 @@ async function dispatchResolvedCommand(deps: BridgeCoreDeps, req: BridgeRequest)
     case "agents_list":
       return api.listAgents()
     case "tasks_list":
-      return req.args.view === "board" ? api.listTasks(req.args) : api.listTasks()
+      return req.args.view === "board"
+        ? api.listTasks(req.args)
+        : api.listTasks({}, undefined, undefined, component === "gui" ? 32 * 1024 * 1024 : BRIDGE_MAX_LINE_BYTES)
     case "events_list": {
       const since = Number(req.args["since"] ?? "0")
       return api.listEvents(Number.isFinite(since) ? since : 0)
