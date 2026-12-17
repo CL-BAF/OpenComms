@@ -25,3 +25,7 @@ Codex documents [trusted project MCP configuration](https://developers.openai.co
 | Configured ACP | Operator-configured local command, handshake, managed permissions | Deterministic protocol peer | Real selected vendor, credentials and model |
 
 Runtime reachability, authentication, model response, acceptance of a specific operation, execution evidence and operator acceptance remain separate observations. Private machine or conversation identifiers and peer transcripts belong outside version control.
+
+### MCP protocol
+
+Local stdio servers validate request IDs, method schemas, message size and output completion. Tests cover legacy initialization (2025-11-25), versioned stateless requests (2026-07-28), bounded JSON Lines and disconnection. The protocol references are the [MCP lifecycle](https://modelcontextprotocol.io/specification/latest/basic/lifecycle), [schema](https://modelcontextprotocol.io/specification/latest/schema) and [tools](https://modelcontextprotocol.io/specification/latest/server/tools). The desktop host also documents a [Linux beta](https://support.claude.com/en/articles/10065433-installing-claude-desktop). Host availability, extension installation, user authorization and a verified conversation exchange are distinct.
