@@ -76,3 +76,50 @@ Four pairs ran in alternating order with one fresh Node process per sample. The 
 - The first wider run passed 195 of 203 tests. All eight failures reproduced with the earlier build. [Atomic save tests](../../../test/unit/atomic-save.test.ts) needed to retain the loaded revision and inject disk failure at the temporary document write, after the lock descriptor write. [Budget tests](../../../test/unit/core/budgets-orchestrator.test.ts) needed the actual temporary project, a matching managed API member and a real operator send. Both fixtures now reach the original assertions. The rebuilt isolated cohort passed **203/203** with zero skips.
 
 To repeat the full end-to-end benchmark, use the [paired reproduction procedure](BENCHMARKS.md#reproduce) with complete, version-matched builds and compare the same team sizes. It includes additional application work, so its absolute timings can differ from this isolated core measurement.
+
+## Follow-up on atomic file replacement
+
+The next round narrowed the remaining throughput gap to **17.7–19.2% below v1.5.0** on the same Windows machine. Relative to `1406de3`, the [atomic file change](../../../src/core/atomic-file.ts) raised median throughput **5.4–7.0%** and reduced batch handover P95 by **0.059–0.434 ms** across the four team sizes. This comparison measures local delivery through a durable pull commit.
+
+### Attribution and changes
+
+A separately instrumented eight-member run on `1406de3` spent 3.218 ms creating already existing directories and 0.924 ms attempting to remove unnecessary staging paths. Other contributors included validation on 20 reads and 20 saves (5.803 ms total), JSON parsing (5.541 ms), serialization on saves (7.056 ms), flushed writes (5.701 ms) and rename (4.460 ms). The profiler wrapped filesystem, decoder, JSON and validator calls. These timings include instrumentation overhead and are separate from the comparisons below.
+
+- Each call to ensure a directory performs a fresh `lstat`. A verified real directory can be used immediately. If absent, create it with private permissions and validate the result, including detecting disappearance or replacement by a link. This removed all 40 redundant recursive directory creations per 320-message measurement.
+- After a successful [rename](https://nodejs.org/download/release/v22.14.0/docs/api/fs.html#fsrenamesyncoldpath-newpath), the original writer relinquishes the staging name. A second writer may already own that path. Removing it unconditionally risked deleting the successor's file. The successful path now makes zero staging removal calls, down from 20. Failed writes and exhausted retries still clean up owned staging files. The separate hard-link creation path retains its cleanup.
+- The retry wait buffer is allocated only on a rename failure. The two waits remain 50 and 100 ms. Directory synchronization follows successful publication outside the retry loop. The change retains exclusive staging, the flush, replacement, lease and revision checks, recovery, envelope validation and identity checks. No cache survives an operation.
+
+An isolated [one-shot hashing](https://nodejs.org/download/release/v22.14.0/docs/api/crypto.html#cryptohashalgorithm-data-outputencoding) prototype showed inconsistent end-to-end results. A separate decoder microbenchmark on the eight-member state measured 0.062 ms for the existing strict decoder, 0.067 ms with a reused decoder and 0.070 ms for a UTF-8 check followed by a buffer conversion. The existing digest and strict decoder remain unchanged.
+
+### Matched measurements
+
+The installed Windows x64 Node 22.14.0 executable matched [the published checksum](https://nodejs.org/download/release/v22.14.0/SHASUMS256.txt). This run used the hardware, workload and percentile definitions above. Each process ran the 2, 4, 8 and 16 member workloads sequentially, using a separate temporary project per team. Each team verified all 320 distinct sends, finite timings, and exactly one attempt with delivered status after reopening. The timer includes 20 locked transactions. The 24 subsequent loads are timed separately.
+
+Each block sampled four frozen builds in order. A was `8a6d8de`, B was the previous optimization at `e21122b`, C was `1406de3` and D was C with the atomic file change. The orders ABDC, BCAD, CDBA and DACB were repeated three times for 48 fresh Node processes. Other planned builds and browser workloads paused. Medians are over 12 runs per build. P95, drain P50, load P50, saves and elapsed time are in milliseconds. Saves are totals over 20 saves. Each metric has its own median.
+
+| Members | Build | Messages/s |   P95 | Drain P50 | Load P50 |  Saves | Elapsed |
+| ------: | :---- | ---------: | ----: | --------: | -------: | -----: | ------: |
+|       2 | A     |       6444 | 5.037 |     2.043 |    0.970 | 20.805 |  49.661 |
+|       2 | B     |       4938 | 6.502 |     2.885 |    1.154 | 29.442 |  64.814 |
+|       2 | C     |       4965 | 6.382 |     2.839 |    1.155 | 29.337 |  64.448 |
+|       2 | D     |       5233 | 6.287 |     2.672 |    1.147 | 27.020 |  61.154 |
+|       4 | A     |       7188 | 4.897 |     1.857 |    0.966 | 19.279 |  44.519 |
+|       4 | B     |       5517 | 6.428 |     2.459 |    1.067 | 27.433 |  58.006 |
+|       4 | C     |       5499 | 6.355 |     2.460 |    1.074 | 27.496 |  58.192 |
+|       4 | D     |       5808 | 6.296 |     2.266 |    1.072 | 25.695 |  55.095 |
+|       8 | A     |       7220 | 4.993 |     1.826 |    0.928 | 19.694 |  44.323 |
+|       8 | B     |       5510 | 6.222 |     2.407 |    1.065 | 26.681 |  58.077 |
+|       8 | C     |       5521 | 6.172 |     2.458 |    1.072 | 26.882 |  57.963 |
+|       8 | D     |       5905 | 5.935 |     2.303 |    1.068 | 23.961 |  54.195 |
+|      16 | A     |       7050 | 4.841 |     1.930 |    0.932 | 19.715 |  45.390 |
+|      16 | B     |       5493 | 6.301 |     2.612 |    1.091 | 27.763 |  58.256 |
+|      16 | C     |       5445 | 6.375 |     2.701 |    1.094 | 27.850 |  58.771 |
+|      16 | D     |       5801 | 5.941 |     2.495 |    1.089 | 25.719 |  55.160 |
+
+Throughput increased in 44 of 48 C/D team comparisons. Total save time fell in 45, median drain time in 41 and P95 in 31. Full-document persistence remains the largest component. Reads and CPU time showed no consistent improvement. Linux and macOS performance remain unmeasured.
+
+The engine and store hashes for A and B matched v1.5.0 and After in the earlier table. C and D had identical compiled modules except for `atomic-file.js`, which changed from `9e27719d86d0ddd85fc4d68fafac6fdb1ba007bee0b6dac73005f4165e5f6654` to `61243aaa79f16a1b8c1b8190149ced94f216d00200fdd8d720bc833a52289c36`. The checksums were stable across all samples and checked again after timing. State size was unchanged by the patch at 329,485, 330,449, 332,377 and 336,991 bytes respectively. Fixture path lengths account for small size differences from earlier runs.
+
+### Regression tests
+
+Three [new tests](../../../test/unit/core/core-atomic-performance.test.ts) failed on C. They reproduced unnecessary recursive creation, silent acceptance of a directory that vanished during creation, and deletion of a successor's staging file. A fourth control checked that a linked directory substituted during creation was refused. All four passed on D. A separate isolated build of D passed **174/174** checks across 12 test files, including atomic saves, lost leases, interrupted writes, stale snapshots, concurrent writers, migration, channel delivery and task recovery. No live host session participated.

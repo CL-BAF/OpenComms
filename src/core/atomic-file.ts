@@ -16,15 +16,22 @@ import { dirname, join } from "node:path"
 export const MAX_DOCUMENT_BYTES = 256 * 1024 * 1024
 
 /** Refuse junctions and symlinks at each application-owned directory. */
-export function checkPrivateDirectory(dir: string): void {
+function privateDirectoryExists(dir: string): boolean {
   const stat = lstatSync(dir, { throwIfNoEntry: false })
   if (stat && !stat.isDirectory()) throw new Error("OpenComms data directory must be a real directory, not a link.")
+  return stat !== undefined
+}
+
+export function checkPrivateDirectory(dir: string): void {
+  privateDirectoryExists(dir)
 }
 
 export function ensurePrivateDirectory(dir: string): void {
-  checkPrivateDirectory(dir)
+  // Check the current directory on every call. Only creation needs a second observation.
+  if (privateDirectoryExists(dir)) return
   mkdirSync(dir, { recursive: true, mode: 0o700 })
-  checkPrivateDirectory(dir)
+  if (!privateDirectoryExists(dir))
+    throw new Error("OpenComms data directory disappeared during creation. Check the project and retry.")
 }
 
 export function documentRevision(file: string, limit = MAX_DOCUMENT_BYTES): string | null {
@@ -102,17 +109,23 @@ export function replaceStateFile(file: string, temporary: string, payload: strin
       if ((error as NodeJS.ErrnoException).code === "EEXIST") cleanup = false
       throw error
     }
-    const pause = new Int32Array(new SharedArrayBuffer(4))
+    let pause: Int32Array | undefined
     for (const delay of [0, 50, 100]) {
       // Persistence is synchronous; only this bounded failure path blocks.
-      if (delay) Atomics.wait(pause, 0, 0, delay)
+      if (delay) {
+        pause ??= new Int32Array(new SharedArrayBuffer(4))
+        Atomics.wait(pause, 0, 0, delay)
+      }
       try {
         renameSync(temporary, file)
-        syncParent(file)
-        return
       } catch (error) {
         if (delay === 100) throw error
+        continue
       }
+      // Rename consumed our staging name. A subsequent file there belongs to another writer.
+      cleanup = false
+      syncParent(file)
+      return
     }
   } catch (cause) {
     throw new Error(`OpenComms: failed to persist state at ${file}`, { cause })
