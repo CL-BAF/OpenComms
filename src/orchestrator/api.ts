@@ -39,7 +39,7 @@ import { assignmentIssue, createScheduler, type SchedulerController } from "./sc
 import { appendContext, browseContext, memberTaskAccess, type ContextScope } from "./context.js"
 import { createAcpRuntime } from "./runtimes/acp.js"
 import { createManagedWorktree } from "./worktrees.js"
-import { taskActivity, taskBoardPage } from "./task-board.js"
+import { boardConflictPreviews, taskActivity, taskBoardPage, type BoardConflicts } from "./task-board.js"
 import { dispatchRecovery, reconcileDispatch } from "./dispatch-recovery.js"
 import { handoffRecovery, reconcileTask } from "./task-recovery.js"
 import { managedCapabilities, requiredCapabilityIssue } from "./managed-capabilities.js"
@@ -1880,7 +1880,7 @@ export class OrchestratorApi {
     )
     const views = taskViews(state.tasks ?? [], engineState.messages, state.agents, state.local_node_id, engineState)
     const constraints = indexTaskConstraints(views)
-    const tasks = views.map((t) => ({
+    const project = (t: TaskRecord, preview?: BoardConflicts) => ({
       ...t,
       assignment_withdrawn:
         retiredWithdrawals.has(t.task_id) ||
@@ -1891,38 +1891,40 @@ export class OrchestratorApi {
       // Backward compatible delivery alias; clients must label it Delivery.
       status: t.delivery_state === "acknowledged" ? "acked" : t.delivery_state,
       dependency_blockers: dependencyBlockers(t, views, constraints),
-      ownership_conflicts: ownershipConflicts(t.ownership, views, t.task_id, constraints),
-    }))
-    return { state, engineState, tasks }
+      ...(preview ?? { ownership_conflicts: ownershipConflicts(t.ownership, views, t.task_id, constraints) }),
+    })
+    return { state, engineState, tasks: views, constraints, project }
   }
   listTasks(args: Record<string, unknown> = {}, scope?: ContextScope, transport?: "mcp"): ApiResult {
-    const { tasks, engineState, state } = this.taskSnapshot()
+    const { tasks, engineState, state, constraints, project } = this.taskSnapshot()
     if (engineState.recovery_required || state.recovery_required)
       return fail("Recover the project state before reading tasks.")
     const access = scope && memberTaskAccess(scope, engineState, this.deps.projectDir)
     const visible = access ? tasks.filter(access.owns) : tasks
-    if (transport === "mcp" && args.view === "board") {
+    if (args.view === "board" && (!scope || transport === "mcp")) {
       if (access && !access.hasAccess) return fail("Refresh the current pinned membership before reading tasks.")
+      const conflicts = boardConflictPreviews(tasks, visible, constraints)
+      const rows = visible.map((t) => project(t, conflicts.get(t.task_id)!))
+      if (transport !== "mcp") return taskBoardPage(rows, args)
       const secrets = [state.trust.owner_confirm_token, this.deps.servePassword()]
-      return taskBoardPage(visible, args, {
+      return taskBoardPage(rows, args, {
         binding: JSON.stringify([this.deps.projectDir, scope ? [scope.session_id, scope.host_session_id] : "admin"]),
         member: !!scope,
         clean: (value) => displayEvent(value, secrets),
       })
     }
-    if (scope) return pass("ok", { tasks: visible })
-    if (args.view === "board") return taskBoardPage(tasks, args)
-    return pass("ok", { tasks })
+    return pass("ok", { tasks: visible.map((t) => project(t)) })
   }
 
   getTask(taskId: string, detail = false, scope?: ContextScope): ApiResult {
-    const { tasks, engineState, state } = this.taskSnapshot()
+    const { tasks, engineState, state, project } = this.taskSnapshot()
     if (engineState.recovery_required || state.recovery_required)
       return fail("Recover the project state before inspecting a task.")
-    const task = tasks.find((t) => t.task_id === taskId)
-    if (scope && (!task || !memberTaskAccess(scope, engineState, this.deps.projectDir).owns(task)))
+    const selected = tasks.find((t) => t.task_id === taskId)
+    if (scope && (!selected || !memberTaskAccess(scope, engineState, this.deps.projectDir).owns(selected)))
       return fail("This task is not assigned to the pinned endpoint.")
-    if (!task) return fail(`Unknown task "${taskId}".`)
+    if (!selected) return fail(`Unknown task "${taskId}".`)
+    const task = project(selected)
     const messages = engineState.messages
     const related = task.related_message_ids.map((id) => messages[id]).filter((m) => !!m)
     if (scope) {

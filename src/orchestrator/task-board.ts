@@ -1,7 +1,7 @@
 /** Bounded projections for operator and member views. Full records stay in the task
  * journal. A cursor cannot be applied to a changed projection. */
 import { createHash } from "node:crypto"
-import type { TaskRecord } from "./tasks.js"
+import { ownershipConflictPositions, type indexTaskConstraints, type TaskRecord } from "./tasks.js"
 import type { OrchestrationEvent } from "./state.js"
 import type { ApiResult } from "./api.js"
 
@@ -9,6 +9,60 @@ export interface BoardTask extends TaskRecord {
   assignment_withdrawn?: boolean
   dependency_blockers: string[]
   ownership_conflicts: string[]
+  ownership_conflict_count?: number
+}
+const conflictLimit = 8
+export type BoardConflicts = { ownership_conflicts: string[]; ownership_conflict_count: number }
+
+/** Retain one overlap set at a time, even with thousands of overlapping claims.
+ * Positions always refer to the full snapshot. Hidden owners still count. */
+export function boardConflictPreviews(
+  tasks: readonly TaskRecord[],
+  visible: readonly TaskRecord[],
+  index: ReturnType<typeof indexTaskConstraints>,
+) {
+  const allowed = tasks === visible ? undefined : new Set(visible.map((t) => t.task_id))
+  const positions: number[] = []
+  for (const [i, task] of tasks.entries()) if (!allowed || allowed.has(task.task_id)) positions.push(i)
+  // Sort positions, not copies of potentially large claim strings. Identical
+  // claim lists can share one lookup regardless of their owners' states.
+  function compare(a: number, b: number) {
+    const x = tasks[a]!.ownership,
+      y = tasks[b]!.ownership
+    if (x.length !== y.length) return x.length - y.length
+    for (let i = 0; i < x.length; i++) if (x[i] !== y[i]) return x[i]! < y[i]! ? -1 : 1
+    return 0
+  }
+  positions.sort(compare)
+  const result = new Map<string, BoardConflicts>()
+  for (let i = 0; i < positions.length;) {
+    const start = positions[i]!
+    const matches = ownershipConflictPositions(tasks[start]!.ownership, index)
+    // Prefix, parent and exact matches arrive in path order. Keep the first
+    // visible positions in task order, plus one in case the row owns itself.
+    const first: number[] = []
+    for (const p of matches) {
+      if (first.length > conflictLimit && p > first[conflictLimit]!) continue
+      if (allowed && !allowed.has(tasks[p]!.task_id)) continue
+      let slot = first.length
+      while (slot > 0 && p < first[slot - 1]!) slot--
+      first.splice(slot, 0, p)
+      if (first.length > conflictLimit + 1) first.pop()
+    }
+    do {
+      const p = positions[i++]!
+      const ids: string[] = []
+      for (const match of first) {
+        if (match !== p) ids.push(tasks[match]!.task_id)
+        if (ids.length === conflictLimit) break
+      }
+      result.set(tasks[p]!.task_id, {
+        ownership_conflicts: ids,
+        ownership_conflict_count: matches.size - (matches.has(p) ? 1 : 0),
+      })
+    } while (i < positions.length && compare(start, positions[i]!) === 0)
+  }
+  return result
 }
 const shorten = (s: string, n: number) => (s.length <= n ? s : s.slice(0, n).replace(/[\uD800-\uDBFF]$/, "") + "…")
 const label = (s: string) => shorten(s, 256)
@@ -43,11 +97,11 @@ export function taskBoardPage(tasks: BoardTask[], args: Record<string, unknown>,
   const preview = (value: string) => label(clean(value))
   const references = (ids: string[]) => (visible ? ids.filter((id) => visible.has(id)) : mcp ? ids.map(clean) : ids)
   function conflicts(ids: string[]) {
-    if (!visible) return ids.slice(0, 8)
+    if (!visible) return ids.slice(0, conflictLimit)
     const known = []
     for (const id of ids) {
       if (visible.has(id)) known.push(id)
-      if (known.length === 8) break
+      if (known.length === conflictLimit) break
     }
     return known
   }
@@ -99,7 +153,7 @@ export function taskBoardPage(tasks: BoardTask[], args: Record<string, unknown>,
         ? { dependency_count: t.dependencies.length, dependency_blocker_count: t.dependency_blockers.length }
         : {}),
       ownership_conflicts: conflicts(t.ownership_conflicts),
-      conflict_count: t.ownership_conflicts.length,
+      conflict_count: t.ownership_conflict_count ?? t.ownership_conflicts.length,
       ownership: t.ownership.slice(0, 3).map(preview),
       ownership_count: t.ownership.length,
       criteria_count: t.acceptance_criteria.length,
