@@ -23,6 +23,30 @@ The host needs Node.js 22.14 or newer even when you use the Windows executable t
 2. If no dedicated copy or receipt exists, export can reuse a matching `.opencomms/opencomms-mcp.mjs` from another linked integration. An uninstall of that other integration can remove the shared file. Prefer `--with-mcp` when the profile must survive independently.
 3. `--server` selects a specific reviewed Node script, such as `node_modules/opencomms/dist/mcp/main.js`. The two managed paths still undergo build checks. For a custom path, OpenComms checks for a nonempty regular file without loading it. You are responsible for the script's provenance and contents. The Windows executable itself cannot serve as the Node script.
 
+## Check the project and the exchange
+
+```sh
+opencomms init --status --host cursor --id reviewer --channel review --json
+opencomms join-command review --host cursor
+```
+
+In the matching `connectors` row, `project_preparation` reports the local server and the presence of at least one compatible member for that client type. The separate `pin` and `membership` fields describe the specific ID you supplied. A local `ready` result can coexist with an absent pin for another ID. A custom `--server` and a client providing a member only through its own environment are outside this file inspection.
+
+| Local result | What to do |
+| --- | --- |
+| `absent` or `incomplete` | Check which pin or server is missing. Use the first setup command above if you intend to prepare both. |
+| `ready` | Verify the exact ID, export the fragment and check the client settings yourself. |
+| `repair_required` | Check the version and original member before restoring the installed copy. |
+| `review_required` | Preserve local changes. Check the server, receipt and pin records with `opencomms doctor`. |
+
+The six editor-side stages stay unknown after local preparation. Once both members have joined an active channel, repeat the scoped status command to obtain a new challenge. Use the [challenge and reply procedure](ONBOARDING.md#confirm-a-real-exchange) with the actual profile name, sender and peer. For example, if `reviewer` sent the challenge to `writer`, use the same 24-character value for `CHALLENGE` here.
+
+```sh
+opencomms init --verify --host cursor --id reviewer --peer writer --channel review --challenge CHALLENGE --json
+```
+
+A retained delivery can still be verified after the local server file disappears. Check current readiness separately. A member-only handover cannot identify the editor conversation or the model.
+
 ## Where to merge each profile
 
 The destinations below reflect vendor documentation reviewed on 17 December 2026. Verify that your installed client still uses that format. An editor can apply additional trust or tool policies.

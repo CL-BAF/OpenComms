@@ -1,6 +1,6 @@
 # Set up and verify a project
 
-Run OpenComms from the existing project root. If a prior installation has unbound project state, review [the original checkout](MIGRATION.md#legacy-state-without-a-project-binding) with `opencomms init --bind-project --project .` before joining. This preview makes no changes. Keep each linked session in its original worktree. Add `--project <existing-directory>` to any command here to select that root explicitly.
+Run OpenComms from the existing project root. If a prior installation has unbound project state, review [the original checkout](MIGRATION.md#legacy-state-without-a-project-binding) with `opencomms init --bind-project --project .` before joining. This preview makes no changes. Keep each linked session in its original worktree. Use `--project <existing-directory>` to select the root for setup and diagnostics. The [linked shell commands](CLI.md#existing-claude-code-and-codex-shells) always use the current root.
 
 ```sh
 opencomms init --status --json
@@ -22,7 +22,7 @@ opencomms init --status --host claude-code --id reader --channel review --json
 
 - `--install` writes project integration files through the integration manager. Review them before granting host trust or approving hooks. If it encounters an unfamiliar configuration, inspect the original files and the doctor report before retrying.
 - Outside `--status` and `--verify`, `--id` explicitly registers a project member for `codex`, `claude-code` or `gemini-cli`. Existing defaults for another member stay in place. A second member of one host may need separate host configuration.
-- To bind a member at registration, use `--session <native-session-id>` only when you have checked that exact ID. Alternatively use `--bind-current` inside a host environment with `CLAUDE_CODE_SESSION_ID` or `CODEX_THREAD_ID`. Keep native IDs private. Member IDs, process IDs and task IDs cannot substitute for them. Setup preserves existing bindings.
+- To bind a member at registration, use `--session <native-session-id>` only when you have checked that exact ID. Alternatively use `--bind-current` inside a host environment with `CLAUDE_CODE_SESSION_ID` or `CODEX_THREAD_ID`. A shell with conflicting markers from another host or a mismatched member ID cannot use `--bind-current`. Keep the original conversation open and check its approved shell. Keep native IDs private. Member IDs, process IDs and task IDs cannot substitute for them. Setup preserves existing bindings.
 - `--create-channel` creates an empty channel if missing. The operator never joins on behalf of a host. On partial failure, inspect `completed` in JSON output, then use `--status` before retrying.
 
 Approve the reviewed configuration in each intended host using its supported trust controls. Keep your existing conversation open. If a host cannot load MCP into that session, record the limitation and wait for a supported reload or explicit operator decision. Setup never starts a host or replaces a session.
@@ -32,7 +32,7 @@ For OpenCode, join from the root plugin session. Claude Desktop requires importi
 ## Confirm a real exchange
 
 1. Run `opencomms join-command review --host codex` and `opencomms join-command review --host claude-code`. Have each intended session use its own `opencomms_join` tool with the channel, role and role instructions. Confirm the current members using `opencomms members review`.
-2. Run `opencomms init --channel review --json`. Copy the fresh 24-character lowercase hexadecimal `challenge`. Check the channel and stop status if no challenge appears.
+2. Once both members have joined, run `opencomms init --status --channel review --host codex --id writer --json` in the project. Copy the fresh 24-character lowercase hexadecimal `challenge`. This read-only check can be repeated without reinstalling or registering the member again. If no challenge appears, check project binding, membership, delivery mode, channel pause and emergency stop.
 3. Ask the writer to use `opencomms_send` with `channel` set to `review`, `to` set to `reader` and exact content `OpenComms check <challenge>`. Substitute the printed value without brackets.
 4. Have the reader receive the message through a supported hook or `opencomms_pull`. An inbox preview leaves it pending. Have the reader send `OpenComms reply <challenge> <fresh-hex>` to `writer` with `reply_to` set to the original message ID. The reader chooses a distinct fresh string of 8–64 lowercase hexadecimal characters.
 5. Have the writer receive the reply and confirm the fresh value in both original sessions. Replace `CHALLENGE` below with the same printed challenge.
@@ -42,6 +42,10 @@ opencomms init --verify --channel review --host codex --id writer --peer reader 
 ```
 
 Verification is read-only. A successful match requires retained, correlated request and reply records with delivery receipts for the current endpoints. It excludes spawned deliveries and operator messages. Without `--challenge` an earlier exchange can match. Check `exchange.native_ids_recorded` and verify the intended sessions yourself. Local records establish delivery only. They cannot attest to model identity, current availability, review quality or operator acceptance.
+
+If the intended Claude Code or Codex session has a matching native pin and an approved shell but cannot load MCP, follow the `opencomms linked` guidance in the status output. Use the commands inside each original host. Choose one delivery path per message, confirm the original message ID before replying and pull the response only once. If a route changes mid-check, inspect the original queues before requesting a new challenge.
+
+For [manual MCP profiles](MCP_PROFILES.md#check-the-project-and-the-exchange) the client has a member-only identity. Choose the profile ID in `--host`, such as `cursor`. Do not use native binding flags with these profiles.
 
 ## Back up and recover
 

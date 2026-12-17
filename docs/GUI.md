@@ -67,6 +67,12 @@ In the channel, choose **To**, check the member and enter an **Operator message*
 
 **Edit role** updates a linked member's channel role. **Remove Agent** disconnects that membership and leaves the host conversation running. Use **Edit limits** to manage rates, reply hops and lifetime budgets.
 
+### Check a manual MCP profile
+
+Open **Integrations → Manual profiles** and choose the intended client. **Local files**, **Member pin** and **Server file** describe project preparation for that client type. Use the [scoped status command](MCP_PROFILES.md#check-the-project-and-the-exchange) for the exact ID. After changing project files outside the console, explicitly recheck them. Background refresh pauses while a text field has focus.
+
+When the files match, enter the registered member ID to prepare an export command. Review any existing client configuration before merging the fragment. A locally edited server needs inspection. The console withholds the copy button until this is resolved. The six editor checks can still be unknown after a successful local check.
+
 ## Check unresolved deliveries
 
 Choose **Channels → Unresolved**, the unresolved count on **Overview**, or **Ctrl+K → Unresolved deliveries**. This list covers the selected project, including deliveries whose original channels have disappeared. **Delivery details** shows identifiers, timing and the original channel's status. Message text, host errors and member names stay hidden. Use **Older** and **Newer** for pages of up to 25. If another process settles a delivery while you read, **Retry read** loads the latest page.
@@ -122,6 +128,8 @@ A host permission covers the requested operation. Task acceptance needs evidence
 4. Only the local operator may choose **Accept verified completion** after independent review, confirm acceptance and **Record outcome**. Check that **Verified** appears on the board. A failed, blocked, cancelled or merely reviewed prerequisite keeps downstream work gated.
 
 Use **List** to filter by execution group or agent, **Kanban** to scan progress and **Dependencies** to follow prerequisites or downstream tasks. A review, permission decision or message receipt cannot replace the other checks.
+
+The editor keeps multiline references intact when you change a neighbouring record. A masked preview, including literal `[REDACTED]`, is read-only. Inspect the original separately before accepting evidence. Keep protected entries in place. If a competing edit changes the task revision, reopen the task and compare the saved history before submitting another change.
 
 ## Plan a sequence of tasks
 
