@@ -1219,7 +1219,7 @@ export function startGuiServer(deps: GuiDeps): Promise<GuiServerHandle> {
     }
     const status = result.ok
       ? 200
-      : route.command === "tasks_list" && result.code === "response_unavailable"
+      : (route.command === "tasks_list" || route.command === "task_get") && result.code === "response_unavailable"
         ? 413
         : route.command === "scheduler_configure" && result.code === "snapshot_changed"
           ? 409

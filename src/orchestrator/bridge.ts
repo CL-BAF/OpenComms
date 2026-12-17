@@ -8,6 +8,7 @@ import { boundedJsonFrames, parseFrameObject, type JsonFrame } from "../core/jso
 import type { channelOperations } from "./channels.js"
 import { diagnosticExport, logDiagnostic } from "../core/diagnostics.js"
 import { taskDetailPage, taskReceipt } from "./task-board.js"
+import { taskTranscriptFits } from "./task-transcript.js"
 import { VERSION } from "../version.js"
 import type { OrchestratorApi, ApiResult } from "./api.js"
 
@@ -272,6 +273,7 @@ async function dispatchResolvedCommand(
   component: "desktop" | "tui" | "gui",
 ): Promise<ApiResult> {
   const api = deps.api
+  const fullTaskBytes = component === "gui" ? 32 * 1024 * 1024 : BRIDGE_MAX_LINE_BYTES
   switch (req.cmd) {
     case "messages_list":
       return deps.channels?.messagesList(req.args) ?? unavailable(req.cmd)
@@ -317,7 +319,7 @@ async function dispatchResolvedCommand(
     case "tasks_list":
       return req.args.view === "board"
         ? api.listTasks(req.args)
-        : api.listTasks({}, undefined, undefined, component === "gui" ? 32 * 1024 * 1024 : BRIDGE_MAX_LINE_BYTES)
+        : api.listTasks({}, undefined, undefined, fullTaskBytes)
     case "events_list": {
       const since = Number(req.args["since"] ?? "0")
       return api.listEvents(Number.isFinite(since) ? since : 0)
@@ -402,11 +404,17 @@ async function dispatchResolvedCommand(
       return deps.guiWrites.taskAssign?.(req.args) ?? api.assignTask(req.args)
     case "task_get": {
       const taskId = stringArg(req.args, "task_id")
-      return taskId
-        ? req.args.view === "detail"
-          ? api.getTask(taskId, true)
-          : api.getTask(taskId)
-        : invalid("task_get requires args.task_id")
+      if (!taskId) return invalid("task_get requires args.task_id")
+      // Detail already pages the redacted record and recent excerpts.
+      if (req.args.view === "detail") return api.getTask(taskId, true)
+      const result = api.getTask(taskId)
+      if (taskTranscriptFits(result, fullTaskBytes)) return result
+      return {
+        ok: false,
+        code: "response_unavailable",
+        message:
+          "The full task transcript exceeds the response limit. Open this task in the GUI or TUI, or use view=detail for the task record and recent message excerpts. Pass each next_offset as offset with its snapshot.",
+      }
     }
     case "task_transition": {
       const taskId = stringArg(req.args, "task_id")
