@@ -22,7 +22,10 @@ import {
 import { createManagedDelivery } from "../../../src/orchestrator/managed-delivery.js"
 import type { AgentRuntime } from "../../../src/orchestrator/runtime.js"
 
-async function withManaged(fn: (fixture: ManagedFixture) => Promise<void>): Promise<void> {
+async function withManaged(
+  fn: (fixture: ManagedFixture) => Promise<void>,
+  queuedFor = "managed-endpoint",
+): Promise<void> {
   const dir = mkdtempSync(join(tmpdir(), "oc-managed-delivery-"))
   const store = new StateStore(dir)
   const state = store.load()
@@ -34,7 +37,7 @@ async function withManaged(fn: (fixture: ManagedFixture) => Promise<void>): Prom
     joinChannel(state, {
       channel: "work",
       session_id: "managed-endpoint",
-      host_session_id: "managed-endpoint",
+      host_session_id: queuedFor,
       project_id: "gui-local-project",
       worktree: dir,
       role: "Worker",
@@ -282,7 +285,7 @@ test("managed delivery: native identity and member ID are independent and both m
   await withManaged(async ({ store, orchestrator, messageId }) => {
     await orchestrator.update((s) => {
       s.agents[0]!.member_id = "managed-endpoint"
-      s.agents[0]!.host_session_id = "native-thread"
+      s.agents[0]!.host_session_id = "wrong-thread"
     })
     let deliveries = 0
     const runtime = runtimeWith(
@@ -295,13 +298,57 @@ test("managed delivery: native identity and member ID are independent and both m
     const controller = createManagedDelivery({ store, orchestrator, runtime: () => runtime, changed() {} })
     await controller.tick()
     assert.equal(deliveries, 0, "stale native identity must not receive new work")
-    const engine = store.load()
-    engine.channels.work!.members[0]!.host_session_id = "native-thread"
-    store.save(engine)
+    assert.equal(store.load().messages[messageId]!.delivery_status, "pending")
+    // The intended recipient has been the same since enqueue. Restore that
+    // agent's actual native thread while keeping its independent member ID.
+    await orchestrator.update((s) => {
+      s.agents[0]!.host_session_id = "native-thread"
+    })
     await controller.tick()
     assert.equal(deliveries, 1)
     assert.equal(store.load().messages[messageId]!.delivery_status, "delivered")
     controller.close()
+  }, "native-thread")
+})
+
+test("managed delivery: replacing both records cannot transfer mail sent to the old native thread", async () => {
+  await withManaged(async ({ store, orchestrator, messageId }) => {
+    await orchestrator.update((s) => {
+      s.agents[0]!.member_id = "managed-endpoint"
+      s.agents[0]!.host_session_id = "replacement"
+    })
+    await store.update((s) => {
+      s.channels.work!.members[0]!.host_session_id = "replacement"
+    })
+    const calls: string[] = []
+    const runtime = runtimeWith(
+      async () => "idle",
+      async () => {
+        calls.push("sent")
+        return "delivered"
+      },
+    )
+    const controller = createManagedDelivery({ store, orchestrator, runtime: () => runtime, changed() {} })
+    try {
+      await controller.tick()
+      assert.deepEqual(calls, [])
+      assert.equal(store.load().messages[messageId]!.delivery_status, "rejected")
+      assert.equal(store.load().messages[messageId]!.attempts, 0)
+      await store.update((s) => {
+        assert.ok(
+          sendMessageAsOperator(s, {
+            channel: "work",
+            to: "managed-endpoint",
+            content: "A new message for the replacement.",
+            type: "manual",
+          }).ok,
+        )
+      })
+      await controller.tick()
+      assert.deepEqual(calls, ["sent"])
+    } finally {
+      controller.close()
+    }
   })
 })
 

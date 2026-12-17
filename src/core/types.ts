@@ -43,6 +43,8 @@ export interface MessageEnvelope {
   operator_origin?: true
   /** Local delivery lease metadata. No PID or native session ID is a member ID. */
   delivery_owner_pid?: number
+  /** Original sending member at enqueue. Older and operator envelopes do not prove a native sender. */
+  sender_endpoint?: string
   /** Digest of the membership and native identity at handover, required for safe replay. */
   delivery_recipient?: string
   delivery_started_at?: number

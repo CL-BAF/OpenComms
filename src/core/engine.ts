@@ -1043,7 +1043,8 @@ export function sendOperatorMessage(state: State, input: SendInput): ToolResult 
 function enqueueMessage(state: State, input: SendInput, senderSessionId: string, operator: boolean): ToolResult {
   const channel = findChannel(state, input.channel)
   if (!channel) return fail(`Channel "${input.channel}" does not exist.`)
-  const sender = operator ? { role: "Operator" } : memberOf(channel, senderSessionId)
+  const senderMember = operator ? undefined : memberOf(channel, senderSessionId)
+  const sender = operator ? { role: "Operator" } : senderMember
   if (!sender) {
     return fail(`This session is not a member of channel "${input.channel}".`)
   }
@@ -1160,7 +1161,9 @@ function enqueueMessage(state: State, input: SendInput, senderSessionId: string,
       message_id: newMessageId(),
       channel_id: channel.id,
       sender_session_id: senderSessionId,
-      ...(operator ? { operator_origin: true as const } : {}),
+      ...(senderMember ? { sender_endpoint: handoverRecipient(senderMember) } : { operator_origin: true as const }),
+      // Keep mail for a known native recipient bound even before the first attempt.
+      ...(recipient.host_session_id ? { delivery_recipient: handoverRecipient(recipient) } : {}),
       sender_role: sender.role,
       recipient_session_id: recipient.session_id,
       recipient_role: recipient.role,
@@ -1466,9 +1469,14 @@ export function drainQueue(
       continue
     }
     if (msg.delivery_recipient && msg.delivery_recipient !== handoverRecipient(recipient)) {
-      msg.delivery_status = "uncertain"
-      msg.delivery_error = "Recipient changed before retry. Check the original handover."
-      blocked.add(channel.id)
+      if (msg.attempts === 0) {
+        msg.delivery_status = "rejected"
+        msg.delivery_error = "Recipient changed before first delivery. Verify membership and send a new message."
+      } else {
+        msg.delivery_status = "uncertain"
+        msg.delivery_error = "Recipient changed before retry. Check the original handover."
+        blocked.add(channel.id)
+      }
       continue
     }
     if (msg.attempts >= MAX_DELIVERY_ATTEMPTS) {

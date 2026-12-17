@@ -121,10 +121,13 @@ export function registerProjectMember(projectDir: string, opts: MemberRegistrati
           )
         if (
           Object.values(state.messages).some(
-            (m) => m.recipient_session_id === memberId && ["in_flight", "uncertain"].includes(m.delivery_status),
+            (m) =>
+              m.recipient_session_id === memberId && ["pending", "in_flight", "uncertain"].includes(m.delivery_status),
           )
         )
-          return rejected("Resolve delivery to the prior session before changing the binding.")
+          return rejected(
+            "Resolve delivery to the prior session before changing the binding. Drain pending mail there or explicitly remove the stale membership.",
+          )
       }
       const plan: PinConfigPlan =
         host === "claude-code"

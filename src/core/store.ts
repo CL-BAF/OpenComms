@@ -147,6 +147,10 @@ export function isValidEnvelope(msg: unknown, id: string): boolean {
     Number(msg.attempts) >= 0 &&
     typeof msg.delivery_status === "string" &&
     messageStatuses.has(msg.delivery_status) &&
+    (msg.sender_endpoint === undefined ||
+      (msg.operator_origin === undefined &&
+        typeof msg.sender_endpoint === "string" &&
+        /^[a-f0-9]{64}$/.test(msg.sender_endpoint))) &&
     (msg.delivery_recipient === undefined ||
       (typeof msg.delivery_recipient === "string" && /^[a-f0-9]{64}$/.test(msg.delivery_recipient))) &&
     (msg.delivery_owner_pid === undefined ||
