@@ -262,19 +262,31 @@ function toggleNavigation(open) {
   $("#navToggle").setAttribute("aria-expanded", String(open))
   if (open) $("#projectBtn").focus()
 }
-async function renderRoute(route) {
+async function renderRoute(route, returningTask) {
   if (!Object.hasOwn(views, route)) route = "overview"
   if ($("#view [data-unsaved]") && app.route !== route && typeof rememberDraft === "function") rememberDraft()
   taskDetailId = null
+  boardOrigin = null
   app.route = route
   app.detail = null
-  ++viewToken
+  const token = ++viewToken
   toggleNavigation(false)
   const view = $("#view")
   view.innerHTML = '<div role="status" class="loading">Loading ' + esc(titles[route]) + "…</div>"
   window.scrollTo(0, 0)
   view.focus({ preventScroll: true })
+  const focus = focusRevision
   await display(route, true)
+  if (
+    returningTask &&
+    returningTask.project === projectEpoch &&
+    route === "tasks" &&
+    app.route === route &&
+    token === viewToken &&
+    focus === focusRevision &&
+    document.activeElement === view
+  )
+    restoreBoardTask(returningTask.id)
 }
 async function refreshCurrent(force = false) {
   if ((document.hidden && !force) || refreshQueued || (busy() && !force)) {

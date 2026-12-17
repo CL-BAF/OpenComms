@@ -394,7 +394,7 @@ async function renderTasks() {
           ? dependencyGraph(graphTask, all, visible)
           : taskListMarkup(visible, agents)
     wireJumps(panel)
-    bindAll("[data-task-detail]", (el) => openTaskFromAnywhere(el.dataset.taskDetail), panel)
+    bindAll("[data-task-detail]", (el) => openTaskFromAnywhere(el.dataset.taskDetail, true), panel)
     bindAll(
       "[data-board-page]",
       (el) => {
@@ -472,5 +472,14 @@ async function renderTasks() {
   if (canAssign) $("#assignTaskBtn").onclick = () => openAssignTaskModal([...agents.values()], sessions.data.live)
   draw()
   restoreFocus()
+}
+function restoreBoardTask(id) {
+  // A task can change page, lane or eligibility while its detail is open.
+  // Never substitute a different row when the original is no longer shown.
+  const targets = qAll("#boardContent [data-task-detail]").filter((el) => el.dataset.taskDetail === id)
+  if (targets.length !== 1 || targets[0].disabled || !targets[0].getClientRects().length) return
+  const button = targets[0]
+  button.focus({ preventScroll: true })
+  if (document.activeElement === button) button.scrollIntoView({ block: "center", inline: "nearest" })
 }
 `

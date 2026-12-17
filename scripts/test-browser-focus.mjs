@@ -154,6 +154,7 @@ async function run(browser, native) {
     await key("Enter")
     await page.locator("#taskBack").click()
     await matches(4)
+    await active('[data-task-detail="' + id + '"]')
     await query.fill("Second")
     await query.evaluate((el) => el.setSelectionRange(1, 4))
     await page.evaluate(() => refreshCurrent(true))
@@ -176,6 +177,75 @@ async function run(browser, native) {
     await active("#boardGroup")
     await page.locator("#clearBoard").click()
     await matches(4)
+    // Keep polling out of the way while deliberately moving the selected task
+    // and releasing a delayed board read on both transports.
+    const refresh = await page.evaluate(() => {
+      const saved = prefs.refresh
+      prefs.refresh = false
+      return saved
+    })
+    const originButton = page.locator('[data-task-detail="' + id + '"]')
+    const inspect = async () => {
+      await originButton.focus()
+      await key("Enter")
+      await page.locator("#taskHistory").waitFor()
+      await key("Tab")
+      await active("#taskBack")
+    }
+    for (const width of [1280, 390]) {
+      await page.setViewportSize({ width, height: 800 })
+      await inspect()
+      if (width === 1280) for (let i = 0; i < 12; i++) await plan("New plan " + i)
+      await key("Enter")
+      await matches(16)
+      assert.equal(
+        await originButton.evaluate((el) => {
+          const rect = el.getBoundingClientRect()
+          return el === document.activeElement && scrollY > 0 && rect.top >= 0 && rect.bottom <= innerHeight
+        }),
+        true,
+        "Return should reveal and focus the original task at " + width,
+      )
+    }
+    await page.setViewportSize({ width: 1280, height: 800 })
+    const holdReturn = async () => {
+      await inspect()
+      await page.evaluate(() => {
+        delete window.releaseBoard
+        const read = readTaskIndex
+        readTaskIndex = async (...args) => {
+          readTaskIndex = read
+          const result = await read(...args)
+          await new Promise((resolve) => (window.releaseBoard = resolve))
+          return result
+        }
+      })
+      await key("Enter")
+      await page.waitForFunction(() => !!window.releaseBoard)
+    }
+    await holdReturn()
+    await page.locator("#refreshBtn").focus()
+    await page.evaluate(() => window.releaseBoard())
+    await matches(16)
+    await active("#refreshBtn")
+    // A fresh sidebar visit to the same board supersedes a pending return.
+    await holdReturn()
+    await nav("tasks")
+    await matches(16)
+    await page.evaluate(() => window.releaseBoard())
+    await active("#view")
+    // A task leaving the active filter must not transfer focus to its successor.
+    await page.locator("#boardGroup").selectOption("queued")
+    await page.locator("#clearBoard").waitFor()
+    await inspect()
+    const task = api.getTask(id, true).data.task
+    check(await api.transitionTask(id, { state: "cancelled", actor_id: "operator", expected_revision: task.revision }))
+    await key("Enter")
+    await matches(15)
+    await active("#view")
+    await page.locator("#clearBoard").click()
+    await matches(16)
+    await page.evaluate((saved) => (prefs.refresh = saved), refresh)
     await query.fill("unsent filter")
     await nav("sessions")
     const reused = page.locator('[data-open="reused"]')

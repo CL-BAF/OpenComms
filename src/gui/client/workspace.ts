@@ -13,7 +13,9 @@ projectResets.add(() => {
   gitFilter = "all"
   gitQuery = gitTree = ""
 })
-const openTaskFromAnywhere = (id) => {
+let boardOrigin = null
+const openTaskFromAnywhere = (id, fromBoard = false) => {
+  boardOrigin = fromBoard ? { id, project: projectEpoch } : null
   taskDetailId = id
   app.route = "tasks"
   app.detail = null

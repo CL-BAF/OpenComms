@@ -378,7 +378,10 @@ async function openTaskDetail(id, requested, refresh = false) {
   taskDetailId = id
   const token = ++viewToken
   const back = '<button class="back" id="taskBack">' + icon("back") + "Task board</button>"
-  const leave = () => renderRoute("tasks")
+  const leave = (event) => {
+    if (event.currentTarget.isConnected && projectEpoch === project && taskDetailId === id)
+      renderRoute("tasks", boardOrigin?.id === id ? boardOrigin : null)
+  }
   if (!refresh || !$("#taskHistory")) {
     $("#view").innerHTML =
       back + '<p id="taskHistoryPending" role="status" class="loading">Reading task and execution history…</p>'
