@@ -41,7 +41,13 @@ import { assignmentIssue, createScheduler, type SchedulerController } from "./sc
 import { appendContext, browseContext, memberTaskAccess, type ContextScope } from "./context.js"
 import { createAcpRuntime } from "./runtimes/acp.js"
 import { createManagedWorktree } from "./worktrees.js"
-import { boardConflictPreviews, taskActivity, taskBoardPage, type BoardConflicts } from "./task-board.js"
+import {
+  boardConflictPreviews,
+  taskActivity,
+  taskBoardPage,
+  taskHistoryWindow,
+  type BoardConflicts,
+} from "./task-board.js"
 import { taskTranscript } from "./task-transcript.js"
 import { lifecycleRecovery, recoverLifecycle } from "./lifecycle-recovery.js"
 import { dispatchRecovery, reconcileDispatch } from "./dispatch-recovery.js"
@@ -1985,7 +1991,7 @@ export class OrchestratorApi {
     return taskTranscript(this.getTask(args.task_id, false, scope), args, this.deps.projectDir, scope, limit)
   }
 
-  getTask(taskId: string, detail = false, scope?: ContextScope): ApiResult {
+  getTask(taskId: string, detail = false, scope?: ContextScope, historyArgs?: Record<string, unknown>): ApiResult {
     const { tasks, engineState, state, project } = this.taskSnapshot()
     if (engineState.recovery_required || state.recovery_required)
       return fail("Recover the project state before inspecting a task.")
@@ -2021,6 +2027,9 @@ export class OrchestratorApi {
       state.tasks.find((t) => t.task_id === taskId),
     )
     if (!detail) return pass("ok", { task, messages: related, recovery, dispatch_recovery })
+    const window =
+      historyArgs && taskHistoryWindow(task, historyArgs, this.deps.projectDir, state.trust.owner_confirm_token)
+    if (window && !window.ok) return window
     const history = taskActivity(task, state.events)
     const dispatching =
       !!recovery ||
@@ -2076,7 +2085,8 @@ export class OrchestratorApi {
       truncated: m.content.length > 4096,
     }))
     return pass("ok", {
-      task,
+      task: window ? { ...task, history: window.history } : task,
+      ...(window ? { history_page: window.page } : {}),
       recovery,
       dispatch_recovery,
       ...history,

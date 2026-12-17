@@ -408,8 +408,11 @@ async function dispatchResolvedCommand(
     case "task_get": {
       const taskId = stringArg(req.args, "task_id")
       if (!taskId) return invalid("task_get requires args.task_id")
-      // Detail already pages the redacted record and recent excerpts.
-      if (req.args.view === "detail") return api.getTask(taskId, true)
+      // A history page is a set of complete transitions. The redacted
+      // response may still need several byte fragments on the wire.
+      const window = Object.hasOwn(req.args, "history_offset") || Object.hasOwn(req.args, "history_snapshot")
+      if (req.args.view === "detail") return api.getTask(taskId, true, undefined, window ? req.args : undefined)
+      if (window) return { ok: false, code: "invalid_input", message: "Task history pages require view=detail." }
       const result = api.getTask(taskId)
       if (taskTranscriptFits(result, fullTaskBytes)) return result
       return {

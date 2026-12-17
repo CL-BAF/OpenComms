@@ -4,7 +4,7 @@ import assert from "node:assert/strict"
 import { mkdtempSync, rmSync, readFileSync, writeFileSync, mkdirSync, readdirSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import { OrchestratorApi, type OrchestratorApiDeps } from "../../../src/orchestrator/api.js"
+import { OrchestratorApi, type OrchestratorApiDeps, type ApiResult } from "../../../src/orchestrator/api.js"
 import { OrchestratorStore, newAgentId, validateOrchestratorState } from "../../../src/orchestrator/state.js"
 import { StateStore } from "../../../src/core/store.js"
 import {
@@ -25,7 +25,9 @@ import {
 import { orchestratorTools } from "../../../src/mcp/orchestrator-tools.js"
 import { buildOrchestratorApi } from "../../../src/mcp/main.js"
 import { startGuiServer } from "../../../src/gui/server.js"
-import { dispatchBridgeCommand, type BridgeDeps } from "../../../src/orchestrator/bridge.js"
+import { resolveAction } from "../../../src/gui/contracts.js"
+import { readOperatorDetail } from "../../../src/orchestrator/task-detail-reader.js"
+import { dispatchBridgeCommand, type BridgeDeps, type BridgeCoreDeps } from "../../../src/orchestrator/bridge.js"
 import {
   taskList,
   taskAssign,
@@ -298,6 +300,89 @@ async function historicalTask(f: ReturnType<typeof fixture>, length = 4) {
   f.store.save(stored)
   return task
 }
+
+test("operator history slices precede redaction, fit detail reads and bind retained evidence independently of byte pages", async (t) => {
+  const f = fixture()
+  t.after(f.cleanup)
+  const task = await historicalTask(f)
+  await f.store.update((state) => {
+    state.tasks[0]!.history_omitted = 1
+  })
+  const observed: number[] = []
+  const bridge = async (args: Record<string, unknown>) =>
+    dispatchBridgeCommand(
+      {
+        api: f.api,
+        normalizeResult(result: ApiResult) {
+          if (result.ok) observed.push((result.data as { task: TaskRecord }).task.history!.length)
+          return result
+        },
+      } as BridgeCoreDeps,
+      { id: "read", cmd: "task_get", args: { task_id: task.task_id, ...args } },
+    )
+  const read = (args: Record<string, unknown>) =>
+    readOperatorDetail((cursor) => bridge({ view: "detail", ...args, ...cursor }))
+  const first = await read({ history_offset: 0 })
+  assert.ok(first.ok, first.message)
+  type Window = {
+    task: TaskRecord
+    history_page: { offset: number; total: number; next_offset: number | null; snapshot: string }
+  }
+  const recent = first.data as Window
+  assert.deepEqual(
+    recent.task.history?.map((e) => e.revision),
+    task.history!.slice(1).map((e) => e.revision),
+  )
+  assert.equal(recent.task.history_omitted, 1)
+  assert.equal(recent.history_page.total, 4)
+  assert.equal(recent.history_page.next_offset, 3)
+  assert.equal(recent.history_page.offset, 0)
+  assert.match(recent.history_page.snapshot, /^[0-9a-f]{64}$/)
+  assert.ok(observed.length > 1 && observed.every((n) => n === 3))
+  const cursor = { history_offset: 3, history_snapshot: recent.history_page.snapshot }
+  const last = (await read(cursor)).data as Window
+  assert.equal(last.history_page.next_offset, null)
+  assert.equal(last.history_page.offset, 3)
+  assert.equal(last.history_page.snapshot, recent.history_page.snapshot)
+  assert.equal(last.task.history?.length, 1)
+  assert.equal(last.task.history?.[0]?.revision, task.history![0]!.revision)
+  assert.equal((await bridge({ history_offset: 0 })).code, "invalid_input")
+  for (const params of [
+    { history_offset: -1 },
+    { history_offset: null },
+    { history_offset: 1 },
+    { history_snapshot: cursor.history_snapshot },
+    { ...cursor, history_offset: 0 },
+    { ...cursor, history_offset: 1 },
+    { ...cursor, history_offset: 4 },
+  ]) {
+    assert.equal((await read(params)).code, "invalid_input")
+  }
+  assert.equal((await read({ ...cursor, history_snapshot: "0".repeat(64) })).code, "snapshot_changed")
+  await f.store.update((state) => {
+    state.tasks[0]!.history![0]!.superseded_evidence![0]!.summary = "recovered evidence"
+  })
+  assert.equal((await read(cursor)).code, "snapshot_changed")
+  const retained = f.store.load().tasks[0]!
+  assert.equal(retained.history?.length, 4)
+  assert.equal(retained.history_omitted, 1)
+})
+
+test("operator history cursors use the same strict query mapping for HTTP and native actions", () => {
+  const resolve = (q: string) => resolveAction("/api/orchestrator/tasks/example?view=detail&" + q, "GET", {})?.args
+  assert.deepEqual(resolve("history_offset=0"), { task_id: "example", view: "detail", history_offset: 0 })
+  assert.deepEqual(resolve("history_offset=3&history_snapshot=abc&offset=1800000&snapshot=def"), {
+    task_id: "example",
+    view: "detail",
+    history_offset: 3,
+    history_snapshot: "abc",
+    offset: 1800000,
+    snapshot: "def",
+  })
+  for (const invalid of ["", "01", "0x0", "1e0", "1.5", "-1", "0&history_offset=0"])
+    assert.equal(resolve("history_offset=" + invalid)?.history_offset, null)
+  assert.equal(resolve("history_offset=3&history_snapshot=a&history_snapshot=b")?.history_snapshot, null)
+})
 
 test("an oversized restored history gets an exact private backup before a smaller transition evicts proof", async (t) => {
   const f = fixture()

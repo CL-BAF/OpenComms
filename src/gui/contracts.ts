@@ -143,6 +143,13 @@ export function resolveAction(
     if (method === "GET")
       for (const key of ["since", "limit", "before", "offset"])
         if (url.searchParams.has(key)) args[key] = Number(url.searchParams.get(key))
+    if (method === "GET" && route.command === "task_get") {
+      const offset = url.searchParams.getAll("history_offset")
+      const snapshot = url.searchParams.getAll("history_snapshot")
+      if (offset.length)
+        args.history_offset = offset.length === 1 && /^(0|[1-9][0-9]?)$/.test(offset[0]!) ? Number(offset[0]) : null
+      if (snapshot.length) args.history_snapshot = snapshot.length === 1 ? snapshot[0] : null
+    }
     return { command: route.command, args }
   }
   return null

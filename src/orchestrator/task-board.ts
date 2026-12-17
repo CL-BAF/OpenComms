@@ -1,7 +1,13 @@
 /** Bounded projections for operator and member views. Full records stay in the task
  * journal. A cursor cannot be applied to a changed projection. */
-import { createHash } from "node:crypto"
-import { ownershipConflictPositions, type indexTaskConstraints, type TaskRecord } from "./tasks.js"
+import { createHash, createHmac } from "node:crypto"
+import {
+  HISTORY_BYTES,
+  MAX_TRANSITION_HISTORY,
+  ownershipConflictPositions,
+  type indexTaskConstraints,
+  type TaskRecord,
+} from "./tasks.js"
 import type { OrchestrationEvent } from "./state.js"
 import type { ApiResult } from "./api.js"
 
@@ -190,6 +196,76 @@ export function taskBoardPage(tasks: BoardTask[], args: Record<string, unknown>,
     ok: true,
     message: "ok",
     data: { tasks: rows, total: tasks.length, next_offset: end < tasks.length ? end : null, snapshot: cursor(end) },
+  }
+}
+
+/** Select complete transitions before rendering and applying the byte cursor.
+ * Each page is chronological. Start with the newest page so current decisions
+ * stay visible even when an older journal exceeds the interactive read limit. */
+export function taskHistoryWindow(
+  task: TaskRecord,
+  args: Record<string, unknown>,
+  projectDir: string,
+  ownerToken: string,
+) {
+  const invalid = () => ({
+    ok: false as const,
+    code: "invalid_input",
+    message:
+      "Start with history_offset=0. Continue with history_offset and history_snapshot from the preceding history page.",
+  })
+  const offset = args.history_offset
+  const expected = args.history_snapshot
+  const history = task.history ?? []
+  const total = history.length
+  if (
+    typeof offset !== "number" ||
+    !Number.isSafeInteger(offset) ||
+    offset < 0 ||
+    offset >= MAX_TRANSITION_HISTORY ||
+    (offset === 0 ? expected !== undefined : typeof expected !== "string" || !/^[a-f0-9]{64}$/.test(expected))
+  )
+    return invalid()
+
+  // The window cursor covers retained records outside the returned page too.
+  // Use a project-specific keyed digest so a cursor cannot disclose a plain
+  // hash of a masked proof. It confers no permission to read a task.
+  const digest = createHmac("sha256", ownerToken)
+    .update("opencomms-task-history-v1\0")
+    .update(JSON.stringify([projectDir, task.task_id, task.revision, task.history_omitted ?? 0, total]))
+  const boundaries = [0]
+  let used = 0
+  for (let i = 0; i < total; i++) {
+    const raw = JSON.stringify(history[total - 1 - i])
+    const size = Buffer.byteLength(raw)
+    if (size > HISTORY_BYTES)
+      return {
+        ok: false as const,
+        code: "response_unavailable",
+        message:
+          "One task transition exceeds the history page limit. Preserve a private orchestrator backup and inspect it offline.",
+      }
+    if (used + size > HISTORY_BYTES) {
+      boundaries.push(i)
+      used = 0
+    }
+    used += size
+    digest.update("\n").update(raw)
+  }
+  const snapshot = digest.digest("hex")
+  if (expected !== undefined && expected !== snapshot)
+    return {
+      ok: false as const,
+      code: "snapshot_changed",
+      message: "Task history changed. Start again at history_offset=0.",
+    }
+  const index = boundaries.indexOf(offset)
+  if (index < 0) return invalid()
+  const next_offset = boundaries[index + 1] ?? null
+  return {
+    ok: true as const,
+    history: history.slice(total - (next_offset ?? total), total - offset),
+    page: { offset, next_offset, total, snapshot },
   }
 }
 
