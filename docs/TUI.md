@@ -68,6 +68,10 @@ In Integrations, search by host or transport with `/`. Select the intended mode 
 
 Scroll down for requirements, project trust, repair guidance and provider documentation. Project file actions apply only to the selected installation. Managed runtime and manual profile guides are read only. Use Agents for authorised managed lifecycle operations. Inspecting a guide does not launch a provider.
 
+### Check an interrupted managed operation
+
+Select an agent marked **review required** or **operation pending**. Compare its identity, operation ID, time, and any recorded native session against the original host. A host can still have work in progress after the coordinator exits. For an eligible interruption, open the action palette and choose **Resolve interrupted operation**. Confirm with `recover` only after verifying the original activity has ended. This marks local status failed, keeps previous evidence and leaves all sessions and delivery records alone. A missing or mismatched receipt requires a fresh inspection. See [the eligibility checks](orchestrator-api.md#interrupted-managed-operations).
+
 ### Inspect a workflow and review evidence
 
 1. In Workflows (`5`), select a workflow and press `o`. Choose the stage with Left or Right and press Enter to open its task. If that task has disappeared, refresh the list and inspect the current plan.

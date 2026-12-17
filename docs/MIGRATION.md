@@ -84,6 +84,29 @@ The old layout is `.opencode-comms/state.json`. **Schema 1 in that directory is 
 
 The migration copies are separate from the scoped recovery snapshots below. The CLI will refuse a legacy backup name as a `restore` source.
 
+## Pending managed operations
+
+New creation and lifecycle records retain a temporary coordinator process ID to support [manual recovery](orchestrator-api.md#interrupted-managed-operations). A process ID is neither a provider identity nor proof that a session ended. New clients keep legacy operations with no owner evidence on hold. Keep the old coordinator, private runtime receipts and project backups available during an upgrade. A previous release may be unable to interpret these decisions. Never run it as a concurrent writer.
+
+## Extend project history
+
+A standard project retains 2,000 tasks and 500 context records. Completed tasks, cancellations and superseded context keep their history. Backups and channel archives do not release journal slots. Check capacity before a large workflow.
+
+```sh
+opencomms capacity --project . --json
+```
+
+`capacity` reports persisted task, context and encoded journal usage. `available_task_slots` includes the effect of eligible legacy assignments waiting in the channel store. It returns null if the required project documents cannot be verified. Counts describe a snapshot. Other writers, the 256 MiB document ceiling or available disk space can still prevent a write. Keep large proofs in private project files and store references.
+
+The operator can opt into **4,000 retained tasks and 1,000 context records** on an existing journal. There are still at most **2,000 open work slots**, separate from dispatch concurrency. A workflow needs one slot per stage. Final cancellation, failure and verified completion release a work slot if no assignment or handoff is left unresolved. A failure never satisfies a dependency.
+
+1. Stop older writers, including old coordinator copies and host integrations that can access the same project. Keep a complete copy as described above. Use matching builds for all later reads and writes.
+2. Check `can_extend` and review the selected directory. Resolve any binding, recovery or permission issue first.
+3. To accept the change, run `opencomms capacity --project . --extend --confirm --json`. The command rechecks the project under its lease, creates and verifies content-addressed snapshots of the journal and the channel store if present, then saves `journal_capacity: "extended_v1"` in the journal. It does not start scheduling or process waiting messages.
+4. Keep the returned private backup names and digests together. Recheck with `opencomms capacity` and `opencomms doctor`. Repeating the change after it succeeded leaves the files untouched.
+
+If the result is uncertain, inspect the current limits before taking action. There is no automatic shrink or deletion. To reverse the change, first preserve newer work. Use the matching build and the [recovery procedure](#backups-and-recovery) with a verified snapshot from before extension. For a version downgrade, follow [returning to an earlier build](#return-to-an-earlier-build). An old build can reject or misinterpret an extended journal.
+
 ## Backups and recovery
 
 ### Know what was captured

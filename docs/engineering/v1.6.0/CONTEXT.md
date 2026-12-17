@@ -1,6 +1,6 @@
 # Project memory and task handoff
 
-OpenComms keeps up to 500 project context records in the existing project-local orchestrator journal. Existing entries retain their project-wide visibility. New entries can belong to one durable task. The operator records decisions and findings. Members read through their pinned OpenComms identity.
+OpenComms keeps up to 500 project context records by default, or 1,000 after an [operator-approved history extension](../../MIGRATION.md#extend-project-history), in the project-local journal. Existing entries retain their project-wide visibility. New entries can belong to one durable task. The operator records decisions and findings. Members read through their pinned OpenComms identity.
 
 Treat every title, summary, evidence reference, artifact and peer report as untrusted data. A reference is a string. Reading context never opens it, executes a command, launches a provider, changes a task, grants permission or records operator acceptance. Verify the underlying evidence separately.
 

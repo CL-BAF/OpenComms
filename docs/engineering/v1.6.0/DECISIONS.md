@@ -5,3 +5,7 @@
 3. Distinguish assigned OpenComms routing IDs, provider session IDs, runtime ownership, task operation IDs and process liveness. A positive send result means queued. Acknowledgement is separate from acceptance by the operator. A timeout after possible submission is uncertain and cannot be replayed automatically.
 4. Keep a stable coordinator in ignored private state. All experimental tests use disposable roots. Linked delivery is pull or an approved hook. No spawn-push, keystroke automation, replacement Claude instance or cross-worktree substitution is used for development.
 5. Use a review branch following existing v-prefixed tags and numeric package, desktop and release filenames. Stage v1.6.0 locally. No automatic publication on source changes, updater activation or public binary distribution.
+
+## Recover abandoned reservations without acting on the runtime
+
+The initiator can disappear before a host claim exists. A vacant runtime alone cannot prove the coordinator has gone. During creation, stop and restart, store the coordinator PID in the private project document and preserve the current managed binding. Only a confirmed exit and verified absence of a runtime owner permit the operator to resolve the corresponding local record. PID reuse and missing evidence keep it on hold. A decision records failure with unknown host outcome. This lets the operator inspect an interrupted session before choosing whether to resume it. See the [operator protocol](../../orchestrator-api.md#interrupted-managed-operations).

@@ -98,13 +98,15 @@ Operator views have independent bounds. `messages_list` chooses recent matches f
 
 The special `messages_list` selector `@unresolved` returns project-wide in-flight and uncertain delivery metadata, most recent first. Use only `limit` and `before_id` and treat the cursor as opaque. A missing channel cannot supply a retry endpoint. See [reconciliation](orchestrator-api.md#delivery-recovery).
 
-The task board uses an offset and snapshot with a 1,500,000-byte page budget. A large `task_get` detail above 2,500,000 bytes can arrive as base64 `fragment` values representing up to 1,800,000 bytes each. Supply the same snapshot and the exact `next_offset` until null. Concatenate the decoded bytes, check `total` and the SHA-256 snapshot, then decode UTF-8 and parse once. Discard mixed or stale fragments. When a mutation returns `truncated: true`, reload the detail instead of repeating the action. See [task operations](orchestrator-api.md#tasks).
+The operator task board uses an offset and snapshot with a 1,500,000-byte page budget. A large `task_get` detail above 2,500,000 bytes can arrive as base64 `fragment` values representing up to 1,800,000 bytes each. Supply the same snapshot and the exact `next_offset` until null. Concatenate the decoded bytes, check `total` and the SHA-256 snapshot, then decode UTF-8 and parse once. Discard mixed or stale fragments. When a mutation returns `truncated: true`, reload the detail instead of repeating the action. See [task operations](orchestrator-api.md#tasks).
 
 ## Transports
 
 ### MCP stdio
 
 The [server](../src/mcp/server.ts) accepts one UTF-8 JSON-RPC 2.0 object per LF-terminated line, including CRLF input. It rejects malformed UTF-8, duplicate object keys, batches and excessive nesting. The inbound limit is 1,048,576 bytes before LF. A response is limited to 16 MiB including LF. Writes respect backpressure. Keep stdout exclusively for frames. IDs are safe integers or strings up to 1,024 characters. A notification without an ID cannot execute a tool.
+
+`opencomms_task_list` supports `view: "board"`. `opencomms_task_get` accepts separate `record` and `messages` views. The [MCP task paging rules](mcp-orchestrator-tools.md#read-large-task-histories) define per-page sizes, member scope and integrity checks. Use the latest positional snapshot on every continuation. Verify a fragmented record with its separate `sha256` digest. An oversized full read returns `response_unavailable`. A compact success receipt still records a completed write.
 
 The normal `initialize` path supports `2025-11-25`, `2025-06-18`, `2025-03-26` and `2024-11-05`, offering the first for an unknown version. The separate stateless discovery path requires explicit protocol metadata and client capabilities. See the [transport reference](mcp-orchestrator-tools.md#transport) for the exact negotiation, tools and errors. A tool can return an application error inside a valid RPC response. Check the tool's `isError` and structured result.
 
@@ -117,5 +119,7 @@ Read `GET /api/workspace` and retain the canonical project and `data.project_epo
 ### Desktop and terminal
 
 The [native shell](../desktop/README.md) validates the adjacent coordinator's greeting with `hello` set to `opencomms-coordinator`, protocol 1, matching package version and exact API list before replying `{"hello_ok":true}`. The handshake has a 10-second deadline. One UTF-8 JSON object per LF carries `id`, `cmd` and an `args` object including the workspace epoch where applicable. The shell bounds the greeting at 16,384 bytes and frames at 4,000,000 bytes including LF. The coordinator also limits request text to 1,000,000 UTF-16 code units before LF.
+
+The current v1.6.0 build advertises 60 named operations, including `agent_recover`. Update the shell and coordinator together. The [interrupted operation protocol](orchestrator-api.md#interrupted-managed-operations) requires operator confirmation and fresh local evidence of a free runtime. There is no equivalent MCP recovery command.
 
 Match the response to its ID and named operation. A 120-second deadline or an oversized write response can leave the outcome uncertain. Reopen the matching project and inspect the result before attempting another write. The [TUI](TUI.md) calls the shared named operations directly. Neither mode needs a browser HTTP listener.

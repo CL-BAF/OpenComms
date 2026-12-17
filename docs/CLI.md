@@ -144,6 +144,7 @@ opencomms agent status <agent-id> [--project <dir>] [--json]
 opencomms agent create --name <name> --host <host> --role <role> --prompt <instructions> [--model <id>] [--node <local-id>] [--isolated-worktree] [--request-id <id>]
 opencomms agent stop <agent-id> [--force]
 opencomms agent restart <agent-id>
+opencomms agent recover <agent-id> --expected-agent <identity_revision> --expected-operation <revision> --confirm
 ```
 
 **Create only with explicit operator consent.** Creation may start a provider and submit a paid turn. `--isolated-worktree` requests a separate Git worktree. Check the proposed project, runtime, model, permissions and role before proceeding. Choose an eligible managed host.
@@ -156,6 +157,8 @@ opencomms agent restart <agent-id>
 
 Read `data.agents` for the managed `id` and `identity_revision`. A recorded status does not establish current authentication or model communication. `stop` targets a managed runtime. `--force` requests an abort on the OpenCode stop path. `restart` attempts to resume the recorded session. The CLI supplies no automatic replacement consent. If a launch response is lost, inspect the existing agent and host first. Check the channel roster separately before assigning work.
 
+If an operation is still pending, read `agent status <agent-id> --project . --json` in the intended checkout. Only use `recover` after inspecting the original coordinator, host and unfinished work. It requires `data.identity_revision`, `data.lifecycle_recovery.revision` and an eligible interruption. A confirmed decision records the agent as failed locally. It keeps the recorded session and queue, and never starts, stops or resumes a provider. Follow the [managed recovery checks](orchestrator-api.md#interrupted-managed-operations) before resuming anything.
+
 ### Planning and scheduling
 
 ```text
@@ -163,9 +166,9 @@ opencomms task plan --record-file <plan.json> [--request-id <id>]
 opencomms workflow list
 opencomms workflow create --record-file <workflow.json> [--request-id <id>]
 opencomms scheduler status
-opencomms scheduler enable [--concurrency <1-64>] [--fallback on|off] [--retry-ms <5000-60000>] [--attempts <1-5>]
+opencomms scheduler enable [--expected-policy <policy_revision>] [--concurrency <1-64>] [--fallback on|off] [--retry-ms <5000-60000>] [--attempts <1-5>]
 opencomms scheduler pause
-opencomms scheduler resume
+opencomms scheduler resume [--expected-policy <policy_revision>]
 opencomms scheduler disable
 opencomms scheduler run [--task <task-id> --agent <agent-id> --revision <n> [--expected-agent <identity-revision>]]
 ```
@@ -190,12 +193,14 @@ opencomms task list --project . --json
 
 Scheduling starts disabled. Inspect `data.ready`, `data.blocked`, `data.cycle_blocked` and `data.active` first. **Enabling scheduling unpauses it** and allows the running coordinator to dispatch eligible work, including new plans. Defaults are one active task, fallback off, 5,000 ms initial retry delay and five attempts. `pause` suspends new scheduling, `resume` clears the pause and `disable` withdraws scheduling authority. Ongoing work needs separate handling.
 
+Copy `data.policy_revision` from `scheduler status --json` into `--expected-policy` to guard an enable or resume decision. If another operator changes the settings first, read the latest policy and review it again. The guard covers the scheduler settings. Worker availability and task readiness are checked independently at dispatch.
+
 `run` requests one pass with scheduling enabled and unpaused. For an explicit worker selection, supply task, agent and current task revision together. Automatic fallback is restricted to safe handovers before any delivery attempt. The scheduler does not create providers. Only verified completion can release dependencies. See [scheduling and workflow rules](engineering/v1.6.0/SCHEDULING.md) for eligibility, preference and recovery details.
 
 ### Assignment, progress and review
 
 ```text
-opencomms task list
+opencomms task list [--board [--query <text>] [--offset <positive-integer> --snapshot <digest>]]
 opencomms task show <task-id>
 opencomms task assign --agent <agent-id> --channel <name> --title <text> --body <text> [--scope <text>] [--criterion <text>] [--dependency <task-id>] [--owns <path>]
 opencomms task transition <task-id> --state <state> --revision <n> [--blocker <reason>] [--evidence-file <json>] [--review-file <json>] [--criteria-file <json>] [--artifacts-file <json>]
@@ -205,6 +210,7 @@ opencomms task recover <task-id> --handoff-request <id> --revision <n> --decisio
 ```
 
 - `task list` returns `data.tasks`. `task show` returns `data.task`, `data.messages` and `data.recovery`. Read the current positive decimal `data.task.revision` before a change. Commands taking a positional task ID also accept `--id <task-id>` in its place.
+- `task list --board` reads one bounded page. With `--query`, text output shows matches on that page. JSON retains rows with a `matches` flag. Follow `data.next_offset` as `--offset` with `data.snapshot` as `--snapshot` and keep the same query. Start again if the snapshot changes. A full list or transcript can exceed the console response limit. Use the board and open the task in the GUI or TUI for the complete record and recent message excerpts.
 - `assign` creates and dispatches work directly to an eligible worker. Repeat `--criterion`, `--dependency` and `--owns` for multiple values. Use `scheduler run` with selectors for an existing plan. Both `assign` and `reassign` accept `--expected-agent <identity_revision> --channel-id <channel-id> --request-id <id>`.
 - `reassign` preserves prior work. For received work, verify the previous owner has stopped before adding `--handoff-confirmed`. Review actual overlapping files before explicitly allowing an ownership conflict. Resolve any uncertain delivery first.
 - When `data.dispatch_recovery` is present, inspect the original recipient and both decision gates. Pass the exact dispatch ID and reviewed revision for the [initial assignment](engineering/v1.6.0/TASK_RECOVERY.md#initial-assignment). Keep the original host open. Never combine dispatch and handoff selectors.
@@ -239,10 +245,11 @@ Check the process exit code, then parse the command's response. Console operatio
 
 Use a distinct public request ID of 1–128 ASCII letters, digits, underscores or hyphens per operation where supported. Save it before dispatch. Use the same ID only for the identical request. A lost or mismatched receipt can mean that a write succeeded. Inspect the task, timeline or agent before repeating anything, especially messages and launches. JSON input documents have a 512 KiB file limit. The full assignment including its framing must also fit the engine's 100,000-character message limit. See [guarded CLI examples](engineering/v1.6.0/CLI_CONTEXT.md).
 
-| Project-local command                                                         | What to check                                                                                                                                                                         |
-| ----------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `diagnostics [--limit <1-500>] [--json]`                                      | Inspect `health`, `queues`, delivery samples and recent events. Unknown metrics remain unavailable. Review any [diagnostic report](engineering/v1.6.0/DIAGNOSTICS.md) before sharing. |
-| `backup [--store state\|orchestrator\|both] [--json]`                         | Save both valid stores by default. Check `backups` and `absent`. Keep backups private. Protect pins, host config, archives and project files separately.                              |
-| `restore --store state\|orchestrator --file <backup-name> --confirm [--json]` | Replace one document from the exact project's trusted backup basename. The restored document keeps coordination stopped.                                                              |
+| Project-local command                                                         | What to check                                                                                                                                                                                                     |
+| ----------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `diagnostics [--limit <1-500>] [--json]`                                      | Inspect `health`, `queues`, delivery samples and recent events. Unknown metrics remain unavailable. Review any [diagnostic report](engineering/v1.6.0/DIAGNOSTICS.md) before sharing.                             |
+| `capacity [--extend --confirm] [--json]`                                      | Inspect room for tasks and context, including recoverable work and legacy assignments. Review the [backup and rollback procedure](MIGRATION.md#extend-project-history) before opting in to more retained history. |
+| `backup [--store state\|orchestrator\|both] [--json]`                         | Save both valid stores by default. Check `backups` and `absent`. Keep backups private. Protect pins, host config, archives and project files separately.                                                          |
+| `restore --store state\|orchestrator --file <backup-name> --confirm [--json]` | Replace one document from the exact project's trusted backup basename. The restored document keeps coordination stopped.                                                                                          |
 
 Before restoring, settle handovers, stop managed activity and active coordinators safely, and preserve current files and linked sessions. Check both documents, permissions, deliveries and identities before resuming. Follow the [recovery procedure](ONBOARDING.md#back-up-and-recover).

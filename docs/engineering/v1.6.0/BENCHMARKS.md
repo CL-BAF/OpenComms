@@ -130,3 +130,22 @@ Windows 10.0.26200 x64, AMD Ryzen 9 9950X3D2 16-Core Processor, 32 logical CPUs,
 |      16 |       7226 |  4.703 |                 1.897 |          0.853 |     47 |     105.887 |     0.998 |  1.637 |         1.717 |           0 |  89.078 |
 
 CLI status median 83.412 ms. Serialized state ranged from 322,260 to 333,392 bytes. Later teams benefit from process warm-up. The workload does not demonstrate sustained per-envelope fsync throughput, production scalability or physical machine crash recovery.
+
+## Task read projections
+
+A separate Windows experiment compared `e151036` with the ownership matcher and projection in `a04910d`. Node 22.14.0 used the same disposable project files and two registered fixture members for each pair. The generator reused one initial dispatch and expanded the journal to 2,000 assigned rows, of which the second member owned 64. The detail target was the final task. The denied request used the second member to read the first member’s task. Each case alternated the order of five measured pairs. Timings include the project reads and projection. Response digests checked the output after the timed operation. No models, HTTP overhead or on-screen rendering were included.
+
+| File claims and operation | Before ms | After ms | Before heap change MiB | After heap change MiB |
+| --- | ---: | ---: | ---: | ---: |
+| Shared file, one detail | 136.92 | 13.65 | 54.70 | 12.01 |
+| Shared file, denied detail | 134.34 | 13.18 | 54.61 | 11.48 |
+| Shared file, operator board | 142.73 | 22.62 | 57.64 | 8.77 |
+| Shared file, member board | 135.77 | 14.41 | 56.52 | 12.80 |
+| Shared file, full member list | 130.85 | 18.98 | 54.55 | 13.06 |
+| Shared file, full operator list | 139.37 | 149.94 | 52.47 | 52.32 |
+| Mixed parent and child claims, operator board | 278.22 | 64.48 | 61.54 | 20.74 |
+| Disjoint claims, operator board | 21.55 | 23.34 | 9.61 | 10.02 |
+
+Values are medians. Heap change is the immediate change in Node’s reported used heap across one call, including garbage collection effects. It does not measure peak memory. The shared path was `src/first.ts`. Disjoint tasks claimed separate files, and the mixed set alternated a directory and child paths with additional repeated claims. The journals were 1,887,626, 1,892,516 and 1,943,713 bytes respectively. Matched results had identical digests. See the [read parity cases](../../../test/unit/core/task-read-views.test.ts) for ordering, visibility and release of hidden claims.
+
+These are synthetic stored histories. Ordinary assignment checks prevent many overlaps. An explicit operator override, an older journal or previous owners can still yield many matches. The optimisation helps detail and board projections with heavy overlap. The unpaged full-list result still materialises every reference. That call and the disjoint board were slower in this sample. Do not extrapolate a general throughput improvement.

@@ -94,6 +94,7 @@ Inspect the original receiver before acting. Wait for a live delivery owner. Lea
 | `agent_link`         | `POST /api/orchestrator/agents/link`                                 |
 | `agent_stop`         | `POST /api/orchestrator/agents/stop`                                 |
 | `agent_restart`      | `POST /api/orchestrator/agents/restart`                              |
+| `agent_recover`      | `POST /api/orchestrator/agents/recover`                              |
 | `permissions_list`   | `GET /api/orchestrator/agents/:agent_id/permissions`                 |
 | `permission_respond` | `POST /api/orchestrator/agents/:agent_id/permissions/:permission_id` |
 
@@ -103,6 +104,15 @@ Create only an authorised managed runtime. Supply `name`, `role` and `role_promp
 - Stop accepts optional `force`. Restart attempts to resume the recorded binding. Creating a replacement when the original cannot resume requires explicit `allow_replacement: true`. The designated lead is protected. Inspect the returned lifecycle result before scheduling work.
 - An unsupported permissions view differs from an empty pending list. To answer a specific prompt, supply `response` as `allow` or `deny` and `expected_permission` from its `request_revision`. Refresh if the worker or prompt changed. Never infer approval from a timeout.
 - Agent status is recorded state. For dispatch readiness, match the agent ID and identity revision against the [scheduler observation](#scheduling). Unknown or unavailable workers cannot receive an automatic assignment.
+
+### Interrupted managed operations
+
+A process may exit after reserving a create, stop or restart, even after recording a native identity or new status. Inspect `lifecycle_recovery` in the agent list or HTTP record. A null value means there is no pending operation. The descriptor includes `kind`, `operation_id`, `at` in Unix milliseconds, `revision`, `eligible` and `reason`. The original create request ID can be absent. Its fallback operation ID is the managed agent ID.
+
+1. Check the original coordinator and host directly. Verify what happened to the operation and any outstanding work. Leave linked sessions running.
+2. A valid decision requires a local managed worker, verified exit of the recorded coordinator and vacant runtime ownership. A shared OpenCode service must also be free. A missing owner record on an older booking, a reused PID, a live service, an unreadable receipt, invalid project state or a protected Lead keeps recovery unavailable. The operation remains held regardless of age. Preserve the original project and seek operator review of its files and backups if the identity cannot be verified.
+3. For an eligible operation only, send `agent_id`, `expected_agent` equal to `identity_revision`, `expected_operation` equal to `lifecycle_recovery.revision` and `confirm: true`. This local operator operation is available during emergency stop. The coordinator checks identity, operation and ownership again inside the project lock. A changed booking returns `snapshot_changed` (HTTP 409).
+4. Match `data.agent_id`, `data.operation_id` and `data.kind` to the original booking. Require `data.recovered: true` and `data.status: "failed"`. The project records the decision and clears the pending marker in one write. It retains membership, routing holds, worktree, task evidence and any recorded host ID. The actual host outcome stays unknown. The decision cannot resume, replace, abort, approve or replay anything. Inspect the current record and activity if the response is missing or inconsistent.
 
 ## Tasks
 
@@ -115,7 +125,9 @@ Create only an authorised managed runtime. Supply `name`, `role` and `role_promp
 | `task_reassign`   | `POST /api/orchestrator/tasks/:task_id/reassign`   |
 | `task_recover`    | `POST /api/orchestrator/tasks/:task_id/recover`    |
 
-Use `view=board` and an optional `query` of up to 256 characters. The `matches` flag lets the client filter rows while retaining dependency information. For `task_get` use `view=detail`. If `data.fragment` is present, concatenate the base64-decoded bytes from all pages, then decode UTF-8 and parse the JSON data. On both views, follow `next_offset` as `offset` with the same `snapshot` and query until the offset is null. On `snapshot_changed`, discard the partial read. Refetch detail after a `truncated` mutation receipt.
+Raw lists and single-task transcripts must fit the transport. Before output filtering and framing, the operator limits are 32 MiB on HTTP and 4,000,000 bytes on the bridge. An oversized legacy read returns `response_unavailable` (HTTP 413) without a partial list. The final transport frame also has its own size check. Read in pages when the records are large.
+
+Use `view=board` and an optional `query` of up to 256 characters. The `matches` flag lets the client filter rows while retaining dependency information. For `task_get` use `view=detail`. This returns the public task record and up to 24 recent message excerpts of 4,096 UTF-16 code units each. Check `omitted_messages` and `truncated` before interpreting the excerpts. If `data.fragment` is present, concatenate the base64-decoded bytes from all pages, then decode UTF-8 and parse the JSON data. On both views, follow `next_offset` as `offset` with the same `snapshot` and query until the offset is null. On `snapshot_changed`, discard the partial read. Refetch detail after a `truncated` mutation receipt.
 
 1. Assign with `agent_id`, a stable `request_id` and a `task` object containing `channel`, `title` up to 200 characters and `body` up to 90,000. Include top-level `channel_id` and `expected_agent` for the reviewed target. Optional task fields include `scope`, `dependencies`, `ownership`, `acceptance_criteria` and `max_review_rounds` from 1 to 20. File claims are advisory project-relative paths.
 2. For a transition, send `actor_id: "operator"`, the current `expected_revision` and a legal `state` from [taskTransitions](../src/orchestrator/tasks.ts). Blocked and failed work require a `blocker`. Workers report their own progress through their bound host. Dispatch, delivery and execution are separate.
@@ -136,9 +148,10 @@ Use `view=board` and an optional `query` of up to 256 characters. The `matches` 
 
 Scheduling is opt-in. A running project controller in the console, desktop or TUI drives automatic passes. Stored idle status alone is insufficient. Inspect `controller_active` and `workers`. Each observation reports `agent_id`, `identity_revision` and `availability` of `idle`, `busy`, `unknown` or `unavailable`. Missing or mismatched evidence is unknown. Even an idle worker must meet the task's role, capability, project and concurrency requirements.
 
-A large status or workflow response can include `compact: true`. Affected rows mark `title_preview`, `description_preview` or `reason_preview`. Read the underlying task for full text and dependencies. When `eligible_agents_preview` is true, the first four ranked IDs appear in `eligible_agents`. Use `eligible_agents_total` and map each zero-based `eligible_agent_order` index to `workers[index].agent_id` for the complete order. Manual choices stay complete. Dispatch always uses the full ranking.
+A large status or workflow response can include `compact: true`. Affected rows mark `title_preview`, `description_preview` or `reason_preview`. Read the underlying task for full text and dependencies. When `eligible_agents_preview` is true, the first four ranked IDs (one when space is especially tight) appear in `eligible_agents`. Use `eligible_agents_total` and map each zero-based `eligible_agent_order` index to `workers[index].agent_id` for the complete order. Manual choices stay complete. Dispatch always uses the full ranking.
 
 - Plan with `channel` and `description`. Options include `priority` from 0 to 100, higher first, `dependencies`, `ownership`, `acceptance_criteria`, `required_capabilities`, `required_role`, `required_model` and `preferred_agents`. Plan and workflow creation accept an optional durable `request_id`.
+- Pass the current `policy_revision` as `expected_policy` to guard a configuration change. This optional guard binds the six stored settings. A mismatch returns `snapshot_changed` (HTTP 409) before the controller changes policy. Refresh and review the new settings.
 - Configure `enabled`, `paused`, `concurrency` from 1 to 64, `fallback`, `retry_base_ms` from 5,000 to 60,000 and `max_attempts` from 1 to 5. Enabling or resuming can dispatch work immediately. Fallback requires independent permission and can transfer only provably undrained assignments.
 - Request one pass with `{}`, or explicitly select a worker using `task_id`, `agent_id`, `expected_revision` and optionally `expected_agent`. The scheduler must be enabled and unpaused. A successful pass can assign zero tasks. Inspect `ready`, `blocked` and the returned assignments.
 - Create workflows with `channel`, `description` and `template` set to `implement`, `research`, `audit` or `plan`. Omit `stages` to use the template defaults. Each later stage waits for verified completion. See [scheduling and recovery](engineering/v1.6.0/SCHEDULING.md).

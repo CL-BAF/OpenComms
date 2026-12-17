@@ -123,3 +123,7 @@ An old native view could remain labelled connected after a coordinator restart a
 ## Linux follow-up
 
 Subsequent [Linux command, native and packaging checks](LINUX_VERIFICATION.md) passed the real WebKit workflow, extracted package, installed desktop launch, reinstallation and purge on a disposable Debian target. The earlier Windows-only statements above describe their original checkpoints. The Linux result does not establish Windows installer compatibility.
+
+## Managed recovery IPC gate
+
+`be54b11` adds `agent_recover` to both 60-entry allowlists. The coordinator, shell and offline client must move together. The Rust standalone probe uses a disposable project and an exited Node fixture between launches. It checks the operation list, an unconfirmed decision, a valid receipt, replay refusal, failed status, retained identity and unchanged channels. See [the 364-case Windows and Linux run](TEST_RESULTS.md#bounded-reads-and-runtime-operation-recovery) at `c4a3baf`. Earlier 59-operation images cannot validate this contract.

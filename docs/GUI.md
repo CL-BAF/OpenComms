@@ -135,6 +135,12 @@ Use **List** to filter by execution group or agent, **Kanban** to scan progress 
 
 The editor keeps multiline references intact when you change a neighbouring record. A masked preview, including literal `[REDACTED]`, is read-only. Inspect the original separately before accepting evidence. Keep protected entries in place. If a competing edit changes the task revision, reopen the task and compare the saved history before submitting another change.
 
+## Recover an interrupted managed operation
+
+On **Agents**, expand a managed worker marked **Operation pending** or **Review required**. Check the project, session ID, operation ID and start time against the original coordinator and host. An old heartbeat cannot establish that a process exited. If either process is live or its ownership cannot be checked, keep the operation on hold.
+
+When the recovery control is available, confirm the original operation has ended and inspect any queued or uncertain work. **Mark agent failed** records a local decision. The host outcome remains unknown. Check the retained identity, channel memberships and outstanding work before any explicit resume. A missing receipt requires a fresh read of Agents and Activity. See [interrupted managed operations](orchestrator-api.md#interrupted-managed-operations).
+
 ## Plan a sequence of tasks
 
 1. Open **Workflows → Policy**. A new project starts with scheduling disabled. To inspect plans safely, leave it disabled or enable it with **Keep scheduling paused** checked. Inspect existing tasks before changing a shared project.
@@ -142,6 +148,8 @@ The editor keeps multiline references intact when you change a neighbouring reco
 3. Inspect **Ready**, **Blocked** and **In progress**. Follow dependencies on the task board. Ready work has eligible workers when checked. A pause or concurrency limit can still prevent dispatch. Compare **Recorded status** and **Dispatch availability** in **Agents**. The latter uses the current controller's observation of the exact worker. A queued message or active assignment can make a worker busy even when the saved status is idle.
 4. When authorised, choose **Policy**, set concurrency and retry limits, enable scheduling, clear the pause and choose **Apply policy**. **This can dispatch any eligible work in the project**, including newly added plans. **Run now** requests a scheduling pass. **Select worker** targets an existing plan when available and still checks eligibility. **Assign Task** creates a different task.
 5. Inspect the dispatched task and repeat the review process for each stage. Automatic fallback is optional and restricted to safe assignments before delivery attempts. Scheduling never creates a provider session. See [scheduler eligibility and recovery](engineering/v1.6.0/SCHEDULING.md).
+
+The scheduler checks the policy shown when you review activation. If someone changes its settings before you confirm, refresh **Workflows** and review the new policy before continuing. A saved preference never proves a worker is idle.
 
 ## Preserve the work and hand it off
 
