@@ -6,6 +6,7 @@
 
 import { randomBytes, createHash, createPublicKey } from "node:crypto"
 import { removeMember, handoverRecipient } from "../core/engine.js"
+import { displayEvent } from "../core/display.js"
 import type { State } from "../core/types.js"
 import { operatorSubmission } from "./task-submission.js"
 import { withdrawnReason } from "../core/task-receipts.js"
@@ -1894,12 +1895,22 @@ export class OrchestratorApi {
     }))
     return { state, engineState, tasks }
   }
-  listTasks(args: Record<string, unknown> = {}, scope?: ContextScope): ApiResult {
+  listTasks(args: Record<string, unknown> = {}, scope?: ContextScope, transport?: "mcp"): ApiResult {
     const { tasks, engineState, state } = this.taskSnapshot()
     if (engineState.recovery_required || state.recovery_required)
       return fail("Recover the project state before reading tasks.")
-    if (scope)
-      return pass("ok", { tasks: tasks.filter(memberTaskAccess(scope, engineState, this.deps.projectDir).owns) })
+    const access = scope && memberTaskAccess(scope, engineState, this.deps.projectDir)
+    const visible = access ? tasks.filter(access.owns) : tasks
+    if (transport === "mcp" && args.view === "board") {
+      if (access && !access.hasAccess) return fail("Refresh the current pinned membership before reading tasks.")
+      const secrets = [state.trust.owner_confirm_token, this.deps.servePassword()]
+      return taskBoardPage(visible, args, {
+        binding: JSON.stringify([this.deps.projectDir, scope ? [scope.session_id, scope.host_session_id] : "admin"]),
+        member: !!scope,
+        clean: (value) => displayEvent(value, secrets),
+      })
+    }
+    if (scope) return pass("ok", { tasks: visible })
     if (args.view === "board") return taskBoardPage(tasks, args)
     return pass("ok", { tasks })
   }

@@ -1,4 +1,4 @@
-/** Bounded projections for local operator views. Full records stay in the task
+/** Bounded projections for operator and member views. Full records stay in the task
  * journal. A cursor cannot be applied to a changed projection. */
 import { createHash } from "node:crypto"
 import type { TaskRecord } from "./tasks.js"
@@ -14,7 +14,13 @@ const shorten = (s: string, n: number) => (s.length <= n ? s : s.slice(0, n).rep
 const label = (s: string) => shorten(s, 256)
 const bad = (message: string): ApiResult => ({ ok: false, message, code: "invalid_input" })
 
-export function taskBoardPage(tasks: BoardTask[], args: Record<string, unknown>): ApiResult {
+interface McpBoardOptions {
+  binding: string
+  member: boolean
+  clean: (value: string) => string
+}
+
+export function taskBoardPage(tasks: BoardTask[], args: Record<string, unknown>, mcp?: McpBoardOptions): ApiResult {
   const { offset = 0, query = "", snapshot } = args
   if (
     typeof offset !== "number" ||
@@ -27,6 +33,24 @@ export function taskBoardPage(tasks: BoardTask[], args: Record<string, unknown>)
     return bad("Use a valid task board cursor and up to 256 search characters.")
   const term = query.trim().toLowerCase()
   const index = createHash("sha256").update(JSON.stringify([term, tasks.length]))
+  // Authorize and filter before this call. A cursor protects continuity only.
+  // Operator boards keep their stable whole-board fingerprint across pages.
+  if (mcp) index.update(mcp.binding)
+  const visible = mcp?.member ? new Set(tasks.map((t) => t.task_id)) : undefined
+  // Scrub complete labels before shortening them. Keep counts even when a
+  // related task is outside this member's view.
+  const clean = mcp?.clean ?? ((value: string) => value)
+  const preview = (value: string) => label(clean(value))
+  const references = (ids: string[]) => (visible ? ids.filter((id) => visible.has(id)) : mcp ? ids.map(clean) : ids)
+  function conflicts(ids: string[]) {
+    if (!visible) return ids.slice(0, 8)
+    const known = []
+    for (const id of ids) {
+      if (visible.has(id)) known.push(id)
+      if (known.length === 8) break
+    }
+    return known
+  }
   let bytes = 0
   const rows = []
   const isMatch = (s: string | null | undefined) => !!s && s.toLowerCase().includes(term)
@@ -48,47 +72,62 @@ export function taskBoardPage(tasks: BoardTask[], args: Record<string, unknown>)
       t.ownership.some(isMatch) ||
       t.acceptance_criteria.some(isMatch) ||
       t.artifacts.some(isMatch)
+    let workflow = t.workflow
+    if (mcp && workflow) {
+      const { workflow_id, template, index, count, name } = workflow
+      workflow = { workflow_id, template, index, count, name: clean(name) }
+    }
     const row = {
       task_id: t.task_id,
       revision: t.revision,
-      title: label(t.title),
+      title: preview(t.title),
       matches,
-      owner: t.owner,
-      agent_id: t.agent_id,
-      channel: t.channel,
-      channel_id: t.channel_id,
+      owner: t.owner && clean(t.owner),
+      agent_id: t.agent_id && clean(t.agent_id),
+      channel: clean(t.channel),
+      channel_id: t.channel_id && clean(t.channel_id),
       execution_state: t.execution_state,
       delivery_state: t.delivery_state,
       assignment_withdrawn: t.assignment_withdrawn,
       dispatch_state: t.dispatch_state,
       updated_at: t.updated_at,
       assigned_at: t.assigned_at,
-      blocker: t.blocker && label(t.blocker),
-      dependencies: t.dependencies,
-      dependency_blockers: t.dependency_blockers,
-      ownership_conflicts: t.ownership_conflicts.slice(0, 8),
+      blocker: t.blocker && preview(t.blocker),
+      dependencies: references(t.dependencies),
+      dependency_blockers: references(t.dependency_blockers),
+      ...(mcp
+        ? { dependency_count: t.dependencies.length, dependency_blocker_count: t.dependency_blockers.length }
+        : {}),
+      ownership_conflicts: conflicts(t.ownership_conflicts),
       conflict_count: t.ownership_conflicts.length,
-      ownership: t.ownership.slice(0, 3).map(label),
+      ownership: t.ownership.slice(0, 3).map(preview),
       ownership_count: t.ownership.length,
       criteria_count: t.acceptance_criteria.length,
       evidence_count: t.evidence.length,
       review_rounds: t.review_rounds,
       review_outcome: t.review?.outcome,
-      workflow: t.workflow,
+      workflow,
       schedule: t.schedule
         ? { priority: t.schedule.priority, requires_confirmation: t.schedule.requires_confirmation }
         : undefined,
     }
+    if (mcp) index.update(JSON.stringify(t.recipient_endpoint ?? null))
     const wire = JSON.stringify(row)
     index.update(wire)
-    if (i < offset || i !== offset + rows.length) continue
+    if (i < offset || i !== offset + rows.length || (mcp && rows.length >= 100)) continue
     const size = Buffer.byteLength(wire) + 1
     if (bytes + size > 1_500_000) continue
     rows.push(row)
     bytes += size
   }
   const fingerprint = index.digest("hex")
-  if (snapshot !== undefined && snapshot !== fingerprint)
+  const cursor = (position: number) =>
+    mcp
+      ? createHash("sha256")
+          .update(JSON.stringify([fingerprint, position]))
+          .digest("hex")
+      : fingerprint
+  if (snapshot !== undefined && (snapshot !== cursor(offset) || (mcp && offset >= tasks.length)))
     return { ok: false, code: "snapshot_changed", message: "Tasks changed during the read. Refresh the board." }
   if (offset > tasks.length || (!rows.length && offset < tasks.length))
     return bad("Task board page unavailable. Inspect the task journal.")
@@ -96,7 +135,7 @@ export function taskBoardPage(tasks: BoardTask[], args: Record<string, unknown>)
   return {
     ok: true,
     message: "ok",
-    data: { tasks: rows, total: tasks.length, next_offset: end < tasks.length ? end : null, snapshot: fingerprint },
+    data: { tasks: rows, total: tasks.length, next_offset: end < tasks.length ? end : null, snapshot: cursor(end) },
   }
 }
 

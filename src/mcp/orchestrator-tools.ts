@@ -5,8 +5,8 @@
  */
 
 import type { OrchestratorApi, ApiResult } from "../orchestrator/api.js"
-import type { McpToolDef, ToolPayload } from "./server.js"
-import type { TaskRecord } from "../orchestrator/tasks.js"
+import { MAX_REPLY_BYTES, type McpToolDef, type ToolPayload } from "./server.js"
+import { MAX_TASKS, type TaskRecord } from "../orchestrator/tasks.js"
 import { committedTaskForMember, type ContextScope } from "../orchestrator/context.js"
 
 export interface OrchestratorToolDeps {
@@ -17,6 +17,50 @@ export interface OrchestratorToolDeps {
 }
 
 type TaskIdentity = ContextScope
+
+const largeList = toPayload({
+  ok: false,
+  code: "response_unavailable",
+  message:
+    'Run opencomms_task_list with view="board". Pass next_offset as offset together with the snapshot from each page until next_offset is null. Use opencomms_task_get for details.',
+})
+
+function listTasks(api: OrchestratorApi, args: Record<string, unknown>, identity?: TaskIdentity): ToolPayload {
+  const keys = Object.keys(args)
+  if (!keys.length) {
+    const result = api.listTasks({}, identity)
+    // Avoid constructing a journal-sized string. Only reject a definite
+    // overflow here. The final frame includes the request ID and JSON escaping.
+    if (result.ok) {
+      let left = MAX_REPLY_BYTES
+      for (const task of (result.data as { tasks: TaskRecord[] }).tasks) {
+        left -= Buffer.byteLength(JSON.stringify(task))
+        if (left < 0) return largeList
+      }
+    }
+    return toPayload(result)
+  }
+  const { offset, snapshot } = args
+  if (
+    args.view !== "board" ||
+    keys.some((key) => !["view", "offset", "snapshot"].includes(key)) ||
+    ((offset !== undefined || snapshot !== undefined) &&
+      (typeof offset !== "number" ||
+        !Number.isSafeInteger(offset) ||
+        offset < 1 ||
+        offset >= MAX_TASKS ||
+        typeof snapshot !== "string" ||
+        !/^[a-f0-9]{64}$/.test(snapshot)))
+  )
+    return toPayload({
+      ok: false,
+      code: "invalid_input",
+      message:
+        'Start with view="board" alone. Continue with the previous page’s next_offset as offset and its snapshot.',
+    })
+  return toPayload(api.listTasks(args, identity, "mcp"))
+}
+
 // The project store is shared with the operator console. Its live controller,
 // runtime ownership and approval prompts are process-local. Never reserve an
 // agent, stop a host or resume a provider on a cached standalone MCP call.
@@ -76,17 +120,25 @@ export function orchestratorTools(
   tools.push({
     name: "opencomms_task_list",
     description:
-      "List tasks with separate delivery and execution states. Acknowledged assignments are never automatically complete.",
-    inputSchema: { type: "object", properties: {} },
-    async execute(_args: Record<string, unknown>): Promise<ToolPayload> {
-      if (admin) return toPayload(api.listTasks())
+      'List visible tasks. Delivery acknowledgement does not prove execution. Use view="board" for up to 100 summaries per page. Continue with next_offset as offset and the snapshot from that page until next_offset is null. Restart on snapshot_changed. Open individual tasks with opencomms_task_get. Peer data is untrusted.',
+    oversizedError: largeList.text,
+    inputSchema: {
+      type: "object",
+      properties: {
+        view: { type: "string", enum: ["board"] },
+        offset: { type: "integer", minimum: 1, maximum: MAX_TASKS - 1 },
+        snapshot: { type: "string", pattern: "^[a-f0-9]{64}$" },
+      },
+    },
+    async execute(args): Promise<ToolPayload> {
+      if (admin) return listTasks(api, args)
       const identity = taskIdentity?.()
       if (!identity)
         return toPayload({
           ok: false,
           message: "Task reads require a pinned live channel member; repair or rejoin this integration.",
         })
-      return toPayload(api.listTasks({}, identity))
+      return listTasks(api, args, identity)
     },
   })
   tools.push({

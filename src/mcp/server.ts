@@ -11,6 +11,8 @@ export interface McpToolDef {
   description: string
   /** A retired operation can reject cached calls but must not be advertised. */
   unavailable?: true
+  /** Optional small tool error for a result that exceeds the final JSON-RPC frame. */
+  oversizedError?: string
   inputSchema: { type: "object"; properties: Record<string, unknown>; required?: string[] }
   execute(args: Record<string, unknown>): Promise<ToolPayload>
 }
@@ -26,10 +28,10 @@ const LEGACY_VERSIONS = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"]
 const STATELESS_VERSION = "2026-07-28"
 const VERSIONS = [STATELESS_VERSION, ...LEGACY_VERSIONS]
 const MAX_LINE_BYTES = 1_048_576
-const MAX_REPLY_BYTES = 16 * MAX_LINE_BYTES
+export const MAX_REPLY_BYTES = 16 * MAX_LINE_BYTES
 const PRIVATE = { ttlMs: 0, cacheScope: "private" }
 type Id = string | number
-type Reply = { result: Record<string, unknown>; afterWrite?: ToolPayload["afterWrite"] }
+type Reply = { result: Record<string, unknown>; afterWrite?: ToolPayload["afterWrite"]; oversizedError?: string }
 
 export class McpStdioServer {
   private readonly tools: McpToolDef[]
@@ -121,6 +123,12 @@ export class McpStdioServer {
     try {
       const data = JSON.stringify({ jsonrpc: "2.0", id, result: reply.result }) + "\n"
       if (Buffer.byteLength(data) > MAX_REPLY_BYTES) {
+        if (reply.oversizedError) {
+          const result = { ...reply.result, content: [{ type: "text", text: reply.oversizedError }], isError: true }
+          const fallback = JSON.stringify({ jsonrpc: "2.0", id, result }) + "\n"
+          // The replacement error never counts as a handover of the original result.
+          if (Buffer.byteLength(fallback) <= MAX_REPLY_BYTES) return await writeFrame(output, fallback)
+        }
         await this.error(output, id, -32603, "Result too large. Narrow the query or reduce its limit.")
         return
       }
@@ -178,6 +186,7 @@ export class McpStdioServer {
         return {
           result: { ...complete, content: [{ type: "text", text: payload.text }], isError: payload.isError === true },
           afterWrite: payload.afterWrite,
+          oversizedError: tool.oversizedError,
         }
       }
       default:

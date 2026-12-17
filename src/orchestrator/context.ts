@@ -245,7 +245,9 @@ interface Indexed {
   record: Context
   superseded_by: string[]
   possible_conflicts: string[]
+  possible_conflicts_total: number
 }
+const conflictPreview = 8
 type Query = NonNullable<ReturnType<typeof queryFor>>
 
 /** Rebuild from an immutable read snapshot, so a restore, reassign or pin change cannot leave a privileged cache. */
@@ -263,7 +265,7 @@ function select(records: Context[], query: Query): Indexed[] {
     }
     for (const key of ["id", "task_id", "kind", "status", "category", "decision_key"] as const) index(key, record[key])
     for (const tag of record.tags ?? []) index("tag", tag)
-    byId.set(record.id, { record, superseded_by: [], possible_conflicts: [] })
+    byId.set(record.id, { record, superseded_by: [], possible_conflicts: [], possible_conflicts_total: 0 })
     for (const parent of record.supersedes ?? []) byId.get(parent)?.superseded_by.push(record.id)
   }
   for (const item of byId.values()) {
@@ -277,16 +279,29 @@ function select(records: Context[], query: Query): Indexed[] {
   // Exact topic and different recorded text are review hints, never semantic verdicts.
   for (const group of groups.values()) {
     if (group.length < 2) continue
-    const versions = new Map<string, number>()
+    const versions = new Map<string, { count: number; recent: string[] }>()
     const texts = group.map((item) => {
       const text = item.record.body.normalize("NFKC").replace(/\s+/g, " ").trim()
-      if (!versions.has(text)) versions.set(text, versions.size)
-      return versions.get(text)!
+      let version = versions.get(text)
+      if (!version) {
+        version = { count: 0, recent: [] }
+        versions.set(text, version)
+      }
+      version.count++
+      return version
     })
     if (versions.size === 1) continue
+    // Share the latest differing IDs per version. Each scan accepts at most
+    // eight IDs, and each row is skipped only for its own matching version.
+    for (const version of versions.values()) {
+      for (let i = group.length - 1; i >= 0 && version.recent.length < conflictPreview; i--)
+        if (texts[i] !== version) version.recent.push(group[i]!.record.id)
+      version.recent.reverse()
+    }
     for (const [i, item] of group.entries()) {
-      for (let j = 0; j < group.length; j++)
-        if (texts[i] !== texts[j]) item.possible_conflicts.push(group[j]!.record.id)
+      const version = texts[i]!
+      item.possible_conflicts = version.recent
+      item.possible_conflicts_total = group.length - version.count
     }
   }
   const sets = query.selectors.map((key) => facets.get(key) ?? new Set<string>()).sort((a, b) => a.size - b.size)
@@ -330,8 +345,8 @@ function projection(item: Indexed, compact: boolean) {
     historical: item.superseded_by.length > 0,
     superseded_by: item.superseded_by.slice(-8),
     superseded_by_total: item.superseded_by.length,
-    possible_conflicts: item.possible_conflicts.slice(-8),
-    possible_conflicts_total: item.possible_conflicts.length,
+    possible_conflicts: [...item.possible_conflicts],
+    possible_conflicts_total: item.possible_conflicts_total,
   }
   const record = { ...fields(r), id: r.id, created_at: r.created_at, ...links }
   if (!compact && size(record) <= ENTRY_BYTES + 2048) return record
@@ -463,7 +478,7 @@ export function browseContext(
     notice: NOTICE,
     project: deps.projectDir,
     total: selected.length,
-    conflicting_records_total: selected.filter((item) => item.possible_conflicts.length > 0).length,
+    conflicting_records_total: selected.filter((item) => item.possible_conflicts_total > 0).length,
     limit: query.limit,
     offset: query.offset,
     ...(compact ? taskSummaries(tasks, visible, selected, query, Math.floor(cap / 2)) : {}),
@@ -473,11 +488,11 @@ export function browseContext(
   const conflicts: { id: string; related: string[]; total: number }[] = []
   for (const item of selected.slice(query.offset, query.offset + query.limit)) {
     const record = projection(item, compact)
-    const hint = item.possible_conflicts.length
+    const hint = item.possible_conflicts_total
       ? {
           id: item.record.id,
-          related: item.possible_conflicts.slice(-8),
-          total: item.possible_conflicts.length,
+          related: [...item.possible_conflicts],
+          total: item.possible_conflicts_total,
         }
       : null
     remaining -= size(record) + (hint ? size(hint) : 0) + 2
