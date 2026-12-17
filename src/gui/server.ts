@@ -163,11 +163,11 @@ export function startGuiServer(deps: GuiDeps): Promise<GuiServerHandle> {
     serveAuthHeader?.startsWith("Basic ")
       ? Buffer.from(serveAuthHeader.slice(6), "base64").toString("utf8").split(":").slice(1).join(":")
       : servePassword()
-  const displaySecrets = (ownerToken: string) => [
+  const displaySecrets = (...ownerTokens: string[]) => [
     token,
     servePassword(),
     serveAuthHeader ?? "",
-    ownerToken,
+    ...ownerTokens,
     resolvedServePassword(),
   ]
   const ensureServeRunning = async (): Promise<{ ok: boolean; message: string }> => {
@@ -243,7 +243,9 @@ export function startGuiServer(deps: GuiDeps): Promise<GuiServerHandle> {
         },
       },
       displayTaskText: (ownerToken) => {
-        const secrets = displaySecrets(ownerToken)
+        // Use precisely the same masks when restoring protected fields as
+        // when showing them, including a previous value after rotation.
+        const secrets = displaySecrets(ownerToken, ...orch.ownerTokensForRedaction())
         return (value) => redactDiagnostic(value, secrets)
       },
       servePassword: resolvedServePassword,
@@ -400,7 +402,7 @@ export function startGuiServer(deps: GuiDeps): Promise<GuiServerHandle> {
   }
 
   const json = (res: ServerResponse, code: number, payload: unknown): void => {
-    const secrets = displaySecrets(orchestratorStore?.inspect()?.trust.owner_confirm_token ?? "")
+    const secrets = displaySecrets(...(orchestratorStore?.ownerTokensForRedaction() ?? []))
     let envelope = payload as Record<string, unknown>
     if (envelope && envelope["ok"] === false) {
       const message = String(envelope["message"] ?? "Request failed")
@@ -978,7 +980,7 @@ export function startGuiServer(deps: GuiDeps): Promise<GuiServerHandle> {
         }
       },
       normalizeResult: (result) => {
-        const secrets = displaySecrets(boundOrchestration.inspect()?.trust.owner_confirm_token ?? "")
+        const secrets = displaySecrets(...boundOrchestration.ownerTokensForRedaction())
         const envelope = result as ApiResult & { error?: { state: string }; code?: string }
         const normalized =
           result.ok || envelope.error

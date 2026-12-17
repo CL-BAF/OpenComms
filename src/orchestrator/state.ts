@@ -9,7 +9,15 @@ import { displayEvent } from "../core/display.js"
 import { validNativeSession, validMemberId } from "../core/identity.js"
 import { join, resolve } from "node:path"
 import { createPrivateFile, ensurePrivateDirectory } from "../core/atomic-file.js"
-import { loadDocument, saveDocument, restoreDocument, projectBinding, backupDocument } from "../core/document.js"
+import {
+  loadDocument,
+  saveDocument,
+  restoreDocument,
+  projectBinding,
+  backupDocument,
+  currentRevisionWitness,
+  revisionWitness,
+} from "../core/document.js"
 import { withProjectLock, LOCK_TIMEOUT_MS, LOCK_STALE_MS } from "../core/project-lock.js"
 import { randomBytes, createHash } from "node:crypto"
 import {
@@ -564,8 +572,26 @@ export class OrchestratorStore {
     return result
   }
 
+  // Keep just the current and preceding masks for output already in flight
+  // across a rotation. No journal, parsed record or permission is cached.
+  #redaction?: { revision: string; values: string[] }
+
+  private rememberMasks(state: OrchestratorState) {
+    const revision = revisionWitness(state)
+    if (!revision || state.recovery_required) return
+    const token = state.trust.owner_confirm_token
+    const previous = this.#redaction?.values.find((value) => value !== token)
+    this.#redaction = { revision, values: previous ? [token, previous] : [token] }
+  }
+
+  /** For output redaction only. Authorisation always reads the project. */
+  ownerTokensForRedaction(): string[] {
+    if (!this.#redaction || currentRevisionWitness(this.file) !== this.#redaction.revision) this.inspect()
+    return this.#redaction?.values.slice() ?? []
+  }
+
   private read(mode: "load" | "inspect"): OrchestratorState | null {
-    return loadDocument(
+    const result = loadDocument(
       this.file,
       this.validate,
       (reason, kind) => {
@@ -590,6 +616,8 @@ export class OrchestratorStore {
       (state) => state.task_schema_version === undefined,
       mode,
     )
+    if (result) this.rememberMasks(result)
+    return result
   }
 
   /** Validate existing state without issuing an owner token on disk or writing recovery files. */
@@ -619,6 +647,7 @@ export class OrchestratorStore {
       throw new Error("Invalid cross-project orchestration state.")
     state.project_binding ??= this.binding
     saveDocument(this.file, state, this.validate, "orchestrator.pre-tasks-v1.json")
+    this.rememberMasks(state)
   }
 
   backup(source?: OrchestratorState) {

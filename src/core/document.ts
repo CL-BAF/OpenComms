@@ -33,16 +33,25 @@ export function rememberRevision<T extends object>(state: T, file: string, value
   return state
 }
 
+const witness = (file: string, value: string | null) =>
+  value
+    ? createHash("sha256")
+        .update(JSON.stringify([file, value]))
+        .digest("hex")
+    : null
+
+/** Observe the current private file without loading its contents. */
+export function currentRevisionWitness(file: string): string | null {
+  checkPrivateDirectory(dirname(file))
+  return witness(file, documentRevision(file))
+}
+
 /** Bound to the exact physical document version, not just equivalent JSON.
  * Only snapshots returned by this store can prove that no intervening
  * queue publication or restore took place. Do not export file paths. */
 export function revisionWitness(state: object): string | null {
   const rev = revisions.get(state)
-  return rev?.value
-    ? createHash("sha256")
-        .update(JSON.stringify([rev.file, rev.value]))
-        .digest("hex")
-    : null
+  return rev ? witness(rev.file, rev.value) : null
 }
 
 function parse<T>(raw: Buffer, validate: (value: unknown) => Validation<T>): Validation<T> {
