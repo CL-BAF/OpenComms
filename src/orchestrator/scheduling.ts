@@ -667,7 +667,12 @@ function inspect(
       )
         entry.manual_agents = rank(compatible, schedule, history, true)
       if (confirmation) {
-        hold(entry, "Review the previous attempts or restored plan and explicitly select an eligible agent.")
+        hold(
+          entry,
+          fallback
+            ? "Fallback on hold. Check the worker and evidence. Resolve any delivery uncertainty before using Reassign on the task or opencomms task reassign."
+            : "Review the previous attempts or restored plan and explicitly select an eligible agent.",
+        )
         continue
       }
       if (waiting) {

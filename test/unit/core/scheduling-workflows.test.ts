@@ -439,6 +439,61 @@ test("automatic fallback is opt-in and only revokes a never-drained envelope whi
   assert.equal(f.counts.sends, 2)
 })
 
+test("exhausted fallback directs the operator to task reassignment and remains held after a transfer", async (t) => {
+  const f = fixture(t)
+  await f.configure({ fallback: true, max_attempts: 1 })
+  const { task_id } = await f.plan({ preferred_agents: [f.builder.id, f.reviewer.id] })
+  await f.schedule()
+  await f.update(f.builder.id, { status: "failed" })
+  const refusing = createScheduler({ ...f.deps, engineSend: () => ({ ok: false, message: "Rate limited." }) })
+  assert.equal((await refusing.schedule()).ok, false)
+  const budget = f.task(task_id).schedule!
+  assert.equal(budget.attempts, 1)
+  assert.equal(budget.requires_confirmation, true)
+  const canHandoff = () => ok<{ handoff: boolean }>(f.api.getTask(task_id, true)).handoff
+  const checkHold = () => {
+    const held = f.status().blocked.find((entry) => entry.task_id === task_id)!
+    assert.equal(held.manual_agents, undefined)
+    assert.match(held.reason!, /opencomms task reassign/)
+    assert.match(held.reason!, /evidence.*delivery/i)
+    assert.equal(canHandoff(), true)
+  }
+  checkHold()
+  const target = { task_id, agent_id: f.researcher.id, expected_revision: f.task(task_id).revision }
+  assert.equal((await f.scheduler.schedule(target)).ok, false)
+  ok(
+    await f.api.reassignTask(task_id, {
+      actor_id: "operator",
+      agent_id: target.agent_id,
+      expected_revision: target.expected_revision,
+      request_id: "manual-transfer",
+      reason: "Transfer the untouched assignment after checking the previous worker.",
+    }),
+  )
+  await f.update(f.researcher.id, { status: "failed" })
+  checkHold()
+  assert.deepEqual(ok<{ assignments: Assignment[] }>(await createScheduler(f.deps).schedule()).assignments, [])
+  assert.deepEqual(f.task(task_id).schedule, budget)
+  assert.equal(f.task(task_id).owner, f.researcher.id)
+
+  f.drain(task_id, "uncertain")
+  assert.equal(canHandoff(), false)
+  const reason = f.status().blocked[0]!.reason!
+  assert.match(reason, /reconcile.*delivery/i)
+  assert.doesNotMatch(reason, /task reassign/)
+  const denied = await f.api.reassignTask(task_id, {
+    actor_id: "operator",
+    agent_id: f.reviewer.id,
+    expected_revision: f.task(task_id).revision,
+    request_id: "uncertain-transfer",
+    reason: "A stop confirmation cannot prove whether the task arrived.",
+    handoff_confirmed: true,
+  })
+  assert.equal(denied.ok, false)
+  assert.match(denied.message, /uncertain/i)
+  assert.equal(f.counts.sends, 2)
+})
+
 test("fallback never replays a started, delivered, ambiguous, reviewed or failed task", async (t) => {
   for (const mode of ["deliver", "uncertain", "hold", "running", "failed", "review", "attempted"] as const) {
     const f = fixture(t)
