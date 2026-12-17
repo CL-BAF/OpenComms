@@ -12,33 +12,27 @@ import { buildDesktopBundle, DESKTOP_CAPABILITIES } from "../adapters/claude-des
 import { scaffoldChatGptIntegration, detectChatGptDesktop } from "../adapters/chatgpt/install.js"
 import { StateStore } from "../core/store.js"
 import { status } from "../core/engine.js"
-import { channelOperations } from "../orchestrator/channels.js"
-import { OrchestratorStore } from "../orchestrator/state.js"
 import { withProjectLockSync } from "../core/project-lock.js"
 import { prepareIntegrationMarker } from "../integrations/versioning.js"
 import { supportsOperation, runOperation } from "./operations.js"
 import { projectArguments, invalidArguments } from "./arguments.js"
-import { ArchiveStore } from "../core/archive.js"
-import { startGuiServer } from "../gui/server.js"
 import { initialWorkspaceProject, workspaceConfigDir } from "../gui/workspace.js"
 import { SCHEMA_VERSION } from "../core/types.js"
 import { listMemberPins, loadProjectPin } from "../mcp/identity.js"
 import { joinCommandFor } from "./join-command.js"
 import { launchWindowsWizard } from "./wizard.js"
-import { updateCommand } from "./update.js"
-import { runAgentCommand } from "./agent.js"
-import { taskList, taskAssign, taskShow, taskTransition, taskReassign, taskContext, membersRemove } from "./tasks.js"
 import { VERSION } from "../version.js"
-import { runTui } from "../tui/index.js"
-import { onboardingCommand } from "./onboarding.js"
 import { consoleLaunchUrl, exposeConsoleKey } from "../gui/access.js"
 import { inspectProjectDocuments } from "../core/diagnostics.js"
-export { doctorCommand } from "./diagnostic-command.js"
-import { runBridge } from "../orchestrator/bridge.js"
 import { createDefaultManager } from "../integrations/registry.js"
 import { uninstallClaudeCode } from "../integrations/adapters/claude-code.js"
 import { hostSessionId } from "../mcp/identity.js"
 import { createMcpProfile, MCP_PROFILE_HOSTS } from "../integrations/mcp-profiles.js"
+
+// Keep runCli synchronous. Load controllers and async command families only on
+// their own path. Literal specifiers let the SEA bundler include them inline.
+export const doctorCommand: typeof import("./diagnostic-command.js").doctorCommand = async (...args) =>
+  (await import("./diagnostic-command.js")).doctorCommand(...args)
 
 function flagValue(tokens: string[], name: string): string | undefined {
   const idx = tokens.indexOf(name)
@@ -433,10 +427,13 @@ async function runSession(tokens: string[], projectDir: string): Promise<CliResu
     flagValue(rest, "--name") ??
     rest.find((t, i) => !t.startsWith("--") && !options.has(rest[i - 1] ?? ""))
   try {
+    const { ArchiveStore } = await import("../core/archive.js")
     const store = new StateStore(resolve(projectDir))
     const archives = new ArchiveStore(store.projectDir)
     if (sub !== "list" && sub !== "get") {
       if (!name) return fail("Choose a session name.")
+      const { channelOperations } = await import("../orchestrator/channels.js")
+      const { OrchestratorStore } = await import("../orchestrator/state.js")
       const channels = channelOperations(store, archives, new OrchestratorStore(store.projectDir, store))
       const numeric = (key: string) => (rest.includes(key) ? Number(flagValue(rest, key)) : undefined)
       const result =
@@ -566,6 +563,7 @@ function startGui(projectDir: string | undefined, portFlag: string | undefined, 
   void (async () => {
     const selectedProject = initialWorkspaceProject(projectDir)
     if (projectDir && !selectedProject) throw new Error("Choose an existing project outside the install directory.")
+    const { startGuiServer } = await import("../gui/server.js")
     const handle = await startGuiServer({ projectDir: selectedProject ?? undefined, port, hostname: "127.0.0.1" })
     const url = `http://127.0.0.1:${handle.port}`
     let key: ReturnType<typeof exposeConsoleKey>
@@ -598,6 +596,8 @@ function startGui(projectDir: string | undefined, portFlag: string | undefined, 
 
 /** Start the GUI-backed stdio bridge used by the native Tauri shell. */
 async function startBridge(projectDir: string, bootstrap = false): Promise<void> {
+  const { startGuiServer } = await import("../gui/server.js")
+  const { runBridge } = await import("../orchestrator/bridge.js")
   const handle = await startGuiServer({
     listen: false,
     projectDir: bootstrap ? undefined : projectDir,
@@ -811,8 +811,7 @@ const invoked = (() => {
     return ""
   }
 })()
-const isCliEntry = isCliEntryPoint(invoked, process.argv[1], process.execPath, runningAsPackagedExe())
-if (isCliEntry) {
+async function dispatchEntry(): Promise<void> {
   const emit = (result: { code: number; output: string }): void => {
     if (result.output) process.stdout.write(result.output + "\n")
     process.exitCode = result.code
@@ -830,7 +829,7 @@ if (isCliEntry) {
       currentVersion: VERSION,
     }
     const operation = argv[0] === "install" ? manager.install(context, argv[1]!) : manager.uninstall(context, argv[1]!)
-    void operation
+    await operation
       .then((report) =>
         emit({
           code: report.ok ? 0 : 1,
@@ -855,8 +854,9 @@ if (isCliEntry) {
       return refresh === undefined || (/^\d+$/.test(refresh) && Number(refresh) >= 500 && Number(refresh) <= 60000)
     }
     if (!valid()) emit({ code: 2, output: "opencomms tui [--project <dir>] [--refresh-ms <500..60000>] [--no-color]" })
-    else
-      void runTui({
+    else {
+      const { runTui } = await import("../tui/index.js")
+      await runTui({
         projectDir: projectDirFromFlag(argv, "--project") ?? process.cwd(),
         ...(refresh ? { refreshMs: Number(refresh) } : {}),
         ...(argv.includes("--no-color") ? { color: false } : {}),
@@ -865,8 +865,9 @@ if (isCliEntry) {
           process.exitCode = code
         })
         .catch(() => emit(fail("TUI startup failed. Inspect opencomms doctor --json.")))
+    }
   } else if (argv[0] === "bridge") {
-    void startBridge(projectDirFromFlag(argv, "--project") ?? process.cwd(), argv.includes("--bootstrap")).catch(
+    await startBridge(projectDirFromFlag(argv, "--project") ?? process.cwd(), argv.includes("--bootstrap")).catch(
       (error: unknown) => {
         process.stderr.write(`Bridge failed: ${(error as Error).message}\n`)
         process.exitCode = 1
@@ -879,46 +880,60 @@ if (isCliEntry) {
     argv[0] === "backup" ||
     argv[0] === "restore"
   ) {
-    void onboardingCommand(argv[0], argv.slice(1), projectDirFromFlag(argv, "--project") ?? process.cwd())
+    const { onboardingCommand } = await import("./onboarding.js")
+    await onboardingCommand(argv[0], argv.slice(1), projectDirFromFlag(argv, "--project") ?? process.cwd())
       .then(emit)
       .catch(() => emit(fail("Project operation failed. Check the selected project and permissions.")))
   } else if (argv[0] === "session") {
-    void runSession(argv.slice(1), projectDirFromFlag(argv, "--project") ?? process.cwd()).then(emit)
+    emit(await runSession(argv.slice(1), projectDirFromFlag(argv, "--project") ?? process.cwd()))
   } else if (argv[0] === "update") {
-    void updateCommand(argv.slice(1), {
+    const { updateCommand } = await import("./update.js")
+    await updateCommand(argv.slice(1), {
       currentVersion: VERSION,
       execPath: process.execPath,
       packaged: runningAsPackagedExe(),
     }).then(emit)
   } else if (supportsOperation(argv)) {
-    void runOperation(argv)
+    await runOperation(argv)
       .then(emit)
       .catch(() => emit(fail("Console command failed. Inspect the operation before retrying.")))
   } else if (argv[0] === "agent") {
-    void runAgentCommand(argv.slice(1), projectDirFromFlag(argv, "--project")).then(emit)
+    const { runAgentCommand } = await import("./agent.js")
+    emit(await runAgentCommand(argv.slice(1), projectDirFromFlag(argv, "--project")))
   } else if (argv[0] === "task") {
+    const { taskList, taskAssign, taskShow, taskTransition, taskReassign, taskContext } = await import("./tasks.js")
     const sub = (argv[1] ?? "").toLowerCase()
     if (sub === "list") {
-      void taskList(argv.slice(2)).then(emit)
+      emit(await taskList(argv.slice(2)))
     } else if (sub === "assign") {
-      void taskAssign(argv.slice(2)).then(emit)
+      emit(await taskAssign(argv.slice(2)))
     } else if (sub === "show") {
-      void taskShow(argv.slice(2)).then(emit)
+      emit(await taskShow(argv.slice(2)))
     } else if (sub === "transition") {
-      void taskTransition(argv.slice(2)).then(emit)
+      emit(await taskTransition(argv.slice(2)))
     } else if (sub === "reassign") {
-      void taskReassign(argv.slice(2)).then(emit)
+      emit(await taskReassign(argv.slice(2)))
     } else if (sub === "context") {
-      void taskContext(argv.slice(2)).then(emit)
+      emit(await taskContext(argv.slice(2)))
     } else {
       emit({ code: 2, output: "Usage: opencomms task <list|assign|show|transition|reassign|context> [--json] [...]" })
     }
   } else if (argv[0] === "members" && argv[1] === "remove") {
-    void membersRemove(argv.slice(2)).then(emit)
+    const { membersRemove } = await import("./tasks.js")
+    emit(await membersRemove(argv.slice(2)))
   } else if (argv[0] === "serve") {
     argv[0] = "gui"
     emit(runCli(argv))
   } else {
     emit(runCli(argv))
   }
+}
+
+if (isCliEntryPoint(invoked, process.argv[1], process.execPath, runningAsPackagedExe())) {
+  void dispatchEntry().catch(() => {
+    process.exitCode = 1
+    const message = "OpenComms command failed. Check this installation and inspect the project before retrying."
+    if (process.argv.slice(2).includes("--json")) process.stdout.write(JSON.stringify({ ok: false, message }) + "\n")
+    else process.stderr.write(message + "\n")
+  })
 }
