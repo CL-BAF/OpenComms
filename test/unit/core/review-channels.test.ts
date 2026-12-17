@@ -27,7 +27,7 @@ import { channelOperations, rosterRevision } from "../../../src/orchestrator/cha
 import { OrchestratorStore } from "../../../src/orchestrator/state.js"
 
 type Page = {
-  messages: MessageEnvelope[]
+  messages: (MessageEnvelope & { reply_member_id?: string | null; retry_blocker?: string | null })[]
   channel_id: string
   total: number
   next_before_id: string | null
@@ -381,7 +381,9 @@ test("saving, name reuse and resumption preserve the selected archive identity",
   assert.notEqual(current.channel_id, original.channel_id)
   assert.equal((await ops.sessionDelete({ ...original, confirm: true })).ok, false)
   assert.equal(ops.messagesList(original).ok, false)
-  assert.equal(history({ channel: original.channel_id }).messages[0]!.content, "original")
+  const archived = history({ channel: original.channel_id }).messages[0]!
+  assert.equal(archived.content, "original")
+  assert.equal(archived.reply_member_id, null)
   assert.equal((await ops.sessionResume({ ...current, new_name: "unreviewed" })).ok, false)
   assert.equal(store.load().channels.unreviewed, undefined)
   data(
@@ -404,6 +406,7 @@ test("operator replies stay bound to the reviewed peer endpoint even when its me
   data(sendMessage(state, { channel, to: "second", content: "review me" }, "first"))
   store.save(state)
   const original = history().messages[0]!
+  assert.equal(original.reply_member_id, "first")
   assert.equal(original.sender_endpoint, handoverRecipient(state.channels.work!.members[0]!))
   data(await ops.messageSend({ ...guard(), to: "first", reply_to: original.message_id, content: "accepted" }))
   assert.equal(history().messages[1]!.correlation_id, original.correlation_id)
@@ -413,7 +416,71 @@ test("operator replies stay bound to the reviewed peer endpoint even when its me
   const stale = await ops.messageSend({ ...guard(), to: "first", reply_to: original.message_id, content: "follow-up" })
   assert.equal(stale.ok, false, "a fresh roster cannot transfer a historical reply to a replacement session")
   assert.equal(history().total, 2)
+  assert.deepEqual(
+    history().messages.map((m) => m.reply_member_id),
+    [null, null],
+  )
 })
+
+test("the timeline resolves only the current join for an unbound operator follow-up and honors the hop limit", async (t) => {
+  const { store, ops, guard, history } = await fixture(t)
+  const state = store.load()
+  state.channels.work!.members[0]!.host_session_id = null
+  state.channels.work!.max_hops = 1
+  store.save(state)
+  data(await ops.messageSend({ ...guard(), to: "first", content: "before first pull" }))
+  const first = history().messages[0]!
+  assert.equal(first.delivery_recipient, undefined)
+  assert.equal(first.reply_member_id, "first")
+  data(await ops.messageSend({ ...guard(), to: "first", content: "follow-up", reply_to: first.message_id }))
+  assert.equal(history().messages[1]!.reply_member_id, null)
+  const bound = store.load()
+  bound.channels.work!.members[0]!.host_session_id = "new-binding"
+  store.save(bound)
+  assert.equal(history().messages[0]!.reply_member_id, null)
+  assert.equal(
+    (await ops.messageSend({ ...guard(), to: "first", content: "verify new endpoint", reply_to: first.message_id })).ok,
+    false,
+  )
+})
+
+for (const condition of ["unchanged", "replaced", "stale", "role", "missing", "limit", "retired"] as const) {
+  test("uncertain timeline mirrors retry eligibility without writing hints for " + condition, async (t) => {
+    const { store, ops, guard, history } = await fixture(t)
+    data(await ops.messageSend({ ...guard(), to: "first", content: "check original handover" }))
+    const state = store.load()
+    const [message] = drainQueue(state, "first")
+    assert.ok(message)
+    markDeliveryUncertain(state, "first", [message.message_id], "interrupted")
+    const member = state.channels.work!.members[0]!
+    if (condition === "replaced") member.host_session_id = "next-session"
+    if (condition === "stale") {
+      member.stale = true
+      member.stale_at = Date.now()
+    }
+    if (condition === "role") member.role = "Coordinator"
+    if (condition === "missing") delete message.delivery_recipient
+    if (condition === "limit") message.attempts = 5
+    if (condition === "retired") message.delivery_retired = true
+    store.save(state)
+    const listed = history().messages[0]!
+    const allowed = condition === "unchanged"
+    assert.equal(listed.reply_member_id, ["unchanged", "role", "limit"].includes(condition) ? "first" : null)
+    if (allowed) assert.equal(listed.retry_blocker, null)
+    else assert.ok(listed.retry_blocker)
+    const decision = { ...guard(), message_id: listed.message_id, expected_attempts: listed.attempts, confirm: true }
+    const result = await ops.deliveryResolve({ ...decision, decision: "retry" })
+    assert.equal(result.ok, allowed)
+    if (!allowed) {
+      assert.equal(result.message, listed.retry_blocker)
+      data(await ops.deliveryResolve({ ...decision, decision: "reject" }))
+    }
+    const persisted = store.load().messages[listed.message_id]!
+    assert.equal("reply_member_id" in persisted, false)
+    assert.equal("retry_blocker" in persisted, false)
+    assert.equal(persisted.delivery_status, allowed ? "pending" : "rejected")
+  })
+}
 
 test("a previous operator retry decision cannot authorize the next uncertain attempt", async (t) => {
   const { store, ops, original, history } = await fixture(t)

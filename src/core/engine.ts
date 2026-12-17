@@ -1059,6 +1059,27 @@ export function sendOperatorMessage(state: State, input: SendInput): ToolResult 
   return sendMessageAsOperator(state, input)
 }
 
+/** Match the original join, even if another host has since claimed the same
+ * member ID. Used both for timeline actions and again under the writer lease. */
+export function operatorReplyMember(channel: Channel, parent: MessageEnvelope): string | null {
+  if (channel.id !== parent.channel_id || parent.delivery_retired || parent.message_type === "system") return null
+  const id = parent.operator_origin ? parent.recipient_session_id : parent.sender_session_id
+  const target = memberOf(channel, id)
+  if (!target || target.stale) return null
+  const endpoint = parent.operator_origin ? parent.delivery_recipient : parent.sender_endpoint
+  if (endpoint) return endpoint === handoverRecipient(target) ? id : null
+  // A follow-up before a member-only inbox has been pulled can identify
+  // that exact join. Do not infer a native binding or transport receipt.
+  return parent.operator_origin &&
+    parent.attempts === 0 &&
+    parent.delivery_status === "pending" &&
+    !target.host_session_id &&
+    target.membership_id &&
+    parent.addressed_membership === target.membership_id
+    ? id
+    : null
+}
+
 function enqueueMessage(state: State, input: SendInput, senderSessionId: string, operator: boolean): ToolResult {
   const channel = findChannel(state, input.channel)
   if (!channel) return fail(`Channel "${input.channel}" does not exist.`)
@@ -1159,22 +1180,15 @@ function enqueueMessage(state: State, input: SendInput, senderSessionId: string,
     if (parent.delivery_retired)
       return fail("The original delivery route changed. Verify the roster and start a new message.")
     if (operator) {
-      const original = parent.operator_origin ? parent.recipient_session_id : parent.sender_session_id
-      const endpoint = parent.operator_origin ? parent.delivery_recipient : parent.sender_endpoint
-      if (parent.message_type === "system" || input.broadcast || input.to !== original || recipients.length !== 1)
+      const original = operatorReplyMember(channel, parent)
+      if (
+        parent.message_type === "system" ||
+        input.broadcast ||
+        recipients.length !== 1 ||
+        (original && input.to !== original)
+      )
         return fail("Reply only to the original member. Start a new message for a different recipient or broadcast.")
-      const target = recipients[0]!
-      // A follow-up before a member-only inbox has been pulled can identify
-      // that exact join. Do not infer a native binding or transport receipt.
-      const sameUnboundJoin =
-        parent.operator_origin &&
-        !endpoint &&
-        parent.attempts === 0 &&
-        parent.delivery_status === "pending" &&
-        !target.host_session_id &&
-        !!target.membership_id &&
-        parent.addressed_membership === target.membership_id
-      if (!sameUnboundJoin && endpoint !== handoverRecipient(target))
+      if (!original)
         return fail(
           "The original member's host identity changed or is unknown. Verify the roster and start a new message.",
         )
@@ -1425,6 +1439,23 @@ export function handoverRecipient(member: Member): string {
     .digest("hex")
 }
 
+/** A null blocker only describes the current snapshot. It does not authorize
+ * a retry. The original receipt and explicit decision are checked at write time. */
+export function deliveryRetryBlocker(channel: Channel | undefined, msg: MessageEnvelope): string | null {
+  if (msg.delivery_status !== "uncertain") return "Choose a delivery with an uncertain outcome."
+  if (msg.delivery_retired)
+    return "The original delivery route is retired. Check the receiving host and record acceptance or rejection."
+  const member = channel?.id === msg.channel_id && memberOf(channel, msg.recipient_session_id)
+  if (!member || member.stale) return "The original recipient is unavailable. Check the receiving host before deciding."
+  if (member.role !== msg.recipient_role)
+    return "The original recipient changed role. Verify the assignment with the receiving host."
+  if (!msg.delivery_recipient || msg.delivery_recipient !== handoverRecipient(member))
+    return "The original recipient's host identity changed or is unknown. Check the receiving host before deciding."
+  if (msg.attempts >= MAX_DELIVERY_ATTEMPTS)
+    return "The original delivery reached the retry cap. Verify the host outcome and record acceptance or rejection."
+  return null
+}
+
 /** Available only on a local operator surface. The caller must first check
  * the actual receiving host, as even a timed out request may have executed. */
 export function resolveUncertainDelivery(
@@ -1435,20 +1466,9 @@ export function resolveUncertainDelivery(
   const msg = state.messages[input.message_id]
   if (!msg || msg.delivery_status !== "uncertain") return fail("Choose a delivery with an uncertain outcome.")
   if (input.decision === "retry") {
-    if (msg.delivery_retired)
-      return fail(
-        "The original delivery route is retired. Check the receiving host and record acceptance or rejection.",
-      )
     const channel = Object.values(state.channels).find((c) => c.id === msg.channel_id)
-    const member = channel && memberOf(channel, msg.recipient_session_id)
-    if (
-      !member ||
-      member.stale ||
-      member.role !== msg.recipient_role ||
-      msg.delivery_recipient !== handoverRecipient(member) ||
-      msg.attempts >= MAX_DELIVERY_ATTEMPTS
-    )
-      return fail("The original recipient is unavailable, changed role or reached the retry cap. Inspect the handover.")
+    const blocker = deliveryRetryBlocker(channel, msg)
+    if (blocker) return fail(blocker)
     msg.delivery_status = "pending"
     delete msg.delivery_started_at
     restoreFifo(state, msg.recipient_session_id, new Set([msg.message_id]))

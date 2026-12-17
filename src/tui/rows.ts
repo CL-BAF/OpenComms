@@ -41,6 +41,8 @@ export function messageDetails(m: Fields) {
     "At · " + date(m.timestamp),
     "Delivery · " + text(m.delivery_status) + "   attempts " + text(m.attempts),
     "Method · " + text(m.delivery_method) + "   hop " + text(m.hop_count),
+    ...(m.retry_blocker ? ["Retry unavailable · " + text(m.retry_blocker)] : []),
+    ...(m.delivery_retired && !m.retry_blocker ? ["The original delivery route was retired."] : []),
     ...(m.delivery_error ? ["Error · " + text(m.delivery_error)] : []),
     "Message · " + text(m.message_id),
     "Correlation · " + text(m.correlation_id),

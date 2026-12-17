@@ -9,7 +9,7 @@ import { OrchestratorStore, newAgentId, pushEvent } from "../dist/orchestrator/s
 import { OrchestratorApi, newTaskId } from "../dist/orchestrator/api.js"
 import { logDiagnostic } from "../dist/core/diagnostics.js"
 import { StateStore } from "../dist/core/store.js"
-import { joinChannel, sendMessage } from "../dist/core/engine.js"
+import { drainQueue, joinChannel, markDeliveryUncertain, sendMessage } from "../dist/core/engine.js"
 import { dispatchBridgeCommand } from "../dist/orchestrator/bridge.js"
 import { registerProjectMember } from "../dist/integrations/member-registration.js"
 import { VERSION } from "../dist/version.js"
@@ -292,6 +292,52 @@ async function channelWorkflow(page, store, channel, fixture, prefix) {
   await page.keyboard.press("Escape")
   assert.equal(await page.locator("#navToggle").getAttribute("aria-expanded"), "false")
   await page.setViewportSize({ width: 1400, height: 900 })
+
+  // A change to the delivery route can occur after a retry preview, without
+  // changing the message ID, attempt count or current roster.
+  const outbound = page.locator("article.message").filter({ hasText: replyContent })
+  const resolve = outbound.getByRole("button", { name: "Resolve delivery" })
+  await store.update((s) => {
+    const batch = drainQueue(s, sessions[0], { channel, limit: 1 })
+    assert.equal(batch[0]?.message_id, received.message_id)
+    markDeliveryUncertain(s, sessions[0], [received.message_id], "Fixture lost transport response")
+  })
+  await page.locator("#refreshBtn").click()
+  await resolve.waitFor()
+  await outbound.locator("[data-reply]").click()
+  assert.equal(await page.locator("#messageTarget").inputValue(), "member:" + sessions[0])
+  const draft = "Preserve this draft after retirement"
+  await page.locator("#messageBody").fill(draft)
+  await resolve.click()
+  const modal = page.locator("#modalForm")
+  const decide = modal.getByRole("button", { name: "Record decision" })
+  await page.locator("#decision").selectOption("retry")
+  await modal.getByRole("checkbox").check()
+  await store.update((s) => {
+    s.messages[received.message_id].delivery_retired = true
+  })
+  await decide.click()
+  await modal.locator(".form-error").filter({ hasText: "route is retired" }).waitFor()
+  assert.equal(store.load().messages[received.message_id].delivery_status, "uncertain")
+  await page.locator("#modalCancel").click()
+  await page.locator("#refreshBtn").click()
+  await page.locator("#sendError").filter({ hasText: "reply is no longer available" }).waitFor()
+  assert.equal(await page.locator("#messageTarget").inputValue(), "")
+  assert.equal(await page.locator("#messageBody").inputValue(), draft)
+  assert.equal(await outbound.locator("[data-reply]").count(), 0)
+  await resolve.click()
+  assert.equal(await modal.locator('option[value="retry"]').count(), 0)
+  assert.match(await modal.innerText(), /route is retired/)
+  await page.locator("#decision").selectOption("reject")
+  await decide.click()
+  assert.equal(store.load().messages[received.message_id].delivery_status, "uncertain")
+  await modal.getByRole("checkbox").check()
+  await decide.click()
+  await modal.waitFor({ state: "detached" })
+  await page.waitForFunction((draft) => document.querySelector("#messageBody")?.value === draft, draft)
+  assert.equal(store.load().messages[received.message_id].delivery_status, "rejected")
+  assert.ok(!store.load().queues[sessions[0]].includes(received.message_id))
+  await page.locator("#messageBody").fill("")
   await page.keyboard.press("Control+k")
   await page.locator("#commandSearch").fill("Channels")
   await page.locator("#commandSearch").press("Enter")
@@ -1456,6 +1502,7 @@ try {
         "escaped peer content and untrusted labeling",
         "draft retained across manual refresh",
         "targeted reply retains provenance and correlation",
+        "retired handover refuses a stale retry and preserves the draft for explicit reconciliation",
         "concurrent roster edits invalidate review and preserve text",
         "broadcast requires review and creates one envelope per member",
         "timeline search and details",

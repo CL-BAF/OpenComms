@@ -356,6 +356,9 @@ test("TUI shows origin and transport uncertainty and requires explicit risk acce
         {
           message_id: "msg2",
           sender_role: "Operator",
+          attempts: 1,
+          retry_blocker: null,
+          delivery_recipient: "a".repeat(64),
           delivery_status: "uncertain",
           content: "Please wait",
           correlation_id: "correlation_1",
@@ -371,13 +374,66 @@ test("TUI shows origin and transport uncertainty and requires explicit risk acce
   await press("@yes", "return")
   assert.equal(requests("delivery_resolve").length, 0)
   await press("@retry", "return")
-  assert.deepEqual(requests("delivery_resolve"), [{ message_id: "msg2", decision: "retry", confirm: true }])
+  assert.deepEqual(requests("delivery_resolve"), [
+    {
+      channel: "dev",
+      channel_id: "chn_dev",
+      message_id: "msg2",
+      expected_attempts: 1,
+      decision: "retry",
+      confirm: true,
+    },
+  ])
   await press("down")
   assert.match(show(), /Origin · local operator/)
   assert.equal(
     model.palette.some((a) => a.command === "delivery_resolve"),
     false,
   )
+})
+
+test("TUI keeps retired mail reconcilable and replies only to the exact reviewed endpoint", async (t) => {
+  const { model, press, requests, show } = keyboard(t, {
+    messages_list: {
+      messages: [
+        {
+          message_id: "outbound",
+          operator_origin: true,
+          delivery_status: "delivered",
+          sender_session_id: "operator",
+          recipient_session_id: "member",
+          reply_member_id: "member",
+          content: "First",
+        },
+        {
+          message_id: "retired",
+          delivery_status: "uncertain",
+          sender_session_id: "member",
+          reply_member_id: null,
+          retry_blocker: "Route retired",
+          delivery_retired: true,
+          attempts: 1,
+          content: "Check host",
+        },
+      ],
+    },
+  })
+  await press("3", "h")
+  assert.match(show(), /Route retired/)
+  assert.deepEqual(
+    model.palette.filter((a) => a.command === "delivery_resolve").map((a) => a.title),
+    ["Mark transport accepted", "Reject uncertain message"],
+  )
+  assert.equal(
+    model.palette.some((a) => a.key === "y"),
+    false,
+  )
+  await press("down", "y", "return", "@Follow up", "^s")
+  assert.equal(requests("message_send").length, 0)
+  await press("@yes", "return")
+  assert.deepEqual(requests("message_send"), [
+    { channel: "dev", channel_id: "chn_dev", to: "member", reply_to: "outbound", content: "Follow up" },
+  ])
 })
 
 test("TUI redacts known credential formats and hostile sequences in rows, log details and forms", async (t) => {

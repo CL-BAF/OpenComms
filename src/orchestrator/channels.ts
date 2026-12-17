@@ -14,9 +14,11 @@ import {
   changeSessionLimits,
   commitSessionSave,
   deleteSession,
+  deliveryRetryBlocker,
   editLinkedRole,
   handoverRecipient,
   normalizeChannelName,
+  operatorReplyMember,
   removeMemberAsOperator,
   resolveUncertainDelivery,
   resumeSession,
@@ -24,6 +26,11 @@ import {
   setSessionPausedAsOperator,
 } from "../core/engine.js"
 
+/** These fields describe a point-in-time read, never persisted envelope data. */
+export type TimelineMessage = MessageEnvelope & {
+  reply_member_id: string | null
+  retry_blocker?: string | null
+}
 type Args = Record<string, unknown>
 const text = (v: unknown) => (typeof v === "string" ? v : "")
 const fail = (message: string): ApiResult => ({ ok: false, message })
@@ -160,11 +167,16 @@ export function channelOperations(store: StateStore, archives: ArchiveStore, orc
       const end =
         body.before_id === undefined ? filtered.length : filtered.findIndex((m) => m.message_id === body.before_id)
       if (end < 0) return fail("The timeline cursor is no longer available. Refresh and try again.")
-      const messages: MessageEnvelope[] = []
+      const messages: TimelineMessage[] = []
       // Count and byte limits keep a single view below the native frame cap.
       let size = 0
       for (let i = end - 1; i >= 0 && messages.length < limit; i--) {
-        const m = filtered[i]!
+        const envelope = filtered[i]!
+        const m: TimelineMessage = {
+          ...envelope,
+          reply_member_id: live && envelope.hop_count < live.max_hops ? operatorReplyMember(live, envelope) : null,
+          ...(envelope.delivery_status === "uncertain" ? { retry_blocker: deliveryRetryBlocker(live, envelope) } : {}),
+        }
         const bytes = Buffer.byteLength(JSON.stringify(m))
         if (size + bytes > 750000) break
         messages.push(m)

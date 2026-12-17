@@ -53,6 +53,7 @@ const channelWrites = new Set([
   "session_limits",
   "member_role",
   "message_send",
+  "delivery_resolve",
   "agent_link",
 ])
 const help = [

@@ -114,6 +114,8 @@ function envelopeInfo(m) {
     kv("Hops", m.hop_count) +
     kv("Attempts", m.attempts) +
     kv("Method", m.delivery_method || "None reported") +
+    (m.delivery_retired ? kv("Original route", "Retired") : "") +
+    (m.retry_blocker ? kv("Retry unavailable", m.retry_blocker) : "") +
     kv("Handed over", m.delivered_at ? stamp(m.delivered_at) : "Unconfirmed") +
     "</div>" +
     (m.delivery_error ? '<p class="warning">' + esc(m.delivery_error) + "</p>" : "") +
@@ -148,11 +150,13 @@ function messageRow(m, i, live, canReply) {
     "<span>" +
     esc(words(m.message_type)) +
     "</span>" +
-    (canReply && !system ? '<button type="button" class="link" data-reply="' + i + '">Reply</button>' : "") +
+    (canReply && !system && m.reply_member_id
+      ? '<button type="button" class="link" data-reply="' + i + '">Reply</button>'
+      : "") +
     '<button type="button" class="link" data-thread="' +
     i +
     '">Thread</button>' +
-    (live && m.delivery_status === "uncertain"
+    (live && m.delivery_status === "uncertain" && Number.isSafeInteger(m.attempts) && allowed("delivery_resolve")
       ? '<button class="small" data-resolve="' + i + '">Resolve delivery</button>'
       : "") +
     "</div>" +
@@ -161,16 +165,27 @@ function messageRow(m, i, live, canReply) {
   )
 }
 function resolveHandover(d, m) {
+  const canRetry = m.retry_blocker === null
   modal(
     "Resolve an uncertain delivery",
-    '<p>Check the receiving host before deciding. Retrying may send a duplicate.</p><div class="summary">' +
+    "<p>Check the receiving host before deciding.</p>" +
+      (canRetry
+        ? "<p>Retrying may send a duplicate.</p>"
+        : '<p class="notice warning">Retry unavailable. ' +
+          esc(m.retry_blocker || "Reload the timeline and verify the original endpoint.") +
+          "</p>") +
+      '<div class="summary">' +
       esc(m.message_id + " · " + m.recipient_role) +
-      '</div><div class="field"><label for="decision">Operator decision</label><select id="decision" name="decision" required><option value="">Choose an outcome</option><option value="accepted">Host confirmed receipt</option><option value="reject">Reject and stop delivery</option><option value="retry">Retry the original handover</option></select></div><label class="check"><input type="checkbox" required>I verified the original host outcome.</label>',
+      '</div><div class="field"><label for="decision">Operator decision</label><select id="decision" name="decision" required><option value="">Choose an outcome</option><option value="accepted">Host confirmed receipt</option><option value="reject">Reject and stop delivery</option>' +
+      (canRetry ? '<option value="retry">Retry the original handover</option>' : "") +
+      '</select></div><label class="check"><input type="checkbox" required>I verified the original host outcome.</label>',
     "Record decision",
     async (fd) => {
       const r = await postJson("/api/deliveries/" + encodeURIComponent(m.message_id) + "/resolve", {
         channel: d.name,
         channel_id: d.id,
+        expected_roster: d.roster_revision,
+        expected_lifecycle: "active",
         decision: fd.get("decision"),
         expected_attempts: m.attempts,
         confirm: true,
@@ -229,9 +244,25 @@ async function wireTimeline(d, saved, token, same) {
       return
     }
     const messages = r.data.messages
+    if (compose?.dataset.reply && !$("#sendMessage").disabled) {
+      const original = messages.find((item) => item.message_id === compose.dataset.reply)
+      if (
+        original &&
+        (!original.reply_member_id || $("#messageTarget").value !== "member:" + original.reply_member_id)
+      ) {
+        $("#messageTarget").value = ""
+        reply("")
+        $("#sendError").textContent =
+          "This reply is no longer available. Your text is kept. Verify the host before starting a new message."
+      }
+    }
     $("#historyCount").textContent = String(r.data.total)
     rows.innerHTML = messages.length
-      ? messages.map((m, i) => messageRow(m, i, !saved, !!compose)).join("")
+      ? messages
+          .map((m, i) =>
+            messageRow(m, i, !saved, !!compose && members.some((member) => member.session_id === m.reply_member_id)),
+          )
+          .join("")
       : notice(
           state.search ? "No matching messages" : "No retained messages",
           state.search
@@ -267,7 +298,7 @@ async function wireTimeline(d, saved, token, same) {
       "[data-reply]",
       (el) => {
         const m = messages[Number(el.dataset.reply)]
-        $("#messageTarget").value = "member:" + (m.operator_origin ? m.recipient_session_id : m.sender_session_id)
+        $("#messageTarget").value = "member:" + m.reply_member_id
         const recipient = $("#messageTarget").value
         reply(recipient ? m.message_id : "")
         $("#sendMessage").lastChild.textContent = "Send"

@@ -121,12 +121,13 @@ function channelActions(scope: Scope, channel: Field | undefined, join: Action):
   const actions: Action[] = []
   if (scope.selection.timeline) {
     if (scope.selection.archived || !scope.data.messages_list?.messages) return []
-    if (row?.delivery_status === "uncertain") {
+    if (row?.delivery_status === "uncertain" && Number.isSafeInteger(row.attempts)) {
       for (const [decision, description] of [
         ["accepted", "Mark transport accepted"],
         ["retry", "Retry uncertain message"],
         ["reject", "Reject uncertain message"],
       ] as const) {
+        if (decision === "retry" && row.retry_blocker !== null) continue
         actions.push({
           title: description,
           command: "delivery_resolve",
@@ -136,10 +137,11 @@ function channelActions(scope: Scope, channel: Field | undefined, join: Action):
               ? "The receiver may already have acted. A retry can duplicate work."
               : "Reconcile the message with the receiving host first.",
           args: () => ({
+            channel: name,
             message_id: row.message_id,
             decision,
             confirm: true,
-            ...(typeof row.attempts === "number" ? { expected_attempts: row.attempts } : {}),
+            expected_attempts: row.attempts,
           }),
         })
       }
@@ -226,13 +228,14 @@ function channelActions(scope: Scope, channel: Field | undefined, join: Action):
         args: (values) => ({ channel: name, broadcast: true, ...values }),
       },
     )
-  if (scope.selection.timeline && row && !selected?.paused && ids.includes(text(row.sender_session_id))) {
+  const replyTo = text(row?.reply_member_id, "")
+  if (scope.selection.timeline && row && !selected?.paused && ids.includes(replyTo)) {
     actions.push({
-      title: "Reply to sender",
+      title: row.operator_origin ? "Follow up with recipient" : "Reply to sender",
       key: "y",
       command: "message_send",
-      fields: [choose("to", "Member ID", [text(row.sender_session_id)]), input("content", "Reply")],
-      args: (values) => ({ channel: name, reply_to: row.message_id, ...values }),
+      fields: [choose("to", "Member ID", [replyTo]), input("content", "Reply")],
+      args: (values) => ({ channel: name, reply_to: row.message_id, to: replyTo, content: values.content }),
     })
   }
   return actions
