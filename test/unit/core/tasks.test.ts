@@ -194,6 +194,50 @@ test("task assignment targets only its owner on a three-member channel; concurre
   }
 })
 
+test("MCP reports and assignment replays return a compact receipt without changing retained evidence", async (t) => {
+  const f = fixture()
+  t.after(f.cleanup)
+  const tools = orchestratorTools(f.api, true, () => ({ session_id: "worker-session", host_session_id: null }))
+  const assign = tools.find((t) => t.name === "opencomms_task_assign")!
+  const report = tools.find((t) => t.name === "opencomms_task_report")!
+  const initial = JSON.parse((await assign.execute(f.assignment())).text)
+  assert.equal(initial.ok, true)
+  assert.equal(initial.data.truncated, undefined)
+  assert.equal(initial.data.task.title, f.assignment().task.title)
+  const id = initial.data.task_id
+  const sample = "検".repeat(3990)
+  await f.store.update((state) => {
+    state.tasks[0]!.evidence = Array.from({ length: 128 }, (_, i) => ({
+      criterion: "case " + i,
+      kind: "check",
+      passed: true,
+      reference: sample,
+      summary: sample + i,
+    }))
+  })
+  assert.ok(Buffer.byteLength(JSON.stringify(view(f.api, id))) > 2_500_000)
+  const args = { task_id: id, state: "running", expected_revision: 1 }
+  const updated = await report.execute(args)
+  const replay = await assign.execute(f.assignment())
+  for (const receipt of [updated, replay]) {
+    assert.equal(receipt.isError, false)
+    assert.ok(Buffer.byteLength(receipt.text) < 1024)
+    const { data } = JSON.parse(receipt.text)
+    assert.equal(data.truncated, true)
+    assert.equal(data.task_id, id)
+    assert.equal(data.task.revision, 2)
+    assert.equal(data.task.execution_state, "running")
+    assert.equal(data.task.evidence, undefined)
+  }
+  assert.equal(JSON.parse(replay.text).data.replayed, true)
+  assert.equal((await report.execute(args)).isError, true)
+  assert.equal(f.sends(), 1)
+  const stored = f.store.load().tasks[0]!
+  assert.equal(stored.revision, 2)
+  assert.equal(stored.evidence.length, 128)
+  assert.equal(stored.evidence[127]!.summary, sample + 127)
+})
+
 test("membership replacement cannot reopen a prior assignment even after envelope pruning", async (t) => {
   const f = fixture()
   t.after(f.cleanup)

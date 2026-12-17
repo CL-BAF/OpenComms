@@ -209,7 +209,9 @@ export function taskActivity(task: TaskRecord, events: OrchestrationEvent[]) {
 const DETAIL_CHUNK = 1_800_000
 const INLINE_BYTES = 2_500_000
 
-export function taskDetailPage(result: ApiResult, args: Record<string, unknown>): ApiResult {
+/** Operator detail uses the data hash for its existing byte cursor. A
+ * member-scoped record additionally binds the next offset to the caller. */
+export function taskDetailPage(result: ApiResult, args: Record<string, unknown>, binding?: string): ApiResult {
   if (!result.ok || !result.data) return result
   const wire = Buffer.from(JSON.stringify(result.data))
   const { offset = 0, snapshot } = args
@@ -217,26 +219,35 @@ export function taskDetailPage(result: ApiResult, args: Record<string, unknown>)
     typeof offset !== "number" ||
     !Number.isSafeInteger(offset) ||
     offset < 0 ||
-    offset >= wire.length ||
+    (!binding && offset >= wire.length) ||
     offset % DETAIL_CHUNK !== 0 ||
     (offset !== 0 && typeof snapshot !== "string")
   )
     return bad("Invalid task detail cursor. Reopen this task.")
   if (wire.length <= INLINE_BYTES && offset === 0 && snapshot === undefined) return result
   const fingerprint = createHash("sha256").update(wire).digest("hex")
-  if (snapshot !== undefined && snapshot !== fingerprint)
+  const cursor = (position: number) => (binding ? taskPageCursor(binding, fingerprint, position) : fingerprint)
+  if ((snapshot !== undefined && snapshot !== cursor(offset)) || offset >= wire.length)
     return { ok: false, code: "snapshot_changed", message: "Task changed during the read. Reopen the latest revision." }
   const end = Math.min(wire.length, offset + DETAIL_CHUNK)
   return {
     ...result,
     data: {
       fragment: wire.subarray(offset, end).toString("base64"),
-      snapshot: fingerprint,
+      snapshot: cursor(end),
+      ...(binding ? { sha256: fingerprint } : {}),
       offset,
       next_offset: end < wire.length ? end : null,
       total: wire.length,
     },
   }
+}
+
+/** Scope is checked again on every read. Cursors only ensure continuity. */
+export function taskPageCursor(binding: string, fingerprint: string, position: number) {
+  return createHash("sha256")
+    .update(JSON.stringify([binding, fingerprint, position]))
+    .digest("hex")
 }
 
 /** A successful write must not look like a transport failure just because

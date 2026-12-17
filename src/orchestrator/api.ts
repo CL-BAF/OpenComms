@@ -41,6 +41,7 @@ import { appendContext, browseContext, memberTaskAccess, type ContextScope } fro
 import { createAcpRuntime } from "./runtimes/acp.js"
 import { createManagedWorktree } from "./worktrees.js"
 import { boardConflictPreviews, taskActivity, taskBoardPage, type BoardConflicts } from "./task-board.js"
+import { taskTranscript } from "./task-transcript.js"
 import { dispatchRecovery, reconcileDispatch } from "./dispatch-recovery.js"
 import { handoffRecovery, reconcileTask } from "./task-recovery.js"
 import { managedCapabilities, requiredCapabilityIssue } from "./managed-capabilities.js"
@@ -1930,6 +1931,14 @@ export class OrchestratorApi {
       rows.push(row)
     }
     return result
+  }
+
+  /** A page cursor never confers authority. Repeat the pinned read before
+   * deriving the requested response from the caller's visible transcript. */
+  getTaskTranscript(args: Record<string, unknown>, scope: ContextScope | undefined, limit: number): ApiResult {
+    if (typeof args.task_id !== "string" || !args.task_id.trim())
+      return { ok: false, code: "invalid_input", message: "Choose a task ID." }
+    return taskTranscript(this.getTask(args.task_id, false, scope), args, this.deps.projectDir, scope, limit)
   }
 
   getTask(taskId: string, detail = false, scope?: ContextScope): ApiResult {
