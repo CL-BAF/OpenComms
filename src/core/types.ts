@@ -412,6 +412,8 @@ export interface InboxInput {
   channel: string
   session_id: string
   limit?: number
+  /** Continue the FIFO preview after this pending message. */
+  after_id?: string
 }
 
 export interface HistoryInput {
@@ -419,6 +421,8 @@ export interface HistoryInput {
   /** History reads are member-only: content stays inside the channel. */
   session_id: string
   limit?: number
+  /** Continue towards older retained messages. */
+  before_id?: string
 }
 
 export interface StatusInput {

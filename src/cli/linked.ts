@@ -18,7 +18,7 @@ import type { ToolPayload } from "../mcp/server.js"
 
 export const LINKED_USAGE = [
   "opencomms linked join <channel> --host <claude-code|codex> --role <label> --role-prompt <text>",
-  "opencomms linked inbox <channel> --host <claude-code|codex> [--limit 1..20]",
+  "opencomms linked inbox <channel> --host <claude-code|codex> [--limit 1..20] [--after-id <message-id>]",
   "opencomms linked pull <channel> --host <claude-code|codex>",
   "opencomms linked send <channel> --host <claude-code|codex> --to <member> --content <text> [--reply-to <message-id>]",
   "Run only inside the intended host's approved shell at the original project root after install-member --bind-current. Output is JSON. No provider is started.",
@@ -26,7 +26,7 @@ export const LINKED_USAGE = [
 
 const fields = {
   join: ["role", "role-prompt"],
-  inbox: ["limit"],
+  inbox: ["limit", "after-id"],
   pull: [],
   send: ["to", "content", "reply-to"],
 }
@@ -83,6 +83,11 @@ function parse(tokens: string[]): Request {
     const limit = options.get("limit") ?? "20"
     if (!/^(?:[1-9]|1\d|20)$/.test(limit)) throw usage()
     args.limit = Number(limit)
+    const after = options.get("after-id")
+    if (after !== undefined) {
+      if (!safeKey(after)) throw usage()
+      args.after_id = after
+    }
   } else if (action === "send") {
     const to = options.get("to"),
       content = options.get("content"),
@@ -254,7 +259,7 @@ function publicData(action: Action, value: unknown) {
     provenance: m.provenance,
     framed: m.framed,
   }))
-  return { pending: data.pending, untrusted_notice: UNTRUSTED_NOTE, messages }
+  return { pending: data.pending, next_after_id: data.next_after_id, untrusted_notice: UNTRUSTED_NOTE, messages }
 }
 
 /** Write exactly one JSON line. Never print a second response or silently

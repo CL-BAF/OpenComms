@@ -66,6 +66,71 @@ test("opencomms_status tool scopes the roster to the calling session", async () 
   }
 })
 
+test("Archive list continuation checks membership and ordering without exposing a cursor from another roster", async (t) => {
+  const { call, dir, id } = await archivedPlugin(t)
+  const store = new ArchiveStore(dir)
+  const a = store.get(id)!
+  const copy = (suffix: string) => ({
+    ...a,
+    channel_id: "chn_" + suffix,
+    name: suffix,
+    messages: [],
+    message_count: 0,
+    saved_at: a.saved_at + 100,
+  })
+  store.save(copy("stable_b"))
+  store.save(copy("stable_a"))
+  const first = (await call("archive", { mode: "list", limit: 1 })).data
+  assert.equal(first.archives.length, 1)
+  assert.equal(first.total, 3)
+  assert.equal(first.next_before_archive_id, "chn_stable_a")
+  const cursor = { mode: "list", before_archive_id: first.next_before_archive_id }
+  const second = (await call("archive", cursor)).data
+  assert.deepEqual(
+    second.archives.map((a: { channel_id: string }) => a.channel_id),
+    ["chn_stable_b", id],
+  )
+  assert.equal(second.next_before_archive_id, null)
+  const denied = await call("archive", cursor, OUTSIDER)
+  assert.equal(denied.ok, false)
+  assert.doesNotMatch(JSON.stringify(denied), /archive A/)
+  const messages = await call("archive", { mode: "messages", channel: id })
+  assert.equal(messages.data.messages[0].provenance, "untrusted_peer")
+  assert.equal((await call("archive", { ...cursor, mode: "messages", channel: id })).ok, false)
+  assert.ok(store.delete(first.next_before_archive_id))
+  assert.equal((await call("archive", cursor)).ok, false)
+})
+
+test("OpenCode live history and inbox use opposite directions with exclusive cursors", async (t) => {
+  const h = await makeHarness()
+  t.after(h.cleanup)
+  const call = async (name: string, args: object, sessionID = SESSION_A) =>
+    JSON.parse(
+      await h.tools["opencomms_" + name]!.execute({ channel: "thread", ...args } as never, { sessionID } as never),
+    )
+  assert.ok((await call("create", { role: "Lead", role_prompt: "run" })).ok)
+  assert.ok((await call("join", { role: "Peer", role_prompt: "check" }, SESSION_B)).ok)
+  for (const content of ["first", "second", "third"]) assert.ok((await call("send", { to: "Peer", content })).ok)
+  const mailbox = (await call("inbox", { limit: 1 }, SESSION_B)).data
+  const history = (await call("history", { limit: 1 }, SESSION_B)).data
+  assert.equal(mailbox.next_after_id, mailbox.messages[0].message_id)
+  assert.equal(history.next_before_id, history.messages[0].message_id)
+  assert.equal(history.total, 3)
+  const tail = (await call("inbox", { after_id: mailbox.next_after_id }, SESSION_B)).data
+  const head = (await call("history", { before_id: history.next_before_id }, SESSION_B)).data
+  assert.deepEqual(
+    tail.messages.map((m: { content: string }) => m.content),
+    ["second", "third"],
+  )
+  assert.deepEqual(
+    head.messages.map((m: { content: string }) => m.content),
+    ["second", "first"],
+  )
+  assert.equal(head.next_before_id, null)
+  assert.equal(tail.next_after_id, null)
+  assert.equal((await call("inbox", {}, SESSION_B)).data.pending, 3)
+})
+
 async function archivedPlugin(t: import("node:test").TestContext) {
   const h = await makeHarness()
   t.after(h.cleanup)

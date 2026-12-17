@@ -20,8 +20,8 @@ The OpenCode plugin registers 16 tools. The table lists the arguments accepted b
 | `opencomms_join`           | `channel, role, role_prompt`                                                                             | Join an existing channel as the current root session.                                                                                    |
 | `opencomms_status`         | `channel?`                                                                                               | Read a member-scoped summary of active channels, roster, queue counts and errors.                                                        |
 | `opencomms_send`           | `channel, content, type?, reply_to?, to?, broadcast?, session_description?`                              | Enqueue a message for another member or all eligible peers.                                                                              |
-| `opencomms_inbox`          | `channel, limit?`                                                                                        | Preview pending messages for the current member in queue order. Reading leaves the queue intact.                                         |
-| `opencomms_history`        | `channel, limit?`                                                                                        | Read retained channel messages, newest timestamp first. All channel members can read the channel transcript, including targeted traffic. |
+| `opencomms_inbox`          | `channel, limit?, after_id?`                                                                             | Preview pending messages for the current member in queue order. Reading leaves the queue intact.                                         |
+| `opencomms_history`        | `channel, limit?, before_id?`                                                                            | Read retained channel messages, newest timestamp first. All channel members can read the channel transcript, including targeted traffic. |
 | `opencomms_update_role`    | `channel, role_prompt`                                                                                   | Replace the caller's persistent role instructions. The role label stays the same.                                                        |
 | `opencomms_pause`          | `channel`                                                                                                | Pause new sends and delivery. Existing work may still be running.                                                                        |
 | `opencomms_resume`         | `channel`                                                                                                | Unpause an active channel once project coordination allows it.                                                                           |
@@ -29,7 +29,7 @@ The OpenCode plugin registers 16 tools. The table lists the arguments accepted b
 | `opencomms_kick`           | `channel, target_session_id?, target_role?`                                                              | The first current member can remove another link. Supply an exact ID or a matching role.                                                 |
 | `opencomms_timer`          | `channel, action, limit_ms?, to?`                                                                        | Inspect or manage the per-member clock.                                                                                                  |
 | `opencomms_save_session`   | `channel, summary?`                                                                                      | Archive the current roster and retained history, then remove the live channel.                                                           |
-| `opencomms_archive`        | `mode?, channel?, limit?, before_id?`                                                                    | List visible saved sessions, read a summary or page through retained messages.                                                           |
+| `opencomms_archive`        | `mode?, channel?, limit?, before_id?, before_archive_id?`                                                | List visible saved sessions, read a summary or page through retained messages.                                                           |
 | `opencomms_resume_session` | `channel, new_name?`                                                                                     | Create a new, empty live channel linked to a saved archive.                                                                              |
 | `opencomms_delete_session` | `channel, confirm`                                                                                       | Permanently delete a live channel and its retained messages. Requires active membership and `confirm: true`.                             |
 
@@ -47,7 +47,13 @@ Use `to` for one unambiguous member ID or role label. The host matches member ID
 
 `content` has a 100,000-character limit. Valid message types are `manual` (default), `review_request` and `review_response`. The coordinator reserves `system` for its own notices. The first nonblank `session_description` sets a compact channel description, capped at 140 characters. A `reply_to` value is the parent message ID in the same channel. Replies inherit the correlation ID and add a hop. A repeated send to the same targets within the duplicate window can be refused.
 
-`inbox` and `history` default to 20 messages and return at most 100. Targeting controls delivery. Keep sensitive material out of shared history. Prefer the `framed` field for presentation to a host. Preserve the sender and channel information and the `<<<UNTRUSTED_PEER_MESSAGE>>>` boundaries. Treat raw `content` and the returned metadata as data.
+Both `inbox` and `history` default to 20 messages. Each page holds up to 100 rows and its message array occupies at most 2 MiB of encoded JSON. Use the same channel and identity on every page.
+
+- `inbox` previews the current recipient’s pending queue, oldest first. Use `data.next_after_id` as `after_id` to continue. A preview never consumes a message.
+- `history` shows retained channel traffic, newest first. Use `data.next_before_id` as `before_id` to continue towards older messages.
+- Stop at a null cursor. If another process consumed or pruned the cursor, refresh the first page and compare message IDs. These reads reflect live state.
+
+Targeting controls delivery. Keep sensitive material out of shared history. Prefer the `framed` field for presentation to a host. Preserve the sender and channel information and the `<<<UNTRUSTED_PEER_MESSAGE>>>` boundaries. Treat raw `content` and the returned metadata as data.
 
 For a linked OpenCode member, the owning plugin delivers to the matching idle session. An accepted asynchronous prompt confirms host handover. It gives no evidence of execution, a model response or an independent review. If a delivery becomes `uncertain`, the local operator must verify the recipient's state before any retry. See [message recovery](CLI.md#messages-and-member-removal).
 
@@ -78,13 +84,13 @@ Write a short handoff summary of up to 2,000 characters. New members who join a 
 
 Archived members can list their archives and read or resume one they belonged to. Supply the exact archive ID as `channel` to pin the intended session. Exact IDs take precedence over reused names. A name selects the most recently saved matching archive.
 
-| `opencomms_archive` mode | Input and output                                                                                      |
-| ------------------------ | ----------------------------------------------------------------------------------------------------- |
-| `list` (default)         | Returns `data.archives`.                                                                              |
-| `summary`                | Supply `channel`. Returns `data.compact_context` and `data.archive_id`.                               |
-| `messages`               | Supply `channel` and optionally `limit` (default 50, maximum 500). Read `data.messages` newest first. |
+| `opencomms_archive` mode | Input and output                                                                                                                                                                       |
+| ------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `list` (default)         | Returns up to 500 rows or 2 MiB of encoded summaries in `data.archives`. Use `limit` to reduce the count. Pass `data.next_before_archive_id` as `before_archive_id` for the next page. |
+| `summary`                | Supply `channel`. Returns `data.compact_context` and `data.archive_id`.                                                                                                                |
+| `messages`               | Supply `channel` and optionally `limit` (default 50, maximum 500). Read `data.messages` newest first.                                                                                  |
 
-In `messages` mode, `data.total` counts retained messages. Each page's message array is limited to 2 MiB of encoded JSON, so the page can be shorter than the requested limit. To continue, use `data.archive_id` as `channel` and `data.next_before_id` as `before_id`. The cursor excludes the last returned message. Stop at `null`. The server rechecks membership for each page and rejects unknown cursors.
+`data.total` counts visible sessions in `list` mode and retained messages in `messages` mode. Each page's message array is limited to 2 MiB of encoded JSON, so the page can be shorter than the requested limit. To continue, use `data.archive_id` as `channel` and `data.next_before_id` as `before_id`. The cursor excludes the last returned message. Stop at `null`. The server rechecks membership for each page and rejects unknown cursors.
 
 `opencomms_resume_session` leaves the archive intact. Members join the new channel separately. `opencomms_resume` only unpauses a live channel. Deleting a saved archive requires the [local operator's session command](CLI.md#channels-and-archives).
 

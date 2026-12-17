@@ -34,7 +34,9 @@ import {
 } from "./identity.js"
 import type { McpStore } from "./store-types.js"
 import type { McpToolDef, ToolPayload } from "./server.js"
-import { ArchiveStore, queryArchive, withArchiveContext, UNTRUSTED_NOTE } from "../core/archive.js"
+import { ARCHIVE_READ_DESCRIPTION, ArchiveStore, queryArchive, withArchiveContext } from "../core/archive.js"
+import { UNTRUSTED_NOTE, messageProvenance } from "../core/message-view.js"
+import { DEFAULT_MAX_MEMBERS, MAX_MEMBERS_CEILING } from "../core/types.js"
 
 export interface McpIo {
   /** Locked mutate + save-when-ok. */
@@ -191,7 +193,10 @@ export function buildMcpToolDefs(_store: McpStore, cfg: McpToolConfig, io: McpIo
         channel: { type: "string", description: "Channel name (case-insensitive slug)." },
         role: { type: "string", description: "User-chosen role label; no allowlist. Unique within the channel." },
         role_prompt: { type: "string", description: "Persistent role instructions." },
-        max_members: { type: "number", description: "Optional membership cap (2-8, default 8)." },
+        max_members: {
+          type: "number",
+          description: `Optional membership cap (2-${MAX_MEMBERS_CEILING}, default ${DEFAULT_MAX_MEMBERS}).`,
+        },
         spawn_push: {
           type: "boolean",
           description: "Only for explicitly operator-enabled process delivery. Defaults to false.",
@@ -381,14 +386,17 @@ export function buildMcpToolDefs(_store: McpStore, cfg: McpToolConfig, io: McpIo
 
   const archiveTool = (): McpToolDef => ({
     name: "opencomms_archive",
-    description:
-      "Read SAVED session archives (queries, never auto-dumps): mode=list shows your archives; mode=summary gives the COMPACT context; mode=messages pages through retained messages newest first. To continue, use archive_id as channel and next_before_id as before_id. Archived members only.",
+    description: ARCHIVE_READ_DESCRIPTION,
     inputSchema: {
       type: "object",
       properties: {
         channel: { type: "string", description: "Session name or archive id (required for summary/messages)." },
         mode: { type: "string", enum: ["list", "summary", "messages"], description: "Default: list" },
-        limit: { type: "integer", description: "Max messages for mode=messages (default 50, max 500)." },
+        limit: {
+          type: "integer",
+          description: "Max entries per page (list default 500, messages default 50, max 500).",
+        },
+        before_archive_id: { type: "string", description: "Exclusive archive ID from the previous list page." },
         before_id: { type: "string", description: "Exclusive message cursor returned by the previous page." },
       },
       required: [],
@@ -467,7 +475,14 @@ export function buildMcpToolDefs(_store: McpStore, cfg: McpToolConfig, io: McpIo
         "Preview messages queued for you on a channel WITHOUT marking them delivered (preview only — use opencomms_pull to actually consume them).",
       inputSchema: {
         type: "object",
-        properties: { channel: { type: "string" }, limit: { type: "number" } },
+        properties: {
+          channel: { type: "string" },
+          limit: { type: "integer" },
+          after_id: {
+            type: "string",
+            description: "Continue in queue order after next_after_id from the last preview.",
+          },
+        },
         required: ["channel"],
       },
       execute: async (args) =>
@@ -475,7 +490,8 @@ export function buildMcpToolDefs(_store: McpStore, cfg: McpToolConfig, io: McpIo
           inbox(state, {
             channel: str(args["channel"]),
             session_id: memberId,
-            limit: num(args["limit"]),
+            limit: args["limit"] as number | undefined,
+            after_id: args["after_id"] as string | undefined,
           }),
         ),
     },
@@ -503,6 +519,8 @@ export function buildMcpToolDefs(_store: McpStore, cfg: McpToolConfig, io: McpIo
             return {
               channel: pair.channel_name,
               message_id: envelope.message_id,
+              provenance: messageProvenance(envelope),
+              correlation_id: envelope.correlation_id,
               framed: formatUntrustedMessage(envelope, pair.channel_name),
             }
           })
@@ -565,12 +583,24 @@ export function buildMcpToolDefs(_store: McpStore, cfg: McpToolConfig, io: McpIo
       description: "Show the message history of a channel you belong to, newest first.",
       inputSchema: {
         type: "object",
-        properties: { channel: { type: "string" }, limit: { type: "number" } },
+        properties: {
+          channel: { type: "string" },
+          limit: { type: "integer" },
+          before_id: {
+            type: "string",
+            description: "Use next_before_id from the previous history page to read older messages.",
+          },
+        },
         required: ["channel"],
       },
       execute: async (args) =>
         read((state, memberId) =>
-          history(state, { channel: str(args["channel"]), session_id: memberId, limit: num(args["limit"]) }),
+          history(state, {
+            channel: str(args["channel"]),
+            session_id: memberId,
+            limit: args["limit"] as number | undefined,
+            before_id: args["before_id"] as string | undefined,
+          }),
         ),
     },
     {

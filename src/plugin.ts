@@ -10,7 +10,7 @@ import { documentRevision } from "./core/atomic-file.js"
 import { resolve } from "node:path"
 import { createDeliveryController, linkedEndpoint, linkedRoutes } from "./hosts/opencode/delivery.js"
 import { createSpawnDeliveryHook } from "./hosts/spawn-delivery.js"
-import { ArchiveStore, queryArchive, withArchiveContext } from "./core/archive.js"
+import { ARCHIVE_READ_DESCRIPTION, ArchiveStore, queryArchive, withArchiveContext } from "./core/archive.js"
 import {
   buildSessionArchive,
   clearStale,
@@ -37,6 +37,7 @@ import {
   assertNotChildSession,
 } from "./core/engine.js"
 import type { SenderMessageType, State, TimerInput, ToolResult } from "./core/types.js"
+import { DEFAULT_MAX_MEMBERS, MAX_MEMBERS_CEILING } from "./core/types.js"
 
 const ROLE_PROMPT_HEADER = "## OpenComms role instructions"
 const ROLE_RULES =
@@ -230,7 +231,10 @@ export const OpenCommsPlugin: Plugin = async ({ client, project, directory, work
         channel: tool.schema.string().describe("Channel name (case-insensitive slug)."),
         role: tool.schema.string().describe(`User-chosen role label, unique within the channel. ${ROLE_RULES}`),
         role_prompt: tool.schema.string().describe("Persistent role instructions for this session."),
-        max_members: tool.schema.number().optional().describe(`Optional membership cap (default ${8}).`),
+        max_members: tool.schema
+          .number()
+          .optional()
+          .describe(`Optional membership cap (2-${MAX_MEMBERS_CEILING}, default ${DEFAULT_MAX_MEMBERS}).`),
         rate_limit: tool.schema
           .number()
           .optional()
@@ -383,6 +387,10 @@ export const OpenCommsPlugin: Plugin = async ({ client, project, directory, work
     opencomms_inbox: tool({
       description: "List messages currently queued for the current session on a channel, without delivering them.",
       args: {
+        after_id: tool.schema
+          .string()
+          .optional()
+          .describe("Continue in queue order after next_after_id from the last preview."),
         channel: tool.schema.string().describe("Channel name (case-insensitive)."),
         limit: tool.schema.number().optional().describe("Max messages to list (default 20, max 100)."),
       },
@@ -390,7 +398,14 @@ export const OpenCommsPlugin: Plugin = async ({ client, project, directory, work
         const state = load()
         const blocked = requireMember(state, ctx.sessionID, args.channel)
         if (blocked) return blocked.message
-        return JSON.stringify(inbox(state, { channel: args.channel, session_id: ctx.sessionID, limit: args.limit }))
+        return JSON.stringify(
+          inbox(state, {
+            channel: args.channel,
+            session_id: ctx.sessionID,
+            limit: args.limit,
+            after_id: args.after_id,
+          }),
+        )
       },
     }),
 
@@ -398,6 +413,10 @@ export const OpenCommsPlugin: Plugin = async ({ client, project, directory, work
       description:
         "Show the message history of a channel you belong to, newest first, including delivery status. Member-only: sessions outside the channel cannot read its transcript.",
       args: {
+        before_id: tool.schema
+          .string()
+          .optional()
+          .describe("Use next_before_id from the last page to read older messages."),
         channel: tool.schema.string().describe("Channel name (case-insensitive)."),
         limit: tool.schema.number().optional().describe("Max messages to list (default 20, max 100)."),
       },
@@ -405,7 +424,14 @@ export const OpenCommsPlugin: Plugin = async ({ client, project, directory, work
         const state = load()
         if (!matchesHost(state, ctx.sessionID, args.channel))
           return JSON.stringify({ ok: false, message: "This session is not a member." })
-        return JSON.stringify(history(state, { channel: args.channel, session_id: ctx.sessionID, limit: args.limit }))
+        return JSON.stringify(
+          history(state, {
+            channel: args.channel,
+            session_id: ctx.sessionID,
+            limit: args.limit,
+            before_id: args.before_id,
+          }),
+        )
       },
     }),
 
@@ -680,15 +706,21 @@ export const OpenCommsPlugin: Plugin = async ({ client, project, directory, work
     }),
 
     opencomms_archive: tool({
-      description:
-        "Read SAVED session archives (queries, never auto-dumps): mode=list shows all archives; mode=summary gives the COMPACT context (purpose/summary/roster); mode=messages pages through retained messages newest first. To continue, use archive_id as channel and pass next_before_id as before_id. Archives are readable by archived members; operators use the opencomms CLI.",
+      description: ARCHIVE_READ_DESCRIPTION,
       args: {
         channel: tool.schema
           .string()
           .optional()
           .describe("Session name or archive id (required for summary/messages)."),
         mode: tool.schema.string().optional().describe("list (default) | summary | messages"),
-        limit: tool.schema.number().optional().describe("Max messages for mode=messages (default 50, max 500)."),
+        limit: tool.schema
+          .number()
+          .optional()
+          .describe("Max entries per page (list default 500, messages default 50, max 500)."),
+        before_archive_id: tool.schema
+          .string()
+          .optional()
+          .describe("Exclusive archive ID from the previous list page."),
         before_id: tool.schema.string().optional().describe("Exclusive message cursor returned by the previous page."),
       },
       async execute(args, ctx: ToolContext) {

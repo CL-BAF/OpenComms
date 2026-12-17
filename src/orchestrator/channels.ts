@@ -1,6 +1,7 @@
 /** The operator controls the project. Peer and plugin calls use their narrower
  * identity-scoped APIs. All writes use the same project lock and engine. */
 import { createHash, randomBytes } from "node:crypto"
+import { messageProvenance } from "../core/message-view.js"
 import { MAX_MEMBERS_CEILING, type Channel } from "../core/types.js"
 import { managedAgentIssue } from "./runtime.js"
 import type { ApiResult } from "./api.js"
@@ -80,7 +81,7 @@ function heldDelivery(message: MessageEnvelope, channel: Channel | undefined, go
     timestamp: message.timestamp,
     delivery_started_at: message.delivery_started_at ?? null,
     delivery_status: message.delivery_status,
-    provenance: message.operator_origin ? "operator" : message.message_type === "system" ? "notice" : "untrusted_peer",
+    provenance: messageProvenance(message),
     channel_lifecycle: channel?.lifecycle ?? "missing",
     owner_lost: ownerLost,
     reason,

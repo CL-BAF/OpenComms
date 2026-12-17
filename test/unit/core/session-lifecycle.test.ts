@@ -16,7 +16,7 @@ import {
   deleteSession,
   effectiveEndpointCapabilities,
 } from "../../../src/core/engine.js"
-import { ArchiveStore, buildArchiveContext } from "../../../src/core/archive.js"
+import { ArchiveStore, buildArchiveContext, queryArchive } from "../../../src/core/archive.js"
 import { StateStore, emptyState } from "../../../src/core/store.js"
 import type { State } from "../../../src/core/types.js"
 
@@ -354,4 +354,31 @@ test("Archive cursors require unique retained message ids and the prior file sur
   store.save(a)
   assert.throws(() => store.save({ ...a, messages: [a.messages[0]!, a.messages[0]!], message_count: 2 }), /rejected/i)
   assert.equal(store.get(a.channel_id)?.message_count, 1)
+})
+
+test("Archive list response size uses encoded bytes and retains continuation through large multibyte summaries", (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "oc-lists-"))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  new StateStore(dir)
+  const store = new ArchiveStore(dir)
+  const s = emptyState()
+  seedTwo(s)
+  const base = store.fromChannel(s.channels.life!, [], "sess_b", "Builder", "€".repeat(2000))
+  // 350 independent summaries used to be returned together even when the encoded list exceeded 2 MiB.
+  for (let i = 0; i < 350; i++) store.save({ ...base, channel_id: "chn_page_" + i, saved_at: i })
+  const read = (args: Record<string, unknown>) => queryArchive(store, "sess_b", (m) => m.role === "Builder", args)
+  const first = read({ mode: "list" })
+  assert.ok(first.ok)
+  const a = first.data as { archives: { channel_id: string }[]; total: number; next_before_archive_id: string }
+  assert.equal(a.total, 350)
+  assert.ok(a.archives.length < 350)
+  assert.ok(Buffer.byteLength(JSON.stringify(a.archives)) <= 2 * 1024 * 1024)
+  const second = read({ mode: "list", before_archive_id: a.next_before_archive_id })
+  assert.ok(second.ok)
+  const b = second.data as typeof a
+  assert.equal(b.next_before_archive_id, null)
+  assert.deepEqual(
+    [...a.archives, ...b.archives].map((row) => row.channel_id),
+    Array.from({ length: 350 }, (_, i) => "chn_page_" + (349 - i)),
+  )
 })

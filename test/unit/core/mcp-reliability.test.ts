@@ -4,7 +4,7 @@ import { Writable } from "node:stream"
 import { mkdtempSync, rmSync } from "node:fs"
 import { join } from "node:path"
 import { tmpdir } from "node:os"
-import { createChannel, joinChannel, sendMessage } from "../../../src/core/engine.js"
+import { createChannel, joinChannel, sendMessage, sendOperatorMessage } from "../../../src/core/engine.js"
 import { StateStore } from "../../../src/core/store.js"
 import { ArchiveStore } from "../../../src/core/archive.js"
 import { buildMcpToolDefs, type McpIo } from "../../../src/mcp/opencomms-tools.js"
@@ -73,6 +73,7 @@ function fixture(t: TestContext) {
     server,
     env,
     request,
+    mutate: io.mutate,
     state: () => store.load(),
     call: (name: string, args: Record<string, unknown>) => tools.find((t) => t.name === name)!.execute(args),
   }
@@ -260,4 +261,75 @@ test("MCP join returns a bounded untrusted handoff without reading out the previ
   assert.match(message, /<<<UNTRUSTED_ARCHIVE_CONTEXT>>>[\s\S]*prior work/)
   assert.equal(message.match(/<<<END_UNTRUSTED_ARCHIVE_CONTEXT>>>/g)?.length, 1)
   assert.doesNotMatch(message, /private-alpha/)
+})
+
+test("MCP can read large live histories and scoped inbox previews through the real stdio dispatcher", async (t) => {
+  const { mutate, state, request } = fixture(t)
+  await mutate((s) => {
+    for (let index = 0; index < 15; index++) {
+      const result = sendOperatorMessage(s, {
+        channel: "alpha",
+        to: "reader",
+        content: "fixture-" + index + "€".repeat(99000),
+      })
+      assert.ok(result.ok, result.message)
+    }
+    return { ok: true, message: "seed" }
+  })
+  const original = state()
+  const expected = original.queues["reader"]!.filter(
+    (id) => original.messages[id]?.channel_id === original.channels.alpha!.id,
+  )
+  const foreign = original.queues["reader"]!.find((id) => !expected.includes(id))!
+  const read = async (name: string, params: Record<string, unknown>) => {
+    const [reply] = await request(
+      rpc(10, "tools/call", { name: "opencomms_" + name, arguments: { channel: "alpha", limit: 100, ...params } }),
+    )
+    assert.ok(!reply.error, JSON.stringify(reply.error))
+    return JSON.parse(reply.result.content[0].text)
+  }
+  for (const [name, key] of [
+    ["inbox", "after_id"],
+    ["history", "before_id"],
+  ] as const) {
+    const ids: string[] = []
+    let cursor
+    do {
+      const result = await read(name, { [key]: cursor })
+      assert.ok(result.ok, result.message)
+      const page = result.data.messages
+      assert.ok(Buffer.byteLength(JSON.stringify(page)) <= 2 * 1024 * 1024)
+      assert.ok(page.length > 0 && page.length < expected.length)
+      for (const row of page) {
+        assert.equal(row.provenance, row.sender_role === "Operator" ? "operator" : "untrusted_peer")
+        assert.match(row.framed, /UNTRUSTED_PEER_MESSAGE/)
+        assert.ok(!ids.includes(row.message_id))
+        ids.push(row.message_id)
+      }
+      cursor = result.data["next_" + key]
+    } while (cursor)
+    assert.deepEqual(ids, name === "inbox" ? expected : [...expected].reverse())
+    const other = await read(name, { [key]: foreign })
+    assert.equal(other.ok, false)
+    assert.doesNotMatch(JSON.stringify(other), /private-|fixture-/)
+  }
+  assert.deepEqual(state(), original)
+})
+
+test("MCP archive listing has a separate cursor from message reads", async (t) => {
+  const { request, call } = fixture(t)
+  for (const channel of ["alpha", "beta"]) assert.ok(!(await call("opencomms_save_session", { channel })).isError)
+  const first = JSON.parse((await call("opencomms_archive", { limit: 1 })).text).data
+  assert.equal(first.archives.length, 1)
+  assert.equal(first.total, 2)
+  const [page] = await request(
+    rpc(12, "tools/call", {
+      name: "opencomms_archive",
+      arguments: { mode: "list", before_archive_id: first.next_before_archive_id },
+    }),
+  )
+  const second = JSON.parse(page.result.content[0].text).data
+  assert.equal(second.archives.length, 1)
+  assert.notEqual(second.archives[0].channel_id, first.archives[0].channel_id)
+  assert.equal(second.next_before_archive_id, null)
 })

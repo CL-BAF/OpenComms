@@ -183,3 +183,19 @@ test("untrusted content cannot close its own frame or emit terminal control sequ
   assert.equal(framed.split("\n").filter((l) => l === "<<<UNTRUSTED_PEER_MESSAGE>>>").length, 1)
   assert.equal(framed.includes("\x1b"), false)
 })
+
+test("A preview only lists pending rows addressed to the current endpoint", () => {
+  const { s, post } = fixture()
+  const first = post("alpha", "previous private content")
+  const second = post("alpha", "visible")
+  first.delivery_recipient = "0".repeat(64)
+  const snapshot = structuredClone(s)
+  const result = inbox(s, { channel: "alpha", session_id: "B" })
+  assert.equal(result.ok, true)
+  assert.doesNotMatch(JSON.stringify(result), /previous private/)
+  assert.deepEqual(
+    (result.data as { messages: MessageEnvelope[] }).messages.map((m) => m.message_id),
+    [second.message_id],
+  )
+  assert.deepEqual(s, snapshot)
+})
