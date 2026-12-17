@@ -106,6 +106,8 @@ test("queue history and orchestration events expose verified metadata without co
     assert.ok(sendMessage(state, { channel: "diag", content: secret + suffix }, "writer").ok)
   }
   const start = Date.now() - 1000
+  // Keep enqueue, attempt and receipt in the same monotonic fixture window.
+  for (const message of Object.values(state.messages)) message.timestamp = start - 11
   const [first, second] = drainQueue(state, "reader", { limit: 2, now: start })
   assert.ok(first && second)
   commitDelivery(state, "reader", [first.message_id])
@@ -127,6 +129,9 @@ test("queue history and orchestration events expose verified metadata without co
   assert.equal(snapshot.queues.delivered, 1)
   assert.ok((snapshot.queues.oldest_pending_ms ?? -1) >= 0)
   assert.deepEqual(snapshot.handover_ms, { samples: 1, p50: 37, p95: 37 })
+  assert.deepEqual(snapshot.queue_wait_ms, { samples: 2, p50: 11, p95: 11 })
+  assert.deepEqual(snapshot.delivery_ms, { samples: 1, p50: 48, p95: 48 })
+  assert.equal(snapshot.queues.oldest_uncertain_ms, snapshot.generated_at - start)
   const receipts = snapshot.events.filter((e) => e.code === "delivery_accepted")
   assert.equal(receipts.length, 2)
   assert.equal(receipts[0]?.message_id, receipts[1]?.message_id)

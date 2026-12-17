@@ -2,25 +2,26 @@
  * may cross the log/export boundary. Never serialize errors, prompts, argv, host URLs,
  * filesystem paths, credentials, or free-form text supplied by a peer or adapter. */
 import { createHmac } from "node:crypto"
-import {
-  closeSync,
-  constants,
-  fstatSync,
-  lstatSync,
-  openSync,
-  readFileSync,
-  readSync,
-  renameSync,
-  writeFileSync,
-} from "node:fs"
+import { closeSync, constants, fstatSync, lstatSync, openSync, readSync, renameSync, writeFileSync } from "node:fs"
 import { basename, isAbsolute, join, parse, relative, resolve } from "node:path"
 import { VERSION } from "../version.js"
 import { localNodeIdFor, ORCHESTRATOR_FILE, validateOrchestratorState } from "../orchestrator/state.js"
-import { checkPrivateDirectory, documentRevision, ensurePrivateDirectory } from "./atomic-file.js"
+import { checkPrivateDirectory, documentRevision, ensurePrivateDirectory, MAX_DOCUMENT_BYTES } from "./atomic-file.js"
 import { projectBinding, type Validation } from "./document.js"
-import { sameFile, withProjectLockSync } from "./project-lock.js"
+import { assertLease, sameFile, withProjectLockSync } from "./project-lock.js"
 import { validateState } from "./store.js"
 import { STATE_DIR, STATE_FILE, type DeliveryStatus } from "./types.js"
+import { deliverySnapshot, observedTime, type DeliveryObservation } from "./diagnostic-delivery.js"
+import {
+  allowedCode,
+  categories,
+  counters,
+  eventKinds,
+  levels,
+  orchestrationCode,
+  type Code,
+  type Level,
+} from "./diagnostic-events.js"
 
 export const DIAGNOSTIC_LOG_BYTES = 64 * 1024
 export function diagnosticVersion(value: unknown): string | null {
@@ -29,7 +30,6 @@ export function diagnosticVersion(value: unknown): string | null {
     : null
 }
 const generations = ["events.jsonl", "events.1.jsonl", "events.2.jsonl"]
-const levels = ["debug", "info", "warn", "error"] as const
 const components = [
   "cli",
   "tui",
@@ -43,29 +43,6 @@ const components = [
   "runtime",
   "storage",
 ] as const
-const labels = {
-  operation: "Operation recorded",
-  request_completed: "Request completed",
-  request_failed: "Request failed",
-  request_denied: "Request denied",
-  delivery_queued: "Waiting for delivery",
-  delivery_attempted: "Delivery in flight",
-  delivery_accepted: "Handover recorded",
-  delivery_uncertain: "Check the receiving host before resolving the handover",
-  delivery_failed: "Delivery failed",
-  delivery_rejected: "Delivery rejected",
-  delivery_stale: "Message expired",
-  runtime_started: "Managed runtime started",
-  runtime_stopped: "Managed runtime stopped",
-  runtime_failed: "Managed runtime failed",
-  coordination_stopped: "Coordination stopped",
-  coordination_resumed: "Coordination resumed",
-  task_updated: "Task changed",
-  storage_failed: "Inspect project storage and recovery options",
-  coordinator_error: "Coordinator error recorded",
-  integration_updated: "Integration configuration changed",
-  integration_failed: "Integration operation failed",
-}
 const references = [
   "agent_id",
   "member_id",
@@ -76,8 +53,6 @@ const references = [
   "correlation_id",
 ] as const
 type Reference = (typeof references)[number]
-type Code = keyof typeof labels
-type Level = (typeof levels)[number]
 type Component = (typeof components)[number]
 export type DiagnosticInput = Partial<Record<Reference, string>> & {
   component: Component
@@ -87,13 +62,19 @@ export type DiagnosticInput = Partial<Record<Reference, string>> & {
 }
 type Entry = DiagnosticInput & { at: number; code: Code; level: Level }
 type Source = "local_log" | "retained_message" | "coordinator_error" | "orchestration" | "health"
-export type DiagnosticEvent = Entry & { message: string; source: Source }
-type Candidate = { source: Source; at: number; input: DiagnosticInput }
-
-const allowedCode = (code: unknown): Code =>
-  typeof code === "string" && code.length <= 48 && Object.hasOwn(labels, code) ? (code as Code) : "operation"
-const time = (v: unknown): v is number =>
-  typeof v === "number" && Number.isSafeInteger(v) && v >= 0 && v <= 8_640_000_000_000_000
+export type DiagnosticEvent = Entry &
+  Partial<DeliveryObservation> & {
+    message: string
+    source: Source
+    event_id: string
+    category: (typeof categories)[number]
+  }
+type Candidate = {
+  source: Source
+  at: number
+  input: DiagnosticInput & { code: Code; level: Level }
+  observation?: DeliveryObservation
+}
 
 function projectRoot(projectDir: string) {
   const root = resolve(projectDir)
@@ -116,14 +97,7 @@ function entry(input: DiagnosticInput, at: number, binding: string): Entry {
   const record: Entry = {
     at,
     component: components.includes(input.component) ? input.component : "coordinator",
-    level:
-      input.level && levels.includes(input.level)
-        ? input.level
-        : code.endsWith("_failed")
-          ? "error"
-          : code === "request_denied" || code === "delivery_uncertain"
-            ? "warn"
-            : "info",
+    level: input.level && levels.includes(input.level) ? input.level : eventKinds[code][1],
     code,
   }
   if (
@@ -141,9 +115,25 @@ function entry(input: DiagnosticInput, at: number, binding: string): Entry {
   return record
 }
 
-function exported({ input, at, source }: Candidate, binding: string): DiagnosticEvent {
-  const safe = entry(source === "local_log" ? input : entry(input, at, binding), at, binding)
-  return { ...safe, source, message: labels[safe.code] }
+/** Project the same observation identically in both windows. Preserve the
+ * multiplicity of identical records, including equal-millisecond entries. */
+function projector(binding: string) {
+  const occurrences = new Map<string, number>()
+  return ({ input, at, source, observation }: Candidate): DiagnosticEvent => {
+    const safe = entry(source === "local_log" ? input : entry(input, at, binding), at, binding)
+    const [category, , message] = eventKinds[safe.code]
+    const fields = { ...safe, source, ...observation }
+    const key = JSON.stringify(fields)
+    const ordinal = occurrences.get(key) ?? 0
+    occurrences.set(key, ordinal + 1)
+    const event_id = createHmac("sha256", binding)
+      .update("event\0")
+      .update(key)
+      .update("\0" + ordinal)
+      .digest("hex")
+      .slice(0, 20)
+    return { ...fields, category, message, event_id }
+  }
 }
 
 function checkedFile(file: string, limit?: number) {
@@ -152,13 +142,40 @@ function checkedFile(file: string, limit?: number) {
   return revision
 }
 
+/** Read the bounded size of the inspected file through its verified handle.
+ * A lock-free read may race an append or a replacement. Never mix revisions. */
+function readSnapshot(file: string, revision: string, limit = MAX_DOCUMENT_BYTES): Buffer | null {
+  let fd: number | undefined
+  try {
+    fd = openSync(file, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0))
+    const opened = fstatSync(fd, { bigint: true })
+    const current = lstatSync(file, { bigint: true })
+    if (!opened.isFile() || !current.isFile() || opened.nlink > 1n || current.nlink !== 1n || opened.size > limit)
+      throw new Error("Unsafe diagnostic input.")
+    if (opened.nlink === 0n || !sameFile(opened, current)) return null
+    const raw = Buffer.allocUnsafe(Number(opened.size))
+    for (let offset = 0; offset < raw.length;) {
+      const size = readSync(fd, raw, offset, raw.length - offset, offset)
+      if (!size) return null
+      offset += size
+    }
+    return checkedFile(file, limit) === revision ? raw : null
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return null
+    throw error
+  } finally {
+    if (fd !== undefined) closeSync(fd)
+  }
+}
+
 // A format and project tag prevents rotation from replacing a foreign file at
 // one of the fixed generation names. This is a safety check, not authentication.
 const logTag = (binding: string) =>
   "opencomms-v1-" + createHmac("sha256", binding).update("diagnostic log").digest("hex").slice(0, 20)
 
 function logFile(file: string, tag: string) {
-  if (checkedFile(file, DIAGNOSTIC_LOG_BYTES) === null) return undefined
+  const revision = checkedFile(file, DIAGNOSTIC_LOG_BYTES)
+  if (revision === null) return undefined
   const fd = openSync(file, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0))
   try {
     const stat = fstatSync(fd, { bigint: true })
@@ -170,7 +187,7 @@ function logFile(file: string, tag: string) {
     if (!size || readSync(fd, head, 0, head.length, 0) !== head.length || !head.equals(marker))
       throw new Error("Inspect the existing diagnostic log before rotation.")
     if (readSync(fd, head, 0, 1, size - 1) !== 1) throw new Error("Diagnostic log changed.")
-    return { size, partial: head[0] !== 10 }
+    return { size, partial: head[0] !== 10, revision }
   } finally {
     closeSync(fd)
   }
@@ -192,9 +209,20 @@ export function logDiagnostic(projectDir: string, input: DiagnosticInput): boole
       const active = logFile(file, tag)
       let create = !active
       if (active && active.size + Number(active.partial) + Buffer.byteLength(line) > DIAGNOSTIC_LOG_BYTES) {
-        for (const target of files) logFile(target, tag)
+        const versions = files.map((target) => logFile(target, tag)?.revision ?? null)
+        if (versions[0] !== active.revision) return false
         for (let i = files.length - 1; i > 0; i--) {
-          if (checkedFile(files[i - 1]!, DIAGNOSTIC_LOG_BYTES) !== null) renameSync(files[i - 1]!, files[i]!)
+          const source = files[i - 1]!,
+            target = files[i]!
+          if (versions[i - 1] === null) continue
+          assertLease(logs)
+          if (
+            checkedFile(source, DIAGNOSTIC_LOG_BYTES) !== versions[i - 1] ||
+            checkedFile(target, DIAGNOSTIC_LOG_BYTES) !== versions[i]
+          )
+            return false
+          renameSync(source, target)
+          versions[i - 1] = null
         }
         create = true
       }
@@ -208,6 +236,12 @@ export function logDiagnostic(projectDir: string, input: DiagnosticInput): boole
         const stat = fstatSync(fd, { bigint: true })
         const target = lstatSync(file, { bigint: true })
         if (!stat.isFile() || stat.nlink !== 1n || !sameFile(stat, target)) return false
+        if (
+          !create &&
+          (Number(stat.size) !== active?.size || checkedFile(file, DIAGNOSTIC_LOG_BYTES) !== active.revision)
+        )
+          return false
+        assertLease(logs)
         writeFileSync(fd, !create && active?.partial ? "\n" + line : line, "utf8")
         return true
       } finally {
@@ -232,8 +266,8 @@ function inspect<T>(
     for (let attempt = 0; attempt < 2; attempt++) {
       const version = checkedFile(file)
       if (version === null) return { status: "absent" }
-      const raw = readFileSync(file)
-      if (version !== checkedFile(file)) continue
+      const raw = readSnapshot(file, version)
+      if (!raw) continue
       try {
         const result = validate(JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(raw)))
         if (!result.ok) return { status: "invalid" }
@@ -284,140 +318,203 @@ type LogStatus = "ok" | "absent" | "unsafe" | "partial"
 function readEvents(dir: string, binding: string, rows: Candidate[]): LogStatus {
   const logs = join(dir, "logs")
   const tag = logTag(binding)
-  let status: LogStatus = "absent"
   try {
     checkPrivateDirectory(logs)
-    for (const name of generations) {
-      const file = join(logs, name)
-      const version = checkedFile(file, DIAGNOSTIC_LOG_BYTES)
-      if (version === null) continue
-      const raw = readFileSync(file)
-      if (version !== checkedFile(file, DIAGNOSTIC_LOG_BYTES)) {
-        status = "partial"
+    const files = generations.map((name) => join(logs, name))
+    // Read one consistent set of generations. A rotation between opening
+    // files can otherwise duplicate the same observation in two generations.
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const revisions = files.map((file) => checkedFile(file, DIAGNOSTIC_LOG_BYTES))
+      const snapshots = files.map((file, i) => {
+        const revision = revisions[i]
+        return revision ? readSnapshot(file, revision, DIAGNOSTIC_LOG_BYTES) : undefined
+      })
+      if (
+        snapshots.some((raw) => raw === null) ||
+        files.some((file, i) => checkedFile(file, DIAGNOSTIC_LOG_BYTES) !== revisions[i])
+      )
         continue
-      }
-      if (status === "absent") status = "ok"
-      for (const line of raw.toString("utf8").split("\n").reverse()) {
-        if (!line) continue
-        try {
-          const row = JSON.parse(line)
-          if (
-            !time(row?.at) ||
-            row.log !== tag ||
-            !levels.includes(row.level) ||
-            !components.includes(row.component) ||
-            allowedCode(row.code) !== row.code
-          ) {
+      let status: LogStatus = "absent"
+      for (const raw of snapshots) {
+        if (!raw) continue
+        if (status === "absent") status = "ok"
+        if (raw.at(-1) !== 10) status = "partial"
+        for (const line of raw.toString("utf8").split("\n").reverse()) {
+          if (!line) continue
+          try {
+            const row = JSON.parse(line)
+            if (
+              line.includes("\uFFFD") ||
+              row?.log !== tag ||
+              !levels.includes(row.level) ||
+              !components.includes(row.component) ||
+              allowedCode(row.code) !== row.code
+            ) {
+              status = "partial"
+              continue
+            }
+            rows.push({ source: "local_log", at: row.at, input: row })
+          } catch {
             status = "partial"
-            continue
           }
-          rows.push({ source: "local_log", at: row.at, input: row })
-        } catch {
-          status = "partial"
         }
       }
+      return status
     }
-    return status
+    return "partial"
   } catch {
     return "unsafe"
   }
 }
 
-const delivery: Record<DeliveryStatus, [Code, Level]> = {
-  pending: ["delivery_queued", "info"],
-  in_flight: ["delivery_attempted", "info"],
-  delivered: ["delivery_accepted", "info"],
-  uncertain: ["delivery_uncertain", "warn"],
-  failed: ["delivery_failed", "error"],
-  rejected: ["delivery_rejected", "warn"],
-  stale: ["delivery_stale", "warn"],
+const delivery: Record<DeliveryStatus, Code> = {
+  pending: "delivery_queued",
+  in_flight: "delivery_attempted",
+  delivered: "delivery_accepted",
+  uncertain: "delivery_uncertain",
+  failed: "delivery_failed",
+  rejected: "delivery_rejected",
+  stale: "delivery_stale",
+}
+
+/** Bound projection work independently of the validated document size.
+ * Keep the newest rows and a separate window of errors across each chunk. */
+function eventWindow(limit: number, generatedAt: number) {
+  let rows: Candidate[] = []
+  const by_level = counters(levels),
+    by_category = counters(categories)
+  let total = 0
+  let invalid = 0
+  const recent = (a: Candidate, b: Candidate) => b.at - a.at
+  return {
+    collect(row: Candidate) {
+      if (!observedTime(row.at, generatedAt)) {
+        invalid++
+        return
+      }
+      total++
+      by_level[row.input.level]++
+      by_category[eventKinds[row.input.code][0]]++
+      rows.push(row)
+      if (rows.length >= 4096) {
+        let errors = 0
+        rows.sort(recent)
+        rows = rows.filter((r, i) => {
+          if (r.input.level === "error" && ++errors <= limit) return true
+          return i < limit
+        })
+      }
+    },
+    get invalid() {
+      return invalid
+    },
+    project(binding: string) {
+      const safe = projector(binding)
+      const events: DiagnosticEvent[] = [],
+        errors: DiagnosticEvent[] = []
+      rows.sort(recent)
+      for (const row of rows) {
+        const includeError = row.input.level === "error" && errors.length < limit
+        if (!includeError && events.length >= limit) continue
+        const item = safe(row)
+        if (events.length < limit) events.push(item)
+        if (includeError) errors.push(item)
+        if (events.length === limit && errors.length === Math.min(limit, by_level.error)) break
+      }
+      return {
+        events,
+        errors,
+        summary: {
+          total,
+          by_level,
+          by_category,
+          events_truncated: total > limit,
+          errors_truncated: by_level.error > limit,
+        },
+      }
+    },
+  }
 }
 
 /** A bounded, content-free local snapshot. Queue counts cover retained envelopes only.
- * A handover interval is not a provider response time, acknowledgement or token estimate. */
+ * Saved runtime status is historical. It cannot establish connectivity or provider usage. */
 export function diagnosticExport(projectDir: string, options: { limit?: number } = {}) {
-  const generated_at = Date.now()
   const limit = Number.isSafeInteger(options.limit) ? Math.max(1, Math.min(options.limit!, 500)) : 100
   const docs = inspectProjectDocuments(projectDir)
   const state = docs?.state.value
   const orchestration = docs?.orchestration.value
-  const rows: Candidate[] = []
-  const log = docs ? readEvents(docs.dir, docs.binding, rows) : "unsafe"
-  const binding = docs?.binding ?? ""
-  const record = (source: Source, at: unknown, input: DiagnosticInput) => {
-    if (time(at)) rows.push({ source, at, input })
-  }
-  const queues = {
-    available: !!state || docs?.state.status === "absent",
-    pending: 0,
-    in_flight: 0,
-    delivered: 0,
-    uncertain: 0,
-    failed: 0,
-    rejected: 0,
-    stale: 0,
-    oldest_pending_ms: null as number | null,
-  }
-  const timings: number[] = []
-  for (const m of Object.values(state?.messages ?? {})) {
-    queues[m.delivery_status]++
-    const [code, level] = delivery[m.delivery_status]
-    if (m.delivery_status === "pending" && time(m.timestamp) && m.timestamp <= generated_at)
-      queues.oldest_pending_ms = Math.max(queues.oldest_pending_ms ?? 0, generated_at - m.timestamp)
-    const delivered = m.delivery_status === "delivered" && time(m.delivered_at) ? m.delivered_at : undefined
-    const started = time(m.delivery_started_at) ? m.delivery_started_at : undefined
-    const duration_ms =
-      started !== undefined && delivered !== undefined && delivered >= started && delivered <= generated_at
-        ? delivered - started
-        : undefined
-    if (duration_ms !== undefined) timings.push(duration_ms)
-    record("retained_message", delivered ?? started ?? m.timestamp, {
-      component: "transport",
-      code,
-      level,
-      message_id: m.message_id,
-      channel_id: m.channel_id,
-      member_id: m.recipient_session_id,
-      correlation_id: m.correlation_id,
-      duration_ms,
+  const local: Candidate[] = []
+  let log = docs ? readEvents(docs.dir, docs.binding, local) : "unsafe"
+  const generated_at = Date.now()
+  const window = eventWindow(limit, generated_at)
+  for (const row of local) window.collect(row)
+  if (window.invalid) log = "partial"
+
+  const snapshot = deliverySnapshot(
+    state?.messages,
+    !!state || docs?.state.status === "absent",
+    generated_at,
+    (m, at, observation, duration_ms) => {
+      const code = delivery[m.delivery_status]
+      window.collect({
+        source: "retained_message",
+        at,
+        observation,
+        input: {
+          component: "transport",
+          code,
+          level: eventKinds[code][1],
+          message_id: m.message_id,
+          channel_id: m.channel_id,
+          member_id: m.recipient_session_id,
+          correlation_id: m.correlation_id,
+          duration_ms,
+        },
+      })
+    },
+  )
+  const { invalid_timestamps, timing_samples_truncated, ...metrics } = snapshot
+
+  for (let i = (state?.errors.length ?? 0) - 1; i >= 0; i--) {
+    const error = state!.errors[i]!
+    window.collect({
+      source: "coordinator_error",
+      at: error.at,
+      input: { component: "coordinator", level: "error", code: "coordinator_error" },
     })
   }
-  for (const error of state?.errors ?? [])
-    record("coordinator_error", error.at, { component: "coordinator", level: "error", code: "coordinator_error" })
-  for (const event of orchestration?.events ?? []) {
-    const code =
-      event.type === "agent_failed"
-        ? "runtime_failed"
-        : event.type === "state_unreadable" || event.type === "state_rejected"
-          ? "storage_failed"
-          : event.task_id
-            ? "task_updated"
-            : allowedCode(event.type)
-    record("orchestration", event.at, {
-      component: "orchestrator",
-      code,
-      level: code.endsWith("_failed") ? "error" : "info",
-      agent_id: event.agent_id ?? undefined,
-      task_id: event.task_id ?? undefined,
+
+  const hosts = new Map<string, string>()
+  const statusCounts = counters(["starting", "running", "idle", "stale", "stopped", "failed"] as const)
+  for (const agent of orchestration?.agents ?? []) {
+    statusCounts[agent.status]++
+    hosts.set(agent.id, agent.host)
+  }
+
+  for (let i = (orchestration?.events.length ?? 0) - 1; i >= 0; i--) {
+    const event = orchestration!.events[i]!
+    const code = orchestrationCode(event.type, event.task_id, event.agent_id ? hosts.get(event.agent_id) : undefined)
+    window.collect({
+      source: "orchestration",
+      at: event.at,
+      input: {
+        component: "orchestrator",
+        code,
+        level: eventKinds[code][1],
+        agent_id: event.agent_id ?? undefined,
+        task_id: event.task_id ?? undefined,
+      },
     })
   }
-  const healthy = !!docs && queues.available && (!!orchestration || docs.orchestration.status === "absent")
-  if (!healthy) record("health", generated_at, { component: "storage", level: "error", code: "storage_failed" })
+  const healthy = !!docs && metrics.queues.available && (!!orchestration || docs.orchestration.status === "absent")
+  if (!healthy)
+    window.collect({
+      source: "health",
+      at: generated_at,
+      input: { component: "storage", level: "error", code: "storage_failed" },
+    })
   const stopped = state?.coordination_stopped || orchestration?.coordination?.stopped
-  rows.sort((a, b) => b.at - a.at)
-  // Project only the requested rows. Most of the retained history is outside
-  // a console's visible window and never needs to have its IDs hashed.
-  const events: DiagnosticEvent[] = []
-  const errors: DiagnosticEvent[] = []
-  for (const row of rows) {
-    const includeError = row.input.level === "error" && errors.length < limit
-    if (!includeError && events.length >= limit) continue
-    const safe = exported(row, binding)
-    if (events.length < limit) events.push(safe)
-    if (includeError) errors.push(safe)
-  }
-  timings.sort((a, b) => a - b)
-  const percentile = (p: number) => timings[Math.ceil(timings.length * p) - 1] ?? null
+  const { events, errors, summary } = window.project(docs?.binding ?? "")
   return {
     schema_version: 1,
     version: diagnosticVersion(VERSION),
@@ -428,8 +525,11 @@ export function diagnosticExport(projectDir: string, options: { limit?: number }
       log,
       coordination_stopped: stopped ? true : healthy ? false : null,
     },
-    queues,
-    handover_ms: { samples: timings.length, p50: percentile(0.5), p95: percentile(0.95) },
+    ...metrics,
+    runtimes: orchestration
+      ? { available: true, ...statusCounts }
+      : { available: false, starting: null, running: null, idle: null, stale: null, stopped: null, failed: null },
+    summary: { ...summary, invalid_timestamps: invalid_timestamps + window.invalid, timing_samples_truncated },
     events,
     errors,
   }
