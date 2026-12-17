@@ -9,7 +9,7 @@ import {
   type AgentRecord,
   type OrchestratorState,
 } from "./state.js"
-import { managedAgentIssue } from "./runtime.js"
+import { managedAgentIssue, managedRevision } from "./runtime.js"
 import { managedCapabilities, requiredCapabilityIssue } from "./managed-capabilities.js"
 import {
   MAX_TASKS,
@@ -71,6 +71,7 @@ const keysAllowed = (args: Args, allowed: string[]) =>
 const text = (value: unknown, max: number) => typeof value === "string" && !!value.trim() && value.length <= max
 const intentKeys = [
   "channel",
+  "channel_id",
   "description",
   "request_id",
   "priority",
@@ -136,6 +137,7 @@ export function cycleBlockedTasks(tasks: readonly TaskRecord[]): Set<string> {
 }
 
 interface Intent {
+  channel_id?: string
   description: string
   channel: string
   request_id: string | null
@@ -150,6 +152,7 @@ function parseIntent(body: Args, workflow: boolean, now: number): Intent | strin
   if (!keysAllowed(body, workflow ? [...intentKeys, "template", "stages"] : intentKeys))
     return "Unsupported planning field."
   if (typeof body.channel !== "string" || !validTaskChannel(body.channel.trim())) return "Select a valid channel name."
+  if (body.channel_id !== undefined && !text(body.channel_id, 200)) return "Choose an existing channel identity."
   if (!text(body.description, 16_000)) return "Provide a description of 1–16,000 characters."
   if (
     body.request_id !== undefined &&
@@ -193,6 +196,7 @@ function parseIntent(body: Args, workflow: boolean, now: number): Intent | strin
   const stages = workflow ? workflowStages(body.template, body.stages) : null
   if (workflow && !stages) return "Choose implement, research, audit or plan and 1–16 short, single-line stages."
   return {
+    ...(typeof body.channel_id === "string" ? { channel_id: body.channel_id } : {}),
     description: (body.description as string).trim(),
     channel: body.channel.trim().toLowerCase(),
     request_id: (body.request_id as string | undefined) ?? null,
@@ -717,6 +721,8 @@ export function createScheduler(deps: SchedulerDeps) {
       const channel = channelFor(engine, intent.channel)
       if (!channel || channel.name !== intent.channel || channel.lifecycle !== "active")
         return fail("Choose an existing active channel in this project.")
+      if (intent.channel_id !== undefined && intent.channel_id !== channel.id)
+        return fail("Channel identity changed. Reopen the plan and choose its channel again.")
       if (intent.dependencies.some((id) => !state.tasks.some((t) => t.task_id === id)))
         return fail("Every dependency must name an existing task.")
       if (
@@ -788,7 +794,7 @@ export function createScheduler(deps: SchedulerDeps) {
     },
     schedule(body: Args = {}): Promise<ApiResult> {
       return write(() => {
-        if (!keysAllowed(body, ["task_id", "agent_id", "expected_revision"]))
+        if (!keysAllowed(body, ["task_id", "agent_id", "expected_revision", "expected_agent"]))
           return fail("Unsupported scheduling option.")
         const state = deps.loadOrchestrator()
         const policy = policyFor(state)
@@ -807,6 +813,11 @@ export function createScheduler(deps: SchedulerDeps) {
             task.revision !== body.expected_revision
           )
             return fail("Select a pending plan, eligible agent and current expected_revision.")
+          if (body.expected_agent !== undefined) {
+            const target = state.agents.find((a) => a.id === body.agent_id)
+            if (!target || managedRevision(target) !== body.expected_agent)
+              return fail("Managed session changed. Review the worker before scheduling.")
+          }
           manual = { task_id: task.task_id, agent_id: body.agent_id, expected_revision: task.revision }
         }
         const now = clock()

@@ -783,3 +783,34 @@ test("only comparable observed outcomes may break a tie, while preferences stay 
   assert.equal(first.task_id, pinned.task_id)
   assert.equal(first.agent_id, f.builder.id)
 })
+
+test("planning binds the selected channel and manual scheduling checks the reviewed worker", async (t) => {
+  const f = fixture(t)
+  const { managedRevision } = await import("../../../src/orchestrator/runtime.js")
+  const channel_id = f.channels.load().channels.team!.id
+  for (const id of ["replaced", null, {}, true]) {
+    const args = { channel: "team", channel_id: id, description: "Existing plan" }
+    assert.equal((await f.scheduler.plan(args)).ok, false)
+    assert.equal((await f.scheduler.createWorkflow({ ...args, template: "implement" })).ok, false)
+  }
+  assert.equal(f.store.load().tasks.length, 0)
+  await f.configure()
+  const { task: plan } = await f.plan({ channel_id, request_id: "fixed-channel" })
+  assert.equal(plan.channel_id, channel_id)
+  assert.equal(
+    (
+      await f.scheduler.plan({
+        channel: "team",
+        description: plan.body,
+        request_id: "fixed-channel",
+        channel_id: "new",
+      })
+    ).ok,
+    false,
+  )
+  const manual = { task_id: plan.task_id, agent_id: f.builder.id, expected_revision: plan.revision }
+  assert.equal((await f.scheduler.schedule({ ...manual, expected_agent: managedRevision(f.reviewer) })).ok, false)
+  assert.equal(f.task(plan.task_id).dispatch_state, "planned")
+  const assigned = await f.schedule({ ...manual, expected_agent: managedRevision(f.builder) })
+  assert.equal(assigned[0]?.agent_id, f.builder.id)
+})
