@@ -1,5 +1,6 @@
 /** Real Chrome + real persisted backend. Native mode emulates Tauri transport, not a packaged WebView. */
 import assert from "node:assert/strict"
+import { reviewRounds } from "./browser-review-rounds.mjs"
 import { spawnSync } from "node:child_process"
 import { existsSync, readFileSync, mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
@@ -1824,6 +1825,7 @@ async function handoffWorkflow(page, store, orchestrator, channel, prefix, fixtu
 
   await recoveryWorkflow(page, store, orchestrator, channel, second, fixture, target, prefix)
   await proofPreservationWorkflow(page, orchestrator, channel, fixture, prefix)
+  await reviewRounds(page, server.bridgeDeps().api, orchestrator, channel, fixture, prefix, transitionTask)
   // A retained evidence record larger than the desktop response limit.
   // The same client reader must reassemble every UTF-8 fragment.
   const largeId = newTaskId()
@@ -2517,6 +2519,8 @@ try {
         "request changes and retain multiple proofs across review rounds",
         "preserve multiline API evidence through selective edits and untouched acceptance",
         "protect masked proofs, block index shifts and retain editable siblings",
+        "attach proof to a new criterion without moving masked or multiline entries",
+        "require final-round acknowledgement and save a failed review with an intact blocker",
         "old artifact and failed proof visible in execution history",
         "explicit handoff validates the selected agent, workspace and destination channel",
         "restore original assignment after interruption without publishing a second message",

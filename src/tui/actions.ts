@@ -518,20 +518,43 @@ function taskActions(scope: Scope, channel?: Field): Action[] {
       warning: "Confirm a handoff only after checking the previous worker and unresolved delivery.",
     })
   }
+  const last =
+    status === "review" && typeof scope.detail.review_limit === "string" ? scope.detail.review_limit : undefined
   const transition = (title: string, state: string, fields: Field[] = [], review?: string) => {
     if (!transitions.includes(state)) return
     actions.push({
       title,
       command: "task_transition",
       fields,
-      confirm: state === "verified_complete" ? "accept" : "yes",
-      warning: review ? reviewWarning : "Change execution state as the local operator.",
+      confirm: state === "verified_complete" ? "accept" : last && state === "running" ? "reject" : "yes",
+      warning:
+        last && state === "running" ? last : review ? reviewWarning : "Change execution state as the local operator.",
       args: (v) => ({ ...id, state, actor_id: "operator", ...(review ? { review: { outcome: review, ...v } } : v) }),
     })
   }
   if (status === "review") {
     const fields = [input("reviewer", "Independent reviewer"), input("summary", "Recorded findings")]
-    transition("Request changes", "running", fields, "changes_requested")
+    transition(
+      last ? "Request changes without another review" : "Request changes",
+      "running",
+      fields,
+      "changes_requested",
+    )
+    if (last && transitions.includes("failed"))
+      actions.push({
+        title: "Record final review failure",
+        command: "task_transition",
+        fields: [...fields, input("blocker", "Cause and next step")],
+        confirm: "reject",
+        warning: last,
+        args: ({ blocker, reviewer, summary }) => ({
+          ...id,
+          actor_id: "operator",
+          state: "failed",
+          blocker,
+          review: { outcome: "changes_requested", reviewer, summary },
+        }),
+      })
     transition("Accept verified completion", "verified_complete", fields, "accepted")
   } else transition("Mark running", "running")
   transition("Mark blocked", "blocked", [input("blocker", "Blocker")])

@@ -2043,6 +2043,14 @@ export class OrchestratorApi {
       !stopped &&
       ["assigned", "blocked", "review"].includes(task.execution_state) &&
       !task.dependency_blockers.length
+    // Running remains an explicit choice for follow-up work. Once this
+    // round is spent, neither another review nor a handoff can be scheduled.
+    const reviewLimit =
+      task.review_rounds < task.max_review_rounds || !transitions.length
+        ? undefined
+        : task.execution_state === "review"
+          ? "Final review round. Returning to work prevents another review or verified completion. If checks failed, record the failure and plan a follow-up. Dependencies stay blocked."
+          : "No review rounds remain. Record a failure or cancel and plan a follow-up. Dependencies stay blocked."
     const recent = related.slice(-24).map((m) => ({
       message_id: m.message_id,
       message_type: m.message_type,
@@ -2065,6 +2073,7 @@ export class OrchestratorApi {
       owner_name: state.agents.find((a) => a.id === task.agent_id)?.name,
       assignment_withdrawn: task.assignment_withdrawn,
       transitions,
+      review_limit: reviewLimit,
       handoff,
       messages: recent,
       omitted_messages: related.length - recent.length,

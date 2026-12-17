@@ -34,7 +34,7 @@ function evidenceEditor(criterion, evidence, i, locked = false) {
     "> This check passed</label></fieldset>"
   )
 }
-function openTaskTransition(t, options) {
+function openTaskTransition(t, options, reviewLimit) {
   if (!options?.length) return toast("No transition is available. Refresh the current task.")
   const choices = {
     assigned: "Mark assigned",
@@ -53,10 +53,11 @@ function openTaskTransition(t, options) {
     evidence: e,
     locked: [e.criterion, e.reference, e.summary].some(masked),
   }))
-  const addable = t.acceptance_criteria.filter((criterion) => !masked(criterion))
+  let addable = t.acceptance_criteria.filter((criterion) => !masked(criterion))
   for (const criterion of addable) if (!fields.some((f) => f.criterion === criterion)) fields.push({ criterion })
   // One per line is reversible only for simple lists. Give each existing
   // multiline or padded record its own control so editing a sibling is safe.
+  const maxFields = 128 + fields.length - t.evidence.length
   const lists = { criteria: t.acceptance_criteria, artifacts: t.artifacts }
   const separate = (items) => items.some((s) => masked(s) || s !== s.trim() || /[\r\n]/.test(s))
   const listEditor = (key, title) => {
@@ -76,12 +77,14 @@ function openTaskTransition(t, options) {
   const protectedData =
     fields.some((f) => f.locked) || masked(t.blocker) || Object.values(lists).some((items) => items.some(masked))
   const editingReview = t.execution_state === "review"
+  const lastReview = editingReview && !!reviewLimit
   const h =
     "<p>" +
     esc(t.title) +
     " · Revision " +
     t.revision +
     "</p>" +
+    (reviewLimit ? '<p class="notice warning">' + esc(reviewLimit) + "</p>" : "") +
     (protectedData
       ? '<p class="field-help">Masked records are read-only. Inspect their original evidence separately before deciding. Edit only the intended unmasked entries.</p>'
       : "") +
@@ -96,40 +99,39 @@ function openTaskTransition(t, options) {
     '<div id="proofs">' +
     fields.map((p, i) => evidenceEditor(p.criterion, p.evidence, i, p.locked)).join("") +
     "</div>" +
-    (addable.length
-      ? '<div class="inline-fields"><label class="field">Criterion<select id="moreCriterion">' +
-        addable.map((c, i) => '<option value="' + i + '">' + esc(c) + "</option>").join("") +
-        '</select></label><button id="moreProof" class="small" type="button">Add evidence</button></div>'
-      : "") +
+    '<div class="inline-fields"><label class="field">Criterion<select id="moreCriterion"></select></label><button id="moreProof" class="small" type="button">Add evidence</button></div>' +
+    '<p class="field-help" id="proofHelp"></p>' +
     listEditor("artifacts", "Artifact references") +
     (editingReview
       ? '<div id="reviewFields"><h3>Independent review</h3><p class="field-help">Record the actual reviewer and their findings. The operator decides whether to accept the work.</p><label class="field">Reviewer<input name="reviewer" maxlength="200"></label><label class="field">Feedback<textarea name="review_summary" maxlength="4000"></textarea></label></div>'
       : "") +
     '<label class="check" id="decisionField"><input type="checkbox" id="operatorDecision"><span></span></label><p class="form-error" role="alert"></p>'
-  modal("Update task", h, "Record outcome", async (fd) => {
-    const value = (name) => {
-      const current = String(fd.get(name) ?? "")
-      const original = normalized.get(name)
-      return original?.display === current ? original.raw : current
+  const normalized = new Map()
+  const originalValue = (name, current) => {
+    const original = normalized.get(name)
+    return original?.display === current ? original.raw : current
+  }
+  const readList = (key, value) => {
+    const items = lists[key]
+    const added = lines(value(key))
+    if (!separate(items)) return added
+    const retained = []
+    for (const [i, original] of items.entries()) {
+      if (masked(original) && retained.length !== i) return null
+      const item = masked(original) ? original : value(key + "_" + i)
+      if (item.trim()) retained.push(item)
     }
-    const readList = (key) => {
-      const items = lists[key]
-      const added = lines(value(key))
-      if (!separate(items)) return added
-      const retained = []
-      for (const [i, original] of items.entries()) {
-        if (masked(original) && retained.length !== i) return null
-        const item = masked(original) ? original : value(key + "_" + i)
-        if (item.trim()) retained.push(item)
-      }
-      return retained.concat(added)
-    }
+    return retained.concat(added)
+  }
+
+  const { form } = modal("Update task", h, "Record outcome", async (fd) => {
+    const value = (name) => originalValue(name, String(fd.get(name) ?? ""))
     const state = String(fd.get("state")),
       final = state === "verified_complete"
     const body = { state, actor_id: "operator", expected_revision: t.revision }
     if (["blocked", "failed"].includes(state)) body.blocker = masked(t.blocker) ? t.blocker : value("blocker")
-    const criteria = readList("criteria"),
-      artifacts = readList("artifacts")
+    const criteria = readList("criteria", value),
+      artifacts = readList("artifacts", value)
     if (!criteria || !artifacts)
       return formError("Keep entries before masked records in place. Restore the cleared entry.")
     if (JSON.stringify(criteria) !== JSON.stringify(lists.criteria)) {
@@ -147,6 +149,12 @@ function openTaskTransition(t, options) {
         summary = value("summary_" + i),
         passed = fd.has("passed_" + i)
       if (!ref.trim() && !summary.trim() && !passed && !field.evidence) continue
+      if (!field.evidence && !criteria.includes(field.criterion))
+        return formError(
+          "Evidence " +
+            (i + 1) +
+            " refers to a removed criterion. Restore the criterion or clear its new reference, summary and pass selection.",
+        )
       if (!ref.trim() || !summary.trim())
         return formError("Provide a reference and summary for each evidence entry. Existing entries must be retained.")
       evidence.push({
@@ -160,7 +168,7 @@ function openTaskTransition(t, options) {
     }
     if (evidence.length > 128) return formError("Use at most 128 evidence entries.")
     if (JSON.stringify(evidence) !== JSON.stringify(t.evidence)) body.evidence = evidence
-    if (editingReview && (state === "running" || final)) {
+    if (editingReview && (state === "running" || final || (lastReview && state === "failed"))) {
       const reviewer = String(fd.get("reviewer") || "").trim(),
         summary = String(fd.get("review_summary") || "").trim()
       if (reviewer || summary) body.review = { reviewer, summary, outcome: final ? "accepted" : "changes_requested" }
@@ -173,7 +181,6 @@ function openTaskTransition(t, options) {
   })
   // Parsing textarea contents as HTML loses a leading newline. Set values
   // directly, and restore exact CR/CRLF for untouched fields on submission.
-  const normalized = new Map()
   const populate = (name, raw, locked = masked(raw)) => {
     const control = $("#modalForm").elements.namedItem(name)
     control.value = raw
@@ -197,29 +204,57 @@ function openTaskTransition(t, options) {
       $("#modalForm").elements.namedItem("passed_" + i).disabled = true
     }
   })
-  if ($("#moreProof"))
-    $("#moreProof").onclick = () => {
-      if (fields.length >= 128) return formError("Up to 128 evidence records are supported.")
-      const criterion = addable[Number($("#moreCriterion").value)]
-      const i = fields.push({ criterion }) - 1
-      $("#proofs").insertAdjacentHTML("beforeend", evidenceEditor(criterion, null, i))
-      $("#proofs").lastElementChild.querySelector("select").focus()
-    }
+  // Read only the criteria controls on input. Keep the exact submitted
+  // strings, including untouched CRLF, separate from their option labels.
+  const selector = $("#moreCriterion"),
+    add = $("#moreProof")
+  function updateCriteria() {
+    const previous = addable[selector.selectedIndex]
+    const items = readList("criteria", (name) => originalValue(name, form.elements.namedItem(name).value))
+    const valid = items && items.length <= 64 && items.every((c) => c.length <= 2000)
+    addable = valid ? [...new Set(items.filter((c) => !masked(c)))] : []
+    selector.replaceChildren(...addable.map((c, i) => new Option(c, String(i))))
+    selector.selectedIndex = Math.max(0, addable.indexOf(previous))
+    const full = fields.length >= maxFields
+    add.disabled = selector.disabled = full || !addable.length
+    $("#proofHelp").textContent = full
+      ? "Up to 128 evidence entries are supported."
+      : !items
+        ? "Restore the entries before masked criteria."
+        : !valid
+          ? "Use up to 64 criteria of at most 2,000 characters each."
+          : !addable.length
+            ? "Add an unmasked acceptance criterion to attach evidence."
+            : "New or edited criteria appear here. Existing proofs keep their original criterion."
+  }
+  form.querySelectorAll('textarea[name^="criteria"]').forEach((el) => el.addEventListener("input", updateCriteria))
+  updateCriteria()
+  add.onclick = () => {
+    const criterion = addable[selector.selectedIndex]
+    if (!criterion || fields.length >= maxFields) return
+    const i = fields.push({ criterion }) - 1
+    $("#proofs").insertAdjacentHTML("beforeend", evidenceEditor(criterion, null, i))
+    $("#proofs").lastElementChild.querySelector("select").focus()
+    updateCriteria()
+  }
   function updateState() {
     const state = $("#nextState").value,
       final = state === "verified_complete",
       cancel = state === "cancelled",
       failed = state === "failed"
     const decision = $("#operatorDecision")
-    $("#decisionField").hidden = !(final || cancel || failed)
+    const leavingLast = lastReview && state === "running"
+    $("#decisionField").hidden = !(final || cancel || failed || leavingLast)
     decision.checked = false
     decision.required = !$("#decisionField").hidden
-    decision.nextElementSibling.textContent = final
-      ? "As local operator, I accept this work after independent review."
-      : cancel
-        ? "Cancel this task and revoke any outstanding queued assignment."
-        : "Mark this task failed. A failed task cannot unlock dependent work."
-    if ($("#reviewFields")) $("#reviewFields").hidden = !final && state !== "running"
+    decision.nextElementSibling.textContent = leavingLast
+      ? "Return to work knowing this task cannot be reviewed again or unlock dependencies."
+      : final
+        ? "As local operator, I accept this work after independent review."
+        : cancel
+          ? "Cancel this task and revoke any outstanding queued assignment."
+          : "Mark this task failed. A failed task cannot unlock dependent work."
+    if ($("#reviewFields")) $("#reviewFields").hidden = !final && state !== "running" && !(lastReview && failed)
     $("#blockerField").hidden = !failed && state !== "blocked"
     $("#modalForm")
       .querySelectorAll('textarea[name^="criteria"]')

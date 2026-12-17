@@ -347,6 +347,7 @@ async function openTaskDetail(id) {
     "</div></div>" +
     dispatchAlert(dispatch) +
     taskRecoveryAlert(recovery) +
+    (data.review_limit ? '<div class="notice warning">' + icon("warn") + esc(data.review_limit) + "</div>" : "") +
     (!recovery && !dispatch && t.blocker
       ? '<div class="notice warning">' + icon("warn") + esc(t.blocker) + "</div>"
       : "")
@@ -426,7 +427,7 @@ async function openTaskDetail(id) {
   $("#view").innerHTML = h
   wireJumps()
   $("#taskBack").onclick = () => renderRoute("tasks")
-  if ($("#taskUpdate")) $("#taskUpdate").onclick = () => openTaskTransition(t, data.transitions)
+  if ($("#taskUpdate")) $("#taskUpdate").onclick = () => openTaskTransition(t, data.transitions, data.review_limit)
   $("#taskContext").onclick = () => openTaskContext(id)
   if ($("#taskReassign")) $("#taskReassign").onclick = () => openTaskReassign(t)
   if ($("#taskRecover")) $("#taskRecover").onclick = () => recoverHandoff(recovery)

@@ -1058,6 +1058,10 @@ test("task revisions, dependency admission, advisory ownership conflicts and bou
     assert.equal(blocked.ok, false)
     assert.match(blocked.message, /Dependencies must be verified complete/)
     assert.ok((await change(f.api, id, "review")).ok)
+    const last = f.api.getTask(id, true).data as { review_limit?: string; transitions: string[]; handoff: boolean }
+    assert.match(last.review_limit ?? "", /final review round/i)
+    assert.ok(last.transitions.includes("verified_complete"))
+    assert.equal(last.handoff, false)
     assert.equal((await change(f.api, id, "running")).ok, false)
     assert.ok(
       (
@@ -1066,6 +1070,9 @@ test("task revisions, dependency admission, advisory ownership conflicts and bou
         })
       ).ok,
     )
+    const exhausted = f.api.getTask(id, true).data as { review_limit?: string; transitions: string[] }
+    assert.match(exhausted.review_limit ?? "", /no review rounds remain/i)
+    assert.equal(exhausted.transitions.includes("review"), false)
     assert.equal((await change(f.api, id, "review")).ok, false)
     assert.ok(
       (await change(f.api, id, "failed", { blocker: "Review budget exhausted; scope an explicit follow-up task." })).ok,

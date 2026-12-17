@@ -336,6 +336,41 @@ test("TUI requires a complete handoff preview and a dedicated operator confirmat
   }
 })
 
+test("TUI warns before leaving the last review and can close with failure, findings and a recovery plan", async (t) => {
+  const task = { ...review, review_rounds: 1, max_review_rounds: 1 }
+  const { requests, show, press, action } = keyboard(t, {
+    tasks_list: { tasks: [task] },
+    task_get: {
+      task,
+      transitions: ["running", "verified_complete", "failed", "cancelled"],
+      handoff: false,
+      review_limit: "Final review round. No further review is possible after leaving this round.",
+    },
+  })
+  await press("4")
+  assert.match(show(), /Final review round/)
+  await action("request changes")
+  await press("@Independent", "tab", "@Rerun", "return")
+  assert.match(show(), /Final review round/)
+  assert.match(show(), /Type reject/)
+  await press("@yes", "return", "escape")
+  assert.equal(requests("task_transition").length, 0)
+  await action("record final review failure")
+  await press("@Independent", "tab", "@Last check failed", "tab", "@Prepare a follow-up", "^s")
+  assert.match(show(), /Type reject/)
+  await press("@reject", "return")
+  assert.deepEqual(requests("task_transition"), [
+    {
+      task_id: task.task_id,
+      expected_revision: task.revision,
+      state: "failed",
+      actor_id: "operator",
+      blocker: "Prepare a follow-up",
+      review: { outcome: "changes_requested", reviewer: "Independent", summary: "Last check failed" },
+    },
+  ])
+})
+
 test("TUI review forms carry the selected revision, keep changes separate from operator acceptance, and preserve handoff choices", async (t) => {
   const { model, press, requests, show, action } = keyboard(t)
   await press("4")
