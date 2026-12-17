@@ -1,6 +1,8 @@
 /** Disposable journals, real in-process coordinator and terminal streams.
  * No provider executables, credentials or host conversations. */
 import assert from "node:assert/strict"
+import { spawn } from "node:child_process"
+import { once } from "node:events"
 import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { basename, dirname, join } from "node:path"
@@ -217,6 +219,40 @@ test("An observed live owner cannot be settled and a changed owner invalidates t
   assert.equal(f.model.rows.length, 0)
 })
 
+test("3 then D and manual R recheck a departed local lease owner without a project revision", async (t) => {
+  const f = await fixture(t)
+  const id = seed(f.store)
+  // The disposable child holds only a PID. Closing its input lets it exit
+  // without changing any of the files observed by the terminal.
+  const child = spawn(process.execPath, ["-e", "process.stdin.resume()"], {
+    cwd: f.store.projectDir,
+    windowsHide: true,
+    env: {},
+    stdio: ["pipe", "ignore", "ignore"],
+  })
+  const ended = once(child, "exit")
+  try {
+    await once(child, "spawn")
+    f.change(id, (m) => {
+      m.delivery_status = "in_flight"
+      m.delivery_owner_pid = child.pid
+      delete m.delivery_error
+    })
+    await f.press("3", "D")
+    assert.deepEqual(f.decisions(), [])
+    const before = readFileSync(f.store.file)
+    child.stdin.end()
+    await ended
+    await f.press("R")
+    assert.deepEqual(readFileSync(f.store.file), before)
+    assert.deepEqual(f.decisions(), ["accepted", "reject"])
+    assert.equal(f.calls("delivery_resolve").length, 0)
+  } finally {
+    if (!child.stdin.destroyed) child.stdin.end()
+    await ended
+  }
+})
+
 test("Retired, restored attempts allow recording outcomes only, a changed attempt needs fresh confirmation", async (t) => {
   const f = await fixture(t),
     id = seed(f.store, true)
@@ -292,6 +328,57 @@ test("Recovery paginates withheld IDs, preserves page filters locally and return
   assert.equal(f.calls("delivery_resolve").length, 0)
 })
 
+test("An incomplete first recovery page cannot report an empty queue or authorize a decision", async (t) => {
+  const f = await fixture(t)
+  const id = seed(f.store)
+  const record = { message_id: id, attempts: 1, delivery_status: "uncertain", allowed_decisions: ["reject"] }
+  for (const incomplete of [
+    { total: 1, messages: [], next_before_id: null },
+    { total: 2, messages: [record], next_before_id: null },
+    { total: 1, messages: [record], next_before_id: id },
+    { total: 2, messages: [record], next_before_id: newMessageId() },
+    { total: 2, messages: [record], next_before_id: "hold_" + "a".repeat(32) },
+    { total: 2, messages: [{ ...record, message_id: null }], next_before_id: id },
+  ]) {
+    f.run.call = async (cmd, args) =>
+      cmd === "messages_list" ? { ok: true, message: "fixture", data: incomplete } : f.coordinator.call(cmd, args)
+    await f.press("3", "D")
+    assert.equal(f.model.error, true)
+    assert.match(f.show(), /Recovery unavailable/)
+    assert.doesNotMatch(f.show(), /No unresolved deliveries/)
+    assert.deepEqual(f.decisions(), [])
+    assert.equal(
+      f.model.palette.some((a) => a.local === "older"),
+      false,
+    )
+  }
+  assert.equal(f.calls("delivery_resolve").length, 0)
+})
+
+test("An older page can legitimately become empty once all older holds settle", async (t) => {
+  const f = await fixture(t)
+  const id = seed(f.store)
+  f.change(id, (m, state) => {
+    for (let i = 0; i < 100; i++) {
+      const next = newMessageId()
+      state.messages[next] = { ...m, message_id: next }
+    }
+  })
+  await f.press("3", "D")
+  assert.equal(f.model.rows.length, 100)
+  f.change(id, (m) => {
+    m.delivery_status = "rejected"
+  })
+  await f.press("[")
+  assert.equal(f.model.error, false)
+  assert.equal(f.model.rows.length, 0)
+  assert.match(f.show(), /No older records/)
+  assert.doesNotMatch(f.show(), /No unresolved deliveries/)
+  assert.deepEqual(f.decisions(), [])
+  await f.press("L")
+  assert.equal(f.model.rows.length, 100)
+})
+
 test("Metadata display drops extra content and ignores missing, malformed or disallowed actions", async (t) => {
   const f = await fixture(t),
     id = seed(f.store)
@@ -363,6 +450,43 @@ test("The final backend check catches an attempt changed after the recovery page
   assert.equal(f.store.load().messages[id]!.delivery_status, "uncertain")
   await f.press("escape", "r", "r")
   assert.equal(f.calls("delivery_resolve").length, 1)
+})
+
+test("The terminal rejects missing and mismatched delivery receipts without automatically resending", async (t) => {
+  const f = await fixture(t)
+  const id = seed(f.store)
+  await f.press("3", "D")
+  for (const data of [
+    undefined,
+    { message_id: newMessageId(), delivery_status: "rejected" },
+    { message_id: id, delivery_status: "delivered" },
+  ]) {
+    const count = f.calls("delivery_resolve").length
+    f.run.call = async (cmd, args) =>
+      cmd === "delivery_resolve" ? { ok: true, message: "Claimed success", data } : f.coordinator.call(cmd, args)
+    await f.choose("reject unresolved")
+    await f.press("@reject", "return")
+    assert.equal(f.model.error, true)
+    assert.match(f.show(), /unconfirmed/i)
+    assert.doesNotMatch(f.show(), /Claimed success/)
+    assert.equal(f.store.load().messages[id]!.delivery_status, "uncertain")
+    await f.press("escape", "R")
+    assert.equal(f.calls("delivery_resolve").length, count + 1)
+  }
+})
+
+test("A matching retry receipt belongs only to the live timeline and the exact queued message", async (t) => {
+  const f = await fixture(t)
+  const id = seed(f.store, true)
+  await f.press("3", "h")
+  await f.choose("retry uncertain")
+  await f.press("@retry", "return")
+  assert.equal(f.model.error, false, f.model.notice)
+  assert.equal(f.model.modal, undefined)
+  assert.equal(f.calls("delivery_resolve").length, 1)
+  const state = f.store.load()
+  assert.equal(state.messages[id]!.delivery_status, "pending")
+  assert.deepEqual(state.queues["private-member"], [id])
 })
 
 test("Unknown oldest-pending age is distinct from a confirmed empty queue", () => {

@@ -30,7 +30,7 @@ import { clean } from "./text.js"
 import { permissionView } from "../gui/permission-view.js"
 import { readTask } from "./task-pages.js"
 import { TaskReader } from "./task-reader.js"
-import { unresolved } from "./recovery.js"
+import { matchesDeliveryReceipt, unresolved } from "./recovery.js"
 
 export type Modal =
   | { kind: "reader"; reader: TaskReader }
@@ -558,6 +558,14 @@ export class TuiController {
       this.prefs = this.readSettings()
       await this.go("Overview")
     } else await this.refresh()
+    if (action.command === "delivery_resolve" && response.ok && !matchesDeliveryReceipt(args, object(response.data))) {
+      this.info("Delivery outcome unconfirmed", [
+        "The receipt is missing or does not match the reviewed message and decision.",
+        "The operation may have succeeded. Inspect the project and original host before acting again.",
+      ])
+      this.inform("Delivery unconfirmed. Check the outcome before retrying.", true)
+      return
+    }
     if (!response.ok || response.message.length > 120)
       this.info(response.ok ? action.title : "Operation failed", operationFeedback(response))
     this.inform(response.message, !response.ok)

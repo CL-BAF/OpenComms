@@ -6,25 +6,48 @@ import { clean } from "./text.js"
 export const unresolved = "@unresolved"
 export const recoveryPageSize = 100
 const validId = (value: unknown, pattern: RegExp) => (typeof value === "string" && pattern.test(value) ? value : null)
+const boundary = /^(ocm|hold)_[a-f0-9]{32}$/
 
-export function recoveryPage(data: Fields): Fields | null {
+/** Both live timelines and the project recovery view use the same receipt. */
+export function matchesDeliveryReceipt(request: Fields, receipt: Fields): boolean {
+  if (typeof request.message_id !== "string" || !request.message_id || request.message_id !== receipt.message_id)
+    return false
+  switch (request.decision) {
+    case "accepted":
+      return receipt.delivery_status === "delivered"
+    case "reject":
+      return receipt.delivery_status === "rejected"
+    case "retry":
+      return receipt.delivery_status === "pending"
+    default:
+      return false
+  }
+}
+
+export function recoveryPage(data: Fields, pages: readonly (number | string)[] = []): Fields | null {
   const { messages, total, next_before_id: next } = data
+  const older = pages.length > 0
   if (
     !Array.isArray(messages) ||
     messages.length > recoveryPageSize ||
     typeof total !== "number" ||
     !Number.isSafeInteger(total) ||
-    total < messages.length ||
-    (next != null && (!messages.length || !validId(next, /^(ocm|hold)_[a-f0-9]{32}$/)))
+    (older && !validId(pages.at(-1), boundary))
   )
     return null
+  // On older pages the exclusive boundary must still be on hold. Every
+  // record before it may have settled since the operator chose Older.
+  const minimum = messages.length + (older ? 1 : 0)
+  const cursor = validId(next, boundary)
+  if (total < minimum || (!older && next == null && total !== messages.length)) return null
+  if (next != null && (!cursor || !messages.length || total <= minimum || pages.includes(cursor))) return null
   const rows: Fields[] = []
   const seen = new Set<string>()
   for (const item of messages as unknown[]) {
     if (!item || typeof item !== "object" || Array.isArray(item)) return null
     const row = item as Fields
     const id = validId(row.message_id, /^ocm_[a-f0-9]{32}$/)
-    if (id && seen.has(id)) return null
+    if (id && (seen.has(id) || pages.includes(id))) return null
     if (id) seen.add(id)
     const attempts =
       typeof row.attempts === "number" && Number.isSafeInteger(row.attempts) && row.attempts >= 0 ? row.attempts : null
@@ -53,5 +76,7 @@ export function recoveryPage(data: Fields): Fields | null {
           : [],
     })
   }
-  return { total, messages: rows, next_before_id: next ?? null }
+  const last = rows.at(-1)?.message_id
+  if (cursor && (last ? cursor !== last : !cursor.startsWith("hold_"))) return null
+  return { total, messages: rows, next_before_id: cursor }
 }

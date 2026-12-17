@@ -350,6 +350,7 @@ test("TUI plans preserve dependencies, explicit scheduler consent and workflow s
 
 test("TUI shows origin and transport uncertainty and requires explicit risk acceptance to retry", async (t) => {
   const { model, press, requests, show, action } = keyboard(t, {
+    delivery_resolve: { message_id: "msg2", delivery_status: "pending" },
     messages_list: {
       messages: [
         { message_id: "msg1", operator_origin: true, delivery_status: "delivered", content: "Hello" },

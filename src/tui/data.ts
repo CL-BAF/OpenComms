@@ -101,6 +101,7 @@ export async function snapshot(call: Call, selection: Selection) {
         limit: recoveryPageSize,
         ...(typeof cursor === "string" ? { before_id: cursor } : {}),
       }),
+      selection.pages,
     )
     if (page) result.messages_list = page
     else if (!result.issues.length) result.issues.push("Incomplete recovery page. Refresh before deciding.")
