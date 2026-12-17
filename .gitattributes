@@ -8,6 +8,9 @@
 *.rs text eol=lf
 *.ico binary
 *.png binary
+# Copied verbatim into the npm tarball.
+/README.md text eol=lf
+/adapters/claude-desktop/manifest.json text eol=lf
 /LICENSE text eol=lf
 /package.json text eol=lf
 /package-lock.json text eol=lf
