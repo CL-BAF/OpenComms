@@ -1,6 +1,7 @@
 /** One offline document for the authenticated loopback tab and the isolated native webview.
  * The scripts below run in the same lexical scope. Each view delegates to the shared commands.
  * Keep script source static. Untrusted project data is always fetched after startup. */
+import { gitView } from "./git-view.js"
 import { handoffView } from "./handoff-view.js"
 import { permissionView } from "./permission-view.js"
 import { cleanDisplayLine } from "../core/display.js"
@@ -19,6 +20,7 @@ import { APPROVAL_STYLES } from "./client/layout-approvals.js"
 import { CONTEXT_STYLES } from "./client/layout-context.js"
 import { ACTIVITY_STYLES } from "./client/layout-activity.js"
 import { INTEGRATION_STYLES } from "./client/layout-integrations.js"
+import { GIT_STYLES } from "./client/layout-git.js"
 import { THEME } from "./client/theme.js"
 import { REQUESTS } from "./client/requests.js"
 import { DIALOGS } from "./client/dialogs.js"
@@ -95,6 +97,7 @@ const client = [
   "var ACTION_ROUTES=" + JSON.stringify(ACTION_ROUTES),
   "var resolveAction=" + resolveAction.toString(),
   "var permissionView=" + permissionView.toString(),
+  "var gitView=" + gitView.toString(),
   "var handoffView=" + handoffView.toString(),
   "var cleanDisplayLine=" + cleanDisplayLine.toString(),
   "var iconPaths=" + JSON.stringify(paths) + ", drawIcon=" + drawIcon.toString(),
@@ -135,7 +138,7 @@ export const GUI_HTML = String.raw`<!doctype html>
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <meta name="color-scheme" content="dark">
 <title>OpenComms</title>
-<style>${THEME}${FORMS}${CHANNEL_STYLES}${OVERVIEW_STYLES}${AGENT_STYLES}${TASK_STYLES}${APPROVAL_STYLES}${CONTEXT_STYLES}${ACTIVITY_STYLES}${INTEGRATION_STYLES}${RESPONSIVE}</style>
+<style>${THEME}${FORMS}${CHANNEL_STYLES}${OVERVIEW_STYLES}${AGENT_STYLES}${TASK_STYLES}${APPROVAL_STYLES}${CONTEXT_STYLES}${ACTIVITY_STYLES}${INTEGRATION_STYLES}${GIT_STYLES}${RESPONSIVE}</style>
 </head>
 <body>
 <a href="#view" class="skip-link">Skip to content</a>

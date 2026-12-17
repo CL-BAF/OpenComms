@@ -74,13 +74,15 @@ function executable(root: string, common: string): string {
   throw new WorkspaceIssue("Install Git on an absolute PATH outside the selected project.", "temporarily_unavailable")
 }
 
-function gitEnvironment(binary: string): NodeJS.ProcessEnv {
+function gitEnvironment(binary: string, root: string): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = {
     PATH: dirname(binary),
     LANG: "C",
     LC_ALL: "C",
     GIT_CONFIG_NOSYSTEM: "1",
     GIT_CONFIG_GLOBAL: "/dev/null",
+    // Do not discover an enclosing project if this checkout becomes incomplete.
+    GIT_CEILING_DIRECTORIES: dirname(root),
     GIT_ATTR_NOSYSTEM: "1",
     GIT_TERMINAL_PROMPT: "0",
     GIT_ALLOW_PROTOCOL: "",
@@ -142,12 +144,13 @@ function metadata(project: string, expectedCommon?: string): Metadata {
     )
       throw new WorkspaceIssue(metadataError)
   } else if (expectedCommon || stat(join(directory, "commondir"))) throw new WorkspaceIssue(metadataError)
-  for (const path of [common, join(common, "objects"), join(common, "refs"), join(common, "objects", "info")]) {
-    const current = stat(path)
-    if (current && !current.isDirectory()) throw new WorkspaceIssue(metadataError)
-  }
+  for (const path of [common, join(common, "objects"), join(common, "refs")])
+    if (!stat(path)?.isDirectory()) throw new WorkspaceIssue(metadataError)
+  const objectInfo = stat(join(common, "objects", "info"))
+  if (objectInfo && !objectInfo.isDirectory()) throw new WorkspaceIssue(metadataError)
   if (stat(join(common, "objects", "info", "alternates"))) throw new WorkspaceIssue(metadataError)
-  for (const path of [join(directory, "HEAD"), join(directory, "index"), join(common, "packed-refs")]) {
+  if (!stat(join(directory, "HEAD"))?.isFile()) throw new WorkspaceIssue(metadataError)
+  for (const path of [join(directory, "index"), join(common, "packed-refs")]) {
     const current = stat(path)
     if (current && !current.isFile()) throw new WorkspaceIssue(metadataError)
   }
@@ -158,7 +161,7 @@ function metadata(project: string, expectedCommon?: string): Metadata {
     return true
   })
   const binary = executable(root, common)
-  return { root, common, directory, binary, env: gitEnvironment(binary), configs }
+  return { root, common, directory, binary, env: gitEnvironment(binary, root), configs }
 }
 
 function gitArgs(repo: Metadata, args: string[]) {
@@ -247,15 +250,21 @@ function options(repo: Metadata, timeout: number, config = false) {
     maxBuffer: 2 * 1024 * 1024,
   }
 }
-async function readGit(repo: Metadata, args: string[], deadline: number, config = false): Promise<string> {
+async function readGitBytes(repo: Metadata, args: string[], deadline: number, config = false): Promise<Buffer> {
   const timeout = Math.min(5000, deadline - Date.now())
   if (timeout <= 0) throw new WorkspaceIssue(readError, "temporarily_unavailable")
   try {
-    const { stdout } = await execute(repo.binary, gitArgs(repo, args), options(repo, timeout, config))
+    const { stdout } = await execute(repo.binary, gitArgs(repo, args), {
+      ...options(repo, timeout, config),
+      encoding: "buffer",
+    })
     return stdout
   } catch {
     throw new WorkspaceIssue(readError, "temporarily_unavailable")
   }
+}
+async function readGit(repo: Metadata, args: string[], deadline: number, config = false): Promise<string> {
+  return (await readGitBytes(repo, args, deadline, config)).toString("utf8")
 }
 function syncGit(repo: Metadata, args: string[], config = false): string {
   try {
@@ -283,7 +292,7 @@ export async function inspectCheckout(
 }
 
 type Observation =
-  | { kind: "status" | "staged" | "unstaged" | "staged-patch" | "unstaged-patch" }
+  | { kind: "status" | "staged" | "unstaged" }
   | { kind: "history" | "commit"; head: string }
   | { kind: "base" | "paths"; head: string; other: string }
 
@@ -315,19 +324,6 @@ export function queryCheckout(repo: LocalCheckout, query: Observation, deadline:
         "-z",
         ...selectedPaths,
       ])
-    case "staged-patch":
-    case "unstaged-patch":
-      return run([
-        "diff",
-        ...(query.kind === "staged-patch" ? ["--cached"] : []),
-        ...filters,
-        "--numstat",
-        "-z",
-        "--patch",
-        "--unified=0",
-        "--full-index",
-        ...selectedPaths,
-      ])
     case "history":
       return run(["rev-list", "--max-count=256", query.head, "--"])
     case "commit":
@@ -344,10 +340,29 @@ export function queryCheckout(repo: LocalCheckout, query: Observation, deadline:
         ...selectedPaths,
       ])
     case "base":
-      return run(["merge-base", query.head, query.other])
+      return run(["merge-base", "--all", query.head, query.other])
     case "paths":
       return run(["diff", ...filters, "--name-only", "-z", query.head, query.other, ...selectedPaths])
   }
+}
+
+/** Keep the patch as bytes through hashing. Git can include non-UTF-8 source. */
+export function queryPatch(repo: LocalCheckout, scope: "staged" | "unstaged", deadline: number): Promise<Buffer> {
+  return readGitBytes(
+    repo,
+    [
+      "diff",
+      ...(scope === "staged" ? ["--cached"] : []),
+      ...filters,
+      "--numstat",
+      "-z",
+      "--patch",
+      "--unified=0",
+      "--full-index",
+      ...selectedPaths,
+    ],
+    deadline,
+  )
 }
 
 /** Creates a detached checkout of source HEAD. Never clean up an ambiguous result. */

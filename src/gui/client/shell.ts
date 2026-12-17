@@ -129,6 +129,7 @@ function emptyProject() {
 // Use entity IDs for repeated controls. A row number may refer to a different
 // agent, request or message by the time the next snapshot arrives.
 const focusKeys = [
+  "data-git-filter",
   "data-task-detail",
   "data-graph-task",
   "data-task-ref",

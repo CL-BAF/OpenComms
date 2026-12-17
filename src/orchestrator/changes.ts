@@ -4,7 +4,14 @@ import { lstatSync, opendirSync, realpathSync } from "node:fs"
 import { join, relative } from "node:path"
 import type { ApiResult } from "./api.js"
 import { indexTaskConstraints, ownershipConflicts, type TaskRecord } from "./tasks.js"
-import { inspectCheckout, queryCheckout, objectId, WorkspaceIssue, type LocalCheckout } from "./worktrees.js"
+import {
+  inspectCheckout,
+  queryCheckout,
+  queryPatch,
+  objectId,
+  WorkspaceIssue,
+  type LocalCheckout,
+} from "./worktrees.js"
 
 const LIMIT = { worktrees: 8, changes: 512, commits: 8, paths: 3000, hunks: 128 }
 interface Delta {
@@ -121,11 +128,13 @@ function parseStats(raw: string) {
 }
 
 /** Discard all source text and context. Only expose the digest and line ranges. */
-function reviewPatch(raw: string, files: Delta[], scope: PatchReview["scope"]): PatchReview | null {
+function reviewPatch(raw: Buffer, files: Delta[], scope: PatchReview["scope"]): PatchReview | null {
   const hunks: PatchReview["hunks"] = []
   let fileIndex = -1
   let truncated = false
-  for (const match of raw.matchAll(/^(?:diff --git |@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@)/gm)) {
+  // Git headers start after LF. A CR or Unicode separator inside a line is source text.
+  const headers = /(?:^|\n)(?:diff --git |@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@)/g
+  for (const match of raw.toString("latin1").matchAll(headers)) {
     if (match[1] === undefined) {
       fileIndex++
       continue
@@ -161,29 +170,42 @@ async function observe(
 ): Promise<Checkout> {
   const parsed = statusRecords(await queryCheckout(repo, { kind: "status" }, deadline))
   const result: Checkout = { repo, path, agent_id, ...parsed, patches: [] }
-  const byName = new Map(parsed.files.map((file) => [file.path, file]))
+  // Submodules and nested repositories are separate projects. Signal the
+  // known omission without opening a manifest, following a link or querying a peer checkout.
+  result.partial ||=
+    !!lstatSync(join(repo.root, ".gitmodules"), { throwIfNoEntry: false }) ||
+    parsed.files.some((file) => file.path === ".gitmodules" || file.path.endsWith("/"))
   for (const [position, scope] of (["staged", "unstaged"] as const).entries()) {
-    if (!parsed.files.some((f) => !f.unmerged && f.status !== "??" && f.status[position] !== ".")) continue
+    const expected = new Map(
+      parsed.files
+        .filter((f) => !f.unmerged && f.status !== "??" && f.status[position] !== ".")
+        .map((file) => [file.path, file]),
+    )
+    if (!expected.size) continue
     try {
       // Pair line ranges and paths from one Git observation, even during edits.
-      let combined: string
+      let stats: ReturnType<typeof parseStats>
+      let patch: Buffer | undefined
       try {
-        combined = await queryCheckout(repo, { kind: scope === "staged" ? "staged-patch" : "unstaged-patch" }, deadline)
+        const combined = await queryPatch(repo, scope, deadline)
+        const split = combined.indexOf("\0\0")
+        stats = parseStats((split < 0 ? combined : combined.subarray(0, split)).toString("utf8"))
+        if (split >= 0) patch = combined.subarray(split + 2)
       } catch {
         result.partial = true
-        combined = await queryCheckout(repo, { kind: scope }, deadline)
+        stats = parseStats(await queryCheckout(repo, { kind: scope }, deadline))
       }
-      const split = combined.indexOf("\0\0")
-      const stats = parseStats(split < 0 ? combined : combined.slice(0, split))
       result.partial ||= stats.partial
       for (const delta of stats.files) {
-        const file = byName.get(delta.path)
-        if (file) file[scope] = delta
-        else result.partial = true
+        const file = expected.get(delta.path)
+        if (file) {
+          file[scope] = delta
+          expected.delete(delta.path)
+        } else result.partial = true
       }
+      if (expected.size) result.partial = true
       if (!stats.partial && stats.files.length) {
-        const patch = split < 0 ? "" : combined.slice(split + 2)
-        const review = reviewPatch(patch, stats.files, scope)
+        const review = patch && reviewPatch(patch, stats.files, scope)
         if (review) result.patches.push(review)
         else result.partial = true
       }
@@ -197,8 +219,13 @@ async function observe(
 function managedPaths(root: string) {
   const paths: Array<{ path: string; id: string }> = []
   let partial = false
-  const realDirectory = (dir: string) =>
-    lstatSync(dir, { throwIfNoEntry: false })?.isDirectory() === true && realpathSync.native(dir) === dir
+  const realDirectory = (dir: string) => {
+    const stat = lstatSync(dir, { throwIfNoEntry: false })
+    if (!stat) return false
+    if (stat.isDirectory() && realpathSync.native(dir) === dir) return true
+    partial = true
+    return false
+  }
   const base = join(root, ".opencomms")
   const agents = join(base, "agents")
   if (!realDirectory(base) || !realDirectory(agents)) return { paths, partial }
@@ -210,7 +237,7 @@ function managedPaths(root: string) {
         partial = true
         break
       }
-      if (!item.isDirectory() || !/^agt_[a-f0-9]{24}$/.test(item.name)) continue
+      if (!/^agt_[a-f0-9]{24}$/.test(item.name)) continue
       const parent = join(agents, item.name)
       const path = join(parent, "worktree")
       if (realDirectory(parent) && realDirectory(path)) paths.push({ path, id: item.name })
@@ -247,25 +274,32 @@ async function evidence(tasks: TaskRecord[], checkouts: Checkout[], deadline: nu
   const { refs } = collected
   let partial = collected.partial
   const commits: Array<{ commit: string; task_ids: string[]; worktree: string; files: Delta[]; partial: boolean }> = []
+  const inspected = new Set<string>()
   for (const checkout of checkouts) {
     if (!refs.size || commits.length >= LIMIT.commits) break
-    if (!checkout.head) continue
+    if (!checkout.head || inspected.has(checkout.head)) continue
     try {
       const history = await queryCheckout(checkout.repo, { kind: "history", head: checkout.head }, deadline)
       for (const line of history.split(/\r?\n/)) {
         if (!objectId(line) || !refs.has(line)) continue
-        const stats = parseStats(await queryCheckout(checkout.repo, { kind: "commit", head: line }, deadline))
-        commits.push({
-          commit: line,
-          task_ids: [...refs.get(line)!],
-          worktree: checkout.path,
-          files: stats.files,
-          partial: stats.partial,
-        })
-        refs.delete(line)
-        partial ||= stats.partial
+        try {
+          const stats = parseStats(await queryCheckout(checkout.repo, { kind: "commit", head: line }, deadline))
+          commits.push({
+            commit: line,
+            task_ids: [...refs.get(line)!],
+            worktree: checkout.path,
+            files: stats.files,
+            partial: stats.partial,
+          })
+          refs.delete(line)
+          partial ||= stats.partial
+        } catch {
+          // Preserve smaller, independent references if one commit exceeds our read budget.
+          partial = true
+        }
         if (commits.length >= LIMIT.commits) break
       }
+      inspected.add(checkout.head)
     } catch {
       partial = true
     }
@@ -308,67 +342,93 @@ async function overlaps(checkouts: Checkout[], deadline: number) {
       changedBy.set(key, others)
     }
   }
-  const source = checkouts[0]!
-  for (const checkout of checkouts.slice(1)) {
-    if (!source.head || !checkout.head || source.head === checkout.head) continue
-    try {
-      const base = (
-        await queryCheckout(source.repo, { kind: "base", head: source.head, other: checkout.head }, deadline)
-      ).trim()
-      if (!objectId(base)) throw invalid()
-      const since = async (tree: Checkout) => {
-        const paths = new Map(tree.files.map((file) => [fileKey(file.path), file.path]))
-        if (base !== tree.head) {
-          const raw = await queryCheckout(tree.repo, { kind: "paths", head: base, other: tree.head! }, deadline)
-          for (const path of raw.split("\0")) {
-            if (!path) continue
-            if (paths.size >= LIMIT.paths) {
-              partial = true
-              break
-            }
-            if (!visible(path)) {
-              partial = true
-              continue
-            }
-            paths.set(fileKey(path), path)
-          }
+  // Only immutable, repository-local object pairs can share work, and only during this observation.
+  const bases = new Map<string, string>()
+  const deltas = new Map<string, string[]>()
+  async function since(tree: Checkout, base: string) {
+    const paths = new Map(tree.files.map((file) => [fileKey(file.path), file.path]))
+    if (!tree.head || base === tree.head) return paths
+    const key = base + ":" + tree.head
+    let committed = deltas.get(key)
+    if (!committed) {
+      const raw = await queryCheckout(tree.repo, { kind: "paths", head: base, other: tree.head }, deadline)
+      committed = []
+      for (const path of raw.split("\0")) {
+        if (!path) continue
+        if (committed.length >= LIMIT.paths) {
+          partial = true
+          break
         }
-        return paths
+        if (!visible(path)) {
+          partial = true
+          continue
+        }
+        committed.push(path)
       }
-      const [ours, theirs] = await Promise.all([since(source), since(checkout)])
-      for (const [key, path] of ours) {
-        if (!theirs.has(key)) continue
-        flag(path, source.path, "worktree_overlap")
-        flag(path, checkout.path, "worktree_overlap")
+      if (deltas.size < checkouts.length) deltas.set(key, committed)
+    }
+    for (const path of committed) paths.set(fileKey(path), path)
+    return paths
+  }
+  for (const [index, left] of checkouts.entries()) {
+    for (const right of checkouts.slice(index + 1)) {
+      if (left.head === right.head) continue // Dirty paths already compared above.
+      if (!left.head || !right.head) {
+        partial = true
+        continue
       }
-    } catch {
-      partial = true
+      try {
+        const key = [left.head, right.head].sort().join(":")
+        let base = bases.get(key)
+        if (!base) {
+          base = (await queryCheckout(left.repo, { kind: "base", head: left.head, other: right.head }, deadline)).trim()
+          // --all can yield several merge bases. Do not pick one arbitrarily.
+          if (!objectId(base)) throw invalid()
+          bases.set(key, base)
+        }
+        if ((base === left.head && !left.files.length) || (base === right.head && !right.files.length)) continue
+        const [ours, theirs] = await Promise.all([since(left, base), since(right, base)])
+        for (const [name, path] of ours) {
+          if (!theirs.has(name)) continue
+          flag(path, left.path, "worktree_overlap")
+          flag(path, right.path, "worktree_overlap")
+        }
+      } catch {
+        partial = true
+      }
     }
   }
   return { risks, flag, partial }
 }
 
-export async function workspaceChanges(projectDir: string, tasks: TaskRecord[]): Promise<ApiResult> {
+export async function workspaceChanges(projectDir: string, records: TaskRecord[] | null): Promise<ApiResult> {
   try {
+    const tasks = records ?? []
     const deadline = Date.now() + 15_000
     const repo = await inspectCheckout(projectDir, deadline)
     const source = await observe(repo, ".", null, deadline)
     const checkouts = [source]
-    const managed = managedPaths(repo.root)
-    let partial = source.partial || managed.partial
-    for (const candidate of managed.paths) {
+    let managed: ReturnType<typeof managedPaths>
+    try {
+      managed = managedPaths(repo.root)
+    } catch {
+      managed = { paths: [], partial: true }
+    }
+    let partial = records === null || source.partial || managed.partial
+    const observeManaged = async (candidate: (typeof managed.paths)[number]) => {
       try {
         const verified = await inspectCheckout(candidate.path, deadline, repo.common)
-        const observed = await observe(
-          verified,
-          relative(repo.root, verified.root).replace(/\\/g, "/"),
-          candidate.id,
-          deadline,
-        )
-        checkouts.push(observed)
-        partial ||= observed.partial
+        return await observe(verified, relative(repo.root, verified.root).replace(/\\/g, "/"), candidate.id, deadline)
       } catch {
-        partial = true
+        return null
+      }
+    }
+    // Restrict Git subprocess concurrency while retaining stable checkout ordering.
+    for (let i = 0; i < managed.paths.length; i += 2) {
+      const observations = await Promise.all(managed.paths.slice(i, i + 2).map(observeManaged))
+      for (const observed of observations) {
+        if (observed) checkouts.push(observed)
+        partial ||= !observed || observed.partial
       }
     }
     const associated = await evidence(tasks, checkouts, deadline)
@@ -376,11 +436,34 @@ export async function workspaceChanges(projectDir: string, tasks: TaskRecord[]):
     partial ||= incomplete || associated.partial
     const constraints = indexTaskConstraints(tasks)
     const owners = new Map(tasks.map((task) => [task.task_id, task.owner]))
+    // An interrupted journal may already name the proposed owner. Reserve its
+    // paths while the operator checks delivery, without finalizing a transfer.
+    const uncertain = new Set(
+      tasks
+        .filter(
+          (task) =>
+            task.dispatch_state === "dispatching" ||
+            task.reassignments?.some((handoff) => handoff.dispatch_state === "dispatching"),
+        )
+        .map((task) => task.task_id),
+    )
+    const cached = new Map<string, { owners: string[]; task_ids: string[]; uncertain_task_ids: string[] }>()
     function claims(path: string) {
-      const task_ids = ownershipConflicts([path], tasks, undefined, constraints)
-      const ids = new Set(task_ids.map((id) => owners.get(id)).filter((v): v is string => !!v))
-      if (task_ids.length > 64 || ids.size > 64) partial = true
-      return { owners: [...ids].slice(0, 64), task_ids: task_ids.slice(0, 64) }
+      const known = cached.get(path)
+      if (known) return known
+      const matches = ownershipConflicts([path], tasks, undefined, constraints)
+      const task_ids = matches.slice(0, 64)
+      const uncertain_task_ids = task_ids.filter((id) => uncertain.has(id))
+      const ids = new Set(
+        task_ids
+          .filter((id) => !uncertain.has(id))
+          .map((id) => owners.get(id))
+          .filter((v): v is string => !!v),
+      )
+      if (matches.length > task_ids.length || uncertain_task_ids.length) partial = true
+      const result = { owners: [...ids], task_ids, uncertain_task_ids }
+      cached.set(path, result)
+      return result
     }
     const changes = checkouts.flatMap((tree) =>
       tree.files.map((file) => {
@@ -391,7 +474,7 @@ export async function workspaceChanges(projectDir: string, tasks: TaskRecord[]):
     )
     const changed = changes
       .slice(0, LIMIT.changes)
-      .map((file) => ({ ...file, conflict: risks.has(fileKey(file.path)) }))
+      .map((file) => ({ ...file, conflict: risks.get(fileKey(file.path))?.worktrees.has(file.worktree) ?? false }))
     const conflicts = [...risks.values()].slice(0, LIMIT.changes).map((risk) => ({
       path: risk.path,
       ...claims(risk.path),
@@ -430,9 +513,10 @@ export async function workspaceChanges(projectDir: string, tasks: TaskRecord[]):
       ok: true,
       message: partial
         ? "Partial Git snapshot. Review omitted changes and unresolved references locally."
-        : "Read-only Git snapshot.",
+        : "Read-only Git snapshot. Submodule pointers and nested checkout contents are excluded.",
       data: {
         project_root: repo.root,
+        task_state_available: records !== null,
         branch: source.branch,
         head: source.head,
         changed,

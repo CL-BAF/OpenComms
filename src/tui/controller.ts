@@ -1,3 +1,4 @@
+import { workspaceLines } from "./git-info.js"
 import { actions, formValues, type Action } from "./actions.js"
 import {
   defaults,
@@ -15,7 +16,6 @@ import {
   object,
   selectedDetail,
   snapshot,
-  strings,
   text,
   views,
   type Selection,
@@ -152,40 +152,7 @@ function infoFor(action: Action, result: Fields): string[] {
         ...(!entries(result.pending).length ? ["No pending requests reported."] : []),
       ]
     case "workspace_changes":
-      return [
-        ...(result.partial ? ["Partial Git snapshot. Verify worktree status before coordinating edits."] : []),
-        "Branch · " + text(result.branch),
-        "Revision · " + text(result.head),
-        "Changed files · " + entries(result.changed).length,
-        ...entries(result.changed).map(
-          (file) =>
-            (file.conflict ? "CONFLICT · " : "") +
-            text(file.status) +
-            " · " +
-            text(file.path) +
-            "  " +
-            strings(file.owners).join(", "),
-        ),
-        "",
-        "Worktrees",
-        ...entries(result.worktrees).map(
-          (tree) =>
-            text(tree.path) + " · " + text(tree.branch) + " · " + text(tree.head) + (tree.partial ? " · partial" : ""),
-        ),
-        "",
-        "Conflicts · " + entries(result.conflicts).length,
-        ...entries(result.conflicts).map(
-          (c) => text(c.path) + " · " + strings(c.reasons).join(", ") + " · " + strings(c.task_ids).join(", "),
-        ),
-        "",
-        "Patches",
-        ...entries(result.patches).map(
-          (p) => text(p.scope) + " · SHA-256 " + text(p.sha256) + (p.truncated ? " · truncated" : ""),
-        ),
-        "",
-        "Task commits",
-        ...entries(result.commits).map((c) => text(c.commit) + " · " + strings(c.task_ids).join(", ")),
-      ]
+      return workspaceLines(result)
     default:
       return []
   }

@@ -921,7 +921,10 @@ export function startGuiServer(deps: GuiDeps): Promise<GuiServerHandle> {
       api,
       channels,
       projectEpoch: epoch,
-      workspaceChanges: () => workspaceChanges(boundStore.projectDir, boundOrchestration.inspect()?.tasks ?? []),
+      workspaceChanges: () => {
+        const snapshot = boundOrchestration.inspect()
+        return workspaceChanges(boundStore.projectDir, snapshot?.recovery_required ? null : (snapshot?.tasks ?? []))
+      },
       projectDir: projectDir ?? undefined,
       projectSelected: !!projectDir,
       getCoreDeps: sharedBridgeDeps,

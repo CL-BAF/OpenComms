@@ -2,6 +2,7 @@
 import { test, type TestContext } from "node:test"
 import assert from "node:assert/strict"
 import { execFileSync } from "node:child_process"
+import { createHash } from "node:crypto"
 import { mkdtempSync, mkdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
@@ -21,6 +22,7 @@ interface Summary {
     worktree: string
     owners: string[]
     task_ids: string[]
+    uncertain_task_ids: string[]
     conflict: boolean
     unmerged: boolean
     staged?: { added: number; deleted: number; binary: boolean } | null
@@ -33,7 +35,7 @@ interface Summary {
     agent_id: string | null
     disabled_filters: number
   }>
-  conflicts: Array<{ path: string; reasons: string[]; worktrees: string[] }>
+  conflicts: Array<{ path: string; reasons: string[]; worktrees: string[]; uncertain_task_ids: string[] }>
   patches: Array<{
     sha256: string
     scope: string
@@ -42,9 +44,22 @@ interface Summary {
   }>
   commits: Array<{ commit: string; task_ids: string[]; worktree: string; files: Array<{ path: string }> }>
   unresolved_commit_references: number
+  task_state_available: boolean
   partial: boolean
 }
 
+function gitFixtureEnv() {
+  return {
+    PATH: process.env.PATH,
+    SystemRoot: process.env.SystemRoot,
+    TEMP: process.env.TEMP,
+    TMP: process.env.TMP,
+    GIT_CONFIG_NOSYSTEM: "1",
+    GIT_CONFIG_GLOBAL: "/dev/null",
+    GIT_TERMINAL_PROMPT: "0",
+    GIT_ALLOW_PROTOCOL: "",
+  }
+}
 function git(root: string, args: string[], input?: string) {
   return execFileSync(
     "git",
@@ -71,16 +86,7 @@ function git(root: string, args: string[], input?: string) {
       timeout: 5000,
       stdio: ["pipe", "pipe", "pipe"],
       input,
-      env: {
-        PATH: process.env.PATH,
-        SystemRoot: process.env.SystemRoot,
-        TEMP: process.env.TEMP,
-        TMP: process.env.TMP,
-        GIT_CONFIG_NOSYSTEM: "1",
-        GIT_CONFIG_GLOBAL: "/dev/null",
-        GIT_TERMINAL_PROMPT: "0",
-        GIT_ALLOW_PROTOCOL: "",
-      },
+      env: gitFixtureEnv(),
     },
   ).trim()
 }
@@ -383,4 +389,220 @@ test("an oversized patch falls back to line totals and project-local binaries ne
     if (previous === undefined) delete process.env.PATH
     else process.env.PATH = previous
   }
+})
+
+test("independent managed checkouts report sibling overlaps while an unchanged source stays out of the warning", async (t) => {
+  const f = fixture(t)
+  const a = agentWorktreeDir(f.root, newAgentId())
+  const b = agentWorktreeDir(f.root, newAgentId())
+  for (const dir of [a, b]) createManagedWorktree(f.root, dir)
+  writeFileSync(join(a, "shared.txt"), "first change\n")
+  git(a, ["add", "shared.txt"])
+  git(a, ["commit", "-m", "first fixture edit"])
+  const first = git(a, ["rev-parse", "HEAD"])
+  writeFileSync(join(b, "shared.txt"), "second change\n")
+  const dirty = await f.inspect()
+  git(b, ["add", "shared.txt"])
+  git(b, ["commit", "-m", "second fixture edit"])
+  const second = git(b, ["rev-parse", "HEAD"])
+  const clean = await f.inspect([task(1, newAgentId(), [], ["commit:" + first, "git:" + second])])
+  for (const result of [dirty, clean]) {
+    assert.equal(result.partial, false)
+    assert.equal(result.conflicts.length, 1)
+    assert.equal(result.conflicts[0]!.path, "shared.txt")
+    assert.deepEqual(result.conflicts[0]!.reasons, ["worktree_overlap"])
+    assert.deepEqual(
+      new Set(result.conflicts[0]!.worktrees),
+      new Set(result.worktrees.slice(1).map((tree) => tree.path)),
+    )
+  }
+  assert.equal(dirty.changed[0]!.conflict, true)
+  assert.deepEqual(clean.changed, [])
+  assert.deepEqual(new Set(clean.commits.map((row) => row.commit)), new Set([first, second]))
+  assert.ok(clean.commits.every((row) => row.worktree !== "."))
+  assert.equal(git(f.root, ["rev-parse", "HEAD"]), f.head)
+})
+
+test("a nested repository reports only its own branch, paths, references and managed worktrees", async (t) => {
+  const f = fixture(t)
+  const nested = join(f.root, "nested")
+  mkdirSync(nested)
+  git(nested, ["init", "-b", "inside"])
+  writeFileSync(join(nested, "nested.txt"), "independent project\n")
+  git(nested, ["add", "nested.txt"])
+  git(nested, ["commit", "-m", "nested fixture"])
+  writeFileSync(join(nested, "local.txt"), "nested change\n")
+  writeFileSync(join(f.root, "outside.txt"), "parent change\n")
+  createManagedWorktree(f.root, agentWorktreeDir(f.root, newAgentId()))
+  const child = await f.inspect([task(1, newAgentId(), [], [f.head!])], nested)
+  assert.equal(child.branch, "inside")
+  assert.equal(child.worktrees.length, 1)
+  assert.deepEqual(
+    child.changed.map((row) => row.path),
+    ["local.txt"],
+  )
+  assert.equal(child.unresolved_commit_references, 1)
+  assert.deepEqual(child.commits, [])
+  const parent = await f.inspect()
+  assert.equal(parent.worktrees.length, 2)
+  assert.equal(parent.partial, true)
+  assert.ok(parent.changed.some((row) => row.path === "outside.txt"))
+  assert.doesNotMatch(JSON.stringify(parent), /local.txt|nested.txt|independent project/)
+  const incomplete = join(f.root, "incomplete")
+  mkdirSync(join(incomplete, ".git"), { recursive: true })
+  const result = await workspaceChanges(incomplete, [])
+  assert.equal(result.ok, false)
+  assert.equal(result.code, "unsupported")
+})
+
+test("recovery and an interrupted assignment reserve paths without certifying an uncertain owner", async (t) => {
+  const f = fixture(t)
+  writeFileSync(join(f.root, "shared.txt"), "edit\n")
+  const active = task(1, newAgentId(), ["shared.txt"])
+  const held: TaskRecord = {
+    ...task(2, newAgentId(), ["shared.txt"]),
+    dispatch_state: "dispatching",
+    execution_state: "ready",
+    delivery_state: "unknown",
+    acknowledged_at: null,
+  }
+  const cancelled: TaskRecord = { ...task(3, newAgentId(), ["shared.txt"]), execution_state: "cancelled" }
+  const ended: TaskRecord = { ...task(4, newAgentId(), ["shared.txt"]), execution_state: "failed" }
+  const records = [active, held, cancelled, ended]
+  const snapshot = structuredClone(records)
+  const pending = await f.inspect(records)
+  assert.deepEqual(pending.changed[0]!.owners, [active.owner])
+  assert.equal(pending.task_state_available, true)
+  assert.equal(pending.partial, true)
+  assert.deepEqual(pending.changed[0]!.task_ids, [active.task_id, held.task_id])
+  assert.deepEqual(pending.changed[0]!.uncertain_task_ids, [held.task_id])
+  assert.deepEqual(pending.conflicts[0]!.uncertain_task_ids, [held.task_id])
+  assert.deepEqual(records, snapshot)
+  held.dispatch_state = "sent"
+  held.execution_state = "assigned"
+  held.delivery_state = "queued"
+  const finalized = await f.inspect(records)
+  assert.equal(finalized.partial, false)
+  assert.deepEqual(finalized.changed[0]!.owners, [active.owner, held.owner])
+  assert.deepEqual(finalized.changed[0]!.uncertain_task_ids, [])
+  held.reassignments = [
+    {
+      request_id: "transfer",
+      request_fingerprint: "f".repeat(64),
+      from_owner: held.owner,
+      from_recipient_session_id: held.recipient_session_id,
+      from_channel: held.channel,
+      from_message_id: held.message_id,
+      from_execution_state: held.execution_state,
+      from_review: null,
+      from_blocker: null,
+      to_owner: newAgentId(),
+      to_recipient_session_id: "replacement",
+      to_channel: "team",
+      reason: "fixture",
+      handoff_confirmed: true,
+      at: 3,
+      dispatch_state: "dispatching",
+      message_id: null,
+      blocker: null,
+    },
+  ]
+  const transfer = await f.inspect(records)
+  assert.equal(transfer.partial, true)
+  assert.deepEqual(transfer.changed[0]!.owners, [active.owner])
+  assert.deepEqual(transfer.changed[0]!.uncertain_task_ids, [held.task_id])
+  held.reassignments[0]!.dispatch_state = "failed"
+  assert.deepEqual((await f.inspect(records)).changed[0]!.owners, [active.owner, held.owner])
+  const missing = await workspaceChanges(f.root, null)
+  assert.ok(missing.ok, missing.message)
+  const unknown = missing.data as Summary
+  assert.equal(unknown.task_state_available, false)
+  assert.equal(unknown.partial, true)
+  assert.deepEqual(unknown.changed[0]!.owners, [])
+  assert.equal(unknown.changed[0]!.path, "shared.txt")
+})
+
+test("patch ranges use Git line boundaries and checksums preserve non-UTF-8 bytes", async (t) => {
+  const f = fixture(t)
+  // An embedded carriage return and Unicode line separator are text inside the changed Git line.
+  const contents = Buffer.concat([
+    Buffer.from("fixture\r@@ -20 +42 @@ one\u2028@@ -70 +88 @@ two\n"),
+    Buffer.from([0xe9, 10]),
+  ])
+  writeFileSync(join(f.root, "shared.txt"), contents)
+  const raw = execFileSync(
+    "git",
+    [
+      "--no-pager",
+      "-C",
+      f.root,
+      "-c",
+      "core.hooksPath=/dev/null",
+      "diff",
+      "--no-ext-diff",
+      "--no-textconv",
+      "--no-color",
+      "--no-renames",
+      "--ignore-submodules=all",
+      "--patch",
+      "--unified=0",
+      "--full-index",
+      "--",
+      "shared.txt",
+    ],
+    { shell: false, windowsHide: true, timeout: 5000, stdio: ["ignore", "pipe", "pipe"], env: gitFixtureEnv() },
+  )
+  const observed = await f.inspect()
+  assert.equal(observed.partial, false)
+  assert.equal(observed.patches[0]!.hunks.length, 1)
+  assert.equal(observed.patches[0]!.sha256, createHash("sha256").update(raw).digest("hex"))
+  assert.doesNotMatch(JSON.stringify(observed), /@@ -20|@@ -70/)
+})
+
+test("an unavailable managed checkout is omitted and explicitly marks an incomplete observation", async (t) => {
+  const f = fixture(t)
+  const agents = join(f.root, ".opencomms", "agents")
+  const elsewhere = join(f.base, "detached")
+  mkdirSync(agents, { recursive: true })
+  mkdirSync(elsewhere)
+  symlinkSync(elsewhere, join(agents, newAgentId()), process.platform === "win32" ? "junction" : "dir")
+  const result = await f.inspect()
+  assert.equal(result.worktrees.length, 1)
+  assert.equal(result.partial, true)
+  assert.doesNotMatch(JSON.stringify(result), /detached/)
+})
+
+test("multiple merge bases require local review and leave both checkouts untouched", async (t) => {
+  const f = fixture(t)
+  const child = agentWorktreeDir(f.root, newAgentId())
+  createManagedWorktree(f.root, child)
+  const tree = git(f.root, ["rev-parse", "HEAD^{tree}"])
+  // Construct a criss-cross ancestry fixture using identical trees. No merge operation.
+  const commit = (message: string, ...parents: string[]) =>
+    git(f.root, ["commit-tree", tree, ...parents.flatMap((id) => ["-p", id]), "-m", message])
+  const a = commit("A", f.head!)
+  const b = commit("B", f.head!)
+  const first = commit("AB", a, b)
+  const second = commit("BA", b, a)
+  git(f.root, ["switch", "--detach", first])
+  git(child, ["switch", "--detach", second])
+  const bases = git(f.root, ["merge-base", "--all", first, second]).split(/\r?\n/)
+  assert.deepEqual(new Set(bases), new Set([a, b]))
+  const record = await f.inspect()
+  assert.equal(record.partial, true)
+  assert.deepEqual(record.conflicts, [])
+  assert.equal(git(f.root, ["rev-parse", "HEAD"]), first)
+  assert.equal(git(child, ["rev-parse", "HEAD"]), second)
+})
+
+test("a project with a submodule manifest signals the scope limit without inspecting the other repository", async (t) => {
+  const f = fixture(t)
+  writeFileSync(join(f.root, ".gitmodules"), '[submodule "component"]\n\tpath = component\n\turl = ../component\n')
+  git(f.root, ["add", ".gitmodules"])
+  git(f.root, ["commit", "-m", "fixture declaration"])
+  git(f.root, ["update-index", "--add", "--cacheinfo", "160000," + f.head! + ",component"])
+  const snapshot = await f.inspect()
+  assert.equal(snapshot.partial, true)
+  assert.equal(snapshot.worktrees.length, 1)
+  assert.doesNotMatch(JSON.stringify(snapshot), /\.\.\/component/)
 })

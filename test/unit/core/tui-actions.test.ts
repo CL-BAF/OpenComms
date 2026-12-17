@@ -517,3 +517,80 @@ test("host approval is limited to an inspected, complete, unchanged request", as
     { agent_id: managed.id, permission_id: "request-A", response: "allow" },
   ])
 })
+
+test("Git inspection names the checkout for every review item and labels uncertain ownership", async (t) => {
+  const tree = ".opencomms/agents/agt_test/worktree"
+  const sample = {
+    branch: "feature",
+    head: "a".repeat(40),
+    task_state_available: true,
+    partial: true,
+    unresolved_commit_references: 2,
+    worktrees: [
+      { path: ".", branch: "feature", changed: 1 },
+      { path: tree, agent_id: "agt_test", branch: null, head: "b".repeat(40), changed: 1 },
+    ],
+    changed: [
+      {
+        path: "src/one.ts",
+        worktree: tree,
+        status: ".M",
+        unstaged: { added: 3, deleted: 1 },
+        task_ids: ["task-a"],
+        uncertain_task_ids: ["task-a"],
+        owners: [],
+      },
+    ],
+    conflicts: [{ path: "src/one.ts", worktrees: [".", tree], reasons: ["worktree_overlap"] }],
+    patches: [
+      {
+        worktree: tree,
+        scope: "unstaged",
+        sha256: "c".repeat(64),
+        files: ["src/one.ts"],
+        hunks: [{ file_index: 0, old_start: 1, old_lines: 1, new_start: 3, new_lines: 3 }],
+      },
+    ],
+    commits: [
+      {
+        worktree: tree,
+        commit: "d".repeat(40),
+        task_ids: ["task-b"],
+        files: [{ path: "src/two.ts", added: 1, deleted: 0 }],
+      },
+    ],
+  }
+  const { model, press, action, requests } = keyboard(t, { workspace_changes: sample })
+  await press("6")
+  await action("inspect workspace changes")
+  assert.equal(requests("workspace_changes").length, 1)
+  assert.ok(model.modal?.kind === "info")
+  const detail = model.modal.lines.join("\n")
+  assert.match(detail, /Unresolved commit references · 2/)
+  assert.match(detail, /Project, agt_test/)
+  assert.match(detail, /Owner pending · task-a/)
+  assert.doesNotMatch(detail, /Confirmed owners/)
+  assert.match(detail, /agt_test · staged — · unstaged \+3 −1/)
+  assert.match(detail, /agt_test · unstaged/)
+  assert.match(detail, /src\/one.ts · −1,1 \+3,3/)
+  assert.ok(detail.includes("agt_test · " + "d".repeat(40)))
+  assert.match(detail, /src\/two.ts · \+1 −0/)
+})
+
+test("a partial workspace with missing task state does not present unowned files or resolved commits", async (t) => {
+  const { model, press, action } = keyboard(t, {
+    workspace_changes: {
+      task_state_available: false,
+      partial: true,
+      unresolved_commit_references: 0,
+      changed: [{ path: "unverified.txt", status: "??", worktree: "." }],
+    },
+  })
+  await press("6")
+  await action("inspect workspace changes")
+  assert.ok(model.modal?.kind === "info")
+  const lines = model.modal.lines.join("\n")
+  assert.match(lines, /Ownership unknown/)
+  assert.match(lines, /Unresolved commit references · unknown/)
+  assert.doesNotMatch(lines, /Unresolved commit references · 0/)
+})
