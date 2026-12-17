@@ -4,7 +4,7 @@
  * lock to prevent lost updates; stale locks allow recovery after crashes.
  */
 
-import { readFileSync, existsSync } from "node:fs"
+import { readFileSync } from "node:fs"
 import { dirname, join, resolve } from "node:path"
 import {
   checkPrivateDirectory,
@@ -15,7 +15,7 @@ import {
 } from "./atomic-file.js"
 import { loadDocument, saveDocument, restoreDocument, rememberRevision, projectBinding } from "./document.js"
 import { safeKey } from "./identity.js"
-import { withProjectLockSync, withProjectLock, processIsGone } from "./project-lock.js"
+import { assertLease, withProjectLockSync, withProjectLock, processIsGone } from "./project-lock.js"
 export { LOCK_TIMEOUT_MS, LOCK_STALE_MS } from "./project-lock.js"
 import {
   DEFAULT_MAX_MEMBERS,
@@ -426,8 +426,9 @@ export class StateStore {
    * second load never re-migrates (no double-members, no duplication). An
    * existing v2 state is left alone except for the narrow upgrade case where
    * it contains only GUI-created empty sessions: legacy channels then replace
-   * same-name placeholders and coexist with other placeholders. The legacy
-   * dir is left untouched.
+   * same-name placeholders and coexist with other placeholders. When an
+   * active v2 document wins, the marker records that v1 was skipped so a
+   * later archive cannot reactivate old deliveries. The legacy dir is untouched.
    *
    * Tampered legacy files are NOT migrated: fail-closed to empty state, with
    * the reason recorded in errors.
@@ -444,28 +445,41 @@ export class StateStore {
   }
   private migrateLocked(): string | null {
     const markerPath = join(this.dir, MIGRATION_MARKER)
-    if (existsSync(markerPath)) return null
-    const legacyFile = join(this.projectDir, LEGACY_STATE_DIR, STATE_FILE)
-    if (!existsSync(legacyFile)) return null
+    if (documentRevision(markerPath, 4096) !== null) return null
+    const legacyDir = join(this.projectDir, LEGACY_STATE_DIR)
+    checkPrivateDirectory(legacyDir)
+    const legacyFile = join(legacyDir, STATE_FILE)
+    if (documentRevision(legacyFile) === null) return null
 
     // A real v2 conversation always wins. The sole recoverable collision is
     // a pre-upgrade GUI placeholder: it has no members, messages, or queues.
     let placeholderState: State | null = null
     if (documentRevision(this.file) !== null) {
+      let current: ReturnType<typeof validateState>
       try {
-        const current = this.validate(
-          JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(readFileSync(this.file))),
-        )
-        if (!current.ok) return null
-        if (current.state.migrated_from_v1) {
-          createPrivateFile(markerPath, JSON.stringify({ recovered_at: Date.now(), from: LEGACY_STATE_DIR, schema: 1 }))
-          return null
-        }
-        if (!isEmptyOperatorState(current.state)) return null
-        placeholderState = current.state
+        current = this.validate(JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(readFileSync(this.file))))
       } catch {
         return null
       }
+      if (!current.ok) return null
+      if (current.state.migrated_from_v1 || !isEmptyOperatorState(current.state)) {
+        // Persist the decision before returning a snapshot that a caller might
+        // empty. A failed publication must not fall through to a normal write.
+        const decision = current.state.migrated_from_v1
+          ? { recovered_at: Date.now(), from: LEGACY_STATE_DIR, schema: 1 }
+          : { skipped_at: Date.now(), reason: "existing-v2" }
+        assertLease(this.dir)
+        try {
+          createPrivateFile(markerPath, JSON.stringify(decision))
+          if (documentRevision(markerPath, 4096) === null) throw new Error("Missing migration marker.")
+        } catch (cause) {
+          throw new Error("Cannot record the migration decision. Preserve both directories and check file access.", {
+            cause,
+          })
+        }
+        return null
+      }
+      placeholderState = current.state
     }
 
     let legacyRaw: Buffer
