@@ -38,7 +38,7 @@ import {
 import { bindProject } from "./project-binding.js"
 import { REVIEW_PROJECT, joinCommandFor } from "./join-command.js"
 
-const pinnable = new Set(["claude-code", "codex", "gemini-cli"])
+const pinnable = new Set(["claude-code", "codex", "gemini-cli", "claude-desktop"])
 
 async function discover(projectDir: string) {
   const { hosts, connectors } = await inspectIntegrations(projectDir)
@@ -180,6 +180,36 @@ function observedExchange(projectDir: string, state: State, channel: Channel, ar
   return null
 }
 
+function desktopSteps(providers: Providers, id: string | undefined, pinned: boolean): string[] {
+  const local = providers.find((p) => p.id === "claude-desktop")
+  const member = id ?? "MEMBER_ID"
+  const steps: string[] = []
+  if (!pinned)
+    steps.push(
+      "For a new project pin, choose a unique member ID and run opencomms install-member --host claude-desktop --id " +
+        member,
+    )
+  if (local?.configuration === "absent") {
+    steps.push(
+      "To build a new extension, prepare local MCPB files in this project with opencomms install claude-desktop.",
+    )
+  } else if (!local?.stages.configuration_validated) {
+    steps.push("Preserve the existing files. Run opencomms doctor and resolve layout issues before packing.")
+  } else {
+    steps.push(
+      "Inspect opencomms-claude-desktop/ for only manifest.json and server/main.mjs. Keep private files and prior archives outside it.",
+      "With an approved MCPB CLI, run mcpb validate opencomms-claude-desktop",
+      "After validation, replace NEW_ARCHIVE.mcpb with an unused filename outside that directory. Run mcpb pack opencomms-claude-desktop NEW_ARCHIVE.mcpb",
+    )
+  }
+  steps.push(
+    "Import only a reviewed MCPB archive in Claude Desktop. Select the same absolute project directory and member ID " +
+      member +
+      ". Confirm that extensions are permitted and approve the required tools in the intended conversation.",
+  )
+  return steps
+}
+
 function setupGuidance(
   host: string | undefined,
   channel: string | undefined,
@@ -199,7 +229,7 @@ function setupGuidance(
     return lines
   } else if (host === "claude-desktop")
     lines.push(
-      "Import the extension in Claude Desktop and approve its MCP tools. Native conversation identity is unavailable.",
+      "Verify opencomms_inbox and opencomms_pull in one conversation. The extension identifies a member only. Native conversation identity is unavailable.",
     )
   else if (isMcpProfileHost(host)) {
     lines.push(
@@ -305,7 +335,9 @@ async function initialize(projectDir: string, args: Options): Promise<CommandRes
   if (channel && "error" in joinCommandFor(channel))
     return invalid("Choose a valid channel name of up to 64 characters.")
   if (register && (!host || !pinnable.has(host)))
-    return invalid("Register a pin with --host claude-code, codex or gemini-cli. Other hosts require their own setup.")
+    return invalid(
+      "Register a pin with --host claude-code, codex, gemini-cli or claude-desktop. Other hosts require their own setup.",
+    )
   if (readOnly && (install || create || args.has("bind-current") || args.has("session")))
     return invalid("Use --verify or --status separately from configuration changes.")
   if ((args.has("challenge") || peer) && !verify) return invalid("Use --challenge and --peer with --verify.")
@@ -359,7 +391,11 @@ async function initialize(projectDir: string, args: Options): Promise<CommandRes
         return incomplete(
           "Installation failed. Preserve existing files and run opencomms doctor to inspect project configuration.",
         )
-      completed.push("Configuration installed for " + host + ".")
+      completed.push(
+        host === "claude-desktop"
+          ? "Prepared the local MCPB layout. Packing and installation in Claude Desktop remain manual."
+          : "Configuration installed for " + host + ".",
+      )
       logDiagnostic(projectDir, { component: "integration", code: "integration_updated" })
     }
   }
@@ -374,12 +410,17 @@ async function initialize(projectDir: string, args: Options): Promise<CommandRes
       return incomplete(
         "Member registration failed. Check existing pins, host and native binding before using install-member. Existing sessions have not been replaced.",
       )
-    registration = { binding: registered.binding, configuration: registered.config }
-    completed.push("Member pin saved. Native binding " + registered.binding + ".")
-    if (registered.config === "other-member")
-      completed.push("An existing default was preserved. This member needs separate host configuration.")
-    if (registered.config === "absent")
-      completed.push("Install the host integration and register this same ID again to configure MCP.")
+    if (host === "claude-desktop") {
+      registration = { binding: "member_only", configuration: "manual" }
+      completed.push("Saved the member-only project pin. Configure the extension manually in Claude Desktop.")
+    } else {
+      registration = { binding: registered.binding, configuration: registered.config }
+      completed.push("Member pin saved. Native binding " + registered.binding + ".")
+      if (registered.config === "other-member")
+        completed.push("An existing default was preserved. This member needs separate host configuration.")
+      if (registered.config === "absent")
+        completed.push("Install the host integration and register this same ID again to configure MCP.")
+    }
   }
   if (create && channel) {
     const store = new StateStore(projectDir)
@@ -409,9 +450,10 @@ async function initialize(projectDir: string, args: Options): Promise<CommandRes
   const selected = channel ? state?.channels[channel] : undefined
   if (selected && !sameWorktree(projectDir, selected.worktree))
     return incomplete("This channel belongs to a different worktree. Keep the original host in its project.")
-  const legacy = profile && id ? loadProjectPin(projectDir) : null
+  const memberOnly = profile ?? (host === "claude-desktop" ? host : undefined)
+  const legacy = memberOnly && id ? loadProjectPin(projectDir) : null
   const pin = id
-    ? (loadMemberPin(projectDir, id) ?? (legacy?.member_id === id && legacy.host === profile ? legacy : null))
+    ? (loadMemberPin(projectDir, id) ?? (legacy?.member_id === id && legacy.host === memberOnly ? legacy : null))
     : null
   const member = selected?.members.find((m) => m.session_id === id)
   // A restore may replace channel state without replacing a newer project
@@ -420,7 +462,7 @@ async function initialize(projectDir: string, args: Options): Promise<CommandRes
   const conflict = !!(
     (host && pin && host !== pin.host) ||
     (host && member && host !== member.host) ||
-    (profile && id && !matchesProjectPin(projectDir, id, profile, null)) ||
+    (memberOnly && id && !matchesProjectPin(projectDir, id, memberOnly, null)) ||
     (member &&
       (member.surface === "mcp" || pin) &&
       !matchesProjectPin(projectDir, member.session_id, member.host, member.host_session_id))
@@ -469,6 +511,7 @@ async function initialize(projectDir: string, args: Options): Promise<CommandRes
     guidance.push(
       `Request a new challenge without changing registration using opencomms init --status --channel ${channel} --host ${host} --id ${id}`,
     )
+  if (host === "claude-desktop" && !conflict && !verify) guidance.unshift(...desktopSteps(providers, id, !!pin))
   if (preparation && !conflict && !verify) {
     const memberNote = id
       ? pin
@@ -555,8 +598,11 @@ export async function guidedInit(
   const args = new Map<string, string>()
   if (host) {
     args.set("host", host)
-    if (/^y(es)?$/i.test(await ask("Install the project configuration for " + host + "? [y/N] ")))
-      args.set("install", "1")
+    const prompt =
+      host === "claude-desktop"
+        ? "Prepare local MCPB files for Claude Desktop? Packing and import remain manual. [y/N] "
+        : "Install the project configuration for " + host + "? [y/N] "
+    if (/^y(es)?$/i.test(await ask(prompt))) args.set("install", "1")
     if (pinnable.has(host)) {
       const member = await ask("Member ID to register (blank to skip) ")
       if (member) {
@@ -564,6 +610,7 @@ export async function guidedInit(
         const role = await ask("Role label (blank to choose at join) ")
         if (role) args.set("role", role)
         if (
+          hasNativeMcpIdentity(host) &&
           bindingSession(projectDir, host, member) &&
           /^y(es)?$/i.test(await ask("Bind to the native session in this host environment? [y/N] "))
         )
@@ -577,7 +624,7 @@ export async function guidedInit(
     if (/^y(es)?$/i.test(await ask("Create this channel if missing? [y/N] "))) args.set("create-channel", "1")
   }
   const actions = [
-    args.has("install") ? "install configuration" : "",
+    args.has("install") ? (host === "claude-desktop" ? "prepare local MCPB files" : "install configuration") : "",
     args.has("id") ? "register member" : "",
     args.has("create-channel") ? "create channel" : "",
   ].filter(Boolean)

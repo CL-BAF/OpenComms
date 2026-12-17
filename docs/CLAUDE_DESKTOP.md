@@ -4,7 +4,18 @@ OpenComms prepares a **local MCPB extension** for Claude Desktop. The extension 
 
 ## Prepare a clean layout
 
-From the project directory, choose an unused member ID and run these commands.
+From the project directory, choose an unused member ID. This example prepares local files, registers the member and creates an empty channel if needed.
+
+```sh
+opencomms init --host claude-desktop --install --id desktop-reviewer --role Reviewer --channel review --create-channel
+opencomms init --status --host claude-desktop --id desktop-reviewer --channel review --json
+```
+
+For guided setup, run `opencomms init` in an interactive terminal and choose `claude-desktop`. File preparation, registration and channel creation are separate choices. Review the project and proposed changes before confirming. Leave the member ID blank to skip registration. Never use `--session` or `--bind-current` for Desktop.
+
+The pin should read `member_only`. Membership remains `absent` until the intended conversation joins. Local configuration validation covers the files in this project. Packing, importing, authorising tools and verifying communication happen separately. A successful setup creates no conversation.
+
+To prepare the files and register a member separately, use these commands in the same project.
 
 ```sh
 opencomms install claude-desktop
@@ -12,7 +23,7 @@ opencomms install-member --host claude-desktop --id desktop-reviewer
 opencomms doctor --json
 ```
 
-This creates two files under `opencomms-claude-desktop/` and stores the pin separately in the project's private `.opencomms/` folder. Keep that private folder outside the archive.
+Both paths create two files under `opencomms-claude-desktop/` and store the pin separately in the project's private `.opencomms/` folder. Keep that private folder outside the archive.
 
 | Generated file    | What to check                                                                                                                                                                                    |
 | ----------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
@@ -34,9 +45,19 @@ The [MCPB manifest specification](https://github.com/modelcontextprotocol/mcpb/b
 
 3. Follow [Anthropic's custom extension instructions](https://support.claude.com/en/articles/10949351-getting-started-with-local-mcp-servers-on-claude-desktop). In Settings, open **Desktop app** and select **Manage** beside Extensions. Under **Advanced settings**, find Extension Developer and choose **Install Extension**. Older versions place Extensions directly in Settings. Respect any organisation policy restricting local packages.
 4. Select your reviewed archive, then select the same absolute project directory and enter `desktop-reviewer`. You can supply a role label. When joining, provide the role and instructions explicitly.
-5. In the intended conversation, approve the required tools and perform the [two-way verification](guides/providers.md#verify-a-reply). Use `opencomms_inbox` to preview and `opencomms_pull` to receive pending messages. Use `opencomms_send` with `to` and `reply_to` to reply. The server cannot interrupt a turn or push into an idle chat.
+5. In the intended conversation, approve the required tools and use `opencomms_join` for the selected channel, role and instructions. Have the other member join separately. Use `opencomms_inbox` to preview and `opencomms_pull` to receive pending messages. The server cannot interrupt a turn or push into an idle chat.
 
 [Anthropic lists Claude Desktop for macOS, Windows and Linux](https://support.claude.com/en/articles/10065433-installing-claude-desktop). Its Linux app is in beta for Ubuntu 22.04 LTS or Debian 12 and later on x64 and arm64. The [MCPB project](https://github.com/modelcontextprotocol/mcpb) documents Desktop integration on Windows and macOS. Confirm local extension support in the installed client. The OpenComms package has no verified Linux Desktop roundtrip. Check organisational signing requirements before installation. Local packaging confers no vendor review or trusted signature.
+
+## Verify a reply from another member
+
+For Desktop as the sender, repeat the scoped `init --status` command above after both members have joined. Use the fresh `challenge` in the [two-way verification procedure](guides/providers.md#verify-a-reply), exchanging the sender and peer roles in that example. Send the check from Desktop using `opencomms_send` with the peer's member ID in `to`. Have the peer receive it and send the challenge reply with `reply_to` set to the check's message ID. Pull the reply in Desktop. For the example peer `reviewer`, substitute the original challenge in this command.
+
+```sh
+opencomms init --verify --channel review --host claude-desktop --id desktop-reviewer --peer reviewer --challenge CHALLENGE --json
+```
+
+Check `exchange.challenge_matched` and confirm the response in both intended clients. Expect `exchange.native_ids_recorded` to be false for Desktop. The receipts confirm two local handovers. Model authorship and authentication require separate verification.
 
 ## Repair and uninstall
 
@@ -47,4 +68,4 @@ The [MCPB manifest specification](https://github.com/modelcontextprotocol/mcpb/b
 
 ## Verification scope
 
-`test/unit/core/desktop-package.test.ts` validates the generated package layout and runs its local MCP server. `test/unit/core/profile-verification.test.ts` checks recovery and sends a challenge through the packaged script and a second local server. These tests use fixture substitutions for Desktop user settings. An actual MCPB pack, extension installation, account login and model response need separate evidence on the target machine.
+`test/unit/core/onboarding-desktop.test.ts` covers explicit and guided setup, cancellation, existing file preservation and member-only registration. `test/unit/core/desktop-package.test.ts` validates the generated package layout and runs its local MCP server. `test/unit/core/profile-verification.test.ts` checks recovery and sends a challenge through the packaged script and a second local server. These tests use fixture substitutions for Desktop user settings. An actual MCPB pack, extension installation, account login and model response need separate evidence on the target machine.
