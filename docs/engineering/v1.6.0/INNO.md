@@ -50,3 +50,9 @@ At the `d052a3d` milestone the installer gained a separate MIT notice. Inno Setu
 | Inno installer | `1939af41cc2a98cc5920fa41a96dc3947543851a40515c686340c6339b73c01d` |
 
 That local build copied the original working tree notice with CRLF. Subsequent clean builds use the LF content from Git with SHA-256 `69a7117d3209e9927716a2a832d4785eaf6e9f7b4cc731d909aefe9c8888f737`. Verify the exact release inputs again before distribution. The shortcuts, Windows registry, upgrade, PATH repair and uninstall gates above remain open.
+
+## Guarded live runner and local fixtures
+
+`04b91cb` and `d8576c3` add two explicitly separate [installer checks](../../WINDOWS_RELEASE.md#verify-installation-and-removal). Both require a disposable Windows account. With the additional PATH selection enabled, the pre-install probe calculates the expected UTF-16 digest before any installer execution. It never returns the PATH text. The default check expects no change. The [task selection](https://jrsoftware.org/inno-setup/documentation/topic_setupcmdline.htm) and [registry type behaviour](https://jrsoftware.org/inno-setup/documentation/topic_isxfunc_regwritestringvalue.htm) follow the Inno documentation.
+
+Nine local test groups exercised the runner using inert files, synthetic observations and a PowerShell calculation with in-memory keys. They covered absent, empty, Unicode and unexpanded entries, duplicate or wrong ownership, payload and shortcut mismatches, preservation of an unrelated file, and exact recovery. The new opt-in tests failed twice on the prior runner. The revised tests passed. No live registry, Windows Script Host or Windows installer execution was part of this local run. CI still needs a disposable Windows profile with real installer records and the separately listed edge cases.
