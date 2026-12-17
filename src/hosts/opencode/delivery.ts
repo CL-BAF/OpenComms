@@ -6,6 +6,7 @@
 import { unwatchFile, watchFile, type Stats } from "node:fs"
 import { LEGACY_HOST_ID, type Channel, type Member, type MessageEnvelope, type State } from "../../core/types.js"
 import { ownsAttempt } from "../../core/delivery-lease.js"
+import { matchesLiveWorktree } from "../../core/project-path.js"
 import { processIsGone } from "../../core/project-lock.js"
 import {
   commitDelivery,
@@ -80,7 +81,7 @@ export function linkedRoutes(state: State, id: string, scope?: DeliveryControlle
     if (members.length !== 1 || !linkedEndpoint(member, id)) return []
     if (
       scope &&
-      (channel.worktree !== scope.worktree ||
+      (!matchesLiveWorktree(scope.worktree, channel.worktree) ||
         (channel.project_id !== scope.projectId && !isSentinelProjectId(channel.project_id)))
     )
       return []

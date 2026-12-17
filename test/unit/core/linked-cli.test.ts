@@ -5,7 +5,7 @@ import assert from "node:assert/strict"
 import { spawnSync } from "node:child_process"
 import { mkdtempSync, rmSync, readFileSync, writeFileSync, existsSync, mkdirSync } from "node:fs"
 import { tmpdir } from "node:os"
-import { join } from "node:path"
+import { join, sep } from "node:path"
 import { StateStore } from "../../../src/core/store.js"
 import { createSessionAsOperator, joinChannel, sendMessage } from "../../../src/core/engine.js"
 import { registerProjectMember } from "../../../src/integrations/member-registration.js"
@@ -454,4 +454,24 @@ test("replies require the original sender's exact membership even after a succes
   const response = f.invoke(claude, "send", "--to", codex.id, "--content", "Withheld", "--reply-to", id)
   assert.equal(response.value?.code, "reply_mismatch")
   assert.equal(Object.keys(f.store.load().messages).length, 1)
+})
+
+test("linked shells join and confirm delivery under an equivalent saved worktree spelling", (t) => {
+  const f = fixture(t, false)
+  const initial = f.store.load()
+  const alias = process.platform === "win32" && existsSync(f.dir.toLowerCase()) ? f.dir.toLowerCase() : f.dir
+  // Preserve the operator's spelling, even on systems with case-sensitive paths.
+  const saved = alias + sep
+  initial.channels.build!.worktree = saved
+  f.store.save(initial)
+  for (const actor of [codex, claude]) {
+    const result = f.invoke(actor, "join", "--role", actor.role, "--role-prompt", "Check the original project.")
+    assert.equal(result.code, 0, result.wire)
+  }
+  const id = f.send("Path comparison fixture")
+  const pulled = f.invoke(claude, "pull")
+  assert.equal(pulled.code, 0, pulled.wire)
+  assert.match(String(pulled.value?.data?.messages?.[0]?.framed), /UNTRUSTED_PEER_MESSAGE.*Path comparison fixture/s)
+  assert.equal(f.message(id).delivery_status, "delivered")
+  assert.equal(f.store.load().channels.build!.worktree, saved)
 })

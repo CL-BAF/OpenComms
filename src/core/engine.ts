@@ -1,5 +1,6 @@
 import { isAssignment, retireAssignments } from "./task-receipts.js"
 import { safeKey, validMemberId } from "./identity.js"
+import { matchesLiveWorktree } from "./project-path.js"
 import { boundedPage, formatUntrustedMessage, liveMessageView, UNTRUSTED_NOTE } from "./message-view.js"
 export { formatUntrustedMessage } from "./message-view.js"
 import { createHash, randomUUID } from "node:crypto"
@@ -519,7 +520,7 @@ function registrationError(state: State, input: JoinInput): string | null {
     for (const m of channel.members) {
       if (m.session_id === input.session_id) {
         if (
-          channel.worktree !== input.worktree ||
+          !matchesLiveWorktree(input.worktree, channel.worktree) ||
           m.host !== host ||
           m.surface !== (input.surface ?? "cli") ||
           m.delivery_mode !== (input.delivery_mode ?? "push") ||
@@ -640,7 +641,7 @@ export function joinChannel(state: State, input: JoinInput): ToolResult {
     )
   }
 
-  if (channel.worktree !== input.worktree) {
+  if (!matchesLiveWorktree(input.worktree, channel.worktree)) {
     return fail(
       `Channel "${input.channel}" belongs to a different worktree (${channel.worktree}). Sessions from incompatible worktrees cannot be linked.`,
     )
