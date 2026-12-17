@@ -1,4 +1,5 @@
 /** Opt-in scheduling on the existing task journal and operator queue. No host launches or host I/O. */
+import { taskCapacityIssue } from "./journal-limits.js"
 import { createHash, randomBytes } from "node:crypto"
 import { resolve } from "node:path"
 import type { ApiResult, OrchestratorApiDeps } from "./api.js"
@@ -12,7 +13,6 @@ import {
 import { managedAgentIssue, managedRevision } from "./runtime.js"
 import { managedCapabilities, requiredCapabilityIssue } from "./managed-capabilities.js"
 import {
-  MAX_TASKS,
   MAX_TASK_REASSIGNMENTS,
   journalTasks,
   publishedInitial,
@@ -861,8 +861,8 @@ function schedulerStatus(view: ReturnType<typeof inspect>) {
   const base = { ...view, ready: [], blocked: [] }
   if (fits(base, view.ready, view.blocked)) return pass("Scheduler status.", view)
   const workers = new Map(view.workers.map((worker, index) => [worker.agent_id, index]))
-  const compact = (row: QueueEntry) => {
-    const title = preview(row.title, 128)
+  const compact = (row: QueueEntry, dense: boolean) => {
+    const title = preview(row.title, dense ? 32 : 128)
     const entry = title === row.title ? row : { ...row, title, title_preview: true }
     if (row.reason?.startsWith(awaitingDependencies)) {
       const ids = row.reason.slice(awaitingDependencies.length).split(", ")
@@ -874,21 +874,26 @@ function schedulerStatus(view: ReturnType<typeof inspect>) {
         }
     }
     const total = row.eligible_agents.length
-    if (!row.manual_agents?.length || total <= 4) return entry
+    const shown = dense ? 1 : 4
+    if (total <= shown) return entry
     return {
       ...entry,
-      eligible_agents: row.eligible_agents.slice(0, 4),
+      eligible_agents: row.eligible_agents.slice(0, shown),
       eligible_agents_total: total,
       eligible_agents_preview: true,
       eligible_agent_order: row.eligible_agents.map((id) => workers.get(id)!),
-      reason: total + " eligible workers (first 4 listed)",
+      reason: total + " eligible workers (first " + shown + " listed)",
     }
   }
-  const ready = view.ready.map(compact),
-    blocked = view.blocked.map(compact)
   const header = { ...base, compact: true }
-  if (!fits(header, ready, blocked)) return unavailable()
-  return pass("Scheduler status with previews.", { ...header, ready, blocked })
+  // Closed failures still appear in blocked. In a full extended journal,
+  // tighten labels and the automatic preview before dropping any choices.
+  for (const dense of [false, true]) {
+    const ready = view.ready.map((row) => compact(row, dense))
+    const blocked = view.blocked.map((row) => compact(row, dense))
+    if (fits(header, ready, blocked)) return pass("Scheduler status with previews.", { ...header, ready, blocked })
+  }
+  return unavailable()
 }
 
 function workflowList(tasks: TaskRecord[]) {
@@ -969,8 +974,8 @@ export function createScheduler(deps: SchedulerDeps) {
         const sizeIssue = dispatchSizeIssue(taskDispatchContent(task))
         if (sizeIssue) return fail(sizeIssue)
       }
-      if (state.tasks.length + tasks.length > MAX_TASKS)
-        return fail("The task limit would be exceeded. Preserve existing history before creating further work.")
+      const capacityIssue = taskCapacityIssue(state.tasks, state.journal_capacity, tasks.length)
+      if (capacityIssue) return fail(capacityIssue)
       state.tasks.push(...tasks)
       const cycles = cycleBlockedTasks(state.tasks)
       if (tasks.some((task) => cycles.has(task.task_id))) return fail("A dependency cycle prevents this plan.")

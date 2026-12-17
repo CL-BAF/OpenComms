@@ -14,14 +14,13 @@ import { withProjectLock, LOCK_TIMEOUT_MS, LOCK_STALE_MS } from "../core/project
 import { randomBytes, createHash } from "node:crypto"
 import {
   TASK_SCHEMA_VERSION,
-  MAX_TASKS,
-  MAX_CONTEXT_RECORDS,
   validTask,
   validContext,
   validContextHistory,
   type TaskRecord,
   type ProjectContextRecord,
 } from "./tasks.js"
+import { EXTENDED_JOURNAL, taskLimit, contextLimit, availableSlots, type JournalCapacity } from "./journal-limits.js"
 import { validWorkflowGraph } from "./workflows.js"
 import {
   TEAM_TEMPLATE_SCHEMA_VERSION,
@@ -206,6 +205,7 @@ export interface OrchestratorState {
   trust: TrustState
   /** Additive versioned extension of the existing orchestration store. */
   task_schema_version: number
+  journal_capacity?: JournalCapacity
   tasks: TaskRecord[]
   scheduler?: SchedulerSettings
   project_context: ProjectContextRecord[]
@@ -447,17 +447,23 @@ export function validateOrchestratorState(
     return { ok: false, reason: "team_templates has invalid shape" }
   if (taskVersion !== undefined && taskVersion !== TASK_SCHEMA_VERSION)
     return { ok: false, reason: "task_schema_version mismatch" }
+  const capacity = parsed.journal_capacity
+  if (capacity !== undefined && (capacity !== EXTENDED_JOURNAL || taskVersion !== TASK_SCHEMA_VERSION))
+    return { ok: false, reason: "invalid journal capacity version" }
   if (parsed.scheduler !== undefined && !validSchedulerSettings(parsed.scheduler))
     return { ok: false, reason: "scheduler has invalid settings" }
   if (
     parsed["tasks"] !== undefined &&
-    (!Array.isArray(parsed["tasks"]) || parsed["tasks"].length > MAX_TASKS || !parsed["tasks"].every(validTask))
+    (!Array.isArray(parsed["tasks"]) ||
+      parsed["tasks"].length > taskLimit(capacity) ||
+      !parsed["tasks"].every(validTask) ||
+      availableSlots(parsed["tasks"], capacity) < 0)
   )
     return { ok: false, reason: "tasks has invalid shape" }
   if (
     parsed["project_context"] !== undefined &&
     (!Array.isArray(parsed["project_context"]) ||
-      parsed["project_context"].length > MAX_CONTEXT_RECORDS ||
+      parsed["project_context"].length > contextLimit(capacity) ||
       !parsed["project_context"].every(validContext))
   )
     return { ok: false, reason: "project_context has invalid shape" }

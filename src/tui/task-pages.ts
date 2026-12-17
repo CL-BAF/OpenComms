@@ -2,7 +2,7 @@
  * Never render or authorize changes from a partially fetched snapshot. */
 import { createHash } from "node:crypto"
 import type { ApiResult } from "../orchestrator/api.js"
-import { MAX_TASKS } from "../orchestrator/tasks.js"
+import { MAX_RETAINED_TASKS } from "../orchestrator/tasks.js"
 import type { Call, Fields } from "./backend.js"
 
 const digest = (v: unknown): v is string => typeof v === "string" && /^[a-f0-9]{64}$/.test(v)
@@ -34,7 +34,7 @@ async function board(call: Call, query: string): Promise<ApiResult> {
       typeof page.total !== "number" ||
       !Number.isSafeInteger(page.total) ||
       page.total < 0 ||
-      page.total > MAX_TASKS ||
+      page.total > MAX_RETAINED_TASKS ||
       (snapshot !== undefined && (snapshot !== page.snapshot || total !== page.total))
     )
       return incomplete()

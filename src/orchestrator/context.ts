@@ -4,14 +4,15 @@ import { handoverRecipient } from "../core/engine.js"
 import { sameWorktree } from "../core/project-path.js"
 import type { ApiResult, OrchestratorApiDeps } from "./api.js"
 import type { OrchestratorState } from "./state.js"
+import { contextLimit } from "./journal-limits.js"
 import {
-  MAX_CONTEXT_RECORDS,
+  MAX_RETAINED_CONTEXT,
   contextId,
   contextKey,
   contextLabel,
   contextTaskId,
   newContextId,
-  taskViews,
+  readTasks,
   validContext,
   validContextHistory,
   type ProjectContextRecord as Context,
@@ -101,8 +102,12 @@ export function appendContext(state: OrchestratorState, body: Record<string, unk
   const existing = entry.operation_digest && records.find((r) => r.operation_digest === entry.operation_digest)
   if (existing && comparable(existing) !== comparable(entry))
     return invalid("This context operation already recorded different content.")
-  if (!existing && records.length >= MAX_CONTEXT_RECORDS)
-    return invalid("Project context limit reached. Preserve the existing history.")
+  if (!existing && records.length >= contextLimit(state.journal_capacity))
+    return invalid(
+      state.journal_capacity
+        ? "Project context limit reached. Keep additional notes in a private project file."
+        : "Project context limit reached. Run opencomms capacity to inspect options for retaining more history.",
+    )
   if (!validContextHistory(existing ? records : [...records, entry], state.tasks ?? []))
     return invalid(
       "Verify the recorded task and prior context IDs. Supersession requires the same kind and task scope. Related records must be project-wide or in the same task.",
@@ -154,7 +159,7 @@ function queryFor(filters: Record<string, unknown>, compact: boolean) {
   )
     return null
   const limit = integer(filters.limit, compact ? 12 : 50, 1, 100)
-  const offset = integer(filters.offset, 0, 0, MAX_CONTEXT_RECORDS)
+  const offset = integer(filters.offset, 0, 0, MAX_RETAINED_CONTEXT)
   const history = boolean(filters.include_history, !compact || !!filters.id)
   if (limit === null || offset === null || history === null) return null
   const terms = [...new Set(contextKey(raw).split(" ").filter(Boolean))]
@@ -463,11 +468,7 @@ export function browseContext(
   if (engine?.recovery_required) return invalid("Inspect and recover the channel state before requesting a handoff.")
   const access = scope !== undefined ? memberTaskAccess(scope, engine!, deps.projectDir) : null
   if (access && !access.hasAccess) return invalid("Context reads require a current pinned channel member.")
-  const tasks = (
-    engine
-      ? taskViews(state.tasks ?? [], engine.messages, state.agents, state.local_node_id, engine)
-      : (state.tasks ?? [])
-  ).filter((task) => !access || access.owns(task))
+  const tasks = (engine ? readTasks(state, engine) : (state.tasks ?? [])).filter((task) => !access || access.owns(task))
   const visible = new Set(tasks.map((t) => t.task_id))
   const selected = select(
     records.filter((r) => !r.task_id || visible.has(r.task_id)),

@@ -9,8 +9,10 @@ import { managedRevision } from "./runtime.js"
 import type { AgentRecord, OrchestratorState } from "./state.js"
 import { validWorkflowStage, type WorkflowStage } from "./workflows.js"
 
+import { MAX_TASK_REASSIGNMENTS } from "../core/task-limits.js"
+import { availableSlots, type JournalCapacity } from "./journal-limits.js"
+
 export const TASK_SCHEMA_VERSION = 1
-import { MAX_TASKS, MAX_TASK_REASSIGNMENTS } from "../core/task-limits.js"
 export {
   MAX_TASKS,
   MAX_CONTEXT_RECORDS,
@@ -1269,7 +1271,23 @@ function projectRetired(task: TaskRecord, engine: TaskEngineSnapshot) {
  * the exact staged record, including its digest and prior ownership, until
  * the operator decision is committed. Never persist a read projection. */
 export function journalTasks(state: OrchestratorState, engine: TaskEngineSnapshot): TaskRecord[] {
-  return taskViews(state.tasks ?? [], engine.messages, state.agents, state.local_node_id, engine, "journal")
+  return materialize(state, engine, "journal")
+}
+
+export function readTasks(state: OrchestratorState, engine: TaskEngineSnapshot): TaskRecord[] {
+  return materialize(state, engine, "read")
+}
+
+function materialize(state: OrchestratorState, engine: TaskEngineSnapshot, projection: "journal" | "read") {
+  return taskViews(
+    state.tasks ?? [],
+    engine.messages,
+    state.agents,
+    state.local_node_id,
+    engine,
+    projection,
+    state.journal_capacity,
+  )
 }
 
 /** A materialized task response must not publish a private journal proof. */
@@ -1288,6 +1306,7 @@ export function taskViews(
   localNodeId?: string,
   engine?: TaskEngineSnapshot,
   projection: "read" | "journal" = "read",
+  capacity?: JournalCapacity,
 ): TaskRecord[] {
   const tasks = stored.map((t) => structuredClone(t))
   const mismatched = new Set<string>()
@@ -1301,6 +1320,7 @@ export function taskViews(
     } else if (engine) projectRetired(task, engine)
   }
   const byId = new Map(tasks.map((t) => [t.task_id, t]))
+  let slots = availableSlots(tasks, capacity)
   const envelopes = Object.values(messages)
   const byCorrelation = new Map<string, TaskMessage[]>()
   for (const msg of envelopes) {
@@ -1322,7 +1342,7 @@ export function taskViews(
     const recorded = task?.message_id === msg.message_id && msg.sender_session_id === "operator"
     if (!trustedOperator && !legacyOperator && !recorded) continue
     if (!task) {
-      if (tasks.length >= MAX_TASKS) continue
+      if (slots <= 0) continue
       const owners = agents.filter((a) => (a.member_id ?? a.host_session_id) === msg.recipient_session_id)
       if (owners.length !== 1) continue
       const owner = owners[0]!.id
@@ -1360,6 +1380,7 @@ export function taskViews(
         legacy: true,
       }
       tasks.push(task)
+      slots--
       byId.set(taskId, task)
     }
     if (projection === "journal" && task.reassignments?.some((r) => r.checkpoint)) continue

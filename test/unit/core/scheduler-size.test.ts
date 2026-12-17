@@ -10,7 +10,7 @@ import { MAX_MEMBERS_CEILING, type State } from "../../../src/core/types.js"
 import { OrchestratorApi, type ApiResult } from "../../../src/orchestrator/api.js"
 import { BRIDGE_MAX_LINE_BYTES, runBridge, type BridgeDeps } from "../../../src/orchestrator/bridge.js"
 import { emptyOrchestratorState, validateOrchestratorState, type AgentRecord } from "../../../src/orchestrator/state.js"
-import { MAX_TASKS, type TaskRecord } from "../../../src/orchestrator/tasks.js"
+import { MAX_RETAINED_TASKS, MAX_TASKS, type TaskRecord } from "../../../src/orchestrator/tasks.js"
 import { fixtureSchedulerController } from "./scheduler-fixture.js"
 
 function data<T = unknown>(result: ApiResult): T {
@@ -134,8 +134,9 @@ async function project(count: number, description = longTitle) {
   data(await api.scheduler.configure({ enabled: true, concurrency: 1 }))
   data(await api.scheduler.createWorkflow({ channel: scope.channel, description, template: "plan", stages: ["Plan"] }))
   const base = journal.tasks[0]!
-  function expand(change?: (task: TaskRecord, n: number) => void) {
-    journal.tasks = Array.from({ length: MAX_TASKS }, (_, n) => {
+  function expand(change?: (task: TaskRecord, n: number) => void, retained = false) {
+    if (retained) journal.journal_capacity = "extended_v1"
+    journal.tasks = Array.from({ length: retained ? MAX_RETAINED_TASKS : MAX_TASKS }, (_, n) => {
       const task = structuredClone(base)
       task.task_id = taskId(n)
       task.workflow!.workflow_id = "wf_" + hex(n)
@@ -267,4 +268,39 @@ test("oversized workflow descriptions are explicit previews with intact stage li
     }
   }
   assert.equal(snapshot().tasks.at(-1)?.body, body)
+})
+
+test("retained failures fit beside a full ready queue without dropping manual choices or masking failed work", async () => {
+  const { api, expand } = await project(MAX_MEMBERS_CEILING)
+  const choice = (await read<Status>(api, "scheduler_status")).ready[0]!
+  expand((task, i) => {
+    if (i < MAX_TASKS) return
+    task.execution_state = "failed"
+    task.blocker = "Prior execution failed."
+    task.dispatch_state = "failed"
+  }, true)
+  const status = await read<Status>(api, "scheduler_status")
+  assert.equal(status.ready.length, MAX_TASKS)
+  assert.equal(status.blocked.length, MAX_RETAINED_TASKS - MAX_TASKS)
+  for (const row of status.ready) {
+    assert.deepEqual(row.manual_agents, choice.manual_agents)
+    assert.deepEqual(
+      row.eligible_agent_order!.map((i) => status.workers[i]!.agent_id),
+      choice.eligible_agents,
+    )
+  }
+  assert.ok(status.blocked.every((row) => row.reason?.includes("failed")))
+})
+
+test("extended workflow history preserves names, IDs and all stage references in the real bridge", async () => {
+  const { api, expand } = await project(2, "x".repeat(5000))
+  const name = "試".repeat(100)
+  expand((task) => {
+    task.workflow!.name = name
+    task.execution_state = "cancelled"
+  }, true)
+  const view = await read<Workflows>(api, "workflows_list")
+  assert.equal(view.workflows.length, MAX_RETAINED_TASKS)
+  assert.equal(new Set(view.workflows.map((w) => w.stages[0]!.task_id)).size, MAX_RETAINED_TASKS)
+  assert.ok(view.workflows.every((w) => w.stages[0]!.name === name && w.description_preview === true))
 })

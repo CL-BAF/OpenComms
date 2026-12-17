@@ -35,6 +35,7 @@ import {
 import { createOpencodeRuntime, parseModel, resolveOpencodeBinary } from "./runtimes/opencode.js"
 import { createCodexRuntime, type CodexRuntime } from "./runtimes/codex.js"
 import { identifier as codexIdentifier } from "./runtimes/codex-transport.js"
+import { taskCapacityIssue } from "./journal-limits.js"
 import { assignmentIssue, createScheduler, type SchedulerController } from "./scheduling.js"
 import { appendContext, browseContext, memberTaskAccess, type ContextScope } from "./context.js"
 import { createAcpRuntime } from "./runtimes/acp.js"
@@ -45,7 +46,7 @@ import { handoffRecovery, reconcileTask } from "./task-recovery.js"
 import { managedCapabilities, requiredCapabilityIssue } from "./managed-capabilities.js"
 import { NodeCertificateAuthority, fingerprintForPublicKeyPem } from "./node-ca.js"
 import {
-  taskViews,
+  readTasks,
   publicTask,
   journalTasks,
   taskRecipient,
@@ -67,7 +68,6 @@ import {
   ownershipConflicts,
   parseOwnership,
   stringList,
-  MAX_TASKS,
   MAX_TASK_REASSIGNMENTS,
   type TaskRecord,
   type TaskReassignment,
@@ -1685,13 +1685,7 @@ export class OrchestratorApi {
       if (state.tasks?.some((t) => t.reassignments?.some((r) => r.request_id === requestId)))
         return fail("request_id was already used for a task handoff; use a distinct assignment operation id.")
       const channelState = this.deps.loadChannelEngineState()
-      const previous = taskViews(
-        state.tasks ?? [],
-        channelState.messages,
-        state.agents,
-        state.local_node_id,
-        channelState,
-      ).find((t) => t.request_id === requestId)
+      const previous = readTasks(state, channelState).find((t) => t.request_id === requestId)
       if (previous) {
         if (!sameAssignment(previous)) return fail("request_id was already used for a different assignment.")
         if (previous.dispatch_state === "dispatching")
@@ -1757,11 +1751,7 @@ export class OrchestratorApi {
       if (requestId !== null && fresh.tasks.some((t) => t.reassignments?.some((r) => r.request_id === requestId)))
         return fail("request_id was already used for a task handoff; use a distinct assignment operation id.")
       const previous =
-        requestId === null
-          ? undefined
-          : taskViews(fresh.tasks, channelState.messages, fresh.agents, fresh.local_node_id, channelState).find(
-              (t) => t.request_id === requestId,
-            )
+        requestId === null ? undefined : readTasks(fresh, channelState).find((t) => t.request_id === requestId)
       if (previous) {
         if (!sameAssignment(previous)) return fail("request_id was already used for a different assignment.")
         if (previous.dispatch_state === "dispatching")
@@ -1777,8 +1767,8 @@ export class OrchestratorApi {
         })
       }
       if (this.halted(fresh)) return stopped()
-      if (fresh.tasks.length >= MAX_TASKS)
-        return fail(`Task limit reached (${MAX_TASKS}); retain existing task evidence before creating further work.`)
+      const capacityIssue = taskCapacityIssue(fresh.tasks, fresh.journal_capacity, 1)
+      if (capacityIssue) return fail(capacityIssue)
       const currentAgent = fresh.agents.find((a) => a.id === agentId)
       if (
         !currentAgent ||
@@ -1878,7 +1868,7 @@ export class OrchestratorApi {
         )
         .map((t) => t.task_id),
     )
-    const views = taskViews(state.tasks ?? [], engineState.messages, state.agents, state.local_node_id, engineState)
+    const views = readTasks(state, engineState)
     const constraints = indexTaskConstraints(views)
     const project = (t: TaskRecord, preview?: BoardConflicts) => ({
       ...t,
@@ -2053,10 +2043,6 @@ export class OrchestratorApi {
       if (containsCredential(body, state.trust.owner_confirm_token))
         return fail("Remove the owner credential from this task report.")
       state.tasks = journalTasks(state, engine)
-      if (state.tasks.length > MAX_TASKS)
-        return fail(
-          `Task limit reached (${MAX_TASKS}); existing task evidence is retained, but additional legacy records cannot be persisted.`,
-        )
       const task = state.tasks.find((t) => t.task_id === taskId)
       if (!task) return fail(`Unknown task "${taskId}".`)
       if (task.dispatch_checkpoint)
@@ -2146,10 +2132,6 @@ export class OrchestratorApi {
       if (containsCredential(body, state.trust.owner_confirm_token))
         return fail("Remove the owner credential from this task handoff.")
       state.tasks = journalTasks(state, engine)
-      if (state.tasks.length > MAX_TASKS)
-        return fail(
-          `Task limit reached (${MAX_TASKS}); retain existing history before persisting additional legacy tasks.`,
-        )
       const task = state.tasks.find((t) => t.task_id === taskId)
       if (!task) return fail(`Unknown task "${taskId}".`)
       for (const existing of state.tasks) {

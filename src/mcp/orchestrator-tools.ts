@@ -6,7 +6,7 @@
 
 import type { OrchestratorApi, ApiResult } from "../orchestrator/api.js"
 import { MAX_REPLY_BYTES, type McpToolDef, type ToolPayload } from "./server.js"
-import { MAX_TASKS, type TaskRecord } from "../orchestrator/tasks.js"
+import { MAX_RETAINED_TASKS, MAX_RETAINED_CONTEXT, type TaskRecord } from "../orchestrator/tasks.js"
 import { committedTaskForMember, type ContextScope } from "../orchestrator/context.js"
 
 export interface OrchestratorToolDeps {
@@ -48,7 +48,7 @@ function listTasks(api: OrchestratorApi, args: Record<string, unknown>, identity
       (typeof offset !== "number" ||
         !Number.isSafeInteger(offset) ||
         offset < 1 ||
-        offset >= MAX_TASKS ||
+        offset >= MAX_RETAINED_TASKS ||
         typeof snapshot !== "string" ||
         !/^[a-f0-9]{64}$/.test(snapshot)))
   )
@@ -87,7 +87,7 @@ const contextInput = {
     tag: { type: "string", maxLength: 32 },
     decision_key: { type: "string", maxLength: 100 },
     include_history: { type: "boolean" },
-    offset: { type: "integer", minimum: 0, maximum: 500 },
+    offset: { type: "integer", minimum: 0, maximum: MAX_RETAINED_CONTEXT },
     limit: { type: "integer", minimum: 1, maximum: 100 },
   },
 } as const
@@ -126,7 +126,7 @@ export function orchestratorTools(
       type: "object",
       properties: {
         view: { type: "string", enum: ["board"] },
-        offset: { type: "integer", minimum: 1, maximum: MAX_TASKS - 1 },
+        offset: { type: "integer", minimum: 1, maximum: MAX_RETAINED_TASKS - 1 },
         snapshot: { type: "string", pattern: "^[a-f0-9]{64}$" },
       },
     },

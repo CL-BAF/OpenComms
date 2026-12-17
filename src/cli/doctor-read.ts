@@ -115,6 +115,11 @@ function capacityCheck(capacity: OrchestrationCapacity | null): DoctorCheck {
   const slots = (n: number) => n + (n === 1 ? " slot left" : " slots left")
   const detail = [
     `Stored tasks ${tasks.used}/${tasks.limit} including closed tasks (${slots(tasks.remaining)}).`,
+    ...(capacity.work
+      ? [
+          `Open work ${capacity.work.used}/${capacity.work.limit} (${slots(capacity.work.remaining)}). Extended history enabled.`,
+        ]
+      : []),
     `Context ${context.used}/${context.limit} including ${context.superseded} superseded (${slots(context.remaining)}).`,
     `Journal ${bytes.used}/${bytes.limit} bytes (${bytes.remaining} left).`,
     ...warnings,
