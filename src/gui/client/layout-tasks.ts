@@ -291,6 +291,15 @@ export const TASK_STYLES = String.raw`
 .task-detail .panel p {
   margin: 8px 0;
 }
+#taskHistory {
+  scroll-margin-top: calc(var(--bar) + 12px);
+}
+.history-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin: 12px 0;
+}
 .task-detail .panel .context {
   white-space: pre-wrap;
   overflow-wrap: anywhere;

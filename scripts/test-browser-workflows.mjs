@@ -1,6 +1,7 @@
 /** Real Chrome + real persisted backend. Native mode emulates Tauri transport, not a packaged WebView. */
 import assert from "node:assert/strict"
 import { reviewRounds } from "./browser-review-rounds.mjs"
+import { retainedHistory } from "./browser-task-history.mjs"
 import { spawnSync } from "node:child_process"
 import { existsSync, readFileSync, mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
@@ -347,9 +348,14 @@ async function messageReceipts(page, store, channel, sessions, prefix) {
         const original = api
         api = async (path, options) =>
           path.includes("/messages?") ? { ok: false, message: "Fixture history unavailable" } : original(path, options)
-        window.restoreHistory = () => {
+        // Keep the fault installed through any automatic refresh. The
+        // operator's real click restores the reader before its handler runs.
+        const release = (event) => {
+          if (!event.target.closest("#sendReload")) return
+          document.removeEventListener("click", release, true)
           api = original
         }
+        document.addEventListener("click", release, true)
         return {
           ...receipt,
           data: { ...receipt.data, recipients: receipt.data.recipients.map((r, i) => (i ? r : "wrong-member")) },
@@ -396,12 +402,37 @@ async function messageReceipts(page, store, channel, sessions, prefix) {
     if (mode === "mismatch") {
       await page.locator("#historyRows").filter({ hasText: "Fixture history unavailable" }).waitFor()
       assert.equal(await review.isVisible(), false)
-      await page.evaluate(() => {
-        window.restoreHistory()
-        delete window.restoreHistory
-      })
       await page.locator("#sendReload").click()
       await review.waitFor()
+      // An earlier successful read must not license a decision against an
+      // unavailable or filtered timeline after a new render.
+      await page.evaluate(async () => {
+        while (refreshQueued) await new Promise((resolve) => setTimeout(resolve, 20))
+        const original = api
+        api = async (path, options) =>
+          path.includes("/messages?") ? { ok: false, message: "History interrupted again" } : original(path, options)
+        window.restoreHistory = () => {
+          api = original
+        }
+        await refreshCurrent(true)
+      })
+      await page.locator("#historyRows").filter({ hasText: "History interrupted again" }).waitFor()
+      assert.equal(await review.isVisible(), false, "Only current unfiltered history allows review")
+      assert.equal(await page.locator("#sendReload").isVisible(), true)
+      await page.evaluate(async () => {
+        window.restoreHistory()
+        delete window.restoreHistory
+        while (refreshQueued) await new Promise((resolve) => setTimeout(resolve, 20))
+        await refreshCurrent(true)
+      })
+      await review.waitFor()
+      await page.locator("#messageQuery").fill("fixture no such correlation")
+      await page.locator("#messageQuery").press("Enter")
+      await page.locator("#clearSearch").waitFor()
+      assert.equal(await review.isVisible(), false, "Filtered messages do not prove the current unfiltered history")
+      await page.locator("#sendReload").click()
+      await review.waitFor()
+      assert.equal(await page.locator("#messageQuery").inputValue(), "")
     }
     await open()
     await review.waitFor()
@@ -2356,6 +2387,7 @@ try {
     await permissionWorkflow(page, fixture, prefix)
     await planningBoardWorkflow(page, store, orchestrator, channel, prefix, assigned)
     await handoffWorkflow(page, store, orchestrator, channel, prefix, fixture, completed)
+    await retainedHistory(page, orchestrator, newTaskId(), completed, prefix)
     await orchestrator.withLock(() => {
       const state = orchestrator.load()
       for (let i = 0; i < 130; i++)
@@ -2527,6 +2559,8 @@ try {
         "confirm an exact queued replacement while preserving delivery state",
         "recovery preview, required confirmation, cancellation and narrow layout",
         "paginated multi-megabyte multilingual evidence read",
+        "bounded execution history over byte pages, retained and pruned counts, keyboard navigation and narrow layout",
+        "stale or malformed history clears actions, deliberate reload and late reply isolation",
         "digest mismatch in a valid task fragment fails closed",
         "stale policy edits cannot undo another operator pause",
         "enable paused scheduling without dispatch",

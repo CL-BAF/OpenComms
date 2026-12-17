@@ -242,7 +242,10 @@ async function run(browser, native) {
     assert.ok((await panel.innerText()).includes(head))
     assert.doesNotMatch(await panel.innerText(), /Private/)
     await panel.locator('[data-task-ref="' + taskId + '"]').click()
+    // Back is usable during a pending read. Wait for the task itself to
+    // render before verifying that this worktree opened its linked record.
     await page.locator("#taskBack").waitFor()
+    await page.locator("#taskHistory").waitFor()
     assert.match(await page.locator("#view").innerText(), /Review the shared path/)
     assert.deepEqual(proof(), before)
     // Simulate an invalid local task journal only in this disposable fixture.

@@ -217,6 +217,7 @@ function busy() {
   return !!(
     $("#modalForm") ||
     $("#accessDialog") ||
+    $("#taskHistoryPending,#taskHistoryUnavailable") ||
     pendingWrites.size ||
     focused?.closest("#view input,#view select,#view textarea") ||
     (focused?.matches("#view :focus-visible") && !focusKey(focused)) ||
@@ -242,7 +243,7 @@ async function display(route, manual) {
   }
   const token = viewToken
   try {
-    if (taskDetailId && route === "tasks") await openTaskDetail(taskDetailId)
+    if (taskDetailId && route === "tasks") await openTaskDetail(taskDetailId, undefined, true)
     else if (app.detail && route === "sessions") await openDetail(app.detail)
     else await views[route]()
   } catch (error) {

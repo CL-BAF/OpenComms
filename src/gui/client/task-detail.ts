@@ -44,13 +44,20 @@ function copyRef(ref) {
     "</button></div>"
   )
 }
-function priorProof(entry) {
+function priorProof(entry, snapshot) {
   const rows = entry.superseded_evidence || [],
     refs = entry.superseded_artifacts || [],
     criteria = entry.superseded_criteria || []
   if (!(rows.length + refs.length + criteria.length)) return ""
+  // Refresh only restores expanded sections and focus on the exact same
+  // retained evidence. A restored record may reuse an earlier revision.
+  const key = "proof-" + snapshot + "-" + entry.revision
   return (
-    '<details class="prior-proof"><summary>Previous evidence and scope</summary>' +
+    '<details class="prior-proof" id="' +
+    key +
+    '"><summary id="' +
+    key +
+    '-toggle">Previous evidence and scope</summary>' +
     (criteria.length
       ? "<p>Earlier criteria</p><ul>" + criteria.map((c) => "<li>" + esc(c) + "</li>").join("") + "</ul>"
       : "") +
@@ -74,8 +81,11 @@ function priorProof(entry) {
 }
 function taskHistory(t, data) {
   const records = []
+  const page = data.history_page,
+    older = !!page?.offset,
+    paged = older || !!page?.next_offset
   const resolution = t.dispatch_resolution
-  if (resolution && ["cancel_unpublished", "confirm_queued"].includes(resolution.decision))
+  if (!older && resolution && ["cancel_unpublished", "confirm_queued"].includes(resolution.decision))
     records.push({
       at: resolution.at,
       label:
@@ -85,10 +95,11 @@ function taskHistory(t, data) {
     })
   for (const r of t.history || [])
     records.push({
+      revision: r.revision,
       at: r.at,
       label: words(r.from) + " → " + words(r.to),
       copy: r.blocker || r.review?.summary || "",
-      prior: priorProof(r),
+      prior: priorProof(r, page.snapshot),
       by:
         (r.review ? r.review.reviewer + " · " + words(r.review.outcome) + " · " : "") +
         r.actor_id +
@@ -97,7 +108,7 @@ function taskHistory(t, data) {
         " · " +
         plural(r.evidence_count, "evidence item"),
     })
-  for (const h of t.reassignments || []) {
+  for (const h of older ? [] : t.reassignments || []) {
     if (h.resolution)
       records.push({
         at: h.resolution.at,
@@ -113,7 +124,7 @@ function taskHistory(t, data) {
       by: (h.from_owner || "Unknown") + " → " + h.to_owner + " · #" + h.to_channel,
     })
   }
-  for (const e of data.events || []) {
+  for (const e of older ? [] : data.events || []) {
     if (
       (e.type === "task_dispatch_recovered" && resolution && Math.abs(e.at - resolution.at) < 1000) ||
       (e.type === "task_handoff_recovered" &&
@@ -124,11 +135,41 @@ function taskHistory(t, data) {
       continue
     records.push({ at: e.at, label: words(e.type), by: [e.agent_id, "Event " + e.seq].filter(Boolean).join(" · ") })
   }
+  const total = page.total
+  const heading = paged
+    ? (t.history.length === 1
+        ? "Transition " + (page.offset + 1)
+        : "Transitions " + (page.offset + 1) + "–" + (page.offset + t.history.length)) +
+      " of " +
+      total +
+      " retained · newest first"
+    : plural(total, "retained transition")
+  const controls = paged
+    ? '<div class="history-actions">' +
+      (older ? '<button type="button" class="small" id="historyNewest">Newest transitions</button>' : "") +
+      (page.next_offset !== null
+        ? '<button type="button" class="small" id="historyOlder">Older transitions</button>'
+        : "") +
+      "</div>"
+    : ""
   return (
+    '<p class="secondary" id="historyRange" role="status" tabindex="-1">' +
+    esc(heading) +
+    "</p>" +
+    (t.history_omitted
+      ? '<p class="secondary">' + esc(plural(t.history_omitted, "older transition")) + " pruned from this journal.</p>"
+      : "") +
+    (older
+      ? '<p class="secondary">Older transitions only. Task actions still apply to the current revision ' +
+        t.revision +
+        ".</p>"
+      : "") +
+    controls +
     records
-      .sort((a, b) => b.at - a.at)
+      .sort((a, b) => (paged && (b.revision || 0) - (a.revision || 0)) || b.at - a.at)
       .map(
-        (r) =>
+        (r, i) =>
+          (paged && i === t.history.length ? "<h4>Latest activity</h4>" : "") +
           '<div class="digest-row"><div class="grow"><strong>' +
           esc(r.label) +
           '</strong><div class="secondary">' +
@@ -140,7 +181,13 @@ function taskHistory(t, data) {
           esc(stamp(r.at)) +
           "</time></div>",
       )
-      .join("") || '<p class="quiet">No retained changes.</p>'
+      .join("") +
+    (!records.length ? '<p class="quiet">No retained changes.</p>' : "") +
+    (!older && data.omitted_events
+      ? '<p class="secondary">' +
+        esc(plural(data.omitted_events, "older event")) +
+        " outside the recent activity list.</p>"
+      : "")
   )
 }
 function taskConversation(data) {
@@ -182,10 +229,33 @@ function taskConversation(data) {
       : "")
   )
 }
-async function readTaskDetail(id, token) {
-  const params = new URLSearchParams({ view: "detail" })
+async function readTaskDetail(id, token, history = { offset: 0 }) {
+  const params = new URLSearchParams({ view: "detail", history_offset: String(history.offset) })
+  if (history.offset) params.set("history_snapshot", history.snapshot)
+  const project = projectEpoch
   const decoder = new TextDecoder("utf-8", { fatal: true })
   const invalid = { ok: false, message: "Task response incomplete. Reopen the task or check the coordinator version." }
+  const complete = (data) => {
+    if (
+      data?.task?.task_id !== id ||
+      ["fragment", "offset", "next_offset", "snapshot", "total"].some((key) => key in data)
+    )
+      return invalid
+    // Each page must prove its place in the same task and retained range,
+    // including inline replies that need no byte cursor.
+    if (!validHistoryWindow(data, history.offset, history.snapshot)) return invalid
+    const omitted = data.task.history_omitted ?? 0
+    if (!Number.isSafeInteger(omitted) || omitted < 0 || omitted > data.task.revision) return invalid
+    if (
+      history.offset &&
+      (data.task.revision !== history.revision ||
+        data.history_page.total !== history.total ||
+        omitted !== history.omitted ||
+        data.task.history.at(-1).revision >= history.before)
+    )
+      return invalid
+    return { ok: true, data }
+  }
   let offset = 0,
     total = 0,
     snapshot = "",
@@ -193,9 +263,10 @@ async function readTaskDetail(id, token) {
     fragments = 0
   while (true) {
     const result = await api("/api/orchestrator/tasks/" + encodeURIComponent(id) + "?" + params)
-    if (token !== viewToken || !result.ok) return result
+    if (token !== viewToken || projectEpoch !== project || typeof result?.ok !== "boolean") return invalid
+    if (!result.ok) return result
     const page = result.data
-    if (!offset && page?.task?.task_id === id) return result
+    if (page && typeof page === "object" && "task" in page) return offset ? invalid : complete(page)
     if (
       typeof page?.fragment !== "string" ||
       !page.fragment.length ||
@@ -230,7 +301,7 @@ async function readTaskDetail(id, token) {
         const digest = Array.from(bytes, (n) => n.toString(16).padStart(2, "0")).join("")
         if (digest !== snapshot) return invalid
         const data = JSON.parse(decoder.decode(buffer))
-        return data?.task?.task_id === id ? { ok: true, data } : invalid
+        return complete(data)
       }
     } catch {
       return invalid
@@ -300,16 +371,42 @@ function recoverHandoff(view) {
     },
   )
 }
-async function openTaskDetail(id) {
+async function openTaskDetail(id, requested, refresh = false) {
+  const project = projectEpoch
+  const saved = refresh ? $("#taskHistory")?.historyCursor : null
+  const history = requested ?? (saved?.project === project && saved.id === id ? saved : undefined)
   taskDetailId = id
   const token = ++viewToken
-  const result = await readTaskDetail(id, token)
-  if (token !== viewToken || app.route !== "tasks" || taskDetailId !== id) return
   const back = '<button class="back" id="taskBack">' + icon("back") + "Task board</button>"
+  const leave = () => renderRoute("tasks")
+  if (!refresh || !$("#taskHistory")) {
+    $("#view").innerHTML =
+      back + '<p id="taskHistoryPending" role="status" class="loading">Reading task and execution history…</p>'
+    $("#taskBack").onclick = leave
+  }
+  const result = await readTaskDetail(id, token, history)
+  if (
+    token !== viewToken ||
+    projectEpoch !== project ||
+    app.route !== "tasks" ||
+    taskDetailId !== id ||
+    consoleLink.closed
+  )
+    return
+  const moveFocus = requested && !$("#modalForm") && !$("#accessDialog") && document.activeElement === document.body
   if (!result.ok) {
-    $("#view").innerHTML = back + unavailable("Task", result)
-    $("#taskBack").onclick = () => renderRoute("tasks")
-    wireRecovery(() => openTaskDetail(id))
+    const message =
+      result.code === "snapshot_changed"
+        ? "The task changed while reading its history. Load the newest transitions and review the current task before acting."
+        : result.message
+    $("#view").innerHTML = back + '<div id="taskHistoryUnavailable">' + unavailable("Task", { message }) + "</div>"
+    $("#taskBack").onclick = leave
+    const retry = $("#taskHistoryUnavailable [data-retry]")
+    retry.textContent = "Load newest transitions"
+    wireRecovery(() => {
+      if (retry.isConnected && projectEpoch === project && taskDetailId === id) openTaskDetail(id, { offset: 0 })
+    })
+    if (moveFocus) retry.focus()
     return
   }
   const data = result.data,
@@ -418,15 +515,42 @@ async function openTaskDetail(id) {
         "</div>"
       : '<p class="secondary">No review recorded for this round.</p>') +
     "</section>" +
-    '<section class="panel"><h3>Execution history</h3>' +
+    '<section class="panel" id="taskHistory" aria-labelledby="taskHistoryTitle"><h3 id="taskHistoryTitle">Execution history</h3>' +
     taskHistory(t, data) +
-    '<p class="secondary">Shows retained events and up to 64 recorded transitions.' +
-    (t.history_omitted ? " " + plural(t.history_omitted, "older transition") + " omitted." : "") +
-    (data.omitted_events ? " " + plural(data.omitted_events, "older event") + " omitted." : "") +
-    "</p></section></div></div>"
+    "</section></div></div>"
   $("#view").innerHTML = h
   wireJumps()
-  $("#taskBack").onclick = () => renderRoute("tasks")
+  $("#taskBack").onclick = leave
+  // Remember only cursor scalars on the current view. Closing, changing
+  // projects or submitting a task operation starts a fresh newest read.
+  const panel = $("#taskHistory")
+  if (history?.offset) panel.historyCursor = history
+  const navigate = (cursor) => () => {
+    if (
+      panel.isConnected &&
+      projectEpoch === project &&
+      taskDetailId === id &&
+      app.route === "tasks" &&
+      !$("#modalForm")
+    )
+      openTaskDetail(id, cursor)
+  }
+  if ($("#historyNewest")) $("#historyNewest").onclick = navigate({ offset: 0 })
+  if ($("#historyOlder"))
+    $("#historyOlder").onclick = navigate({
+      id,
+      project,
+      offset: data.history_page.next_offset,
+      snapshot: data.history_page.snapshot,
+      total: data.history_page.total,
+      revision: t.revision,
+      omitted: t.history_omitted ?? 0,
+      before: t.history[0].revision,
+    })
+  if (moveFocus) {
+    $("#historyRange").focus({ preventScroll: true })
+    panel.scrollIntoView({ block: "start" })
+  }
   if ($("#taskUpdate")) $("#taskUpdate").onclick = () => openTaskTransition(t, data.transitions, data.review_limit)
   $("#taskContext").onclick = () => openTaskContext(id)
   if ($("#taskReassign")) $("#taskReassign").onclick = () => openTaskReassign(t)

@@ -83,7 +83,12 @@ function reviewUnknownSend(id) {
       '<p class="secondary">This clears the local warning. It sends nothing and leaves delivery records unchanged.</p>',
     "Clear warning",
     (fd) => {
-      if (!fd.has("reviewed") || sendAttempts.get(id) !== attempt || $("#messageReceipt")?.dataset.channel !== id)
+      if (
+        !fd.has("reviewed") ||
+        !attempt.latest ||
+        sendAttempts.get(id) !== attempt ||
+        $("#messageReceipt")?.dataset.channel !== id
+      )
         return formError("Reopen the original channel and check the send before continuing.")
       sendAttempts.delete(id)
       closeModal()
@@ -347,6 +352,12 @@ async function wireTimeline(d, saved, token, same) {
   async function readPage(scroll = true) {
     const sequence = ++state.read
     const attempt = sendAttempts.get(d.id)
+    // A prior successful read does not describe the current timeline. Wait
+    // for a fresh unfiltered page before offering a decision on this send.
+    if (attempt?.latest) {
+      attempt.latest = false
+      showSendState(d.id)
+    }
     const params = new URLSearchParams({ channel_id: d.id, limit: "60" })
     if (state.search) params.set("search", state.search)
     if (state.pages.length) params.set("before_id", state.pages.at(-1))
@@ -447,7 +458,12 @@ async function wireTimeline(d, saved, token, same) {
   query.onsearch = () => {
     if (!query.value && state.search) search("")
   }
-  $("#sendReload").onclick = () => search("")
+  $("#sendReload").onclick = async (event) => {
+    const button = event.currentTarget
+    await search("")
+    if (button.isConnected && button.hidden && !$("#sendReview").hidden && document.activeElement === document.body)
+      $("#sendReview").focus()
+  }
   $("#sendReview").onclick = () => reviewUnknownSend(d.id)
   if (compose) {
     const body = $("#messageBody"),
