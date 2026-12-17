@@ -30,7 +30,7 @@ import { clean } from "./text.js"
 import { permissionView } from "../gui/permission-view.js"
 import { readTask } from "./task-pages.js"
 import { TaskReader } from "./task-reader.js"
-import { TaskEvidence, type RecordEdit } from "./task-evidence.js"
+import { TaskEvidence, type EvidenceCopy, type RecordEdit } from "./task-evidence.js"
 import { messageDraft, messageReview, reselectRecipients, sameChannel, type MessageDraft } from "./message-draft.js"
 import { lifecycleChoice, matchesLifecycleReceipt } from "../gui/lifecycle-receipt.js"
 import { matchesQueueReceipt } from "../gui/message-receipt.js"
@@ -40,9 +40,18 @@ import { matchesDeliveryReceipt, unresolved } from "./recovery.js"
 export type Modal =
   | { kind: "reader"; reader: TaskReader }
   | { kind: "evidence"; draft: TaskEvidence; discard?: boolean }
+  | { kind: "comparison"; discard?: boolean }
   | { kind: "commands"; input: string; index: number }
   | { kind: "search"; input: string }
-  | { kind: "form"; action: Action; field: number; values: string[]; cursor?: number; edit?: RecordEdit }
+  | {
+      kind: "form"
+      action: Action
+      field: number
+      values: string[]
+      cursor?: number
+      edit?: RecordEdit
+      discard?: boolean
+    }
   | {
       kind: "confirm"
       action: Action
@@ -83,6 +92,7 @@ const channelWrites = new Set([
   "delivery_resolve",
   "agent_link",
 ])
+const compareEvidence: Action = { key: "v", title: "View evidence draft copy" }
 const help = [
   "1–9   Select a view     Tab / Shift+Tab   Next / previous",
   "↑ ↓ or J K   Move     PgUp / PgDn   Page     Home / End   Jump",
@@ -91,6 +101,7 @@ const help = [
   "/   Search     F   Filters on Tasks and Activity     R   Refresh",
   "I   Inspect task records     O   Open a workflow stage",
   "E   Prepare evidence and request review for a running task",
+  "V   Compare a failed or unconfirmed draft on Tasks. D twice discards the copy.",
   "Draft · Tab section   ← → record   N add   E edit   U revert   Ctrl+S review",
   "Task reader · Tab / Shift+Tab sections   ← → records   ↑ ↓ scroll",
   "Activity · P pause or resume display   T trace IDs   E errors",
@@ -220,6 +231,7 @@ export class TuiController {
   private nextLeaseCheck = 0
   private settings?: ReturnType<typeof preferences>
   private preferenceError = ""
+  private retained?: EvidenceCopy
   constructor(
     private backend: Coordinator,
     private options: Partial<Preferences> = {},
@@ -243,7 +255,7 @@ export class TuiController {
   }
   get palette(): Action[] {
     const query = this.modal?.kind === "commands" ? this.modal.input.toLowerCase() : ""
-    return actions({
+    const options = actions({
       selection: this.selection,
       data: this.data,
       row: this.row,
@@ -253,7 +265,9 @@ export class TuiController {
       prefs: this.prefs,
       permissions: this.inspected && [...this.inspected.keys()],
       permitsAllow: this.inspected && [...this.inspected.values()].some((r) => permissionView(r, clean).allow),
-    }).filter((action) => action.title.toLowerCase().includes(query))
+    })
+    if (this.selection.view === "Tasks" && this.retained) options.unshift(compareEvidence)
+    return options.filter((action) => action.title.toLowerCase().includes(query))
   }
   get heading() {
     if (this.selection.view === "Activity") return this.activityPaused ? "Activity · paused" : "Activity · live"
@@ -296,6 +310,12 @@ export class TuiController {
     this.lastRevision = signature
     if (this.selection.view === "Settings") this.prefs = this.readSettings()
     this.data = await snapshot(this.backend.call, this.selection)
+    const observedEpoch = this.data.capabilities?.project_epoch
+    if (
+      this.retained &&
+      (this.retained.project !== this.project || (observedEpoch !== undefined && this.retained.epoch !== observedEpoch))
+    )
+      this.retained = undefined
     if (this.selection.timeline === unresolved) this.nextLeaseCheck = performance.now() + 5000
     return this.rebuild(selectedTask)
   }
@@ -389,6 +409,11 @@ export class TuiController {
   private async show(action: Action) {
     this.modal = undefined
     this.inform("")
+    if (action === compareEvidence) {
+      if (!this.comparison) return this.inform("Draft unavailable. Check the current project.", true)
+      this.modal = { kind: "comparison" }
+      return
+    }
     if (action.target) return this.go(action.target)
     if (action.local === "pause") {
       this.activityPaused = !this.activityPaused
@@ -450,6 +475,24 @@ export class TuiController {
       }
     }
     const args = formValues(action, values)
+    let word: string = action.confirm ?? "yes"
+    if (draft) {
+      if (typeof epoch !== "string" || !epoch || typeof args.task_id !== "string" || !this.keepEvidence(args.task_id)) {
+        this.modal = undefined
+        throw new Error("Draft cleared. Check the project and reopen the current task.")
+      }
+      args.__workspace_epoch = epoch
+      if (draft.changed && this.comparison) {
+        word = "replace"
+        action = {
+          ...action,
+          warning:
+            "A failed or unconfirmed save will replace the earlier evidence copy. Esc cancels. " + action.warning,
+        }
+      }
+    }
+    if (action.command === "workspace_select" && this.retained)
+      action = { ...action, warning: "Switching projects clears the evidence draft copy. " + action.warning }
     if (action.local === "stage") {
       if (typeof args.task_id !== "string" || !args.task_id) throw new Error("Choose an existing task.")
       return this.go("Tasks", undefined, args.task_id)
@@ -540,7 +583,7 @@ export class TuiController {
         throw new Error("This request is missing a complete preview. Only denial is available.")
       action = { ...action, review: preview.lines }
     }
-    this.modal = { kind: "confirm", action, values, args, input: "", word: action.confirm ?? "yes", scroll: 0, draft }
+    this.modal = { kind: "confirm", action, values, args, input: "", word, scroll: 0, draft }
     this.inform("")
   }
 
@@ -583,6 +626,66 @@ export class TuiController {
       "The change may have been saved. Refresh Agents and inspect the original host before proceeding.",
     ])
     this.inform("Recovery unconfirmed. Inspect the agent.", true)
+  }
+
+  readonly keepEvidence = (line: string, epoch = this.data.capabilities?.project_epoch) => {
+    try {
+      return typeof epoch === "string" && !!epoch && this.backend.canKeepMessage?.(this.project, epoch, line) === true
+    } catch {
+      return false
+    }
+  }
+  get comparison() {
+    const copy = this.retained
+    // A failed status read can omit the epoch. Check the original epoch with
+    // the live coordinator before allowing even one line of the old copy.
+    const observedEpoch = this.data.capabilities?.project_epoch
+    if (
+      copy &&
+      (copy.project !== this.project ||
+        (observedEpoch !== undefined && copy.epoch !== observedEpoch) ||
+        !this.keepEvidence(copy.task, copy.epoch))
+    )
+      this.retained = undefined
+    return this.retained
+  }
+
+  private compareSubmission(draft: TaskEvidence, args: Fields, response: Awaited<ReturnType<Coordinator["call"]>>) {
+    const receipt = object(object(response?.data).task)
+    if (
+      response?.ok === true &&
+      receipt.task_id === args.task_id &&
+      receipt.execution_state === "review" &&
+      receipt.revision === Number(args.expected_revision) + 1
+    )
+      return false
+    this.lastRevision = undefined
+    const refused =
+      response?.ok === false &&
+      (response.code === undefined ||
+        [
+          "invalid_input",
+          "permission_denied",
+          "snapshot_changed",
+          "unsupported",
+          "not_configured",
+          "temporarily_unavailable",
+        ].includes(response.code))
+    const epoch = args.__workspace_epoch
+    const copy =
+      typeof epoch === "string" && epoch === this.data.capabilities?.project_epoch
+        ? draft.comparison(this.project, epoch, refused, response?.message ?? "", this.keepEvidence)
+        : undefined
+    if (copy) {
+      this.retained = copy
+      this.modal = { kind: "comparison" }
+      this.inform("")
+    } else {
+      this.info(refused ? "Review rejected" : "Outcome unknown", [
+        "No copy retained. Verify the project and inspect the original task before another submission.",
+      ])
+    }
+    return true
   }
 
   private async execute(modal: Extract<Modal, { kind: "confirm" }>) {
@@ -660,9 +763,11 @@ export class TuiController {
       response = await this.backend.call(action.command, args)
     } catch (error) {
       if (action.command === "agent_recover") return this.interruptedRecovery()
-      if (action.command !== "message_send") throw error
-      response = { ok: false, message: "Message operation interrupted." }
+      if (modal.draft) response = { ok: false, code: "outcome_uncertain", message: "Task update unconfirmed." }
+      else if (action.command === "message_send") response = { ok: false, message: "Message operation interrupted." }
+      else throw error
     }
+    if (modal.draft?.changed && this.compareSubmission(modal.draft, args, response)) return
     if (recovery && response.ok && !matchesLifecycleReceipt(args.agent_id, recovery, response.data))
       return this.interruptedRecovery()
     // Warn before refreshing. Losing a queue receipt can also prevent the
@@ -683,6 +788,7 @@ export class TuiController {
       return this.inform("Send unconfirmed. No draft retained.", true)
     }
     if (response.ok && action.command === "workspace_select") {
+      this.retained = undefined
       this.project = String(args.path)
       this.prefs = this.readSettings()
       await this.go("Overview")
@@ -728,7 +834,38 @@ export class TuiController {
   private async modalKey(key: Stroke, page: number) {
     const modal = this.modal!
     const name = key.name
+    if (modal.kind === "comparison") {
+      if (key.paste || key.ctrl) return
+      const copy = this.comparison
+      if (!copy || name === "escape" || (name === "d" && modal.discard)) {
+        if (name === "d") this.retained = undefined
+        this.modal = undefined
+        this.inform(
+          !copy
+            ? "Workspace changed. Copy cleared."
+            : name === "d"
+              ? "Draft copy discarded."
+              : "Tasks · V reopens the evidence draft.",
+        )
+        await this.refresh()
+        return
+      }
+      modal.discard = name === "d"
+      this.inform(modal.discard ? "D again discards this copy." : "", !!modal.discard)
+      copy.move(name, page)
+      return
+    }
     if (name === "escape") {
+      if (
+        modal.kind === "form" &&
+        modal.edit &&
+        !modal.discard &&
+        modal.values.some((value, i) => value !== (modal.action.fields![i]!.initial ?? ""))
+      ) {
+        modal.discard = true
+        this.inform("Esc again discards this entry.", true)
+        return
+      }
       if (modal.kind === "evidence" && modal.draft.changed && !modal.discard) {
         modal.discard = true
         this.inform("Esc again discards the draft.", true)
@@ -811,6 +948,10 @@ export class TuiController {
         }
       } else modal.input = edited(modal.input, key, 20)
     } else {
+      if (modal.discard) {
+        modal.discard = false
+        this.inform("")
+      }
       const fields = modal.action.fields!
       const field = fields[modal.field]!
       const current = modal.values[modal.field]!
@@ -830,7 +971,15 @@ export class TuiController {
         const list = field.options
         modal.values[modal.field] =
           list[(list.indexOf(current) + (name === "left" ? -1 : 1) + list.length) % list.length]!
-      } else if (!field.options) editField(modal, current, key)
+      } else if (!field.options) {
+        editField(modal, current, key)
+        const value = modal.values[modal.field]!
+        if (modal.edit && value && value !== current && !this.keepEvidence(value)) {
+          modal.values[modal.field] = "[REDACTED]"
+          modal.cursor = undefined
+          throw new Error("Remove credentials. Ctrl+U clears this protected field.")
+        }
+      }
     }
   }
 

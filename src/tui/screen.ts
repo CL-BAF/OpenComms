@@ -92,7 +92,15 @@ export function render(model: TuiController, columns: number, rows: number, colo
     screen.push(line(" Esc review input   Ctrl+C quit", "accent"), line(" Input is paused.", "warn"))
     return screen
   }
-  if (modal?.kind === "reader" || modal?.kind === "evidence") {
+  if (modal?.kind === "comparison") {
+    const copy = model.comparison
+    const lines = copy?.page(w - 2, room, (line) => model.keepEvidence(line, copy.epoch)) ?? [
+      "Project changed. Draft copy cleared.",
+    ]
+    scrim(copy?.heading ?? "Draft unavailable", "warn")
+    body(lines, copy?.scroll ?? 0)
+    footer = w < 60 ? " ←→ entry  ↑↓ scroll  D discard" : " ← → entry   ↑ ↓ scroll   PgUp / PgDn   D discard   Esc back"
+  } else if (modal?.kind === "reader" || modal?.kind === "evidence") {
     const reader = modal.kind === "reader" ? modal.reader : modal.draft
     const lines = reader.page(w - 2, room)
     const position = lines.length > room ? " · " + (reader.scroll + 1) + "/" + lines.length : ""
@@ -252,6 +260,8 @@ export function render(model: TuiController, columns: number, rows: number, colo
     else if (quick) footer = " A actions   / search   " + quick + "   ? help"
     if (palette.some((a) => a.local === "evidence"))
       footer = " A actions   E evidence   I records   / search   ? help   Q quit"
+    if (model.selection.view === "Tasks" && palette.some((a) => a.key === "v"))
+      footer = " V draft copy  I records  A actions   / search   ? help"
     if (model.selection.timeline) footer = " Esc back   A actions   / search   " + quick
     const page = pageInfo(model.selection, model.data)
     if (recovery) {
@@ -273,6 +283,7 @@ export function render(model: TuiController, columns: number, rows: number, colo
     ? " Esc cancels without applying changes"
     : " Tab next view   ↑↓ move   R refresh   ! stop / resume   Q quit"
   if (modal?.kind === "evidence") status = "N add  E edit  U revert  Esc back"
+  if (modal?.kind === "comparison") status = "Esc back   Copy cannot be sent"
   if (modal?.kind === "confirm" && modal.draft) status = "Esc returns to this draft"
   if (modal?.kind === "confirm" && modal.action.command === "message_send" && modal.args.__workspace_epoch)
     status = "Ctrl+E edit   Esc discard"

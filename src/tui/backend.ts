@@ -74,6 +74,12 @@ export async function openCoordinator(projectDir: string): Promise<Coordinator> 
           message: clean(result.message) + " · " + id,
         }
       } catch (error) {
+        if (cmd === "task_transition")
+          return {
+            ok: false,
+            code: "outcome_uncertain",
+            message: "Task update unconfirmed. Inspect the current task before submitting again. " + id,
+          }
         return {
           ok: false,
           message: `${clean(error instanceof Error ? error.message : "Operation interrupted.")} Check the outcome before retrying. ${id}`,

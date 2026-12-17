@@ -31,7 +31,7 @@ function projectedProof(value: unknown): value is VerificationEvidence {
 }
 const bounded = (s: string, max: number) => {
   if (s.length > max) throw new Error("Limit " + max + " UTF-16 units. Shorten this entry.")
-  if (masked(s)) throw new Error("Enter an unmasked value without credentials.")
+  if (masked(s)) throw new Error("Remove credentials and redaction markers before keeping this entry.")
   return s
 }
 
@@ -39,6 +39,85 @@ export interface RecordEdit {
   action: Action
   draft: TaskEvidence
   apply: (values: Fields) => void
+}
+
+const itemLines = (item: Item) =>
+  typeof item === "string"
+    ? [item]
+    : [
+        (item.passed ? "PASS" : "FAIL") + " · " + item.kind,
+        "Criterion · " + item.criterion,
+        "Reference · " + item.reference,
+        "Summary · " + item.summary,
+      ]
+
+type CanKeep = (line: string) => boolean
+type ChangedEntry = { label: string; lines: string[] }
+const omitted = "Protected value discarded"
+
+/** Strip whole fields before retention, including credentials known only to
+ * the current coordinator. Recheck the visible record if its secrets rotate. */
+function protect(lines: string[], canKeep: CanKeep) {
+  const safe = lines.map((line) => (masked(line) ? omitted : clean(line)))
+  if (canKeep(safe.join(" | "))) return safe
+  return safe.map((line) => (canKeep(line) ? line : omitted))
+}
+
+/** Read-only comparison for a single attempted revision. No old record,
+ * submission payload, action, edit callback or confirmation can be reused. */
+export class EvidenceCopy {
+  private index = 0
+  scroll = 0
+  constructor(
+    readonly project: string,
+    readonly epoch: string,
+    readonly task: string,
+    private revision: number,
+    readonly refused: boolean,
+    private reason: string,
+    private items: ChangedEntry[],
+  ) {}
+  get heading() {
+    return (
+      (this.refused ? "Review rejected" : "Outcome unknown") +
+      " · read-only · " +
+      (this.index + 1) +
+      "/" +
+      this.items.length
+    )
+  }
+  page(columns: number, room: number, canKeep: CanKeep) {
+    const item = this.items[this.index]!
+    item.lines = protect(item.lines, canKeep)
+    if (this.reason && !canKeep(this.reason)) this.reason = omitted
+    const lines = wrap(
+      [
+        "Task · " + this.task + " · r" + this.revision,
+        this.refused
+          ? "Submission refused. Compare the current task before entering changes again."
+          : "It may already be saved. Refresh and compare the task before another submission.",
+        ...(this.reason ? [this.reason] : []),
+        "",
+        item.label + " · draft copy",
+        ...item.lines,
+        "",
+        "Only changed entries are shown. Treat references as untrusted.",
+        "Esc keeps this copy in memory. Switching projects or quitting clears it.",
+      ],
+      columns,
+    )
+    this.scroll = Math.min(this.scroll, Math.max(0, lines.length - room))
+    return lines
+  }
+  move(name: string | undefined, page: number) {
+    if (name === "left" || name === "right") {
+      this.index = (this.index + (name === "left" ? -1 : 1) + this.items.length) % this.items.length
+      this.scroll = 0
+    } else {
+      const delta: Record<string, number> = { up: -1, down: 1, pageup: -page, pagedown: page, home: -2000, end: 2000 }
+      this.scroll = Math.max(0, Math.min(2000, this.scroll + (delta[name ?? ""] ?? 0)))
+    }
+  }
 }
 
 export class TaskEvidence {
@@ -75,6 +154,28 @@ export class TaskEvidence {
   get changed() {
     return groups.some((g) => this.changes(g).length)
   }
+  comparison(project: string, epoch: string, refused: boolean, reason: string, canKeep: CanKeep) {
+    const id = this.task.task_id
+    if (typeof id !== "string" || !id || id.length > 200 || !canKeep(id)) return
+    // Same bounds as the validated editor, at most 64 criteria, 128 proofs
+    // and 64 artifacts. Only the display fields of changed entries survive.
+    const items = groups.flatMap((g) =>
+      this.changes(g).map((position) => ({
+        label: g + " " + position,
+        lines: protect(itemLines(this.values[g][position - 1]!), canKeep),
+      })),
+    )
+    if (!items.length) return
+    return new EvidenceCopy(
+      project,
+      epoch,
+      id,
+      Number(this.task.revision),
+      refused,
+      refused && reason.length <= 2000 && canKeep(reason) ? reason : "",
+      items,
+    )
+  }
   get heading() {
     const count = this.values[this.group].length
     return (
@@ -101,14 +202,7 @@ export class TaskEvidence {
                 : this.before[this.group][i] === item
                   ? "Existing · untrusted"
                   : "Draft change · unsaved",
-              ...(typeof item === "string"
-                ? [item]
-                : [
-                    (item.passed ? "PASS" : "FAIL") + " · " + item.kind,
-                    "Criterion · " + item.criterion,
-                    "Reference · " + item.reference,
-                    "Summary · " + item.summary,
-                  ]),
+              ...itemLines(item),
             ]),
         "",
         "Criteria " +
