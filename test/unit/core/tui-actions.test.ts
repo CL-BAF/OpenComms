@@ -389,3 +389,34 @@ test("TUI fits Unicode grapheme clusters, wraps long data, and bounds output", (
   assert.equal(bounded.length, 9)
   assert.match(bounded.at(-1)!, /limit/)
 })
+
+test("host approval is limited to an inspected, complete, unchanged request", async (t) => {
+  const request = { type: "commandExecution", command: "example read notes", scope: "once", cwd: "." }
+  const { press, requests, show, action, model } = keyboard(t, {
+    permissions_list: { pending: [{ permission_id: "request-A", request }] },
+  })
+  await press("2")
+  await action("inspect host permission")
+  await press("escape")
+  await action("answer host permission")
+  await press("tab", "right", "^s")
+  assert.match(show(), /example read notes/)
+  request.command = "example read different"
+  await press("@authorize", "return")
+  assert.equal(requests("permission_respond").length, 0)
+  assert.match(model.notice, /changed|expired/)
+  request.command = "example --token=fixtureHiddenValue"
+  await action("inspect host permission")
+  assert.doesNotMatch(show(), /fixtureHiddenValue/)
+  assert.match(show(), /Cannot approve/)
+  await press("escape")
+  assert.deepEqual(model.palette.find((a) => a.command === "permission_respond")?.fields?.[1]?.options, ["deny"])
+  request.command = "example read notes"
+  await action("inspect host permission")
+  await press("escape")
+  await action("answer host permission")
+  await press("tab", "right", "^s", "@authorize", "return")
+  assert.deepEqual(requests("permission_respond"), [
+    { agent_id: managed.id, permission_id: "request-A", response: "allow" },
+  ])
+})

@@ -115,6 +115,10 @@ export async function runTui(options: TuiOptions): Promise<number> {
   }
   const keypress = (character: string | undefined, key: Key) => {
     if (done) return
+    if (key.ctrl && key.name === "c") {
+      interrupt()
+      return
+    }
     if (key.name === "paste-start") {
       pasting = true
       pasted = ""
@@ -129,10 +133,6 @@ export async function runTui(options: TuiOptions): Promise<number> {
     }
     if (pasting) {
       if (pasted.length < 16000 && character && !key.ctrl && !key.meta) pasted += character.replace(/[\r\n\t]/g, " ")
-      return
-    }
-    if (key.ctrl && key.name === "c") {
-      interrupt()
       return
     }
     if (key.meta || queue.length >= 256) return

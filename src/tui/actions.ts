@@ -24,6 +24,7 @@ export interface Action {
   local?: "help" | "refresh" | "filter" | "history" | "preferences"
   fields?: Field[]
   warning?: string
+  review?: string[]
   confirm?: "yes" | "delete" | "authorize" | "accept" | "retry"
   args?: (values: Fields) => Fields
 }
@@ -91,6 +92,7 @@ interface Scope {
   filters: Fields
   prefs: Preferences
   permissions?: string[]
+  permitsAllow?: boolean
 }
 function limits(channel?: Field): Action {
   return {
@@ -264,10 +266,10 @@ function agentActions(scope: Scope, channel: Field | undefined, join: Action): A
           title: "Answer host permission request",
           command: "permission_respond",
           confirm: "authorize",
-          warning: "This answers one host permission. Review the full request in the host before approving.",
+          warning: "This answers a single pending host request. Confirm the exact action below.",
           fields: [
             choose("permission_id", "Request", scope.permissions),
-            choose("response", "Decision", ["deny", "allow"]),
+            choose("response", "Decision", scope.permitsAllow ? ["deny", "allow"] : ["deny"]),
           ],
           args: (v) => ({ agent_id, ...v }),
         })

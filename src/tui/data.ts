@@ -34,6 +34,13 @@ export function date(value: unknown, fallback = "unknown"): string {
   if (typeof value !== "number" || !Number.isFinite(value) || Math.abs(value) > 8.64e15) return fallback
   return new Date(value).toISOString().slice(0, 19).replace("T", " ") + " UTC"
 }
+export function operationFeedback(response: { message: string }): string[] {
+  const recovery = object(object(response).error).recovery
+  return [
+    clean(response.message),
+    ...(typeof recovery === "string" && recovery.trim() ? ["Recovery · " + clean(recovery)] : []),
+  ]
+}
 export function stateOf(data: Snapshot, cmd: BridgeCommand) {
   return object(object(data.capabilities?.actions)[cmd])
 }
@@ -45,7 +52,7 @@ export async function snapshot(call: Call, selection: Selection) {
   const read = async (cmd: BridgeCommand, args: Fields = {}) => {
     const response = await call(cmd, args)
     if (!response.ok) {
-      result.issues.push(cmd + " · " + clean(response.message))
+      result.issues.push(cmd + " · " + operationFeedback(response).join(" · "))
       return {}
     }
     return object(response.data)
@@ -73,7 +80,7 @@ export async function snapshot(call: Call, selection: Selection) {
   if (wanted("Workflows")) result.workflows_list = await read("workflows_list")
   if (wanted("Integrations")) result.integrations_overview = await read("integrations_overview")
   if (wanted("Settings")) result.workspace_state = await read("workspace_state")
-  if (wanted("Context")) result.context_list = await read("context_list")
+  if (wanted("Context")) result.context_list = await read("context_list", search ? { query: search } : {})
   if (timeline)
     result.messages_list = await read("messages_list", {
       channel: selection.archived ? selection.channelId : timeline,

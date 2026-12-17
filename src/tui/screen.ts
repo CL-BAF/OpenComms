@@ -42,7 +42,9 @@ export function render(model: TuiController, columns: number, rows: number, colo
   const cell = (s: string, n: number, tone: Tone = "normal") => tint(fit(clean(s), n, true), tone)
   const line = (s: string, tone: Tone = "normal") => cell(s, w, tone)
   if (tooSmall(columns, rows))
-    return [line("OpenComms · enlarge terminal"), line("36 × 10 minimum · Q quit")].slice(0, h)
+    return Array.from({ length: h }, (_, i) =>
+      line(i === 0 ? "OpenComms · enlarge terminal" : i === 1 ? "36 × 10 minimum · Q quit" : ""),
+    )
   const screen: string[] = []
   const stop = model.data.capabilities?.coordination_stopped
   const state = stop === true ? "STOPPED" : stop === false ? "LOCAL" : "UNKNOWN"
@@ -151,6 +153,7 @@ export function render(model: TuiController, columns: number, rows: number, colo
             ...(modal.action.fields ?? []).flatMap((field, i) =>
               modal.values[i] ? [field.label + " · " + modal.values[i]] : [],
             ),
+            ...(modal.action.review ?? []),
           ]
         : modal.lines,
       w - 2,

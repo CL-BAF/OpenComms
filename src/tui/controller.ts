@@ -11,6 +11,7 @@ import {
 } from "./backend.js"
 import {
   entries,
+  operationFeedback,
   object,
   selectedDetail,
   snapshot,
@@ -23,6 +24,7 @@ import {
 } from "./data.js"
 import { buildRows, healthLines, type Row } from "./rows.js"
 import { clean } from "./text.js"
+import { permissionView } from "../gui/permission-view.js"
 
 export type Modal =
   | { kind: "commands"; input: string; index: number }
@@ -135,13 +137,12 @@ function infoFor(action: Action, result: Fields): string[] {
       ]
     case "permissions_list":
       return [
-        text(result.detail, "Review each pending request in the host before answering."),
-        ...entries(result.pending).map(
-          (p) =>
-            text(p.permission_id) +
-            " · " +
-            text(object(p.request).tool, text(object(p.request).name, "details available in host")),
-        ),
+        text(result.detail, "Untrusted host requests. Check the scope before answering."),
+        ...entries(result.pending).flatMap((p) => [
+          text(p.permission_id),
+          ...permissionView(p.request, clean).lines,
+          "",
+        ]),
         ...(!entries(result.pending).length ? ["No pending requests reported."] : []),
       ]
     case "workspace_changes":
@@ -201,7 +202,7 @@ export class TuiController {
   modal?: Modal
   notice = ""
   error = false
-  private permissionIds?: string[]
+  private inspected?: Map<string, unknown>
   private lastRevision?: string
   private settings?: ReturnType<typeof preferences>
   private preferenceError = ""
@@ -234,7 +235,8 @@ export class TuiController {
       row: this.row,
       filters: this.filters,
       prefs: this.prefs,
-      permissions: this.permissionIds,
+      permissions: this.inspected && [...this.inspected.keys()],
+      permitsAllow: this.inspected && [...this.inspected.values()].some((r) => permissionView(r, clean).allow),
     }).filter((action) => action.title.toLowerCase().includes(query))
   }
   get heading() {
@@ -269,7 +271,7 @@ export class TuiController {
         if (!value || value === "all") continue
         if (!text(row.value[key], "").toLowerCase().includes(String(value).toLowerCase())) return false
       }
-      if (!query) return true
+      if (!query || this.selection.view === "Context" || this.selection.timeline) return true
       return [row.title, row.subtitle, row.badge, row.id, ...row.details({})].some((v) =>
         clean(v).toLowerCase().includes(query),
       )
@@ -285,7 +287,7 @@ export class TuiController {
 
   private async fetchDetail() {
     this.detail = {}
-    this.permissionIds = undefined
+    this.inspected = undefined
     if (!this.row || this.selection.timeline) return
     const request = selectedDetail(this.selection.view, this.row.value, this.data)
     if (!request) return
@@ -355,13 +357,29 @@ export class TuiController {
     if (action.command && readCommands.has(action.command)) {
       this.modal = undefined
       const result = await this.backend.call(action.command, args)
-      if (!result.ok) return this.inform(result.message, true)
+      if (!result.ok) {
+        this.info("Operation failed", operationFeedback(result))
+        return this.inform(result.message, true)
+      }
       const data = object(result.data)
-      if (action.command === "permissions_list")
-        this.permissionIds = entries(data.pending)
-          .map((p) => text(p.permission_id, ""))
-          .filter(Boolean)
+      if (action.command === "permissions_list") {
+        this.inspected = new Map()
+        const pending = entries(data.pending)
+        for (const p of pending) {
+          const id = text(p.permission_id, "")
+          if (!id || id !== p.permission_id || pending.filter((v) => v.permission_id === id).length !== 1) continue
+          this.inspected.set(id, structuredClone(p.request))
+        }
+      }
       return this.info(action.title, infoFor(action, data))
+    }
+    if (action.command === "permission_respond") {
+      const id = String(args.permission_id)
+      if (!this.inspected?.has(id)) throw new Error("Inspect the current request first.")
+      const preview = permissionView(this.inspected.get(id), clean)
+      if (args.response === "allow" && !preview.allow)
+        throw new Error("This request is missing a complete preview. Only denial is available.")
+      action = { ...action, review: preview.lines }
     }
     this.modal = { kind: "confirm", action, values, args, input: "", word: action.confirm ?? "yes", scroll: 0 }
     this.inform("")
@@ -384,6 +402,19 @@ export class TuiController {
       if (!latest.ok || object(latest.data).id !== args.channel_id)
         throw new Error("Channel changed. Refresh before continuing.")
     }
+    if (action.command === "permission_respond" && args.response === "allow") {
+      const checked = await this.backend.call("permissions_list", { agent_id: args.agent_id })
+      const pending = entries(object(checked.data).pending).filter((p) => p.permission_id === args.permission_id)
+      if (
+        !checked.ok ||
+        pending.length !== 1 ||
+        !permissionView(pending[0]?.request, clean).allow ||
+        JSON.stringify(pending[0]?.request) !== JSON.stringify(this.inspected?.get(String(args.permission_id)))
+      ) {
+        this.inspected = undefined
+        throw new Error("The permission request changed or expired. Inspect the current requests again.")
+      }
+    }
     const response = await this.backend.call(action.command, args)
     if (response.ok && action.command === "workspace_select") {
       this.project = String(args.path)
@@ -391,7 +422,7 @@ export class TuiController {
       await this.go("Overview")
     } else await this.refresh()
     if (!response.ok || response.message.length > 120)
-      this.info(response.ok ? action.title : "Operation failed", [response.message])
+      this.info(response.ok ? action.title : "Operation failed", operationFeedback(response))
     this.inform(response.message, !response.ok)
   }
 
