@@ -142,6 +142,27 @@ export class IntegrationManager {
     })
   }
 
+  /**
+   * Operator surfaces offer a specific project action against the detected state.
+   * Check eligibility again after acquiring the writer lease. An update must
+   * never turn into a new install or a repair while an operator is deciding.
+   */
+  async runProjectAction(
+    ctx: IntegrationContext,
+    id: string,
+    action: "install" | "update" | "repair" | "verify" | "uninstall",
+    check: (detection: IntegrationDetection) => string | null,
+  ): Promise<IntegrationReport> {
+    const adapter = this.adapters.get(id)
+    if (!adapter || adapter.scope !== "project") return failureReport("Select a project integration.")
+    return this.runGuarded(ctx, id, action, async () => {
+      const denied = check(await adapter.detect(ctx))
+      if (denied) return failureReport(denied)
+      if (action === "uninstall" && !adapter.uninstall) return failureReport("Uninstall is unavailable.")
+      return adapter[action]!(ctx)
+    })
+  }
+
   async install(ctx: IntegrationContext, id: string): Promise<IntegrationReport> {
     const adapter = this.adapters.get(id)
     if (!adapter) return failureReport(`Unknown integration "${id}".`)

@@ -583,7 +583,11 @@ function operations(scope: Scope): Action[] {
                   action === "verify"
                     ? "Verifies local settings and artifacts only."
                     : "Manage project integration files. Trust and login remain under host control.",
-                args: () => ({ id: current?.id, action }),
+                args: () => ({
+                  id: current?.id,
+                  action,
+                  expected: { status: current?.status, installed_version: current?.installedVersion ?? null },
+                }),
               },
             ]
           : [],

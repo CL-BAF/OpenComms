@@ -25,6 +25,8 @@ import { MCP_PROFILE_HOSTS } from "../../../src/integrations/mcp-profiles.js"
 import { projectVerification, type ConnectorVerification } from "../../../src/integrations/verification.js"
 import { updateIntegrationMarker } from "../../../src/integrations/versioning.js"
 import { OrchestratorStore, newAgentId, type AgentRecord } from "../../../src/orchestrator/state.js"
+import { withProjectLock } from "../../../src/core/project-lock.js"
+import { createDefaultManager } from "../../../src/integrations/registry.js"
 import { VERSION } from "../../../src/version.js"
 import { startGuiServer } from "../../../src/gui/server.js"
 import { dispatchBridgeCommand } from "../../../src/orchestrator/bridge.js"
@@ -239,7 +241,14 @@ for (const id of ["claude-code", "codex", "gemini-cli"]) {
       assert.equal(unbound.stages.configuration_detected, true)
       assert.equal(unbound.stages.configuration_validated, false)
       assert.match(unbound.detail, /install-member/)
-      assert.equal(before.hosts.find((h) => h.id === id)?.actions.repair, false)
+      const host = before.hosts.find((h) => h.id === id)!
+      assert.equal(host.actions.repair, false)
+      assert.equal(host.requires_member, true)
+      assert.equal(
+        (await integrationAction(project, id, "repair")).ok,
+        false,
+        "A placeholder requires a local operator decision",
+      )
       const pinned = registerProjectMember(project, { host: id, memberId: "review-sample" })
       assert.ok(pinned.ok, pinned.ok ? "" : pinned.reason)
       const after = await projectBootstrap(project)
@@ -379,11 +388,50 @@ test("Integration stages distinguish marker-only records, incompatible versions 
     const row = overview.hosts.find((h) => h.id === "opencode")!
     assert.equal(row.verification.stages.configuration_validated, null)
     assert.ok(Object.values(row.actions).every((enabled) => !enabled))
+    for (const action of ["install", "update", "repair", "verify", "uninstall"]) {
+      const outcome = await integrationAction(project, "opencode", action)
+      assert.equal(outcome.ok, false)
+      assert.equal(JSON.stringify(outcome).includes(secret), false)
+    }
     assert.deepEqual(await projectVerification(project), overview.connectors)
     const advice = await projectBootstrap(project)
     assert.equal(advice.integration, "incompatible")
     assert.equal(JSON.stringify([advice, overview, integrationsListSync(project)]).includes(secret), false)
   }
+})
+
+test("Integration actions recheck the operator selection after acquiring the project writer lease", async (t) => {
+  const { project } = fixture(t)
+  const id = "chatgpt"
+  const first = () => integrationAction(project, id, "install", { status: "absent", installed_version: null })
+  const race = await Promise.all([first(), first()])
+  assert.equal(race.filter((x) => x.ok).length, 1)
+  assert.match(race.find((x) => !x.ok)!.warnings.join(" "), /changed/)
+  assert.equal(
+    (await integrationAction(project, id, "uninstall", { status: "installed", installed_version: "0.0.1" })).ok,
+    false,
+  )
+  assert.equal((await integrationAction(project, id, "uninstall", null)).ok, false)
+  updateIntegrationMarker(project, id, { version: "0.0.1" })
+  const observed = (await integrationsOverview(project)).hosts.find((h) => h.id === id)!
+  assert.equal(observed.actions.update, true)
+  let requested!: ReturnType<typeof integrationAction>
+  await withProjectLock(join(project, ".opencomms"), async () => {
+    requested = integrationAction(project, id, "update", {
+      status: observed.status,
+      installed_version: observed.installedVersion,
+    })
+    // Give the pending action a chance to request the lock before the current writer removes the files.
+    await new Promise((resolve) => setImmediate(resolve))
+    const other = createDefaultManager().get(id)!
+    const removal = await other.uninstall!({ projectDir: project, currentVersion: VERSION })
+    assert.ok(removal.ok, removal.warnings.join(" "))
+  })
+  const result = await requested
+  assert.equal(result.ok, false)
+  assert.match(result.warnings.join(" "), /changed/)
+  assert.equal((await integrationsOverview(project)).hosts.find((h) => h.id === id)!.status, "absent")
+  assert.equal((await integrationAction(project, id, "update")).ok, false, "Legacy update cannot reinstall")
 })
 
 test("Integration stages reject malformed state and parser excerpts without mutation or disclosure", async (t) => {
@@ -401,6 +449,13 @@ test("Integration stages reject malformed state and parser excerpts without muta
   assert.equal(get(result.connectors, "codex").stages.configuration_validated, false)
   assert.equal(JSON.stringify([result, await integrationsOverview(project)]).includes(secret), false)
   assert.deepEqual(readdirSync(dir), before)
+  const attempted = await integrationAction(project, "codex", "repair")
+  assert.equal(attempted.ok, false)
+  assert.equal(JSON.stringify(attempted).includes(secret), false)
+  assert.equal(
+    readFileSync(join(project, ".codex/config.toml"), "utf8"),
+    "[mcp_servers.opencomms]\ninvalid = " + secret,
+  )
 })
 
 test("Integration stages leave linked metadata and legacy paths untouched", async (t) => {

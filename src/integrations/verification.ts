@@ -273,7 +273,11 @@ function manualProfile(host: McpProfileHost) {
       ],
       trust: "Review the generated command and project path before merging. Approve tool access in the host.",
       guidance: [
-        "Generate a fragment with opencomms mcp-profile " + host + " --id <member>.",
+        "Prepare a project member and server with opencomms install-member --host " +
+          host +
+          " --id <member> --with-mcp. Then generate a fragment with opencomms mcp-profile " +
+          host +
+          " --id <member>.",
         destination,
         "Check an explicit inbox pull and unique reply in the intended client.",
       ],
@@ -300,7 +304,7 @@ function staticEnvironment(): NodeJS.ProcessEnv {
   }
 }
 
-function integrationMetadataIssue(project: string): string | null {
+export function integrationMetadataIssue(project: string): string | null {
   try {
     const file = projectFile(project, STATE_DIR + "/" + INTEGRATION_FILE_NAME)
     if (!existsSync(file)) return null

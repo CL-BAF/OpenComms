@@ -1002,7 +1002,12 @@ export function startGuiServer(deps: GuiDeps): Promise<GuiServerHandle> {
         emergencyStop,
         integrationAction: async (body) => {
           if (!projectDir) return { ok: false, message: "Select a project first." }
-          const report = await integrationAction(projectDir, String(body["id"] ?? ""), String(body["action"] ?? ""))
+          const report = await integrationAction(
+            projectDir,
+            String(body["id"] ?? ""),
+            String(body["action"] ?? ""),
+            body["expected"],
+          )
           return {
             ...report,
             message:

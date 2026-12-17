@@ -14,7 +14,11 @@ import {
   type IntegrationReport,
 } from "../integrations/types.js"
 import { compareVersions, readIntegrationMarkers } from "../integrations/versioning.js"
-import { inspectIntegrations, type ConnectorVerification } from "../integrations/verification.js"
+import {
+  inspectIntegrations,
+  integrationMetadataIssue,
+  type ConnectorVerification,
+} from "../integrations/verification.js"
 import { VERSION } from "../version.js"
 
 export const LIFECYCLE_ACTIONS = ["install", "update", "repair", "verify", "uninstall"] as const
@@ -29,6 +33,7 @@ export interface IntegrationHostView {
   currentVersion: string
   details: string[]
   issues: string[]
+  requires_member: boolean
   actions: Record<"install" | "update" | "repair" | "verify" | "uninstall", boolean>
   verification: ConnectorVerification
   onboarding: {
@@ -78,28 +83,49 @@ function issuesFor(result: IntegrationDetection): string[] {
   return Array.from(issues)
 }
 
+function projectActionState(
+  detection: IntegrationDetection,
+  marker: string | null,
+  projectScope: boolean,
+  uninstall: boolean,
+) {
+  const { status } = detection
+  const installedVersion = diagnosticVersion(detection.installedVersion)
+  const mismatch = !!detection.installedVersion && (!installedVersion || compareVersions(installedVersion, VERSION) > 0)
+  const mutable = !mismatch && !marker && projectScope
+  const issues = issuesFor(detection)
+  if (marker) issues.push(marker)
+  if (mismatch)
+    issues.push("This integration has a newer or incompatible version. Use its matching build to manage it.")
+  const memberOnly = issues.length === 1 && issues.includes(PLACEHOLDER_ISSUE)
+  return {
+    status,
+    installedVersion,
+    issues,
+    requires_member: memberOnly,
+    actions: {
+      install: mutable && status === "absent",
+      update: mutable && status === "outdated",
+      repair: mutable && status === "broken" && !memberOnly,
+      verify: mutable && status === "installed",
+      uninstall: mutable && uninstall && status !== "absent",
+    },
+  }
+}
+
 export async function integrationsOverview(projectDir: string, managedAgents?: unknown): Promise<IntegrationsOverview> {
   const project = resolve(projectDir)
   const result = await inspectIntegrations(project, managedAgents)
   const marker = result.marker
   const hosts = result.hosts.map(({ id, name, scope, detection, verification, uninstall }): IntegrationHostView => {
-    const { status } = detection
-    const installedVersion = diagnosticVersion(detection.installedVersion)
-    const newer = installedVersion && compareVersions(installedVersion, VERSION) > 0
-    const mutable = !newer && !marker && scope === "project"
-    const issues = issuesFor(detection)
-    if (marker) issues.push(marker)
-    if (newer) issues.push("This integration was installed by a newer build. Use that build to manage it.")
-    const memberOnly = issues.length === 1 && issues.includes(PLACEHOLDER_ISSUE)
+    const state = projectActionState(detection, marker, scope === "project", uninstall)
     return {
       id,
       name,
       scope,
-      status,
-      installedVersion,
+      ...state,
       currentVersion: VERSION,
       details: detection.details,
-      issues,
       verification,
       onboarding: {
         application: verification.application,
@@ -108,13 +134,6 @@ export async function integrationsOverview(projectDir: string, managedAgents?: u
         authentication: "unknown",
         round_trip: "unverified",
         detail: verification.detail,
-      },
-      actions: {
-        install: mutable && status === "absent",
-        update: mutable && status === "outdated",
-        repair: mutable && status === "broken" && !memberOnly,
-        verify: status === "installed" && !newer && !marker,
-        uninstall: mutable && uninstall && status !== "absent",
       },
     }
   })
@@ -153,7 +172,12 @@ function optionLabel(input: string): string {
 }
 
 /** Validate host and lifecycle action before invoking adapter code. */
-export async function integrationAction(projectDir: string, id: string, action: string): Promise<IntegrationReport> {
+export async function integrationAction(
+  projectDir: string,
+  id: string,
+  action: string,
+  expected?: unknown,
+): Promise<IntegrationReport> {
   if (!(LIFECYCLE_ACTIONS as readonly string[]).includes(action)) {
     return {
       ok: false,
@@ -164,7 +188,8 @@ export async function integrationAction(projectDir: string, id: string, action: 
     }
   }
   const manager: IntegrationManager = createDefaultManager()
-  if (!manager.get(id)) {
+  const adapter = manager.get(id)
+  if (!adapter) {
     return {
       ok: false,
       actions: [],
@@ -174,19 +199,38 @@ export async function integrationAction(projectDir: string, id: string, action: 
     }
   }
   const ctx = ctxFor(projectDir)
-  switch (action) {
-    case "install":
-      return manager.install(ctx, id)
-    case "update":
-      return manager.update(ctx, id)
-    case "repair":
-      return manager.repair(ctx, id)
-    case "verify":
-      return manager.verify(ctx, id)
-    case "uninstall":
-      return manager.uninstall(ctx, id)
-  }
-  throw new Error(`unreachable: action "${action}" passed the whitelist but has no case`)
+  const verb = action as LifecycleAction
+  const changed =
+    "The selected integration changed. Refresh Integrations and review the current project files before continuing."
+  const report = await manager.runProjectAction(ctx, id, verb, (detection) => {
+    const state = projectActionState(
+      detection,
+      integrationMetadataIssue(ctx.projectDir),
+      adapter.scope === "project",
+      !!adapter.uninstall,
+    )
+    if (!state.actions[verb]) return changed
+    // Older callers omit the optional projection. The allowlist still applies.
+    if (
+      expected !== undefined &&
+      (!expected ||
+        typeof expected !== "object" ||
+        Array.isArray(expected) ||
+        !("status" in expected) ||
+        expected.status !== state.status ||
+        !("installed_version" in expected) ||
+        expected.installed_version !== state.installedVersion)
+    )
+      return changed
+    return null
+  })
+  if (report.ok) return report
+  // Adapter failures may include parser excerpts, machine paths or arbitrary user configuration.
+  const reason = report.warnings.includes(changed)
+    ? changed
+    : issuesFor({ status: "broken", details: [], issues: report.warnings }).join(" ") ||
+      "Check opencomms doctor before retrying."
+  return { ok: false, actions: [], warnings: [reason], capabilities: {}, changedFiles: [] }
 }
 
 type Advice = Omit<BootstrapDecision, "connectors">
