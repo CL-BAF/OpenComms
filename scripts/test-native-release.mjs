@@ -299,6 +299,7 @@ function findUninstaller() {
 try {
   const installerHash = hash(installer)
   const coordinatorHash = hash(releaseCoordinator)
+  const licenseHash = hash(join(repo, "LICENSE"))
   const builtGui = readFileSync(releaseGui)
   const packagedGui = nsisGuiBytes(builtGui)
   assert.equal(installedProcesses().length, 0, "The isolated installation directory already has running processes.")
@@ -308,13 +309,21 @@ try {
   installed = true
   appPath = join(installDir, "opencomms-desktop.exe")
   const coordinator = join(installDir, "opencomms-coordinator.exe")
+  const license = join(installDir, "LICENSE")
   assert.ok(existsSync(appPath), "NSIS package omitted the native executable.")
   assert.ok(existsSync(coordinator), "NSIS package omitted the coordinator beside the executable.")
+  const notice = lstatSync(license)
+  assert.ok(
+    notice.isFile() && notice.nlink === 1 && notice.size > 0 && relative(realpathSync(license), license) === "",
+    "Expected an unlinked LICENSE beside the installed GUI.",
+  )
+  assert.equal(hash(license), licenseHash, "NSIS LICENSE differs from the project notice.")
   const installedGui = readFileSync(executable(appPath))
   nativeIdentity = {
     algorithm: "SHA-256",
     installer_sha256: installerHash,
     coordinator_sha256: coordinatorHash,
+    license_sha256: licenseHash,
     build_sha256: createHash("sha256").update(builtGui).digest("hex"),
     expected_nsis_sha256: createHash("sha256").update(packagedGui.expected).digest("hex"),
     installed_sha256: createHash("sha256").update(installedGui).digest("hex"),
@@ -333,6 +342,7 @@ try {
     new RegExp(`opencomms ${version.replaceAll(".", "\\.")}\\b`),
   )
   check("NSIS isolated installation and current coordinator identity")
+  check("NSIS installed the full project licence")
 
   const port = await availablePort()
   const nativePort = await waitFor(async () => {
@@ -452,7 +462,10 @@ try {
   const uninstaller = findUninstaller()
   assert.ok(uninstaller, "NSIS package did not install an uninstaller.")
   await run(executable(join(installDir, uninstaller)), ["/S"])
-  await waitFor(() => !existsSync(appPath) && !existsSync(coordinator), "native uninstall completes")
+  await waitFor(
+    () => !existsSync(appPath) && !existsSync(coordinator) && !existsSync(license),
+    "native uninstall completes",
+  )
   installed = false
   assert.ok(
     JSON.parse(readFileSync(statePath, "utf8")).channels["native-release-smoke"],

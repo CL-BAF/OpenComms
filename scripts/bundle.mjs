@@ -35,6 +35,8 @@ const resolveFile = (candidate) => {
 const opencode = fileURLToPath(import.meta.resolve("@opencode-ai/plugin"))
 const zod = fileURLToPath(import.meta.resolve("zod"))
 const toml = require.resolve("toml")
+const license = readFileSync(new URL("../LICENSE", import.meta.url), "utf8").replace(/\r\n/g, "\n")
+if (!license.trim() || license.includes("*/")) throw new Error("Expected a nonempty LICENSE safe for a JS comment.")
 const result = await build({
   metafile: true,
   write: false,
@@ -46,6 +48,9 @@ const result = await build({
   },
   bundle: true,
   format,
+  // The copied entrypoints travel outside the package. esbuild keeps a
+  // leading executable shebang ahead of the licence comment.
+  banner: { js: "/*!\n" + license + (license.endsWith("\n") ? "" : "\n") + "*/" },
   // Only the standalone CLI targets CommonJS. Its assets are embedded in
   // Node SEA, so it must never infer the source checkout from the executable.
   define: format === "cjs" ? { "import.meta.dirname": "undefined" } : undefined,
@@ -87,13 +92,7 @@ for (const output of Object.values(result.metafile.outputs)) {
 const inputs = new Set(Object.keys(result.metafile.inputs).map((input) => resolve(input)))
 const notices = []
 if (inputs.has(opencode))
-  notices.push(
-    "OpenCode plugin tool helper\n" +
-      readFileSync(new URL("../LICENSE", import.meta.url), "utf8").replace(
-        /^Copyright .*$/m,
-        "Copyright (c) 2025 opencode",
-      ),
-  )
+  notices.push("OpenCode plugin tool helper\n" + license.replace(/^Copyright .*$/m, "Copyright (c) 2025 opencode"))
 if (inputs.has(zod)) notices.push("Zod\n" + readFileSync(join(dirname(zod), "LICENSE"), "utf8"))
 if (inputs.has(toml)) notices.push("toml\n" + readFileSync(join(dirname(toml), "LICENSE"), "utf8"))
 writeFileSync(

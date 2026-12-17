@@ -3,6 +3,7 @@
 import { execFileSync, spawn } from "node:child_process"
 import {
   existsSync,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
@@ -151,6 +152,13 @@ try {
   smokeExecutable = installedExe
   const launcher = join(installDir, "OpenComms.vbs")
   const icon = join(installDir, "icon.ico")
+  const license = join(installDir, "LICENSE")
+  const notice = lstatSync(license)
+  check(
+    notice.isFile() && notice.nlink === 1 && notice.size > 0,
+    "Expected a regular LICENSE in the install directory.",
+  )
+  check(sha256(license) === sha256(join(repoRoot, "LICENSE")), "Inno LICENSE differs from the project notice.")
   check(existsSync(installedExe), "Installed opencomms.exe is missing.")
   check(existsSync(launcher), "Installed OpenComms.vbs launcher is missing.")
   check(existsSync(icon), "Installed icon.ico is missing.")
@@ -215,6 +223,7 @@ try {
   execFileSync(uninstaller, ["/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART"], { stdio: "inherit" })
   check(!existsSync(installedExe), "Uninstall left opencomms.exe behind.")
   check(!existsSync(launcher), "Uninstall left the launcher behind.")
+  check(!existsSync(license), "Uninstall left the bundled licence behind.")
   check(!existsSync(desktopShortcut), "Uninstall left the desktop shortcut behind.")
   check(!existsSync(startShortcut), "Uninstall left the Start Menu shortcut behind.")
   check(readFileSync(projectState, "utf8") === preservedState, "Uninstall modified project .opencomms state.")

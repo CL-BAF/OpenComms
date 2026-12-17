@@ -50,6 +50,9 @@ Name: "desktopicon"; Description: "Create a desktop shortcut"; GroupDescription:
 Name: "addtopath"; Description: "Add opencomms.exe to the user PATH"; GroupDescription: "Integration options:"; Flags: unchecked
 
 [Files]
+; Keep first so an upgrade can compare the bundled notice without unpacking
+; the executable from this solid archive.
+Source: "..\LICENSE"; DestDir: "{app}"; Flags: onlyifdoesntexist
 Source: "..\dist-release\opencomms.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\assets\opencomms.ico"; DestDir: "{app}"; DestName: "icon.ico"; Flags: ignoreversion
 Source: "OpenComms.vbs"; DestDir: "{app}"; Flags: ignoreversion
@@ -98,29 +101,41 @@ end;
 
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 var
-  AppDir, Previous, Exe, Icon, Launcher, DesktopLink, MenuLink, UninstallLink: String;
+  AppDir, Previous, Exe, Icon, Launcher, Notice, DesktopLink, MenuLink, UninstallLink: String;
 begin
   AppDir := ExpandConstant('{app}');
   Exe := AppDir + '\opencomms.exe';
   Icon := AppDir + '\icon.ico';
   Launcher := AppDir + '\OpenComms.vbs';
+  Notice := AppDir + '\LICENSE';
   DesktopLink := ExpandConstant('{autodesktop}\OpenComms.lnk');
   MenuLink := ExpandConstant('{group}\OpenComms.lnk');
   UninstallLink := ExpandConstant('{group}\Uninstall OpenComms.lnk');
   Result := 'Choose a local, unlinked installation folder below the drive root. Avoid semicolons and percent signs.';
   if (Length(AppDir) <= 3) or (Copy(AppDir, 2, 2) <> ':\') or
      (Pos(';', AppDir) > 0) or (Pos('%', AppDir) > 0) or
-     IsLinked(Exe) or IsLinked(Icon) or IsLinked(Launcher) or
+     IsLinked(Exe) or IsLinked(Icon) or IsLinked(Launcher) or IsLinked(Notice) or
      IsLinked(MenuLink) or IsLinked(UninstallLink) or
      (WizardIsTaskSelected('desktopicon') and IsLinked(DesktopLink)) then Exit;
   Result := 'A wizard installation exists here. Use its uninstall shortcut first or choose a different folder.';
   if FileExists(AppDir + '\opencomms-wizard.json') then Exit;
+  Result := 'A directory named LICENSE exists in this folder. Choose another installation folder.';
+  if DirExists(Notice) then Exit;
   if RegQueryStringValue(HKCU, InnoKey, 'Inno Setup: App Path', Previous) then begin
     Result := 'Upgrade in the existing OpenComms folder or uninstall the previous installation first.';
     if not PathEquals(Previous, AppDir) then Exit;
+    if FileExists(Notice) then begin
+      Result := 'Cannot verify the existing LICENSE. Inspect and preserve it before retrying this upgrade.';
+      try
+        ExtractTemporaryFile('LICENSE');
+        if GetSHA256OfFile(Notice) <> GetSHA256OfFile(ExpandConstant('{tmp}\LICENSE')) then Exit;
+      except
+        Exit;
+      end;
+    end;
   end else begin
     Result := 'OpenComms files or shortcuts already exist. Inspect those files before continuing.';
-    if FileExists(Exe) or FileExists(Icon) or FileExists(Launcher) or
+    if FileExists(Exe) or FileExists(Icon) or FileExists(Launcher) or FileExists(Notice) or
        FileExists(MenuLink) or FileExists(UninstallLink) or
        (WizardIsTaskSelected('desktopicon') and FileExists(DesktopLink)) then Exit;
   end;

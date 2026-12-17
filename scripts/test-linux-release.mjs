@@ -110,7 +110,7 @@ async function verifyManifest(dir, manifest, expected) {
 async function verifyPayload(dir) {
   const payload = join(dir, "opencomms")
   check(lstatSync(dir).isDirectory() && lstatSync(payload).isDirectory(), "Expected a plain extraction directory.")
-  const names = ["opencomms", "opencomms.service", "install.sh", "README-linux.txt"]
+  const names = ["opencomms", "opencomms.service", "install.sh", "README-linux.txt", "LICENSE"]
   check(
     readdirSync(dir).length === 1 && readdirSync(payload).length === names.length + 1,
     "Unexpected payload entries.",
@@ -119,6 +119,13 @@ async function verifyPayload(dir) {
     dir,
     join(payload, "SHA256SUMS"),
     names.map((name) => "opencomms/" + name),
+  )
+  // A Windows checkout can have CRLF where a Linux build had LF. The
+  // manifest above still verifies the exact bytes shipped in the archive.
+  const expected = readFileSync(new URL("../LICENSE", import.meta.url), "utf8").replaceAll("\r\n", "\n")
+  check(
+    readFileSync(join(payload, "LICENSE"), "utf8").replaceAll("\r\n", "\n") === expected,
+    "Payload LICENSE differs from the OpenComms project notice.",
   )
 }
 

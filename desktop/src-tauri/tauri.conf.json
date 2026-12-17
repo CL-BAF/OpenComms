@@ -42,6 +42,7 @@
     "targets": ["nsis", "deb", "appimage"],
     "category": "DeveloperTool",
     "externalBin": ["binaries/opencomms-coordinator"],
+    "resources": { "../../LICENSE": "LICENSE" },
     "createUpdaterArtifacts": false
   }
 }

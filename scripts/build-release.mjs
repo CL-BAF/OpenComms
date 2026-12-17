@@ -86,8 +86,9 @@ function packageLinuxFiles(repoRoot, outDir, staging) {
   copyFileSync(installShSource, join(payloadDir, "install.sh"))
   chmodSync(join(payloadDir, "install.sh"), 0o755)
   writeFileSync(join(payloadDir, "README-linux.txt"), readmeLinux(version), "utf8")
+  copyFileSync(join(repoRoot, "LICENSE"), join(payloadDir, "LICENSE"))
 
-  const payloadFiles = ["opencomms", "opencomms.service", "install.sh", "README-linux.txt"]
+  const payloadFiles = ["opencomms", "opencomms.service", "install.sh", "README-linux.txt", "LICENSE"]
   const sums = payloadFiles
     .map((base) => {
       const file = join(payloadDir, base)
@@ -121,6 +122,7 @@ Contents:
   opencomms/install.sh          installer (binary, unit, PATH note; service
                                 enable/start and linger actions remain manual)
   opencomms/README-linux.txt    this file
+  opencomms/LICENSE             OpenComms MIT licence and copyright notice
 
 Quick start (no root required):
   tar -xzf opencomms-linux-*.tar.gz

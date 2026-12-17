@@ -20,6 +20,7 @@ import { initialWorkspaceProject, workspaceConfigDir } from "../gui/workspace.js
 import { SCHEMA_VERSION, type ChannelSummary, type StatusReport } from "../core/types.js"
 import { joinCommandFor } from "./join-command.js"
 import { launchWindowsWizard } from "./wizard.js"
+import { readAdapterResource } from "./adapter-resources.js"
 import { VERSION } from "../version.js"
 import { consoleLaunchUrl, exposeConsoleKey } from "../gui/access.js"
 import { syncDoctor } from "./doctor-read.js"
@@ -504,6 +505,12 @@ export function runCli(argv: string[]): CliResult {
       return fmtMembers(projectDir, positional)
     case "doctor":
       return syncDoctor(tokens.slice(1), projectDir)
+    case "license":
+      try {
+        return ok(readAdapterResource("opencomms-license").trimEnd())
+      } catch {
+        return fail("The MIT licence is missing from this installation. Reinstall OpenComms.")
+      }
     case "--version":
     case "-v":
     case "version":
@@ -576,6 +583,7 @@ export function runCli(argv: string[]): CliResult {
           "",
           "  opencomms help                        # also --help or -h",
           "  opencomms version                     # also --version or -v",
+          "  opencomms license                     # show the OpenComms MIT licence",
           "  opencomms status [--project <dir>]",
           "  opencomms channels [--project <dir>]",
           "  opencomms members <channel> [--project <dir>]",

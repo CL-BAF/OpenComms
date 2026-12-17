@@ -136,10 +136,11 @@ async function inspect(deb, hash, fixture, run, installed) {
     gui = join(payload, "usr/bin/opencomms-desktop"),
     coordinator = join(payload, "usr/bin/opencomms-coordinator")
   const desktop = join(payload, "usr/share/applications", config.productName + ".desktop")
+  const license = join(payload, "usr/lib/opencomms-desktop/LICENSE")
   const icons = ["32x32", "128x128", "256x256@2", "512x512"].map((name) =>
     join(payload, "usr/share/icons/hicolor", name, "apps/opencomms-desktop.png"),
   )
-  const expected = [gui, coordinator, desktop, ...icons]
+  const expected = [gui, coordinator, desktop, license, ...icons]
   const allowed = new Set(expected)
   const contents = run("dpkg-deb", ["--contents", deb])
   assert.ok(
@@ -160,6 +161,10 @@ async function inspect(deb, hash, fixture, run, installed) {
     )
   }
   assert.equal(allowed.size, 0, "Incomplete desktop payload.")
+  assert.ok(
+    readFileSync(license).equals(readFileSync(join(root, "LICENSE"))),
+    "Debian LICENSE differs from the project notice.",
+  )
   for (const exe of [gui, coordinator]) accessSync(exe, constants.X_OK)
   if (installed) {
     await compareInstalled(expected, payload, version, run)
@@ -194,9 +199,11 @@ async function inspect(deb, hash, fixture, run, installed) {
   log(
     "Verified " +
       version +
-      " amd64, seven " +
+      " amd64, " +
+      expected.length +
+      " " +
       (installed ? "installed" : "extracted") +
-      " files, desktop entry, GUI and adjacent coordinator.",
+      " files, project licence, desktop entry, GUI and adjacent coordinator.",
   )
   return installed
     ? { gui: gui.slice(payload.length), coordinator: coordinator.slice(payload.length) }

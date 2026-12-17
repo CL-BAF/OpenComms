@@ -184,12 +184,16 @@ function build(outDir, requireUnsigned) {
     }
     const smokeEnv = { ...process.env }
     delete smokeEnv.OPENCOMMS_VERSION
-    const smoke = execFileSync(staged, ["version"], {
-      encoding: "utf8",
-      windowsHide: true,
-      timeout: 30_000,
-      env: smokeEnv,
-    })
+    const probe = (command) =>
+      execFileSync(staged, [command], {
+        encoding: "utf8",
+        windowsHide: true,
+        timeout: 30_000,
+        env: smokeEnv,
+      })
+    const smoke = probe("version")
+    if (probe("license").trimEnd() !== readFileSync(join(repoRoot, "LICENSE"), "utf8").trimEnd())
+      throw new Error("The embedded OpenComms licence differs from the project notice.")
     const expectedVersion = JSON.parse(readFileSync(join(repoRoot, "package.json"), "utf8")).version
     if (smoke.match(/^opencomms ([^\s]+)/)?.[1] !== expectedVersion) {
       throw new Error(`Executable version mismatch: expected opencomms ${expectedVersion}, received ${smoke.trim()}`)
@@ -199,7 +203,7 @@ function build(outDir, requireUnsigned) {
     const stagedReadme = join(temp, "README.txt")
     writeFileSync(
       stagedReadme,
-      `opencomms standalone executable (built from source at repo root).\nUsage: ${exeName} help | gui [--port N] | session list ...\n`,
+      `opencomms standalone executable (built from source at repo root).\nUsage: ${exeName} help | license | gui [--port N] | session list ...\n`,
       { flag: "wx" },
     )
     renameSync(stagedReadme, readme)

@@ -31,6 +31,7 @@ function repositoryRoot(start: string): string {
 const root = repositoryRoot(dirname(fileURLToPath(import.meta.url)))
 const scripts = join(root, "scripts")
 const tauri = join(root, "desktop", "src-tauri")
+const license = readFileSync(join(root, "LICENSE"), "utf8").replaceAll("\r\n", "\n")
 const builder = await import(pathToFileURL(join(scripts, "build-exe.mjs")).href)
 const installer = await import(pathToFileURL(join(scripts, "build-installer.mjs")).href)
 
@@ -178,16 +179,30 @@ test("installer staging requires a fresh compiler output and leaves the previous
   assert.deepEqual(readdirSync(scratch).sort(), [name, "scripts"])
 })
 
-test("Linux payload-only inspection works on inert files and rejects substituted or missing checksums", (t) => {
+test("native and standalone installers include the same project notice without a new release asset", () => {
+  const config = JSON.parse(readFileSync(join(tauri, "tauri.conf.json"), "utf8"))
+  assert.equal(config.bundle.resources["../../LICENSE"], "LICENSE")
+  assert.equal(join(tauri, "../../LICENSE"), join(root, "LICENSE"))
+  const source = readFileSync(join(root, "installer", "OpenComms.iss"), "utf8")
+  assert.match(source, /^Source: "\.\.\\LICENSE"; DestDir: "\{app\}"; Flags: onlyifdoesntexist\r?$/m)
+  assert.match(source, /Notice := AppDir \+ '\\LICENSE';/)
+  assert.match(source, /IsLinked\(Notice\)/)
+  assert.match(source, /DirExists\(Notice\)/)
+  assert.match(source, /GetSHA256OfFile\(Notice\) <> GetSHA256OfFile\(ExpandConstant\('\{tmp\}\\LICENSE'\)\)/)
+  assert.match(source, /FileExists\(Launcher\) or FileExists\(Notice\)/)
+})
+
+test("Linux payload-only inspection requires the current notice even if a replacement has a matching checksum", (t) => {
   const scratch = fixture(t)
   const root = join(scratch, "extracted")
   const payload = join(root, "opencomms")
   mkdirSync(payload, { recursive: true })
   const manifest = join(payload, "SHA256SUMS")
-  const lines = ["opencomms", "install.sh", "opencomms.service", "README-linux.txt"].map((name) => {
-    writeFileSync(join(payload, name), name)
-    return createHash("sha256").update(name).digest("hex") + "  opencomms/" + name
-  })
+  const line = (name: string, content: string) => {
+    writeFileSync(join(payload, name), content)
+    return createHash("sha256").update(content).digest("hex") + "  opencomms/" + name
+  }
+  const files = ["opencomms", "install.sh", "opencomms.service", "README-linux.txt"].map((name) => line(name, name))
   const inspect = (entries: string[]) => {
     writeFileSync(manifest, entries.join("\r\n") + "\r\n")
     const result = spawnSync(process.execPath, [join(scripts, "test-linux-release.mjs"), "--check-payload", root], {
@@ -200,21 +215,28 @@ test("Linux payload-only inspection works on inert files and rejects substituted
     assert.match(result.stdout, /Read-only structure and checksum check/)
     return result
   }
+  assert.equal(inspect(files).status, 1)
+  const wrong = inspect([...files, line("LICENSE", "MIT License\n")])
+  assert.equal(wrong.status, 1)
+  assert.match(wrong.stderr, /Payload LICENSE differs/)
+  const windows = inspect([...files, line("LICENSE", license.replaceAll("\n", "\r\n"))])
+  assert.equal(windows.status, 0, windows.stderr)
+  const lines = [...files, line("LICENSE", license)]
   const valid = inspect(lines)
   assert.equal(valid.status, 0, valid.stderr)
   assert.match(valid.stdout, /declared SHA-256 values match/)
   assert.equal(inspect(lines.slice(1)).status, 1)
-  assert.equal(inspect([...lines.slice(0, 3), lines[0]!]).status, 1)
+  assert.equal(inspect([...lines.slice(0, -1), lines[0]!]).status, 1)
   assert.equal(inspect(lines.map((line) => line.replace("opencomms/install.sh", "opencomms/../install.sh"))).status, 1)
   writeFileSync(join(payload, "install.sh"), "different")
   assert.equal(inspect(lines).status, 1)
   assert.equal(readFileSync(join(payload, "install.sh"), "utf8"), "different")
 })
 
-test("bundling removes the SEA source anchor without altering ESM directory lookup", (t) => {
+test("bundling retains the shebang, project and third-party notices while resolving each entrypoint correctly", (t) => {
   const scratch = fixture(t)
   const source = join(scratch, "anchor.mjs")
-  writeFileSync(source, "console.log(JSON.stringify(import.meta.dirname ?? null))")
+  writeFileSync(source, '#!/usr/bin/env node\nimport "toml"\nconsole.log(JSON.stringify(import.meta.dirname ?? null))')
   for (const format of ["cjs", "esm"]) {
     const out = join(scratch, format === "cjs" ? "cli.cjs" : "cli.mjs")
     const result = spawnSync(
@@ -225,6 +247,9 @@ test("bundling removes the SEA source anchor without altering ESM directory look
     assert.ifError(result.error)
     assert.equal(result.status, 0, result.stderr)
     assert.doesNotMatch(result.stderr, /empty-import-meta/)
+    const contents = readFileSync(out, "utf8")
+    assert.ok(contents.startsWith("#!/usr/bin/env node\n/*!\n" + license.trimEnd() + "\n*/\n"))
+    assert.match(contents, /\/\*!\ntoml\n/)
     const anchor = JSON.parse(
       execFileSync(process.execPath, [out], { cwd: scratch, encoding: "utf8", windowsHide: true, timeout: 15000 }),
     )

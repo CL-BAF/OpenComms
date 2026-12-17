@@ -87,6 +87,10 @@ try {
     prefix = [join(install, "node_modules", "opencomms", "dist", "cli", "main.js")]
   }
   assert.equal(execute(["version"]).match(/^opencomms ([^\s]+)/)?.[1], packageVersion)
+  const license = readFileSync(join(packageRoot, "LICENSE"), "utf8").replaceAll("\r\n", "\n").trimEnd()
+  writeFileSync(join(project, "LICENSE"), "Unrelated project notice", { flag: "wx" })
+  assert.equal(execute(["license"]).replaceAll("\r\n", "\n").trimEnd(), license)
+  assert.equal(readFileSync(join(project, "LICENSE"), "utf8"), "Unrelated project notice")
   smokeLinked(executable, prefix, root)
   actions.push({ action: "Linked CLI round trip in two synthetic host environments", verified: true })
   for (const host of ["opencode", "claude-code", "codex", "gemini-cli", "claude-desktop"])
@@ -133,6 +137,19 @@ try {
   }
   assert.ok(existsSync(join(project, "opencomms-claude-desktop", "manifest.json")))
   const desktopMcp = join(project, "opencomms-claude-desktop", "server", "main.mjs")
+  for (const file of [
+    plugin,
+    mcp,
+    desktopMcp,
+    join(project, ".opencomms", "claude-code-hooks.mjs"),
+    join(project, ".opencomms", "gemini-cli-hooks.mjs"),
+  ]) {
+    assert.ok(
+      readFileSync(file, "utf8").replaceAll("\r\n", "\n").includes(license),
+      "Missing project notice in " + file,
+    )
+  }
+  actions.push({ action: "MIT notice in CLI and all copied JavaScript entry points", verified: true })
   assert.ok(existsSync(desktopMcp), "Desktop bundle must contain the MCP entry point.")
   assert.match(nodeAdapter(desktopMcp, initializeRequest), /serverInfo/)
   const probe = createServer()

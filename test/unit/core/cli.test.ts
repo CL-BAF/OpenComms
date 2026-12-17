@@ -58,6 +58,18 @@ function seedState(dir: string): void {
   store.save(state)
 }
 
+test("license reads the complete distribution notice and never substitutes a project file", (t) => {
+  const { dir, cleanup } = mkProject()
+  t.after(cleanup)
+  writeFileSync(join(dir, "LICENSE"), "Unrelated project notice")
+  const result = runCli(["license", "--project", dir])
+  assert.equal(result.code, 0)
+  assert.equal(result.output, readFileSync(join(repoRoot, "LICENSE"), "utf8").trimEnd())
+  assert.match(result.output, /MIT License/)
+  assert.equal(readFileSync(join(dir, "LICENSE"), "utf8"), "Unrelated project notice")
+  assert.deepEqual(readdirSync(dir), ["LICENSE"])
+})
+
 test("version command reports the version and schema", () => {
   const r = runCli(["version"])
   assert.equal(r.code, 0)
