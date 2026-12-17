@@ -44,7 +44,9 @@ function integrationChoice(row, host) {
       line("Configuration", stage.configuration) +
       line("Connection", stage.connection) +
       line("Round trip", stage.round_trip)
-    : line("Application", row.application) +
+    : (row.project_preparation
+        ? line("Local profile", row.project_preparation.status)
+        : line("Application", row.application)) +
       line(
         "Runtime",
         row.stages.runtime_reachable === true
@@ -73,6 +75,18 @@ function integrationChoice(row, host) {
   )
 }
 function setupObservations(row) {
+  const local = row.project_preparation
+  const preparation = local
+    ? '<dl id="projectPreparation" class="setup-caps" aria-label="Local profile preparation">' +
+      [
+        ["Local files", local.status],
+        ["Member pin", local.member],
+        ["Server file", local.server],
+      ]
+        .map(([label, value]) => "<div><dt>" + label + "</dt><dd>" + esc(setupStage(value)) + "</dd></div>")
+        .join("") +
+      '</dl><p class="setup-info">Local checks cover this client type. Confirm the exact member separately. Editor checks are shown below.</p>'
+    : ""
   const tiles = setupSteps
     .map(([key, label, positive, negative]) => {
       const state = row.stages[key]
@@ -83,6 +97,7 @@ function setupObservations(row) {
     .join("")
   const list = (values) => (values.length ? values.map((value) => esc(setupStage(value))).join(" · ") : "None observed")
   return (
+    preparation +
     '<dl class="setup-evidence">' +
     tiles +
     '</dl><dl class="setup-caps"><div><dt>Supported</dt><dd>' +
@@ -112,9 +127,20 @@ function setupMember(row, host) {
       "</code>, stop and check the original session. Never guess an ID. Use <code>opencomms doctor</code> and verify a targeted reply in both sessions.</p>"
     : ""
   if (row.mode !== "profile" && !host?.requires_member) return guidance
+  const local = row.project_preparation
+  if (local?.status === "review_required")
+    return '<p class="setup-trust" id="profileReview">Inspect the files and member pins with <code>opencomms doctor</code>. Preserve local edits before preparing another command.</p>'
+  const hint =
+    local?.status === "ready"
+      ? "Enter the exact registered member ID to export this profile. To prepare another member, register its distinct ID first."
+      : local?.member === "registered"
+        ? "Use the original member ID to repair the local server, then export the profile."
+        : "Use a new member name here. Keep the provider conversation ID separate. Run the command in the selected project after reviewing the files."
   return (
     '<div class="setup-command"><label>OpenComms member ID<input id="memberExample" maxlength="64" autocomplete="off" placeholder="Choose a distinct member ID" aria-describedby="memberInfo"></label>' +
-    '<p id="memberInfo">Use a new member name here. Keep the provider conversation ID separate. Run the command in the selected project after reviewing the files.</p>' +
+    '<p id="memberInfo">' +
+    esc(hint) +
+    "</p>" +
     guidance +
     (nativeId
       ? '<label class="check"><input type="checkbox" id="bindCurrent" aria-describedby="memberBindingHelp"> Bind to this existing session (--bind-current)</label>'
@@ -152,7 +178,11 @@ function wireSetupMember(row) {
     const command = "opencomms install-member --host " + row.host + " --id " + member
     output.textContent =
       row.mode === "profile"
-        ? command + " --with-mcp\nopencomms mcp-profile " + row.host + " --id " + member
+        ? (row.project_preparation?.status === "ready" ? "" : command + " --with-mcp\n") +
+          "opencomms mcp-profile " +
+          row.host +
+          " --id " +
+          member
         : command + (bind ? " --bind-current" : "")
   }
   if (binding) {
@@ -196,7 +226,11 @@ function setupGuide(row, host, project) {
   }
   if (host?.requires_member)
     guide[0] = "Register a distinct project member. Prepare the command below and check the configuration again."
-  if (row.mode === "profile") guide[0] = "Prepare the server, member pin and profile with the commands below."
+  if (
+    row.mode === "profile" &&
+    !["ready", "review_required", "repair_required"].includes(row.project_preparation?.status)
+  )
+    guide[0] = "Prepare the server, member pin and profile with the commands below."
   const concerns = (host?.requires_member ? [] : host?.issues || [])
     .map((reason) => "<li>" + esc(reason) + "</li>")
     .join("")

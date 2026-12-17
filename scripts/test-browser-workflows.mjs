@@ -264,7 +264,51 @@ async function integrationWorkflow(page, prefix) {
   )
   assert.equal(await page.locator("#memberExample").inputValue(), "reviewer")
   await page.screenshot({ path: ".verification/" + prefix + "-profile.png" })
+  const manualHost = prefix === "browser" ? "cline" : "continue"
+  const manualId = prefix + "-manual"
+  await choose(manualHost)
+  const local = page.locator("#projectPreparation")
+  const client = page.locator("#setupGuide .setup-evidence dd")
+  assert.equal(await local.locator("dd").nth(1).innerText(), "absent")
+  const prepare = () => registerProjectMember(project, { host: manualHost, memberId: manualId, withMcp: true })
+  assert.equal(prepare().ok, true)
+  const inspect = async (expected) => {
+    // The background refresh intentionally leaves focused text fields alone.
+    // Exercise the operator's explicit recheck after editing a member example.
+    await page.waitForFunction(() => !refreshQueued)
+    await page.locator("#recheckIntegrations").click()
+    await page.waitForFunction(() => !refreshQueued)
+    assert.deepEqual(await local.locator("dd").allInnerTexts(), expected)
+    assert.deepEqual(await client.allInnerTexts(), Array(6).fill("Unknown"))
+    assert.equal(await page.locator("[data-iact]").count(), 0)
+  }
+  const ready = ["ready", "registered", "staged"]
+  await inspect(ready)
+  await page.locator("#memberExample").fill(manualId)
+  assert.equal(
+    await page.locator("#preparedCommand").innerText(),
+    "opencomms mcp-profile " + manualHost + " --id " + manualId,
+  )
+  await noPageOverflow(page, "prepared mobile profile")
   await page.setViewportSize({ width: 1400, height: 900 })
+  await page.locator("#setupGuide").scrollIntoViewIfNeeded()
+  await page.screenshot({ path: ".verification/" + prefix + "-profile-ready.png" })
+  // Keep the client stages unknown while exercising files in this disposable project.
+  const filePath = join(project, ".opencomms", "profiles", "opencomms-mcp.mjs")
+  const bundle = readFileSync(filePath)
+  const modified = Buffer.concat([bundle, Buffer.from("\n// preserved local change\n")])
+  writeFileSync(filePath, modified)
+  await inspect(["review required", "registered", "modified"])
+  assert.match(await page.locator("#profileReview").innerText(), /opencomms doctor/)
+  assert.equal(await page.locator("#copySetup, #preparedCommand").count(), 0)
+  assert.deepEqual(readFileSync(filePath), modified)
+  rmSync(filePath)
+  await inspect(["repair required", "registered", "missing"])
+  await page.locator("#memberExample").fill(manualId)
+  assert.match(await page.locator("#preparedCommand").innerText(), /--with-mcp/)
+  assert.equal(prepare().ok, true)
+  assert.deepEqual(readFileSync(filePath), bundle)
+  await inspect(ready)
   await page.locator('[data-setup-mode="files"]').click()
 }
 
@@ -1606,7 +1650,11 @@ try {
     await page.locator("#modalForm").waitFor({ state: "detached" })
     await page.locator(`[data-open="${prefix}"]`).click()
     await page.locator("#joinCommand").filter({ hasText: "/OpenComms Join" }).waitFor()
+    await page.locator("#hostSel").selectOption("cursor")
+    await page.locator("#joinWhere").filter({ hasText: "MCP profile" }).waitFor()
+    assert.match(await page.locator("#joinCommand").innerText(), /opencomms_join/)
     await page.locator("#hostSel").selectOption("codex")
+    await page.locator("#joinWhere").filter({ hasText: "Codex" }).waitFor()
     await page.locator("#joinCommand").filter({ hasText: "opencomms_join" }).waitFor()
     assert.match(await page.locator("#joinCommand").innerText(), new RegExp(prefix))
     const store = new StateStore(project),
@@ -2006,6 +2054,8 @@ try {
         "member registration rejects stale removal and verifies local files only",
         "uninstall keeps member pin and unrelated settings",
         "managed and manual setup modes remain separate on mobile",
+        "manual project files progress through ready, review and repair while client stages stay unknown",
+        "manual profile join instructions require explicit client approval",
         "missing-catalog disabled",
         "team template save and refresh without launch",
         "linked preparation with persisted budgets",

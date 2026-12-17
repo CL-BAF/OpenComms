@@ -11,10 +11,18 @@ import { StateStore } from "../core/store.js"
 import type { Channel, Member, MessageEnvelope, State } from "../core/types.js"
 import { linkedEndpoint } from "../hosts/opencode/delivery.js"
 import { registerProjectMember } from "../integrations/member-registration.js"
+import { isMcpProfileHost } from "../integrations/mcp-profiles.js"
 import { createDefaultManager } from "../integrations/registry.js"
 import { inspectIntegrations } from "../integrations/verification.js"
 import { compareVersions } from "../integrations/versioning.js"
-import { isValidMemberId, loadMemberPin, matchesProjectPin } from "../mcp/identity.js"
+import {
+  hasNativeMcpIdentity,
+  isValidMemberId,
+  loadMemberPin,
+  loadProjectPin,
+  matchesProjectPin,
+  type PinnedMember,
+} from "../mcp/identity.js"
 import { VERSION } from "../version.js"
 import { bindingSession, CURRENT_SHELL_HELP } from "./current-shell.js"
 import { diagnosticCommand } from "./diagnostic-command.js"
@@ -193,7 +201,11 @@ function setupGuidance(
     lines.push(
       "Import the extension in Claude Desktop and approve its MCP tools. Native conversation identity is unavailable.",
     )
-  else if (host === "opencode")
+  else if (isMcpProfileHost(host)) {
+    lines.push(
+      "A manual profile identifies an OpenComms member. Check its tools in the intended editor before joining. Native conversation identity is unavailable.",
+    )
+  } else if (host === "opencode")
     lines.push("Review the project plugin and join from each existing root OpenCode session.")
   else
     lines.push(
@@ -252,6 +264,13 @@ function setupGuidance(
   return lines
 }
 
+function pinStatus(pin: PinnedMember | null, conflict: boolean) {
+  if (!pin) return "absent"
+  if (conflict) return "conflict"
+  if (pin.host && !hasNativeMcpIdentity(pin.host)) return "member_only"
+  return pin.host_session_id ? "bound" : "unbound"
+}
+
 async function initialize(projectDir: string, args: Options): Promise<CommandResult> {
   const json = args.has("json")
   const invalid = (detail: string) => refused(json, detail, 2)
@@ -269,7 +288,14 @@ async function initialize(projectDir: string, args: Options): Promise<CommandRes
     create = args.has("create-channel"),
     register = !!id && !readOnly
   const manager = createDefaultManager()
-  if (host && !manager.get(host)) return invalid("Choose an integration listed by opencomms init --status.")
+  const profile = host && isMcpProfileHost(host) ? host : undefined
+  if (profile && !readOnly)
+    return invalid(
+      "Use --status or --verify with a manual profile. For registration review opencomms install-member --host " +
+        profile +
+        " --id <member> --with-mcp.",
+    )
+  if (host && !profile && !manager.get(host)) return invalid("Choose an integration listed by opencomms init --status.")
   if (install && !host) return invalid("Choose --host <id> before installing.")
   if (verify && args.has("status")) return invalid("Choose --status or --verify.")
   if ((id && !isValidMemberId(id)) || (peer && !isValidMemberId(peer)) || (id && id === peer))
@@ -383,7 +409,10 @@ async function initialize(projectDir: string, args: Options): Promise<CommandRes
   const selected = channel ? state?.channels[channel] : undefined
   if (selected && !sameWorktree(projectDir, selected.worktree))
     return incomplete("This channel belongs to a different worktree. Keep the original host in its project.")
-  const pin = id ? loadMemberPin(projectDir, id) : null
+  const legacy = profile && id ? loadProjectPin(projectDir) : null
+  const pin = id
+    ? (loadMemberPin(projectDir, id) ?? (legacy?.member_id === id && legacy.host === profile ? legacy : null))
+    : null
   const member = selected?.members.find((m) => m.session_id === id)
   // A restore may replace channel state without replacing a newer project
   // pin. Retain both records for operator review. Never suggest joining or
@@ -391,10 +420,12 @@ async function initialize(projectDir: string, args: Options): Promise<CommandRes
   const conflict = !!(
     (host && pin && host !== pin.host) ||
     (host && member && host !== member.host) ||
+    (profile && id && !matchesProjectPin(projectDir, id, profile, null)) ||
     (member &&
       (member.surface === "mcp" || pin) &&
       !matchesProjectPin(projectDir, member.session_id, member.host, member.host_session_id))
   )
+  const preparation = profile ? connectors.find((row) => row.id === profile && row.mode === "profile") : undefined
   const exchange =
     selected && state && binding === "bound" && !conflict ? observedExchange(projectDir, state, selected, args) : null
   const stopped = !!(state?.coordination_stopped || current.orchestration.value?.coordination?.stopped)
@@ -438,6 +469,28 @@ async function initialize(projectDir: string, args: Options): Promise<CommandRes
     guidance.push(
       `Request a new challenge without changing registration using opencomms init --status --channel ${channel} --host ${host} --id ${id}`,
     )
+  if (preparation && !conflict && !verify) {
+    const memberNote = id
+      ? pin
+        ? "The requested ID has a member-only project pin."
+        : "No project pin was found for the requested ID. Confirm its exact member environment in the approved client."
+      : "Choose the exact ID with --id <member> to inspect its project pin."
+    const local = preparation.project_preparation
+    const steps = [preparation.name + " project files. " + preparation.detail, memberNote]
+    if (
+      id &&
+      local &&
+      !["review_required", "repair_required"].includes(local.status) &&
+      (local.server === "staged" || local.server === "shared")
+    ) {
+      steps.push(
+        `Review the configuration fragment with opencomms mcp-profile ${host} --id ${id}. Export never changes the editor.`,
+      )
+    } else if (id && local && local.status !== "review_required") {
+      steps.push(`To prepare the local server, review opencomms install-member --host ${host} --id ${id} --with-mcp.`)
+    }
+    guidance.unshift(...steps)
+  }
   if (channelStatus === "absent")
     guidance.unshift("No matching channel. Create it explicitly with --channel " + channel + " --create-channel.")
   if (channelStatus === "paused") guidance.unshift("The channel is paused. Check outstanding work before resuming.")
@@ -465,7 +518,7 @@ async function initialize(projectDir: string, args: Options): Promise<CommandRes
       project_binding: binding,
       membership:
         id && channel ? (!member ? "absent" : conflict ? "conflict" : member.stale ? "stale" : "joined") : null,
-      pin: id ? (!pin ? "absent" : conflict ? "conflict" : pin.host_session_id ? "bound" : "unbound") : null,
+      pin: id ? pinStatus(pin, conflict) : null,
       channel: channel ? { name: channel, status: channelStatus, members: selected?.members.length ?? 0 } : null,
       coordination_stopped: stopped,
       exchange,
