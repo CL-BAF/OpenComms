@@ -1,19 +1,14 @@
 /** Passive, synchronous checks shared by runCli and the full async doctor.
  * Keep port binding, adapter verification and repair out of this path. */
-import { accessSync, constants, existsSync, lstatSync, readdirSync, realpathSync, statSync } from "node:fs"
+import { accessSync, constants, existsSync, lstatSync, realpathSync, statSync } from "node:fs"
 import { delimiter, isAbsolute, join, resolve } from "node:path"
 import { isSea } from "node:sea"
 import { checkPrivateDirectory } from "../core/atomic-file.js"
 import { diagnosticVersion, inspectProjectDocuments } from "../core/diagnostics.js"
 import { capacityWarnings, orchestrationCapacity, type OrchestrationCapacity } from "../orchestrator/capacity.js"
 import { LEGACY_STATE_DIR, MIGRATION_MARKER, STATE_DIR, STATE_FILE, type State } from "../core/types.js"
-import {
-  LEGACY_MEMBER_PIN_FILE,
-  MEMBER_PINS_DIR,
-  loadProjectPin,
-  loadMemberPin,
-  type PinnedMember,
-} from "../mcp/identity.js"
+import { hasNativeMcpIdentity } from "../mcp/identity.js"
+import { inspectProfilePreparation, inspectProjectPins } from "../integrations/mcp-profiles.js"
 import { codexConfiguration, detectCodex } from "../adapters/codex/install.js"
 import { detectClaudeCode } from "../adapters/claude-code/install.js"
 import { serverConfiguration } from "../adapters/claude-code/config.js"
@@ -127,7 +122,9 @@ function capacityCheck(capacity: OrchestrationCapacity | null): DoctorCheck {
   return { ...check(id, label, warnings.length ? "warn" : "ok", detail), capacity }
 }
 
-function pinsCheck(projectDir: string, state?: State): DoctorCheck {
+type Registry = ReturnType<typeof inspectProjectPins>
+
+function pinsCheck(projectDir: string, registry: Registry, state?: State): DoctorCheck {
   const label = "Member pins"
   const id = "pins"
   const invalid = () =>
@@ -140,34 +137,23 @@ function pinsCheck(projectDir: string, state?: State): DoctorCheck {
       false,
     )
   try {
-    const base = join(projectDir, STATE_DIR)
-    const folder = join(base, MEMBER_PINS_DIR)
-    checkPrivateDirectory(folder)
-    const pins = new Map<string, PinnedMember>()
-    if (existsSync(folder)) {
-      for (const entry of readdirSync(folder, { withFileTypes: true })) {
-        if (!entry.name.endsWith(".json")) continue
-        if (!entry.isFile() || lstatSync(join(folder, entry.name)).nlink !== 1) return invalid()
-        const pin = loadMemberPin(projectDir, entry.name.slice(0, -5))
-        if (!pin?.host) return invalid()
-        pins.set(pin.member_id, pin)
-      }
-    }
-    const legacy = lstatSync(join(base, LEGACY_MEMBER_PIN_FILE), { throwIfNoEntry: false })
-    if (legacy) {
-      if (!legacy.isFile() || legacy.nlink !== 1) return invalid()
-      const pin = loadProjectPin(projectDir)
-      if (!pin) return invalid()
-      const existing = pins.get(pin.member_id)
+    if (!registry) return invalid()
+    const pins = new Map(registry.pins.map((p) => [p.member_id, p]))
+    const pin = registry.legacy
+    if (pin) {
+      const existing = registry.pins.find((p) => p.member_id.toLowerCase() === pin.member_id.toLowerCase())
       if (!existing) pins.set(pin.member_id, pin)
       else if (
+        pin.member_id !== existing.member_id ||
         (pin.host && existing.host !== pin.host) ||
         (existing.host_session_id && pin.host_session_id && pin.host_session_id !== existing.host_session_id)
       )
         return mismatch()
+      else if (pin.host_session_id) pins.set(pin.member_id, { ...existing, host_session_id: pin.host_session_id })
     }
 
     let unbound = 0,
+      memberOnly = 0,
       missing = 0,
       stale = 0
     const native = new Map<string, string>()
@@ -196,7 +182,16 @@ function pinsCheck(projectDir: string, state?: State): DoctorCheck {
         if (member.stale) stale++
       }
     }
-    for (const pin of pins.values()) if (!owners.has(pin.member_id)) unbound++
+    for (const pin of pins.values()) {
+      if (pin.host && !hasNativeMcpIdentity(pin.host)) {
+        // A Gemini hook may correlate a channel member separately. Its stdio
+        // configuration, like manual profiles, still carries only a member ID.
+        if (pin.host_session_id) return mismatch()
+        memberOnly++
+      } else if (!owners.has(pin.member_id)) unbound++
+    }
+    const summary =
+      pins.size + (pins.size === 1 ? " pin" : " pins") + (memberOnly ? ", " + memberOnly + " member-only" : "")
     const defaults: [string, () => string | undefined][] = [
       ["claude-code", () => serverConfiguration(projectDir).member],
       ["codex", () => codexConfiguration(projectDir).settings?.member],
@@ -219,8 +214,8 @@ function pinsCheck(projectDir: string, state?: State): DoctorCheck {
         id,
         label,
         "warn",
-        pins.size +
-          " pins, " +
+        summary +
+          ", " +
           unbound +
           " unbound, " +
           missing +
@@ -228,10 +223,29 @@ function pinsCheck(projectDir: string, state?: State): DoctorCheck {
           stale +
           " stale memberships. Verify host identity before opencomms install-member.",
       )
-    return check(id, label, "ok", pins.size + " local pin records checked. Runtime identity remains unverified.")
+    return check(id, label, "ok", summary + ". Runtime identity remains unverified.")
   } catch {
     return invalid()
   }
+}
+
+/** All manual profiles use the same server. Report it once, only when this
+ * project participates. A standalone --server is outside passive inspection. */
+function profileChecks({ profiles, server, dedicated }: ReturnType<typeof inspectProfilePreparation>): DoctorCheck[] {
+  const members = [...profiles.values()].filter((p) => p.member === "registered" || p.member === "conflict")
+  if (!members.length && !dedicated) return []
+  const row = (status: DoctorCheckStatus, detail: string) => [
+    check("profiles", "Manual MCP preparation", status, detail),
+  ]
+  if (members.some((p) => p.member === "conflict"))
+    return row("fail", "Conflicting profile pin. Preserve member records and review their host and binding.")
+  if (server === "unknown" || server === "modified")
+    return row("fail", "Preserve and review the local MCP server, ownership record and build before export.")
+  if (server === "missing" || server === "outdated")
+    return row("fail", "Server " + server + ". Repeat install-member with the same --host and --id plus --with-mcp.")
+  if (server === "absent") return row("warn", "Stage a local server with --with-mcp or review an explicit --server.")
+  if (!members.length) return row("warn", "Server staged. Check project member registration before export.")
+  return row("ok", "Project member and local server checked. Client configuration remains unknown.")
 }
 
 /** No probe file, directory creation or permission changes during a read-only inspection. */
@@ -412,7 +426,7 @@ export function inspectDoctor(projectDir: string) {
     return {
       target,
       currentVersion,
-      available: false,
+      available: false as const,
       safeToRepair: false,
       checks: [
         failOf(
@@ -424,6 +438,8 @@ export function inspectDoctor(projectDir: string) {
       ],
     }
   const state = docs.state.value
+  const registry = inspectProjectPins(target)
+  const preparation = inspectProfilePreparation(target, registry)
   const checks = [
     check("project", "Project root", "ok", "Selected an existing project directory."),
     state && state.project_binding === undefined
@@ -431,7 +447,8 @@ export function inspectDoctor(projectDir: string) {
       : documentCheck("state", "Project state", docs.state.status),
     documentCheck("orchestrator", "Orchestration state", docs.orchestration.status),
     capacityCheck(orchestrationCapacity(docs.orchestration)),
-    pinsCheck(target, state),
+    pinsCheck(target, registry, state),
+    ...profileChecks(preparation),
     permsCheck(target),
     ...environmentChecks(),
   ]
@@ -493,7 +510,7 @@ export function inspectDoctor(projectDir: string) {
         "Unreadable or unsupported integration metadata. Inspect the marker and preserved copies.",
       ),
     )
-  return { target, currentVersion, available: true, safeToRepair, checks }
+  return { target, currentVersion, available: true as const, safeToRepair, checks, preparation }
 }
 
 type LocalReport = DoctorReport & { scope: "local"; deferred: ["integrations"] }

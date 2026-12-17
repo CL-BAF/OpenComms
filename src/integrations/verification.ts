@@ -14,7 +14,7 @@ import { CODEX_APP_SERVER_BIN, nativeExecutable } from "../orchestrator/runtimes
 import { runtimeExecutable } from "../orchestrator/runtimes/executable.js"
 import { parseModel, resolveOpencodeBinary } from "../orchestrator/runtimes/opencode.js"
 import { VERSION } from "../version.js"
-import { MCP_PROFILE_HOSTS, type McpProfileHost } from "./mcp-profiles.js"
+import { inspectProfilePreparation, type McpProfileHost, type ProfilePreparation } from "./mcp-profiles.js"
 import { projectFile } from "./owned-files.js"
 import { createDefaultManager } from "./registry.js"
 import { executableOnPath } from "./shared-artifacts.js"
@@ -39,6 +39,8 @@ export interface ConnectorVerification {
   mode: "linked" | "managed" | "profile" | "extension" | "scaffold"
   transport: string
   application: "detected" | "not_detected" | "unknown"
+  /** Local preparation for manual export, separate from all six client stages. */
+  project_preparation?: ProfilePreparation
   stages: VerificationStages
   supported_capabilities: string[]
   verified_capabilities: string[]
@@ -136,7 +138,8 @@ const local: Record<string, Guide & { command?: string; files: string[]; support
     requirements: ["A compatible Gemini CLI installation with MCP and hooks", "Node.js for the installed runners"],
     trust: "Review .gemini/settings.json and the host's workspace trust and MCP allowlist.",
     guidance: [
-      "Check the active host's MCP list and SessionStart or BeforeAgent hook context. Verify a targeted inbox reply.",
+      "SessionStart can bind an already joined, unambiguous Gemini member. BeforeAgent delivers only to a previously bound member.",
+      "Keep the current session. Check its MCP tools and use opencomms_pull to verify a targeted inbox reply.",
       "This profile targets Gemini CLI. Google's migration to Antigravity does not establish compatibility.",
     ],
     documentation: "https://geminicli.com/docs/tools/mcp-server/",
@@ -259,7 +262,7 @@ const profiles: Record<McpProfileHost, [string, string, string]> = {
   ],
 }
 
-function manualProfile(host: McpProfileHost) {
+function manualProfile(host: McpProfileHost, preparation: ProfilePreparation) {
   const [name, destination, documentation] = profiles[host]
   const row = verification(
     host,
@@ -286,7 +289,27 @@ function manualProfile(host: McpProfileHost) {
     },
     ["export_mcp_profile"],
   )
-  row.detail = "Read-only profile export. No editor configuration, authentication or live session is inspected."
+  row.project_preparation = preparation
+  const details: Record<ProfilePreparation["status"], string> = {
+    absent: "Prepare a project member and local server before export.",
+    incomplete:
+      preparation.member === "absent"
+        ? "Register a project member for this client."
+        : "Stage the local server with --with-mcp or review an explicit --server.",
+    ready:
+      "At least one member is registered for this client. The " +
+      (preparation.server === "staged" ? "profile" : "shared") +
+      " server matches this build.",
+    repair_required:
+      "Local server " + preparation.server + ". Repeat install-member with the same --id and --with-mcp.",
+    review_required:
+      "Preserve project files and review the member pins, local server and ownership record before export.",
+  }
+  row.detail = details[preparation.status] + " Editor settings and live access remain unknown."
+  if (preparation.status === "ready")
+    row.guidance[0] = "Export with opencomms mcp-profile " + host + " --id <member> using the registered member."
+  if (preparation.status === "review_required")
+    row.guidance[0] = "Review project files with opencomms doctor before making changes."
   return row
 }
 
@@ -530,7 +553,7 @@ function observeManaged(project: string, rows: ConnectorVerification[], managedA
 }
 
 /** The UI and CLI share one registration scan. Never return raw state or health payloads. */
-export async function inspectIntegrations(
+export async function inspectConnectorHosts(
   projectDir: string,
   managedAgents?: unknown,
   manager = createDefaultManager(),
@@ -558,10 +581,33 @@ export async function inspectIntegrations(
   })
   const runtime = (["codex", "opencode", "acp"] as const).map((host) => managedVerification(host, env))
   observeManaged(project, runtime, managedAgents)
+  return { hosts, marker, runtime }
+}
+
+/** Presentation only. Doctor already read these project files in its local
+ * checks. Never use a displayed observation to authorize a subsequent action. */
+export function connectorRows(
+  { hosts, runtime }: Awaited<ReturnType<typeof inspectConnectorHosts>>,
+  { profiles }: ReturnType<typeof inspectProfilePreparation>,
+) {
+  return [
+    ...hosts.map((h) => h.verification),
+    ...runtime,
+    ...Array.from(profiles, ([host, prep]) => manualProfile(host, prep)),
+  ]
+}
+
+export async function inspectIntegrations(
+  projectDir: string,
+  managedAgents?: unknown,
+  manager = createDefaultManager(),
+) {
+  const project = resolve(projectDir)
+  const hosts = await inspectConnectorHosts(project, managedAgents, manager)
   return {
-    hosts,
-    marker,
-    connectors: [...hosts.map((h) => h.verification), ...runtime, ...MCP_PROFILE_HOSTS.map(manualProfile)],
+    hosts: hosts.hosts,
+    marker: hosts.marker,
+    connectors: connectorRows(hosts, inspectProfilePreparation(project)),
   }
 }
 

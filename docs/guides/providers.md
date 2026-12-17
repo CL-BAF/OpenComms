@@ -22,6 +22,17 @@ The first command registers `reviewer` and stages a dedicated project server fro
 
 The same pair of commands accepts `goose`, `cline`, `roo`, `continue`, `vscode-copilot` and `windsurf-cascade`. Choose a distinct ID for each. See the [profile destinations, compatibility notes and cleanup instructions](../MCP_PROFILES.md). Profile exports never discover other conversations or start a host. The client needs Node.js 22.14 or newer to run the server.
 
+In `opencomms doctor --json`, find the client's `project_preparation` alongside the six client stages. A **member-only** pin identifies a local participant. It does not need a native conversation ID. The check inspects project pins and the default local server path only. It leaves all six client stages unknown, even after export. It cannot see an environment-only member, an explicit external `--server`, the editor's settings or an authenticated session.
+
+| Project status           | What to do                                                                                                                                                                                  |
+| ------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `absent` or `incomplete` | Check `member` and `server`. Use the first command above with the intended host and ID to supply the missing pieces.                                                                        |
+| `ready`                  | At least one member is registered for the host. Export for the intended member and inspect the fragment. The dedicated (`staged`) or fallback (`shared`) project server matches this build. |
+| `repair_required`        | An owned server is missing or outdated. Repeat `install-member` with the same host and ID plus `--with-mcp`, then check again.                                                              |
+| `review_required`        | Preserve project files. Compare the pins, server and ownership records with a known-good copy before changing anything.                                                                     |
+
+OpenComms reports a damaged dedicated server even when a matching shared copy exists. Doctor reports the server once across all manual profiles. `doctor --fix` never replaces the dedicated server. After an adapter repair, its `checks` keep the original findings and `connectors` shows a fresh inspection, including any repaired shared server. Rerun `opencomms doctor --json` to confirm the result.
+
 ## Gemini CLI
 
 Use a compatible existing Gemini CLI client. [Google describes migration to Antigravity](https://geminicli.com/). This adapter targets the Gemini CLI settings and hook protocol. Compatibility with a successor requires separate testing.

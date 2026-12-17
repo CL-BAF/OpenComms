@@ -7,7 +7,7 @@
 import { createServer } from "node:net"
 import { diagnosticVersion } from "../core/diagnostics.js"
 import { createDefaultManager } from "../integrations/registry.js"
-import { inspectIntegrations } from "../integrations/verification.js"
+import { connectorRows, inspectConnectorHosts, inspectIntegrations } from "../integrations/verification.js"
 import { compareVersions } from "../integrations/versioning.js"
 import { PLACEHOLDER_ISSUE } from "../integrations/types.js"
 import type { IntegrationManager } from "../integrations/manager.js"
@@ -140,14 +140,15 @@ export async function doctorReportWithManager(
   const invalid = doctorArgumentIssue(projectDir, fix, false, port)
   if (invalid)
     return { ok: false, checks: [failOf(invalid.id, invalid.label, invalid.detail, false)], fixed, unfixable }
-  const { target, currentVersion, available, safeToRepair, checks } = inspectDoctor(projectDir)
-  if (!available) return { ok: false, checks, fixed, unfixable }
+  const local = inspectDoctor(projectDir)
+  if (!local.available) return { ok: false, checks: local.checks, fixed, unfixable }
+  const { target, currentVersion, safeToRepair, checks } = local
   if (port !== undefined) checks.push(await portCheck(port))
   const ctx: IntegrationContext = { projectDir: target, currentVersion: currentVersion ?? "0.0.0" }
   const manager = injectedManager ?? createDefaultManager()
   // An injected registry may contain custom adapters without a verification
   // guide. Production detection supplies both the checks and the stage matrix.
-  const snapshot = !injectedManager && currentVersion ? await inspectIntegrations(target, undefined, manager) : null
+  const snapshot = !injectedManager && currentVersion ? await inspectConnectorHosts(target, undefined, manager) : null
   const repairs: { id: string; expected: "broken" | "outdated" }[] = []
   for (const host of manager.list()) {
     const id = host.id
@@ -185,12 +186,19 @@ export async function doctorReportWithManager(
     }
     unfixable.push(id + ": could not " + action + " " + id + ". Inspect the project before retrying.")
   }
+  // Keep the documented pre-repair checks. A repair can also change the shared
+  // profile server, so refresh the whole display after any attempted write.
+  const connectors = snapshot
+    ? repairs.length
+      ? (await inspectIntegrations(target, undefined, manager)).connectors
+      : connectorRows(snapshot, local.preparation)
+    : undefined
   return {
     ok: checks.every((c) => c.status !== "fail") && !unfixable.length,
     checks,
     fixed,
     unfixable,
-    ...(snapshot ? { connectors: snapshot.connectors } : {}),
+    ...(connectors ? { connectors } : {}),
   }
 }
 

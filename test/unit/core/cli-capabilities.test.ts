@@ -70,8 +70,9 @@ test("doctor checks a Gemini project default against the exact member and host",
   assert.match(mismatch.detail, /conflict/)
   writeFileSync(file, pinPayload(dir, "gemini-member", "gemini-cli"))
   const memberOnly = await check()
-  assert.equal(memberOnly.status, "warn")
-  assert.match(memberOnly.detail, /1 unbound, 0 references without pins/)
+  assert.equal(memberOnly.status, "ok")
+  assert.match(memberOnly.detail, /1 member-only/)
+  assert.doesNotMatch(memberOnly.detail, /1 unbound|without pins/)
   assert.equal(readFileSync(settings, "utf8"), content)
 })
 
