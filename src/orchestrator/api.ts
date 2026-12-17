@@ -13,6 +13,7 @@ import { withdrawnReason } from "../core/task-receipts.js"
 import {
   newAgentId,
   newNodeId,
+  OrchestratorStore,
   newPairingCode,
   PAIRING_CODE_TTL_MS,
   pushEvent,
@@ -68,6 +69,7 @@ import {
   indexTaskConstraints,
   dependencyBlockers,
   ownershipConflicts,
+  oversizedHistory,
   parseOwnership,
   stringList,
   MAX_TASK_REASSIGNMENTS,
@@ -2175,8 +2177,28 @@ export class OrchestratorApi {
       const display = this.deps.displayTaskText
       const submitted = display ? operatorSubmission(task, body, display(state.trust.owner_confirm_token)) : body
       if (typeof submitted === "string") return fail(submitted)
+      const previous = task.history
       const error = transitionTaskRecord(task, submitted, state.tasks)
       if (error) return fail(`${error} (task ${taskId})`)
+      let notice = ""
+      if (previous && task.history && task.history.length <= previous.length && oversizedHistory(previous)) {
+        try {
+          const backup = new OrchestratorStore(this.deps.projectDir).backup(state)
+          notice = " A private backup preserves the oversized task history."
+          pushEvent(state, {
+            kind: "orchestration",
+            type: "task_history_preserved",
+            message: "Previous task history preserved before applying retention in " + backup.file,
+            agent_id: null,
+            node_id: null,
+            task_id: taskId,
+          })
+        } catch {
+          return fail(
+            "Could not verify a backup of the original task history. Check storage and run opencomms backup --store orchestrator before retrying.",
+          )
+        }
+      }
       // Commit queue revocation first. An interruption cannot leave a task
       // marked terminal while its pending envelope can still execute.
       if (terminal && revokePending(engine, task.recipient_session_id, task.message_id)) {
@@ -2184,7 +2206,7 @@ export class OrchestratorApi {
         if (task.acknowledged_at === null) task.delivery_state = "failed"
       }
       this.deps.saveOrchestrator(state)
-      return pass(`Task ${taskId} is ${task.execution_state}.`, { task: publicTask(task) })
+      return pass(`Task ${taskId} is ${task.execution_state}.` + notice, { task: publicTask(task) })
     })
     if (result.ok) this.deps.feed.emit({ type: "task_execution_changed", message: result.message, task_id: taskId })
     return result

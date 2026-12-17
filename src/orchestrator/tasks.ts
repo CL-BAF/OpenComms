@@ -120,7 +120,7 @@ export interface TaskTransitionEntry {
   superseded_artifacts?: string[]
 }
 export const MAX_TRANSITION_HISTORY = 64
-const HISTORY_BYTES = 12_000_000
+export const HISTORY_BYTES = 12_000_000
 export type DispatchDecision = "confirm_queued" | "cancel_unpublished"
 export interface DispatchCheckpoint {
   dispatch_id: string
@@ -1620,6 +1620,17 @@ function displaced<T>(before: T[], after: T[], key: (value: T) => string): T[] {
   })
 }
 const evidenceKey = (e: VerificationEvidence) => JSON.stringify([e.criterion, e.kind, e.reference, e.summary, e.passed])
+/** A restored journal may predate the byte budget. Only the first edit
+ * that reduces an already oversized history needs a migration backup. */
+export function oversizedHistory(history: readonly TaskTransitionEntry[]) {
+  let bytes = 0
+  for (const entry of history) {
+    bytes += Buffer.byteLength(JSON.stringify(entry))
+    if (bytes > HISTORY_BYTES) return true
+  }
+  return false
+}
+
 function retainTransition(task: TaskRecord, entry: TaskTransitionEntry) {
   const history = [...(task.history ?? []), entry]
   let bytes = 0,

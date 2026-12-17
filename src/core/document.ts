@@ -144,10 +144,16 @@ export function snapshotDigest(file: string): string {
 export function backupDocument<T extends { project_binding?: string }>(
   file: string,
   validate: (value: unknown) => Validation<T>,
+  source?: T,
 ) {
   const dir = dirname(file)
   return withProjectLockSync(dir, () => {
+    // A retention backup must describe the same document the transition
+    // loaded, even if a caller mistakenly supplies another store or copy.
+    const revision = source && revisions.get(source)
     const bytes = snapshotBytes(file)
+    if (source && (!revision || revision.file !== file || revision.value !== documentRevision(file)))
+      throw new Error("Project state changed. Reload before preserving the original history.")
     const checked = parse(bytes, validate)
     if (
       !checked.ok ||

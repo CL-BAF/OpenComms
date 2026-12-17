@@ -9,7 +9,7 @@ import { displayEvent } from "../core/display.js"
 import { validNativeSession, validMemberId } from "../core/identity.js"
 import { join, resolve } from "node:path"
 import { createPrivateFile, ensurePrivateDirectory } from "../core/atomic-file.js"
-import { loadDocument, saveDocument, restoreDocument, projectBinding } from "../core/document.js"
+import { loadDocument, saveDocument, restoreDocument, projectBinding, backupDocument } from "../core/document.js"
 import { withProjectLock, LOCK_TIMEOUT_MS, LOCK_STALE_MS } from "../core/project-lock.js"
 import { randomBytes, createHash } from "node:crypto"
 import {
@@ -619,6 +619,10 @@ export class OrchestratorStore {
       throw new Error("Invalid cross-project orchestration state.")
     state.project_binding ??= this.binding
     saveDocument(this.file, state, this.validate, "orchestrator.pre-tasks-v1.json")
+  }
+
+  backup(source?: OrchestratorState) {
+    return backupDocument(this.file, this.validate, source)
   }
 
   async restore(backup: string, beforeRestore?: () => void): Promise<void> {

@@ -270,6 +270,102 @@ test("membership replacement cannot reopen a prior assignment even after envelop
   assert.equal(view(f.api, task.task_id).execution_state, "assigned")
 })
 
+async function historicalTask(f: ReturnType<typeof fixture>, length = 4) {
+  const assignment = await f.api.assignTask(f.assignment())
+  assert.ok(assignment.ok, assignment.message)
+  const stored = f.store.load()
+  const task = stored.tasks[0]!
+  task.revision += length
+  task.history = Array.from({ length }, (_, i) => ({
+    revision: task.revision - length + i + 1,
+    at: task.updated_at - length + i,
+    from: i === 0 ? "assigned" : i % 2 === 0 ? "blocked" : "running",
+    to: i % 2 === 0 ? "running" : "blocked",
+    actor_id: "operator",
+    blocker: i % 2 === 0 ? null : "prior blocker",
+    review: null,
+    evidence_count: 128,
+    superseded_evidence: Array.from({ length: 128 }, () => ({
+      criterion: "observed",
+      kind: "check",
+      reference: "記".repeat(4000),
+      summary: "跡".repeat(4000),
+      passed: true,
+    })),
+  }))
+  task.execution_state = "blocked"
+  task.blocker = "inspection"
+  f.store.save(stored)
+  return task
+}
+
+test("an oversized restored history gets an exact private backup before a smaller transition evicts proof", async (t) => {
+  const f = fixture()
+  t.after(f.cleanup)
+  const task = await historicalTask(f)
+  const before = readFileSync(f.store.file)
+  const list = () => readdirSync(f.store.dir).filter((name) => name.startsWith("orchestrator.backup."))
+  const submit = (revision: number) =>
+    f.api.transitionTask(task.task_id, {
+      expected_revision: revision,
+      actor_id: "operator",
+      state: "running",
+    })
+  assert.ok(!(await submit(task.revision - 1)).ok)
+  assert.equal(list().length, 0, "an invalid request must not create a backup")
+  const result = await submit(task.revision)
+  assert.ok(result.ok, result.message)
+  assert.equal(list().length, 1)
+  assert.ok(readFileSync(join(f.store.dir, list()[0]!)).equals(before))
+  const updated = f.store.load()
+  assert.equal(updated.tasks[0]?.history_omitted, 1)
+  assert.ok(updated.events.some((e) => e.type === "task_history_preserved" && e.task_id === task.task_id))
+  assert.match(result.message, /backup/i)
+  assert.ok((await change(f.api, task.task_id, "blocked", { blocker: "finish inspection" })).ok)
+  assert.equal(list().length, 1)
+  await f.store.restore(list()[0]!)
+  const recovered = f.store.load()
+  assert.equal(recovered.tasks[0]?.history?.length, 4)
+  assert.equal(recovered.tasks[0]?.history_omitted, undefined)
+  assert.equal(recovered.coordination?.stopped, true)
+})
+
+test("a history backup requires the original live document revision", (t) => {
+  const f = fixture()
+  t.after(f.cleanup)
+  const before = f.store.load()
+  assert.throws(() => f.store.backup(structuredClone(before)), /changed/i)
+  const copy = f.store.load()
+  f.store.save(copy)
+  assert.throws(() => f.store.backup(before), /changed/i)
+  assert.ok(!readdirSync(f.store.dir).some((name) => name.startsWith("orchestrator.backup.")))
+  const backup = f.store.backup(copy)
+  assert.equal(backup.sha256, createHash("sha256").update(readFileSync(f.store.file)).digest("hex"))
+  assert.equal(f.store.backup().file, backup.file)
+})
+
+test("a conflicting history backup stops closure before revoking an assignment", async (t) => {
+  const f = fixture()
+  t.after(f.cleanup)
+  const task = await historicalTask(f)
+  const before = readFileSync(f.store.file)
+  const queue = readFileSync(f.channelStore.file)
+  const hash = createHash("sha256").update(before).digest("hex")
+  const scope = f.store.load().project_binding!.slice(0, 16)
+  const file = join(f.store.dir, "orchestrator.backup." + scope + "." + hash + ".json")
+  writeFileSync(file, "reserved", { flag: "wx" })
+  const result = await f.api.transitionTask(task.task_id, {
+    actor_id: "operator",
+    expected_revision: task.revision,
+    state: "cancelled",
+  })
+  assert.equal(result.ok, false)
+  assert.match(result.message, /backup/i)
+  assert.equal(readFileSync(file, "utf8"), "reserved")
+  assert.ok(readFileSync(f.store.file).equals(before))
+  assert.ok(readFileSync(f.channelStore.file).equals(queue))
+})
+
 test("transition history preserves prior proof, refuses self review and counts eviction", async (t) => {
   const f = fixture()
   t.after(f.cleanup)

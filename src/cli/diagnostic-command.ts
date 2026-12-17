@@ -4,7 +4,7 @@ import { backupDocument } from "../core/document.js"
 import { diagnosticExport, inspectProjectDocuments } from "../core/diagnostics.js"
 import { StateStore, validateState } from "../core/store.js"
 import { journalCapacityCommand } from "./journal-capacity.js"
-import { OrchestratorStore, validateOrchestratorState } from "../orchestrator/state.js"
+import { OrchestratorStore } from "../orchestrator/state.js"
 import { doctorReport } from "./doctor.js"
 import { formatDoctor } from "./doctor-read.js"
 import {
@@ -109,9 +109,7 @@ async function backup(projectDir: string, selected: Store[], json: boolean): Pro
       return refused(json, "Project contents changed. Inspect the documents and retry.")
     const backups = current.map((name) => ({
       store: name,
-      ...(name === "state"
-        ? backupDocument(store.file, validateState)
-        : backupDocument(orchestrator.file, validateOrchestratorState)),
+      ...(name === "state" ? backupDocument(store.file, validateState) : orchestrator.backup()),
     }))
     const absent = selected.filter((name) => !current.includes(name))
     return result(json, 0, { ok: true, backups, absent }, [
