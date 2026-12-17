@@ -52,14 +52,15 @@ test("bridge parity: Rust ALLOWED_COMMANDS equals TS BRIDGE_COMMANDS exactly", (
   const rust = extractAllowedCommands(readFileSync(MAIN_RS, "utf8"))
   const ts = [...BRIDGE_COMMANDS]
   assert.equal(rust.length, ts.length, `length drift: Rust=${rust.length} TS=${ts.length}`)
-  assert.deepEqual(
-    [...rust].sort(),
-    [...ts].sort(),
-    "command surface drift between main.rs ALLOWED_COMMANDS and bridge.ts BRIDGE_COMMANDS",
-  )
+  assert.deepEqual(rust, ts, "the native close guard and bridge must agree on the ordered command list")
   assert.ok(rust.includes("runtimes_list"), "regression: runtimes_list must be relayed (1.4.0 incident)")
   assert.ok(rust.includes("integrations_list"), "regression: integrations_list must be relayed")
+  const firstWrite = rust.indexOf("session_create")
+  assert.ok(firstWrite > 0, "native write boundary missing")
   for (const route of ACTION_ROUTES) {
+    // The owner-only audit read carries its confirmation in a POST body.
+    const writes = route.method !== "GET" && route.command !== "audit_log"
+    assert.equal(rust.indexOf(route.command) >= firstWrite, writes, "write classification drift for " + route.command)
     assert.ok(rust.includes(route.command), `visible route lacks native IPC command: ${route.method} ${route.path}`)
   }
 })

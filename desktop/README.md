@@ -14,6 +14,11 @@ per-user storage directory. The shell never infers project membership from
 its executable directory. The backend resolves the active workspace. Choose
 a directory in the project picker to request a change. Backend validation,
 project boundaries and operator approval checks apply to every request.
+The folder dialog is attached to the desktop window where the platform
+supports it. If no picker is available, enter the absolute directory path.
+If the window itself cannot open, an interactive launch attempts to show
+recovery instructions. Check WebView2 on Windows, WebKit and the display
+on Linux, and profile permissions on either platform.
 
 The shell remembers normal window dimensions and whether it was maximized.
 It centers the restored window and limits its size to the current display.
@@ -31,6 +36,25 @@ generated request IDs for connection failures. It excludes request bodies,
 provider responses and command arguments. Check user profile permissions and
 links if storage initialization fails. The shell will not substitute a shared
 temporary directory.
+
+## Leaving the desktop open or closing it
+
+Minimizing the window keeps its coordinator running. An unconfirmed change
+while another window has focus can request taskbar attention. The operating
+system controls how that appears. OpenComms sends no message text or project
+path with the attention request.
+
+On an interactive desktop, closing while a change is queued or running asks
+whether to wait. **Wait** (Yes on Windows) and Cancel keep the window open.
+New changes are blocked until you answer. **Close now** (No on Windows)
+may interrupt the change. Inspect the project and operation history before
+retrying. Dismissing the prompt keeps the window open. You can close again
+once the pending changes finish. Read-only refreshes allow an ordinary exit.
+
+Closing the main window ends the desktop coordinator. There is no hidden
+tray service. Linked host sessions remain under their owners' control.
+Check the installed version against [public OpenComms releases](https://github.com/CL-BAF/OpenComms/releases)
+manually. The desktop does not contact an update server on startup.
 
 ## Transport and recovery
 
