@@ -1532,12 +1532,12 @@ export function dependencyBlockers(
   })
 }
 
-export function ownershipConflicts(
+/** Unique offsets into the exact view used to build the index, including the
+ * querying task if it holds a matching claim. Callers choose visibility. */
+export function ownershipConflictPositions(
   ownership: readonly string[],
-  tasks: readonly TaskRecord[],
-  exceptId?: string,
-  index = indexTaskConstraints(tasks),
-): string[] {
+  index: ReturnType<typeof indexTaskConstraints>,
+): ReadonlySet<number> {
   const matches = new Set<number>()
   const collect = (path: string) => {
     for (const position of index.held.get(path) ?? []) matches.add(position)
@@ -1561,7 +1561,16 @@ export function ownershipConflicts(
     }
     for (let position = low; index.sorted[position]?.startsWith(prefix); position++) collect(index.sorted[position]!)
   }
-  return [...matches]
+  return matches
+}
+
+export function ownershipConflicts(
+  ownership: readonly string[],
+  tasks: readonly TaskRecord[],
+  exceptId?: string,
+  index = indexTaskConstraints(tasks),
+): string[] {
+  return [...ownershipConflictPositions(ownership, index)]
     .sort((a, b) => a - b)
     .map((position) => tasks[position]!.task_id)
     .filter((id) => id !== exceptId)
