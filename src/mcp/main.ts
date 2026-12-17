@@ -27,7 +27,8 @@ export function serve(opts: { projectDir: string; host: string; admin: boolean }
     !!pin &&
     !invalidSessionEnvironment(opts.host) &&
     matchesProjectPin(opts.projectDir, pin.member_id, opts.host, hostSessionId(opts.host))
-  const admin = opts.admin && trusted() && !["claude-desktop", "chatgpt"].includes(opts.host)
+  const routingAllowed = trusted()
+  const admin = opts.admin && routingAllowed && !["claude-desktop", "chatgpt"].includes(opts.host)
   const spawnDelivery =
     !["claude-code", "codex"].includes(opts.host) ||
     process.env.OPENCOMMS_ALLOW_SPAWN !== "1" ||
@@ -89,7 +90,11 @@ export function serve(opts: { projectDir: string; host: string; admin: boolean }
         if (!trusted())
           return {
             isError: true,
-            text: JSON.stringify({ ok: false, message: "Repair the project pin and reconnect this integration." }),
+            text: JSON.stringify({
+              ok: false,
+              code: "permission_denied",
+              message: "Repair the project pin and reconnect this integration.",
+            }),
           }
         return tool.execute(args)
       },
@@ -97,7 +102,7 @@ export function serve(opts: { projectDir: string; host: string; admin: boolean }
   ]
   const server = new McpStdioServer({ name: "opencomms", version: FALLBACK_VERSION, tools })
   server.log(
-    `ready (pinned: ${pin ? "yes" : "NO — tools will deny"}, host: ${opts.host}, admin: ${admin ? "yes" : "no"}, spawn-push: ${spawnDelivery ? "on" : "off"})`,
+    `ready (member: ${pin ? "configured" : "missing"}, routing checks: ${routingAllowed ? "passed" : "failed"}, native ID: ${invalidSessionEnvironment(opts.host) ? "invalid" : hostSessionId(opts.host) ? "supplied" : "unavailable"}, admin: ${admin ? "yes" : "no"}, spawn opt-in: ${spawnDelivery ? "requested" : "off"}, provider authentication: unverified)`,
   )
   server.listen()
 }

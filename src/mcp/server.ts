@@ -8,6 +8,8 @@ import { writeFrame } from "../core/transport.js"
 export interface McpToolDef {
   name: string
   description: string
+  /** A retired operation can reject cached calls but must not be advertised. */
+  unavailable?: true
   inputSchema: { type: "object"; properties: Record<string, unknown>; required?: string[] }
   execute(args: Record<string, unknown>): Promise<ToolPayload>
 }
@@ -178,11 +180,13 @@ export class McpStdioServer {
           result: {
             ...complete,
             ...(modern ? PRIVATE : {}),
-            tools: this.tools.map(({ name, description, inputSchema }) => ({
-              name,
-              description,
-              inputSchema: { ...inputSchema, additionalProperties: false },
-            })),
+            tools: this.tools
+              .filter((tool) => !tool.unavailable)
+              .map(({ name, description, inputSchema }) => ({
+                name,
+                description,
+                inputSchema: { ...inputSchema, additionalProperties: false },
+              })),
           },
         }
       case "tools/call": {

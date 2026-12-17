@@ -10,7 +10,7 @@ import { StateStore } from "../core/store.js"
 import type { Channel, Member, MessageEnvelope, State } from "../core/types.js"
 import { registerProjectMember } from "../integrations/member-registration.js"
 import { createDefaultManager } from "../integrations/registry.js"
-import { executableOnPath } from "../integrations/shared-artifacts.js"
+import { inspectIntegrations } from "../integrations/verification.js"
 import { compareVersions } from "../integrations/versioning.js"
 import { hostSessionId, isValidMemberId, loadMemberPin, matchesProjectPin } from "../mcp/identity.js"
 import { VERSION } from "../version.js"
@@ -42,12 +42,6 @@ const options: Record<ProjectCommand, { flags: string[]; values: string[] }> = {
   restore: { flags: ["confirm"], values: ["store", "file"] },
 }
 const pinnable = new Set(["claude-code", "codex", "gemini-cli"])
-const programs: Record<string, string> = {
-  "claude-code": "claude",
-  codex: "codex",
-  "gemini-cli": "gemini",
-  opencode: "opencode",
-}
 
 /** Reject invalid switches and duplicate arguments before performing any action. */
 function parse(command: ProjectCommand, argv: string[], projectDir: string): Map<string, string> | null {
@@ -70,28 +64,36 @@ function parse(command: ProjectCommand, argv: string[], projectDir: string): Map
 }
 
 async function discover(projectDir: string) {
-  const manager = createDefaultManager()
-  const ctx = { projectDir, currentVersion: VERSION }
-  const providers = await Promise.all(
-    manager.list().map(async (adapter) => {
-      const detection = await manager.detect(ctx, adapter.id)
-      const program = programs[adapter.id]
-      return {
-        id: adapter.id,
-        application: program ? (executableOnPath(program) ? "detected" : "not_detected") : "unknown",
-        configuration: detection.status,
-        installed_version: diagnosticVersion(detection.installedVersion),
-        runtime: "unknown",
-        authentication: "unverified",
-        model_communication: "unverified",
-      }
-    }),
-  )
-  return providers
+  const { hosts, connectors } = await inspectIntegrations(projectDir)
+  // Preserve the six installation targets and their scriptable fields. Profiles
+  // and managed runtimes have separate trust and verification requirements.
+  const providers = hosts.map(({ id, detection, verification }) => ({
+    id,
+    application: verification.application,
+    configuration: detection.status,
+    installed_version: diagnosticVersion(detection.installedVersion),
+    runtime: "unknown",
+    authentication: "unverified",
+    model_communication: "unverified",
+    stages: verification.stages,
+  }))
+  return { providers, connectors }
 }
-type Providers = Awaited<ReturnType<typeof discover>>
-const providerLines = (providers: Providers) =>
-  providers.map((p) => p.id + "   executable " + p.application + "   configuration " + p.configuration)
+type Providers = Awaited<ReturnType<typeof discover>>["providers"]
+const providerLines = (providers: Providers) => [
+  ...providers.map(
+    (p) =>
+      p.id +
+      "   executable " +
+      p.application +
+      "   configuration " +
+      p.configuration +
+      "   validated " +
+      (p.stages.configuration_validated === null ? "unknown" : p.stages.configuration_validated ? "yes" : "no"),
+  ),
+  "These checks inspect local files only. Runtime, authentication, model responses and individual operations remain unverified.",
+  "Use opencomms init --status --json for managed runtimes, manual profiles and trust guidance.",
+]
 
 /** A retained pair is evidence of two correlated handovers only. Never infer
  * login, model execution, a live connection or operator acceptance. */
@@ -152,6 +154,11 @@ function observedExchange(projectDir: string, state: State, channel: Channel, ar
       (args.has("host") && args.get("host") !== sender.host) ||
       (args.has("id") && args.get("id") !== sender.session_id) ||
       (args.has("peer") && args.get("peer") !== responder.session_id) ||
+      // A reply to a replacement member cannot prove that the endpoint
+      // which sent the original question received it. Older messages do not
+      // contain this evidence and require a fresh exchange.
+      question.sender_endpoint !== handoverRecipient(sender) ||
+      reply.sender_endpoint !== handoverRecipient(responder) ||
       !received(question, responder) ||
       !received(reply, sender) ||
       question.timestamp < sender.joined_at ||
@@ -346,7 +353,7 @@ async function initialize(projectDir: string, args: Options): Promise<CommandRes
       return incomplete("Check the channel lifecycle, project and worktree before creating it.")
     completed.push(created === "created" ? "Created an empty channel." : "Existing channel preserved.")
   }
-  const providers = await discover(projectDir)
+  const { providers, connectors } = await discover(projectDir)
   const current = completed.length ? inspectProjectDocuments(projectDir) : docs
   if (!current || ![current.state.status, current.orchestration.status].every((s) => ["absent", "ok"].includes(s)))
     return incomplete("Unable to verify project state after setup. Run opencomms doctor.")
@@ -355,19 +362,35 @@ async function initialize(projectDir: string, args: Options): Promise<CommandRes
   if (selected && relative(selected.worktree, projectDir) !== "")
     return incomplete("This channel belongs to a different worktree. Keep the original host in its project.")
   const pin = id ? loadMemberPin(projectDir, id) : null
-  const member = selected?.members.find((m) => m.session_id === id && (!host || m.host === host))
-  const exchange = selected && state ? observedExchange(projectDir, state, selected, args) : null
+  const member = selected?.members.find((m) => m.session_id === id)
+  // A restore may replace channel state without replacing a newer project
+  // pin. Retain both records for operator review. Never suggest joining or
+  // sending a challenge through that conflicting route.
+  const conflict = !!(
+    (host && pin && host !== pin.host) ||
+    (host && member && host !== member.host) ||
+    (member &&
+      (member.surface === "mcp" || pin) &&
+      !matchesProjectPin(projectDir, member.session_id, member.host, member.host_session_id))
+  )
+  const exchange = selected && state && !conflict ? observedExchange(projectDir, state, selected, args) : null
   const stopped = !!(state?.coordination_stopped || current.orchestration.value?.coordination?.stopped)
   const challenge =
-    !readOnly && host !== "chatgpt" && selected?.lifecycle === "active" && !selected.paused && !stopped
+    !readOnly && !conflict && host !== "chatgpt" && selected?.lifecycle === "active" && !selected.paused && !stopped
       ? randomBytes(12).toString("hex")
       : undefined
   const channelStatus = selected ? (selected.paused ? "paused" : selected.lifecycle) : channel ? "absent" : null
-  const guidance = verify
-    ? exchange
-      ? ["Confirm the exchange in the intended host sessions."]
-      : ["Check that both hosts received the messages, and verify the reply link, member IDs and challenge."]
-    : setupGuidance(host, channel, role, challenge, !member && !stopped && channelStatus === "active")
+  const guidance = conflict
+    ? [
+        "The selected host, project pin or stored membership conflicts. Run opencomms doctor and verify the original session before reconnecting or resuming.",
+      ]
+    : verify
+      ? exchange
+        ? ["Confirm the exchange in the intended host sessions."]
+        : [
+            "Check the reply link, member IDs and challenge. If either session changed or the messages predate endpoint tracking, exchange a fresh challenge in the intended sessions.",
+          ]
+      : setupGuidance(host, channel, role, challenge, !member && !stopped && channelStatus === "active")
   if (channelStatus === "absent")
     guidance.unshift("No matching channel. Create it explicitly with --channel " + channel + " --create-channel.")
   if (channelStatus === "paused") guidance.unshift("The channel is paused. Check outstanding work before resuming.")
@@ -379,7 +402,7 @@ async function initialize(projectDir: string, args: Options): Promise<CommandRes
   const note = exchange
     ? "Local records confirm a delivered message and a correlated reply."
     : "No matching two-way delivery recorded."
-  const ok = !verify || !!exchange
+  const ok = !conflict && (!verify || !!exchange)
   return result(
     json,
     ok ? 0 : 1,
@@ -387,17 +410,11 @@ async function initialize(projectDir: string, args: Options): Promise<CommandRes
       ok,
       completed,
       providers,
+      connectors,
       registration,
-      membership: id && channel ? (member ? (member.stale ? "stale" : "joined") : "absent") : null,
-      pin: id
-        ? !pin
-          ? "absent"
-          : host && host !== pin.host
-            ? "conflict"
-            : pin.host_session_id
-              ? "bound"
-              : "unbound"
-        : null,
+      membership:
+        id && channel ? (!member ? "absent" : conflict ? "conflict" : member.stale ? "stale" : "joined") : null,
+      pin: id ? (!pin ? "absent" : conflict ? "conflict" : pin.host_session_id ? "bound" : "unbound") : null,
       channel: channel ? { name: channel, status: channelStatus, members: selected?.members.length ?? 0 } : null,
       coordination_stopped: stopped,
       exchange,
@@ -424,7 +441,7 @@ export async function guidedInit(
   const answer = projectSelected ? "" : await ask("Project directory [" + JSON.stringify(initialProject) + "] ")
   const projectDir = resolve(answer || initialProject)
   if (!inspectProjectDocuments(projectDir)) return refused(false, "Choose an existing project directory.")
-  const providers = await discover(projectDir)
+  const { providers } = await discover(projectDir)
   const host = await ask(
     ["Project " + JSON.stringify(projectDir), ...providerLines(providers), "Integration ID (blank to skip) "].join(
       "\n",

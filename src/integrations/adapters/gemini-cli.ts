@@ -112,6 +112,11 @@ function settings(projectDir: string) {
   return { config, hooks, servers, server, change }
 }
 
+/** Read only the validated project MCP default. Never expose arbitrary host settings to diagnostics. */
+export function geminiDefaultMember(projectDir: string): string | undefined {
+  return settings(projectDir).server?.member
+}
+
 export function prepareGeminiPin(projectDir: string, memberId: string, role?: string): PinConfigPlan {
   validateMcpPin(memberId, role)
   const { servers, server, change } = settings(projectDir)

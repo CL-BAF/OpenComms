@@ -51,7 +51,8 @@ export function joinCommandFor(sessionName: string, host: string = "opencode"): 
     case "chatgpt":
       return {
         host: hostId,
-        where: "Inside a ChatGPT conversation (remote MCP; PULL delivery)",
+        where:
+          "Only after deploying an authenticated, project-scoped HTTPS MCP service and approving its tools in ChatGPT. The scaffold provides no service or conversation control. Use the remote MCP tool for pull delivery.",
         command: `opencomms_join(channel="${name}", role="<role>", role_prompt="...")`,
       }
     default:

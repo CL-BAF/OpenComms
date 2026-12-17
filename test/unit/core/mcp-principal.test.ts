@@ -5,6 +5,7 @@ import assert from "node:assert/strict"
 import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
+import { fileURLToPath } from "node:url"
 import { OrchestratorStore } from "../../../src/orchestrator/state.js"
 import { OrchestratorApi } from "../../../src/orchestrator/api.js"
 import { createOrchestratorFeed } from "../../../src/orchestrator/events.js"
@@ -160,8 +161,10 @@ test("M4.6 registry: tool list is identity-scoped (member pin sees no operator t
       "human-present tools are always listed (token-gated at call)",
     )
     assert.ok(!memberTools.includes("opencomms_agent_create"), "member-class instance must not see operator tools")
-    const operatorTools = orchestratorTools(api, true).map((t) => t.name)
-    assert.ok(operatorTools.includes("opencomms_agent_create"))
+    const operatorRegistry = orchestratorTools(api, true)
+    const operatorTools = operatorRegistry.filter((t) => !t.unavailable).map((t) => t.name)
+    assert.equal(operatorRegistry.find((t) => t.name === "opencomms_agent_create")?.unavailable, true)
+    assert.ok(!operatorTools.includes("opencomms_agent_create"))
     assert.ok(operatorTools.includes("opencomms_task_assign"))
   } finally {
     rmSync(dir, { recursive: true, force: true })
@@ -172,42 +175,42 @@ test("M4.6 wiring: the production MCP server registry includes the orchestrator 
   // Probe the production registry over stdio rather than calling the tool factory directly.
   const dir = projectWithPin("member")
   try {
-    const { spawn } = await import("node:child_process")
-    const serverTarget = join(process.cwd(), "dist-test", "src", "mcp", "main.js")
-    const child = spawn(process.execPath, [serverTarget, dir, "--host", "mcp", "--admin"], {
-      env: { ...process.env, OPENCOMMS_MEMBER_ID: "member_test01" },
-      stdio: ["pipe", "pipe", "pipe"],
-    })
-    let out = ""
-    child.stdout.on("data", (d) => (out += d.toString()))
-    child.stdin.write(
-      JSON.stringify({
+    const { spawnSync } = await import("node:child_process")
+    const serverTarget = fileURLToPath(new URL("../../../src/mcp/main.js", import.meta.url))
+    const messages = [
+      {
         jsonrpc: "2.0",
         id: 1,
         method: "initialize",
         params: { protocolVersion: "2024-11-05", capabilities: {}, clientInfo: { name: "probe", version: "0" } },
-      }) + "\n",
-    )
-    await new Promise((r) => setTimeout(r, 300))
-    child.stdin.write(JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" }) + "\n")
-    child.stdin.write(JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list", params: {} }) + "\n")
-    await new Promise((r) => setTimeout(r, 500))
-    child.kill()
-    const lines = out
+      },
+      { jsonrpc: "2.0", method: "notifications/initialized" },
+      { jsonrpc: "2.0", id: 2, method: "tools/list", params: {} },
+    ]
+    const child = spawnSync(process.execPath, [serverTarget, dir, "--host", "mcp", "--admin"], {
+      cwd: dir,
+      env: { SystemRoot: process.env.SystemRoot, OPENCOMMS_MEMBER_ID: "member_test01" },
+      input: messages.map((message) => JSON.stringify(message) + "\n").join(""),
+      encoding: "utf8",
+      windowsHide: true,
+      timeout: 10_000,
+    })
+    assert.equal(child.status, 0, child.error?.message ?? child.stderr)
+    const lines = child.stdout
       .split("\n")
       .filter((l) => l.includes(String.fromCharCode(34) + "result" + String.fromCharCode(34)))
     const toolsLine = lines.at(-1)
     assert.ok(toolsLine, "no tools/list response from the MCP server")
     const parsed = JSON.parse(toolsLine)
     const names = (parsed.result?.tools ?? []).map((t: { name: string }) => t.name)
-    assert.ok(
-      names.includes("opencomms_agent_create"),
-      "orchestrator tools missing from the production registry (P2 wiring gap)",
-    )
+    assert.ok(names.includes("opencomms_agent_list"))
+    assert.ok(names.includes("opencomms_agent_status"))
+    for (const action of ["create", "stop", "restart"])
+      assert.ok(!names.includes("opencomms_agent_" + action), "Standalone MCP cannot manage provider processes.")
     assert.ok(names.includes("opencomms_task_assign"))
     assert.ok(names.includes("opencomms_node_approve"))
     assert.ok(names.includes("opencomms_send"))
-    assert.ok(names.length >= 24, `expected >= 24 tools, got ${names.length}`)
+    assert.ok(names.length >= 21, `expected >= 21 tools after retiring three lifecycle methods, got ${names.length}`)
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }

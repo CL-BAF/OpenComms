@@ -23,6 +23,8 @@ import { serverConfiguration } from "../adapters/claude-code/config.js"
 import { detectChatGptDesktop } from "../adapters/chatgpt/install.js"
 import { VERSION } from "../version.js"
 import { createDefaultManager } from "../integrations/registry.js"
+import { geminiDefaultMember } from "../integrations/adapters/gemini-cli.js"
+import { inspectIntegrations, type ConnectorVerification } from "../integrations/verification.js"
 import { compareVersions, integrationFilePath, readIntegrationMarkers } from "../integrations/versioning.js"
 import { executableOnPath, MEMBER_PLACEHOLDER } from "../integrations/shared-artifacts.js"
 import { PLACEHOLDER_ISSUE } from "../integrations/types.js"
@@ -49,6 +51,8 @@ export interface DoctorReport {
   checks: DoctorCheck[]
   fixed: string[]
   unfixable: string[]
+  /** Passive pre-repair observations for the default registry. */
+  connectors?: ConnectorVerification[]
 }
 
 const PLACEHOLDER_PATTERN = /placeholder/i
@@ -248,6 +252,7 @@ function pinsCheck(projectDir: string, state?: State): DoctorCheck {
     const defaults: [string, () => string | undefined][] = [
       ["claude-code", () => serverConfiguration(projectDir).member],
       ["codex", () => codexConfiguration(projectDir).settings?.member],
+      ["gemini-cli", () => geminiDefaultMember(projectDir)],
     ]
     for (const [host, read] of defaults) {
       try {
@@ -388,7 +393,7 @@ function environmentChecks(): DoctorCheck[] {
 export async function doctorReportWithManager(
   projectDir: string,
   opts: DoctorOptions,
-  manager: IntegrationManager,
+  injectedManager?: IntegrationManager,
 ): Promise<DoctorReport> {
   const target = resolve(projectDir)
   const docs = inspectProjectDocuments(projectDir)
@@ -478,6 +483,10 @@ export async function doctorReportWithManager(
       ),
     )
   const ctx: IntegrationContext = { projectDir: target, currentVersion: currentVersion ?? "0.0.0" }
+  const manager = injectedManager ?? createDefaultManager()
+  // An injected registry may contain custom adapters without a verification
+  // guide. Production detection supplies both the checks and the stage matrix.
+  const snapshot = !injectedManager && currentVersion ? await inspectIntegrations(target, undefined, manager) : null
   const repairs: { id: string; expected: "broken" | "outdated" }[] = []
   for (const host of manager.list()) {
     const id = host.id
@@ -488,7 +497,7 @@ export async function doctorReportWithManager(
       continue
     }
     try {
-      const detection = await manager.detect(ctx, id)
+      const detection = snapshot?.hosts.find((h) => h.id === id)?.detection ?? (await manager.detect(ctx, id))
       const row = hostCheck(id, host.name, detection, ctx.currentVersion)
       if (host.scope !== "project" || !safeToRepair) row.fixable = false
       checks.push(row)
@@ -515,9 +524,15 @@ export async function doctorReportWithManager(
     }
     unfixable.push(id + ": could not " + action + " " + id + ". Inspect the project before retrying.")
   }
-  return { ok: checks.every((c) => c.status !== "fail") && !unfixable.length, checks, fixed, unfixable }
+  return {
+    ok: checks.every((c) => c.status !== "fail") && !unfixable.length,
+    checks,
+    fixed,
+    unfixable,
+    ...(snapshot ? { connectors: snapshot.connectors } : {}),
+  }
 }
 
 export async function doctorReport(projectDir: string, opts: DoctorOptions): Promise<DoctorReport> {
-  return doctorReportWithManager(projectDir, opts, createDefaultManager())
+  return doctorReportWithManager(projectDir, opts)
 }

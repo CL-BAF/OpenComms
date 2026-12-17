@@ -17,6 +17,18 @@ export interface OrchestratorToolDeps {
 }
 
 type TaskIdentity = ContextScope
+// The project store is shared with the operator console. Its live controller,
+// runtime ownership and approval prompts are process-local. Never reserve an
+// agent, stop a host or resume a provider on a cached standalone MCP call.
+async function unavailableLifecycle(): Promise<ToolPayload> {
+  return toPayload({
+    ok: false,
+    code: "unsupported",
+    message:
+      "Managed lifecycle actions require the active OpenComms controller. Use Agents in the operator console for this project. No managed session was changed.",
+  })
+}
+
 const contextInput = {
   type: "object",
   additionalProperties: false,
@@ -52,7 +64,8 @@ export function orchestratorTools(
 
   tools.push({
     name: "opencomms_agent_list",
-    description: "List orchestrator-managed agents (id, name, role, status, node, designated Lead marker). Read-only.",
+    description:
+      "List recorded managed agents. Status and supported capabilities do not prove current provider connectivity, authentication or model communication. Read-only.",
     inputSchema: { type: "object", properties: {} },
     async execute(_args: Record<string, unknown>): Promise<ToolPayload> {
       const result = api.listAgents()
@@ -61,7 +74,8 @@ export function orchestratorTools(
   })
   tools.push({
     name: "opencomms_agent_status",
-    description: "Full record for one orchestrator agent (spawn command redacted). Read-only.",
+    description:
+      "Read a managed agent record with the spawn command redacted. Verify current runtime health in the owning operator console.",
     inputSchema: { type: "object", properties: { agent_id: { type: "string" } }, required: ["agent_id"] },
     async execute(args: Record<string, unknown>): Promise<ToolPayload> {
       return toPayload(api.getAgent(String(args["agent_id"] ?? "")))
@@ -189,8 +203,8 @@ export function orchestratorTools(
   if (admin) {
     tools.push({
       name: "opencomms_agent_create",
-      description:
-        "Create + spawn an orchestrator agent (name, role, role_prompt, model REQUIRED, optional remote node_id — condition C grant check applies server-side). Operator-class.",
+      unavailable: true,
+      description: "Managed creation is unavailable over standalone MCP.",
       inputSchema: {
         type: "object",
         properties: {
@@ -203,29 +217,25 @@ export function orchestratorTools(
         },
         required: ["name", "role", "role_prompt"],
       },
-      async execute(args: Record<string, unknown>): Promise<ToolPayload> {
-        return toPayload(await api.createAgent(args))
-      },
+      execute: unavailableLifecycle,
     })
     tools.push({
       name: "opencomms_agent_stop",
-      description: "Stop an orchestrator agent (Lead-protected server-side). Operator-class.",
+      unavailable: true,
+      description: "Managed stop is unavailable over standalone MCP.",
       inputSchema: {
         type: "object",
         properties: { agent_id: { type: "string" }, force: { type: "boolean" } },
         required: ["agent_id"],
       },
-      async execute(args: Record<string, unknown>): Promise<ToolPayload> {
-        return toPayload(await api.stopAgent(args))
-      },
+      execute: unavailableLifecycle,
     })
     tools.push({
       name: "opencomms_agent_restart",
-      description: "Restart an orchestrator agent (identity adoption server-side). Operator-class.",
+      unavailable: true,
+      description: "Managed restart is unavailable over standalone MCP.",
       inputSchema: { type: "object", properties: { agent_id: { type: "string" } }, required: ["agent_id"] },
-      async execute(args: Record<string, unknown>): Promise<ToolPayload> {
-        return toPayload(await api.restartAgent(args))
-      },
+      execute: unavailableLifecycle,
     })
     tools.push({
       name: "opencomms_task_assign",
@@ -326,7 +336,7 @@ function toPayload(result: ApiResult): ToolPayload {
     }
   }
   return {
-    text: JSON.stringify({ ok: false, message: result.message }),
+    text: JSON.stringify({ ok: false, code: result.code, message: result.message }),
     isError: true,
   }
 }

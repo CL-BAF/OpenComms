@@ -423,6 +423,31 @@ function managedVerification(host: keyof typeof managed, env: NodeJS.ProcessEnv)
 type Row = Record<string, unknown>
 const record = (value: unknown): value is Row => !!value && typeof value === "object" && !Array.isArray(value)
 
+/** Only consume health supplied by the active controller for its own managed thread. */
+export function managedCodexEvidence(input: Row) {
+  const health = input.health
+  if (
+    input.host !== "codex" ||
+    input.runtime !== "codex" ||
+    input.mode !== "managed" ||
+    (input.status !== "running" && input.status !== "idle") ||
+    input.lifecycle_operation != null ||
+    typeof input.member_id !== "string" ||
+    !input.member_id ||
+    typeof input.host_session_id !== "string" ||
+    !input.host_session_id ||
+    !record(health) ||
+    health.runtime_reachable !== true ||
+    typeof health.authentication_verified !== "boolean" ||
+    typeof health.model_communication_verified !== "boolean" ||
+    typeof health.account_reported !== "boolean"
+  )
+    return null
+  const model = health.model_communication_verified === true
+  const authenticated = model && health.account_reported === true && health.authentication_verified === true
+  return { model, authenticated }
+}
+
 /**
  * Reject stale, duplicate, foreign or transitioning routes. Only Codex provides
  * an in-process, thread-scoped health view. Persisted heartbeats are historical
@@ -481,17 +506,9 @@ function observeManaged(project: string, rows: ConnectorVerification[], managedA
       }
       continue
     }
-    const health = input.health
-    if (
-      !record(health) ||
-      health.runtime_reachable !== true ||
-      typeof health.authentication_verified !== "boolean" ||
-      typeof health.model_communication_verified !== "boolean" ||
-      typeof health.account_reported !== "boolean"
-    )
-      continue
-    const model = health.model_communication_verified === true
-    const authenticated = model && health.account_reported === true && health.authentication_verified === true
+    const evidence = managedCodexEvidence(input)
+    if (!evidence) continue
+    const { model, authenticated } = evidence
     // Keep one coherent observation. Never combine evidence from different agents.
     if (row.stages.authentication_verified || (row.stages.model_communication_verified && !authenticated)) continue
     row.stages.runtime_reachable = true
@@ -507,9 +524,12 @@ function observeManaged(project: string, rows: ConnectorVerification[], managedA
 }
 
 /** The UI and CLI share one registration scan. Never return raw state or health payloads. */
-export async function inspectIntegrations(projectDir: string, managedAgents?: unknown) {
+export async function inspectIntegrations(
+  projectDir: string,
+  managedAgents?: unknown,
+  manager = createDefaultManager(),
+) {
   const project = resolve(projectDir)
-  const manager = createDefaultManager()
   const detections = await manager.detectAll({ projectDir: project, currentVersion: VERSION })
   const env = staticEnvironment()
   const marker = integrationMetadataIssue(project)
