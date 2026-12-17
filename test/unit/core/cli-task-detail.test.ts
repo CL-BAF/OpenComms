@@ -2,12 +2,13 @@
 import assert from "node:assert/strict"
 import { execFile } from "node:child_process"
 import { createHash } from "node:crypto"
+import { writeFileSync } from "node:fs"
 import { createServer } from "node:http"
 import { join } from "node:path"
 import { test, type TestContext } from "node:test"
 import { fileURLToPath } from "node:url"
 import { promisify } from "node:util"
-import { setTaskDeps, taskShow } from "../../../src/cli/tasks.js"
+import { setTaskDeps, taskShow, taskTransition } from "../../../src/cli/tasks.js"
 import { consoleProof, exposeConsoleKey, newConsoleKey } from "../../../src/gui/access.js"
 import { startGuiServer } from "../../../src/gui/server.js"
 import { dispatchFixture, ok } from "./dispatch-fixture.js"
@@ -354,6 +355,114 @@ test("a second page rechecks the verified workspace and refuses a new epoch for 
     published.close()
     await new Promise<void>((done) => server.close(() => done()))
   }
+})
+
+test("detail JSON preserves projected editable rows for the console's exact masked proof checks", async (t) => {
+  const f = await dispatchFixture(t, "complete")
+  const project = f.deps.projectDir
+  profile(t, project)
+  const first = {
+    criterion: "Basic coverage",
+    kind: "check" as const,
+    passed: true,
+    summary: "Basic behavior verified.",
+    reference: "one\r\ntwo",
+  }
+  const earlier = {
+    criterion: "Second check",
+    kind: "behavior" as const,
+    passed: false,
+    summary: "Original proof",
+    reference: "before.txt",
+  }
+  const artifacts = ["token=fixture-placeholder", "before.txt"]
+  await f.journal.update((s) => {
+    s.coordination = { stopped: true, emergency_paused_channels: [] }
+    const task = s.tasks[0]!
+    task.execution_state = "blocked"
+    task.blocker = "Basic reasons"
+    task.acceptance_criteria = [first.criterion, earlier.criterion]
+    task.evidence = [first, earlier]
+    task.artifacts = artifacts
+  })
+  const server = await startGuiServer({ projectDir: project, hostname: "127.0.0.1", port: 0 })
+  const key = exposeConsoleKey(server.port, server.token)
+  process.env.OPENCOMMS_ORCH_API_PORT = String(server.port)
+  const flags = ["--project", project, "--json"]
+  try {
+    const raw = await taskShow([f.id, ...flags])
+    const detail = await taskShow([f.id, "--detail", ...flags])
+    assert.equal(raw.code, 0)
+    assert.equal(detail.code, 0, detail.output)
+    assert.doesNotMatch(detail.output, /Basic coverage|Basic reasons|behavior verified|fixture-placeholder/)
+    const baseline = JSON.parse(raw.output).data.task
+    const view = JSON.parse(detail.output).data.task
+    for (const field of ["acceptance_criteria", "evidence", "artifacts", "blocker"])
+      assert.deepEqual(view[field], baseline[field])
+    assert.equal(view.evidence[0].reference, first.reference)
+    view.evidence[1].summary = "Updated proof"
+    const input = (name: string, value: unknown) => {
+      const path = join(project, name + ".json")
+      writeFileSync(path, JSON.stringify(value))
+      return path
+    }
+    const result = await taskTransition([
+      f.id,
+      "--revision",
+      String(view.revision),
+      "--state",
+      "failed",
+      "--blocker",
+      view.blocker,
+      "--criteria-file",
+      input("criteria", view.acceptance_criteria),
+      "--evidence-file",
+      input("evidence", view.evidence),
+      "--artifacts-file",
+      input("artifacts", view.artifacts),
+      ...flags,
+    ])
+    assert.equal(result.code, 0, result.output)
+    const saved = f.read()
+    assert.deepEqual(saved.evidence[0], first)
+    assert.equal(saved.blocker, "Basic reasons")
+    assert.deepEqual(saved.artifacts, artifacts)
+    assert.deepEqual(saved.acceptance_criteria, [first.criterion, earlier.criterion])
+    assert.equal(saved.evidence[1]?.summary, "Updated proof")
+    assert.deepEqual(saved.history?.at(-1)?.superseded_evidence, [earlier])
+  } finally {
+    key.close()
+    await server.close()
+  }
+})
+
+test("machine detail refuses proof that still needs masking instead of returning a changed editable row", async (t) => {
+  let value = ""
+  const calls = fake(t, () =>
+    reply({ ...data, task: { ...data.task, evidence: [{ ...data.task.evidence[0], summary: value }] } }),
+  )
+  for (value of [
+    "Bearer fixture-hidden",
+    "Bearer [redacted]",
+    "Basic\f[REDACTED]",
+    "Basic [REDACTED].fixture-hidden",
+    "password=[REDACTED] token=fixture-hidden",
+    "Basic [REDACTED] https://reader:fixture-hidden@example.invalid",
+    "changed\u001b[31m",
+    "token=fixture-hidden; Basic [REDACTED]",
+  ]) {
+    const res = await taskShow(args)
+    assert.notEqual(res.code, 0)
+    const failure = JSON.parse(res.output)
+    assert.equal(failure.code, "response_unavailable")
+    assert.match(failure.message, /masked|redact/i)
+    assert.equal(failure.data, undefined)
+    assert.doesNotMatch(res.output, /fixture-hidden|EXCERPT/)
+    const human = await taskShow([id, "--detail"])
+    assert.equal(human.code, 0)
+    assert.doesNotMatch(human.output, /fixture-hidden|\u001b/)
+  }
+  assert.ok(calls.every((c) => c.method === "GET"))
 })
 
 test("compiled task show reads a real multi-page public record without exposing coordinator-only proof", async (t) => {

@@ -379,12 +379,29 @@ function validDetail(v: unknown, id: string): v is TaskDetail {
   )
 }
 
-function detailJson(v: unknown) {
-  return JSON.stringify(v, (_key, value: unknown) => {
-    if (typeof value !== "string") return value
+const unsafeEdit = new Error("An editable field needs additional redaction.")
+/** operatorSubmission requires unchanged masked rows at their original indices.
+ * Ignore only complete console masks while checking that no further filter
+ * would change an editable value. Never alter proof and offer it for reuse. */
+function detailJson(v: unknown, task?: TaskLabel) {
+  const editable = new WeakSet<object>()
+  return JSON.stringify(v, function (this: object, key, value: unknown) {
+    const forEdit =
+      editable.has(this) || (this === task && ["evidence", "acceptance_criteria", "artifacts", "blocker"].includes(key))
+    if (typeof value !== "string") {
+      if (forEdit && value && typeof value === "object") editable.add(value)
+      return value
+    }
     const line = cleanDisplayLine(value)
     // Keep multiline evidence intact for scripts. JSON escapes whitespace.
-    return line === value.replace(/[\r\n\t]/g, " ") ? value : line
+    if (line === value.replace(/[\r\n\t]/g, " ")) return value
+    if (!forEdit) return line
+    const probe = value.replace(
+      /\b(?:(?:Bearer|Basic) |(?:password|token|api[_-]?key|secret)[ \t]*[=:][ \t]*)\[REDACTED\](?=$|\s|[.,;:!?)](?:\s|$))/gi,
+      (mask) => (mask.endsWith("[REDACTED]") ? "[REDACTED]" : mask),
+    )
+    if (cleanDisplayLine(probe) !== probe.replace(/[\r\n\t]/g, " ")) throw unsafeEdit
+    return value
   })
 }
 
@@ -535,8 +552,14 @@ async function showDetail(argv: string[], id: string): Promise<TaskCliResult> {
   if (!validDetail(result.data, id))
     return issue(1, "invalid_response", "Invalid task detail. Verify the task ID and console version before acting.")
   try {
-    return ok(json ? detailJson(result) : detailText(result.data))
-  } catch {
+    return ok(json ? detailJson(result, result.data.task) : detailText(result.data))
+  } catch (error) {
+    if (error === unsafeEdit)
+      return issue(
+        1,
+        "response_unavailable",
+        "An editable task field needs additional redaction. Inspect task show --detail without --json and avoid replacing masked rows.",
+      )
     return issue(
       1,
       "response_unavailable",
