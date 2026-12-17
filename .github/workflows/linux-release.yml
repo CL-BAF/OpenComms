@@ -2,6 +2,12 @@ name: Linux release smoke test
 
 on:
   workflow_dispatch:
+    inputs:
+      retain_artifacts:
+        description: Upload verified Linux downloads to this workflow run
+        type: boolean
+        required: true
+        default: false
   push:
     branches: ["main"]
     paths:
@@ -63,6 +69,7 @@ jobs:
       - name: Smoke-test Linux release
         run: node scripts/test-linux-release.mjs
       - name: Upload release artifacts
+        if: github.event_name == 'workflow_dispatch' && inputs.retain_artifacts == true
         uses: actions/upload-artifact@v4.6.2
         with:
           name: opencomms-linux

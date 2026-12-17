@@ -2,6 +2,12 @@ name: Windows release artifacts
 
 on:
   workflow_dispatch:
+    inputs:
+      retain_artifacts:
+        description: Upload verified Windows downloads to this workflow run
+        type: boolean
+        required: true
+        default: false
   push:
     tags: ["v*"]
 
@@ -19,19 +25,20 @@ jobs:
           cache: npm
       - name: Install dependencies
         run: npm ci
-      - name: Install Inno Setup 6.4.2
-        shell: powershell
+      - name: Locate Inno Setup
+        shell: pwsh
         run: |
-          choco install innosetup --version=6.4.2 --no-progress --yes
-          if ($LASTEXITCODE -ne 0) {
-            Write-Host "pinned 6.4.2 unavailable - falling back to latest 6.x (flaky-infra tolerance)"
-            choco install innosetup --no-progress --yes
-          }
+          $compiler = Join-Path ${env:ProgramFiles(x86)} 'Inno Setup 6\ISCC.exe'
+          if (-not (Test-Path -LiteralPath $compiler)) { throw 'Runner Inno Setup compiler is missing.' }
+          "ISCC_EXE=$compiler" >> $env:GITHUB_ENV
       - name: Build executable and installer
         run: npm run build:release
       - name: Smoke-test installed release
+        env:
+          OPENCOMMS_DISPOSABLE_WINDOWS_PROFILE: "1"
         run: npm run test:windows-release
       - name: Upload release artifacts
+        if: github.event_name == 'workflow_dispatch' && inputs.retain_artifacts == true
         uses: actions/upload-artifact@v4.6.2
         with:
           name: opencomms-windows

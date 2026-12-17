@@ -2,15 +2,13 @@
 src-tauri/target/
 src-tauri/gen/schemas/
 
-# Local dev placeholder for the webview shell (served by the loopback server)
+# Bundled offline webview assets
 dist-shell/
 
 # Node
 node_modules/
 
-# Stand-in binaries (real per-triple coordinator lands in M1 via
-# Platform/Backend; the placeholder exe must never be committed)
+# Generated target-specific coordinator binaries
 binaries/*.exe
-
-# Rust/toolchain local state
 src-tauri/binaries/*.exe
+src-tauri/binaries/opencomms-coordinator-*

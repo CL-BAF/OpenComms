@@ -1,14 +1,53 @@
 #!/usr/bin/env node
-/** Smoke-test the built Windows installer in an isolated per-user install. */
+/** Inno writes HKCU and known-folder shortcuts. Use a disposable user profile. */
 import { execFileSync, spawn } from "node:child_process"
-import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs"
-import { homedir, tmpdir } from "node:os"
-import { join, resolve } from "node:path"
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  readdirSync,
+  realpathSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs"
+import { tmpdir } from "node:os"
+import { basename, dirname, join, resolve } from "node:path"
 import { fileURLToPath } from "node:url"
 import { createHash } from "node:crypto"
 
 if (process.platform !== "win32") {
   throw new Error("The Windows release smoke test must run on Windows.")
+}
+if (process.env.OPENCOMMS_DISPOSABLE_WINDOWS_PROFILE !== "1") {
+  throw new Error(
+    "This test changes per-user installer records and shortcuts. Set OPENCOMMS_DISPOSABLE_WINDOWS_PROFILE=1 only on a disposable Windows account.",
+  )
+}
+
+const profile = JSON.parse(
+  execFileSync(
+    join(process.env.SystemRoot, "System32", "WindowsPowerShell", "v1.0", "powershell.exe"),
+    [
+      "-NoProfile",
+      "-NonInteractive",
+      "-Command",
+      [
+        "$ErrorActionPreference='Stop'",
+        "$key='HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\{B1E8B7CF-4A9D-4E16-9D3B-0000C0A22026}_is1'",
+        "[pscustomobject]@{Installed=(Test-Path -LiteralPath $key); Desktop=[Environment]::GetFolderPath('DesktopDirectory'); Programs=[Environment]::GetFolderPath('Programs')} | ConvertTo-Json -Compress",
+      ].join("; "),
+    ],
+    { encoding: "utf8", windowsHide: true },
+  ),
+)
+if (profile.Installed || !profile.Desktop || !profile.Programs) {
+  throw new Error("This profile has an existing Inno installation or cannot resolve its shortcut folders.")
+}
+const desktopShortcut = join(profile.Desktop, "OpenComms.lnk")
+const startShortcut = join(profile.Programs, "OpenComms", "OpenComms.lnk")
+if (existsSync(desktopShortcut) || existsSync(dirname(startShortcut))) {
+  throw new Error("This profile already has OpenComms shortcuts. Refusing to change them.")
 }
 
 const repoRoot = resolve(join(fileURLToPath(new URL("..", import.meta.url))))
@@ -21,7 +60,8 @@ if (!existsSync(installer) || !existsSync(sourceExe))
 const smokeEnv = { ...process.env }
 delete smokeEnv.OPENCOMMS_VERSION
 
-const root = join(tmpdir(), `opencomms-release-smoke-${process.pid}`)
+const temp = realpathSync(tmpdir())
+const root = mkdtempSync(join(temp, "opencomms-release-smoke-"))
 const installDir = join(root, "Install")
 const configDir = join(root, "Config")
 const projectDir = join(root, "Project")
@@ -124,16 +164,7 @@ try {
     "Installer packaged a different executable from the current release build.",
   )
 
-  const desktopShortcut = join(homedir(), "Desktop", "OpenComms.lnk")
-  const programsRoot = join(
-    process.env.APPDATA ?? join(homedir(), "AppData", "Roaming"),
-    "Microsoft",
-    "Windows",
-    "Start Menu",
-    "Programs",
-  )
-  const startShortcut = findFile(programsRoot, "OpenComms.lnk")
-  check(startShortcut !== null, "Start Menu OpenComms shortcut is missing.")
+  check(existsSync(startShortcut), "Start Menu OpenComms shortcut is missing.")
   check(existsSync(desktopShortcut), "Desktop OpenComms shortcut is missing.")
 
   for (const shortcut of [startShortcut, desktopShortcut]) {
@@ -175,18 +206,24 @@ try {
 
   const uninstaller = findFile(installDir, "unins000.exe")
   check(uninstaller !== null, "Inno Setup uninstaller is missing.")
+  const sentinel = join(installDir, "user-notes.txt")
+  writeFileSync(sentinel, "preserve this file", { flag: "wx" })
   execFileSync(uninstaller, ["/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART"], { stdio: "inherit" })
   check(!existsSync(installedExe), "Uninstall left opencomms.exe behind.")
   check(!existsSync(launcher), "Uninstall left the launcher behind.")
   check(!existsSync(desktopShortcut), "Uninstall left the desktop shortcut behind.")
   check(!existsSync(startShortcut), "Uninstall left the Start Menu shortcut behind.")
   check(readFileSync(projectState, "utf8") === preservedState, "Uninstall modified project .opencomms state.")
+  check(
+    readFileSync(sentinel, "utf8") === "preserve this file",
+    "Uninstall deleted or changed unrelated files under the application directory.",
+  )
   console.log("[opencomms-windows-release] install, shortcuts, GUI launch, and uninstall passed")
 } finally {
   stopSmokeGui()
-  try {
-    rmSync(root, { recursive: true, force: true })
-  } catch {
-    // Best effort cleanup for a failed installer smoke test.
-  }
+  check(
+    dirname(realpathSync(root)) === temp && basename(root).startsWith("opencomms-release-smoke-"),
+    "Unexpected temporary directory.",
+  )
+  rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 300 })
 }

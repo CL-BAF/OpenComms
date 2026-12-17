@@ -1,102 +1,128 @@
 # OpenComms Tauri desktop
 
-The Tauri v2 shell loads the same offline console as the browser build from
-`dist-shell`. It communicates with the Node coordinator through newline
-delimited JSON over the child's stdin/stdout. It does not load a loopback
-webpage or expose a generic IPC-to-HTTP proxy.
+The native shell bundles the offline console and sends named operations to
+the local coordinator through newline-delimited JSON over private child
+process pipes. The webview can call `orchestrator_invoke` and `pick_project`.
+Only Rust launches the coordinator. The webview receives no shell, filesystem,
+updater or generic network permission. Its script policy allows bundled code
+only. The shared console still requires inline CSS.
 
-The Rust host permits only `ALLOWED_COMMANDS` in
-`src-tauri/src/main.rs`. Its operation set must match
-`src/orchestrator/bridge.ts`; the TypeScript bridge forwards each named
-operation to the same backend used by the browser. Backend validation,
-project boundaries and owner approval tokens also apply to native requests.
-The folder picker returns a candidate directory; the backend validates it.
+## Startup and project selection
 
-On the first request the shell starts the bundled coordinator beside the
-executable. Development builds may use `node dist/cli/main.js bridge`
-from this checkout. Release builds fail with repair instructions when their
-sidecar is missing; they do not use a machine-specific build directory.
-The sidecar announces its identity, protocol and operation allowlist before
-any operation is sent. The shell kills and reaps it on an invalid handshake.
+The first operation starts the coordinator in bootstrap mode with a dedicated
+per-user storage directory. The shell never infers project membership from
+its executable directory. The backend resolves the active workspace. Choose
+a directory in the project picker to request a change. Backend validation,
+project boundaries and operator approval checks apply to every request.
 
-Native handshake reads have an independent 10 second deadline. Operation
-writing and response reading share a 120 second deadline. Frames are bounded
-and response identifiers must match the originating request. Bridge failures
-discard the connection; a later explicit request reconnects. An operation
-with an uncertain result is not automatically retried. Check persisted state
-before retrying a mutation. Native errors include a request identifier,
-operation and whether execution was prevented or the outcome is unknown.
+The shell remembers normal window dimensions and whether it was maximized.
+It centers the restored window and limits its size to the current display.
+The settings file contains no project path, account, message or token.
+Invalid settings fall back to defaults.
 
-The blocking pipe work runs outside the webview thread. On shell exit the
-coordinator child is killed and reaped. Connection logs contain no request
-bodies and live under the per-user `OpenComms/bridge-runtime/logs` directory.
-The webview has no shell or filesystem permission grant. Its CSP permits
-the bundled assets and the Tauri IPC origin only.
+| Platform | Desktop data directory |
+| --- | --- |
+| Windows | `%LOCALAPPDATA%\OpenComms\bridge-runtime` |
+| Linux | `$XDG_STATE_HOME/OpenComms/bridge-runtime` or `~/.local/state/OpenComms/bridge-runtime` |
 
-## Build and launch
+The directory holds `window.json` and `logs/bridge.log`. The lifecycle log
+retains up to 50 lines and 16 KiB. It records connection events and locally
+generated request IDs for connection failures. It excludes request bodies,
+provider responses and command arguments. Check user profile permissions and
+links if storage initialization fails. The shell will not substitute a shared
+temporary directory.
 
-Windows builds require Node.js, a stable Rust toolchain, Visual Studio C++
-Build Tools and WebView2. Linux requires the Tauri WebKit/GTK prerequisites.
+## Transport and recovery
 
-From the repository root:
+The first frame must identify `opencomms-coordinator`, protocol 1, the exact
+desktop release version and the complete set of unique operations listed in
+`src-tauri/src/main.rs`. Rust checks these fields before sending
+`{"hello_ok":true}`. An outdated sidecar requires repair with a matching build.
+The handshake establishes protocol compatibility. Publisher verification
+requires a separately trusted installation source.
 
-```powershell
+- A 10 second deadline covers reading and acknowledging the greeting.
+- A single worker processes requests in order with at most 16 waiting requests.
+  The 120 second operation deadline includes waiting, startup, writing and reading.
+- Greetings are limited to 16,384 bytes. Transport frames are limited to
+  4,000,000 bytes including the newline. Requests also have a 1,000,000 UTF-16
+  code unit limit excluding the newline.
+- Every result must identify the expected request and operation and provide
+  a boolean outcome. Workspace changes temporarily block new operations.
+- A broken transport invalidates requests waiting behind it. A later explicit
+  request may reconnect. Operations are never replayed automatically.
+- `not_executed` means the operation was prevented. For `unknown`, inspect
+  persisted state before retrying a mutation. Keep the request ID when
+  reporting problems.
+- On exit the worker stops accepting work, cancels pending requests and
+  closes stdin. It gives the coordinator up to two seconds to release resources
+  before terminating and reaping that child. The shell waits up to four
+  seconds for worker shutdown.
+
+## Development
+
+Install the repository's pinned Node build toolchain and a Rust toolchain.
+Windows builds also need Visual Studio C++ Build Tools and WebView2. Linux
+builds need the Tauri WebKit and GTK prerequisites.
+
+Run the following from the repository root.
+
+```sh
 npm ci
+npm ci --prefix desktop
 npm run build
+npm run dev --prefix desktop
+```
+
+The development configuration omits the packaged binary from the bundle.
+A debug build may use `node dist/cli/main.js bridge` from this checkout when
+the bundled coordinator is absent. Release builds require the adjacent
+coordinator binary. A missing or linked executable fails closed.
+
+## Packaging
+
+Build on Windows x64 or Linux x86_64. The release builder prepares the
+platform executable and SHA256SUMS. The native packaging hook compiles the
+shared offline frontend, then verifies the release checksum, version,
+protocol, operation list and clean shutdown in an isolated temporary profile.
+It replaces the generated target-specific binary only after successful checks.
+
+```sh
+npm run build
+npm run build:release
 node scripts/build-shell-asset.mjs
+node scripts/test-native-assets.mjs
+node scripts/build-desktop-sidecar.mjs
+cargo test --locked --manifest-path desktop/src-tauri/Cargo.toml
+npm run tauri --prefix desktop -- build -- --locked
 ```
 
-Then from `desktop`:
-
-```powershell
-npm ci
-npm run tauri dev
-```
-
-For a release build, first produce the target-specific coordinator sidecar
-using the repository's release scripts, then run `npm run tauri build` in
-`desktop`. See the root build documentation for executable and installer
-requirements. Never publish a release without separately testing its
-packaged executable and installer on Windows.
+The sidecar target can also be supplied explicitly with
+`--target x86_64-pc-windows-msvc` or `--target x86_64-unknown-linux-gnu`.
+Cross-compiling an unverified sidecar is unsupported. Generated binaries
+stay out of Git. Automatic updates remain disabled until release provenance,
+signatures and safe rollback can be verified.
 
 ## Verification
 
-```powershell
-# Repository root
+```sh
 npm run build:test
-node --test dist-test/test/unit/core/bridge-parity.test.js
-node scripts/build-shell-asset.mjs
-node scripts/test-native-assets.mjs
-node scripts/test-browser-workflows.mjs
-
-# desktop/src-tauri
-cargo fmt --check
-cargo test
-cargo check
+node --test dist-test/test/unit/core/desktop-bridge-native.test.js dist-test/test/unit/core/bridge-parity.test.js
+cargo fmt --manifest-path desktop/src-tauri/Cargo.toml -- --check
+cargo check --locked --manifest-path desktop/src-tauri/Cargo.toml
+node scripts/test-desktop-bridge.mjs
 ```
 
-The bridge test checks Rust/TypeScript allowlist parity, every visible route's
-named operation, native create/stop/restart/assign/remove routing, framing,
-correlation and exception redaction. Its packaged sidecar probe is skipped
-when the Windows executable is absent. When present, the probe checks the
-handshake acknowledgement, response correlation and runtime discovery.
-Unavailable hosts must report a typed capability state and recovery guidance;
-an unknown command or protocol error fails the gate.
+The offline Rust harness compiles the actual framing, queue, child lifecycle
+and storage modules in a temporary crate using cached dependencies. It uses
+a local Node fixture for pipe tests and never launches an AI vendor. When a
+locked crate is unavailable, `--cached-deps package@locked.version.number`
+permits a cached compatible version in the temporary harness only. It reports
+all substitutions and leaves the production lockfile unchanged.
 
-The browser workflow gate requires Playwright and Chrome. Set
-`OPENCOMMS_PLAYWRIGHT_PATH` to an installed Playwright `index.mjs` when it is
-outside this repository's dependencies. It exercises the real persisted
-backend through HTTP and a native IPC seam, including task evidence/review,
-team plans, disabled capabilities and refresh preservation. It writes its
-report and screenshots to `.verification`. The seam uses persisted test
-workers and never launches an authenticated vendor host.
-
-The asset gate checks the generated document, external JavaScript, hashes,
-version, CSP and named IPC references. Neither these checks nor the browser
-seam establish live host interoperability or verify the Tauri installer.
-
-This upgrade environment has Node.js and Windows. A coordinator sidecar was
-built separately after initial inspection. The Rust toolchain and packaged
-Tauri executable remain unavailable. Rust compilation, Rust unit tests,
-native WebView workflows and packaged desktop/installer smoke checks still
-require those prerequisites. Skipped checks are not successful verification.
+The TypeScript tests cover native permissions, version parity and package
+probe behavior. The bridge parity tests additionally exercise backend routing
+and include an optional packaged Windows probe. Browser workflow tests use
+a transport seam. Full release verification still requires the Tauri build,
+an actual packaged WebView, installer and uninstall checks on each target,
+plus separate authenticated connector evidence.

@@ -1,12 +1,12 @@
 {
   "name": "opencomms-desktop",
-  "version": "1.5.0",
+  "version": "1.6.0",
   "private": true,
   "description": "OpenComms Tauri Desktop GUI - the owner-facing desktop shell for the orchestrator console. Owns no business logic.",
   "type": "module",
   "scripts": {
     "tauri": "tauri",
-    "dev": "tauri dev"
+    "dev": "tauri dev --config src-tauri/tauri.dev.conf.json"
   },
   "devDependencies": {
     "@tauri-apps/cli": "^2.0.0"
