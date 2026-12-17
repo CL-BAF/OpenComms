@@ -223,6 +223,9 @@ async function openTaskDetail(id) {
     t = data.task
   if (Number.isInteger(data.active_count)) updateCounter("tasks", data.active_count)
   const controls =
+    '<button type="button" id="taskContext">' +
+    icon("context") +
+    "Context</button>" +
     (data.handoff && allowed("task_reassign") ? '<button id="taskReassign">Reassign</button>' : "") +
     (data.transitions?.length
       ? '<button id="taskUpdate" class="primary">' + icon("check") + "Update task</button>"
@@ -325,6 +328,7 @@ async function openTaskDetail(id) {
   wireJumps()
   $("#taskBack").onclick = () => renderRoute("tasks")
   if ($("#taskUpdate")) $("#taskUpdate").onclick = () => openTaskTransition(t, data.transitions)
+  $("#taskContext").onclick = () => openTaskContext(id)
   if ($("#taskReassign")) $("#taskReassign").onclick = () => openTaskReassign(t)
   if ($("#taskOwner")) $("#taskOwner").onclick = () => visitAgent(t.agent_id)
   bindAll("[data-copy-ref]", (el) => copyText(el.previousElementSibling.textContent, "Reference copied"))

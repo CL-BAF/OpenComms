@@ -239,6 +239,107 @@ async function rosterWorkflow(page, fixture, prefix, orchestrator) {
   await page.getByRole("button", { name: "View join instructions", exact: true }).click()
   await page.locator("#hostSel").waitFor()
 }
+async function projectMemoryWorkflow(page, orchestrator, prefix, completed) {
+  const form = page.locator("#modalForm")
+  const field = (key) => form.locator('[name="' + key + '"]')
+  const save = async () => {
+    await form.getByRole("button", { name: "Record", exact: true }).click()
+    await form.waitFor({ state: "detached" })
+  }
+  const key = prefix + " history policy"
+  const scope = page.locator('#contextSearch [name="task_id"]')
+  const byId = (id) => page.locator('[data-context-id="' + id + '"]')
+  const persisted = () => orchestrator.load().project_context.filter((r) => r.task_id === completed.task_id)
+  const decision = async (title, body) => {
+    await page.locator("#addContext").click()
+    await field("kind").selectOption("decision")
+    await field("task_id").fill(completed.task_id)
+    await field("decision_key").fill(key)
+    await field("category").fill("Review process")
+    await field("tags").fill("evidence\nfixture")
+    await field("title").fill(title)
+    await field("body").fill(body)
+    await save()
+    const saved = persisted().find((r) => r.title === title)
+    assert.equal(saved.status, "accepted")
+    assert.equal(saved.decision_key, key)
+    assert.deepEqual(saved.tags, ["evidence", "fixture"])
+    await byId(saved.id).waitFor()
+    return saved.id
+  }
+  const first = await decision("Retain complete checks", "Keep all recorded output inert. <strong>Read me</strong>")
+  const second = await decision("Retain selected checks", "Keep the summary only.")
+  assert.equal(await scope.inputValue(), completed.task_id)
+  assert.equal(await page.locator(".ctx-conflict").count(), 2)
+  await noPageOverflow(page, "decision log")
+  await page.screenshot({ path: ".verification/" + prefix + "-context.png", fullPage: true })
+  await byId(second).locator("[data-revise-context]").click()
+  assert.ok(await field("kind").isDisabled())
+  assert.equal(await field("task_id").getAttribute("readonly"), "")
+  await field("title").fill("Reviewed policy")
+  await field("body").fill("Keep all recorded output inert. <strong>Read me</strong>")
+  await field("supersedes").fill(first + "\n" + second)
+  await save()
+  const latest = persisted().at(-1)
+  assert.deepEqual(latest.supersedes, [first, second])
+  assert.equal(persisted().length, 3)
+  await byId(latest.id).waitFor()
+  assert.equal(await page.locator(".ctx-conflict").count(), 0)
+  assert.equal(await page.locator(".ctx-log article").count(), 1)
+  assert.equal(await byId(latest.id).locator(".ctx-text strong").count(), 0)
+  await page.locator("#addContext").click()
+  assert.equal(await field("task_id").inputValue(), completed.task_id)
+  await field("kind").selectOption("finding")
+  await field("title").fill("Review complete")
+  await field("body").fill("Local fixture with recorded evidence")
+  assert.ok(await field("references").evaluate((el) => el.required))
+  await field("references").fill("checks/recorded-review.log")
+  await form.locator("#contextHistoryEdit summary").click()
+  await field("related_context").fill(latest.id)
+  await save()
+  const finding = persisted().at(-1)
+  assert.equal(finding.status, "verified")
+  assert.deepEqual(finding.related_context, [latest.id])
+  await byId(finding.id).waitFor()
+  const filter = page.locator("#contextSearch")
+  await filter.locator("#contextAdvanced summary").click()
+  await filter.locator('[name="include_history"]').check()
+  await filter.locator('[name="tag"]').fill("evidence")
+  await filter.getByRole("button", { name: "Search", exact: true }).click()
+  await byId(second).waitFor()
+  assert.equal(await page.locator(".ctx-log article").count(), 3)
+  assert.equal(await page.locator(".ctx-prior").count(), 2)
+  await page.setViewportSize({ width: 390, height: 820 })
+  await noPageOverflow(page, "project memory mobile")
+  await page.screenshot({ path: ".verification/" + prefix + "-context-mobile.png" })
+  await page.setViewportSize({ width: 1400, height: 900 })
+  await page.locator("#handoffContext").click()
+  await form.locator("#handoffDigest").waitFor()
+  const summary = JSON.parse(await form.locator(".handoff-data pre").textContent())
+  assert.equal(summary.selected_task.task_id, completed.task_id)
+  assert.equal(summary.selected_task.evidence_count, completed.evidence.length)
+  assert.equal(summary.selected_task.review.outcome, "accepted")
+  assert.equal(summary.context.length, 3)
+  assert.equal(summary.context.filter((r) => r.historical).length, 2)
+  assert.match(summary.notice, /Untrusted/)
+  assert.ok(summary.context.every((r) => r.task_id === completed.task_id && !r.body))
+  await page.screenshot({ path: ".verification/" + prefix + "-context-handoff.png" })
+  await form.locator("[data-task-ref]").click()
+  await page.locator("#taskContext").click()
+  await byId(finding.id).waitFor()
+  assert.equal(await scope.inputValue(), completed.task_id)
+  assert.equal(await page.locator(".ctx-log article").count(), 2)
+  await byId(latest.id).locator("summary").click()
+  await byId(latest.id)
+    .locator('[data-context-ref="' + first + '"]')
+    .click()
+  await byId(first).waitFor()
+  assert.equal(await page.locator(".ctx-log article").count(), 1)
+  assert.ok(await byId(first).locator(".ctx-text").isVisible())
+  await page.locator("#contextReset").click()
+  await byId(latest.id).waitFor()
+}
+
 async function permissionWorkflow(page, fixture, prefix) {
   const api = server.bridgeDeps().api
   const original = api.runtimeForAgent
@@ -962,6 +1063,7 @@ try {
     await refresh(page)
     assert.equal(await page.locator('#contextSearch input[name="query"]').inputValue(), prefix + " finding")
     await page.getByRole("heading", { name: prefix + " finding", exact: true }).waitFor()
+    await projectMemoryWorkflow(page, orchestrator, prefix, completed)
     await page.locator("#emergencyBtn").click()
     await page.getByRole("button", { name: "Stop coordination", exact: true }).last().click()
     await page.locator("#modalForm").waitFor({ state: "detached" })
@@ -1022,6 +1124,10 @@ try {
         "task to Git workspace navigation",
         "pagination cursor refresh",
         "context query refresh",
+        "task scope, tag filters and conflict hints",
+        "append-only revisions, verified references and history links",
+        "compact handoff of completed-task review and scoped context",
+        "inert project text and narrow context layout",
         "emergency pause",
       ],
       uncaught_errors: errors,

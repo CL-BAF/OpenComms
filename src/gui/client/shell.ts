@@ -144,7 +144,6 @@ async function display(route, manual) {
     renderedProject = app.workspace?.project_epoch
     activityRows = []
     activityCursor = 0
-    contextQuery = ""
     taskFilter = ""
     selectedSessionTab = "live"
     projectResets.forEach((reset) => reset())
