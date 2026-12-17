@@ -419,6 +419,22 @@ test("terminal restoration on input failure, abort and Ctrl+C", async (t) => {
   }
 })
 
+test("an operator pause survives saving a stale terminal policy form", async (t) => {
+  const { project } = fixture(t)
+  seedRoster(project)
+  const model = await withModel(t, project)
+  const second = await openCoordinator(project)
+  t.after(() => second.close())
+  await press(model, "5", "e", "right", "^s")
+  assert.equal(model.modal?.kind, "confirm")
+  assert.equal((await second.call("scheduler_configure", { paused: true })).ok, true)
+  await press(model, "text:yes", "return")
+  assert.match(model.notice, /policy changed/i)
+  const policy = (await second.call("scheduler_status")).data as { enabled: boolean; paused: boolean }
+  assert.equal(policy.enabled, false)
+  assert.equal(policy.paused, true)
+})
+
 test("redirected output refuses TUI startup and all views stay within terminal dimensions", async (t) => {
   const { project } = fixture(t)
   const { output, io, plain } = streams()

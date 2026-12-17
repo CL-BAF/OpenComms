@@ -1219,11 +1219,13 @@ export function startGuiServer(deps: GuiDeps): Promise<GuiServerHandle> {
     }
     const status = result.ok
       ? 200
-      : result.message.startsWith("Owner approval")
-        ? 403
-        : route.command === "task_get"
-          ? 404
-          : 400
+      : route.command === "scheduler_configure" && result.code === "snapshot_changed"
+        ? 409
+        : result.message.startsWith("Owner approval")
+          ? 403
+          : route.command === "task_get"
+            ? 404
+            : 400
     json(res, status, result)
   }
 

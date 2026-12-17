@@ -109,6 +109,17 @@ const unique = (items: string[]) => [...new Set(items)]
 const taskId = () => "tsk_" + randomBytes(12).toString("hex")
 const fingerprint = (input: unknown) => createHash("sha256").update(JSON.stringify(input)).digest("hex")
 const policyFor = (state: OrchestratorState) => state.scheduler ?? defaultSchedulerSettings()
+/** Bind edits to exactly the policy the operator saw. Agent heartbeats,
+ * task progress and object insertion order do not invalidate an edit. */
+const policyRevision = (policy: ReturnType<typeof policyFor>) =>
+  fingerprint([
+    policy.enabled,
+    policy.paused,
+    policy.concurrency,
+    policy.fallback,
+    policy.retry_base_ms,
+    policy.max_attempts,
+  ])
 const keysAllowed = (args: Args, allowed: string[]) =>
   !!args && typeof args === "object" && !Array.isArray(args) && Object.keys(args).every((k) => allowed.includes(k))
 const text = (value: unknown, max: number) => typeof value === "string" && !!value.trim() && value.length <= max
@@ -696,6 +707,7 @@ function inspect(
   )
   return {
     ...policy,
+    policy_revision: policyRevision(policy),
     controller_active: controller?.active() === true,
     workers,
     emergency_stopped: stopped(state, engine),
@@ -1004,15 +1016,26 @@ export function createScheduler(deps: SchedulerDeps) {
     },
     configure(body: Args): Promise<ApiResult> {
       return write(() => {
-        if (!keysAllowed(body, Object.keys(defaultSchedulerSettings())) || !Object.keys(body).length)
+        if (!keysAllowed(body, [...Object.keys(defaultSchedulerSettings()), "expected_policy"]))
           return fail("Provide supported scheduler settings.")
+        const { expected_policy, ...changes } = body
+        if (!Object.keys(changes).length) return fail("Provide supported scheduler settings.")
+        const guarded = Object.hasOwn(body, "expected_policy")
+        if (guarded && (typeof expected_policy !== "string" || !/^[a-f0-9]{64}$/.test(expected_policy)))
+          return fail("Copy the current policy revision from scheduler status.")
         const state = deps.loadOrchestrator()
-        const next = { ...policyFor(state), ...body }
+        if (state.recovery_required) return fail("Resolve project recovery before changing scheduler settings.")
+        const current = policyFor(state)
+        if (guarded && expected_policy !== policyRevision(current))
+          return fail(
+            "Scheduling policy changed. Refresh and review the latest settings before applying changes.",
+            "snapshot_changed",
+          )
+        const next = { ...current, ...changes }
         if (!validSchedulerSettings(next))
           return fail("Use boolean controls, concurrency 1–64, retry_base_ms 5000–60000 and max_attempts 1–5.")
         const engine = deps.loadChannelEngineState()
-        if (state.recovery_required || engine.recovery_required)
-          return fail("Resolve project recovery before changing scheduler settings.")
+        if (engine.recovery_required) return fail("Resolve project recovery before changing scheduler settings.")
         if (stopped(state, engine) && next.enabled && !next.paused)
           return fail("Resume coordination before enabling automatic dispatch.")
         if (next.enabled && !next.paused && !deps.schedulerController?.active()) return needsController()

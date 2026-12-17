@@ -60,7 +60,7 @@ function keyboard(t: TestContext, overrides: Partial<Snapshot> = {}) {
     session_detail: channel,
     tasks_list: { tasks: [review] },
     permissions_list: { pending: [{ permission_id: "test-id", request: { tool: "check" } }] },
-    scheduler_status: { enabled: false, paused: false, concurrency: 2 },
+    scheduler_status: { enabled: false, paused: false, concurrency: 2, policy_revision: "a".repeat(64) },
     ...overrides,
   }
   if (overrides.capabilities?.actions)
@@ -344,7 +344,9 @@ test("TUI plans preserve dependencies, explicit scheduler consent and workflow s
   ])
   await action("configure scheduler")
   await press("right", "^s", "@yes", "return")
-  assert.deepEqual(requests("scheduler_configure"), [{ enabled: true, paused: false, concurrency: 2, fallback: false }])
+  assert.deepEqual(requests("scheduler_configure"), [
+    { enabled: true, paused: false, concurrency: 2, fallback: false, expected_policy: "a".repeat(64) },
+  ])
   assert.equal(requests("task_schedule").length, 0)
 })
 

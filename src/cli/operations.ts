@@ -16,9 +16,9 @@ const routes = {
   "workflow list": ["/api/orchestrator/workflows", ""],
   "workflow create": ["/api/orchestrator/workflows", "record-file request-id"],
   "scheduler status": ["/api/orchestrator/scheduler", ""],
-  "scheduler enable": ["/api/orchestrator/scheduler", "concurrency fallback retry-ms attempts"],
+  "scheduler enable": ["/api/orchestrator/scheduler", "concurrency fallback retry-ms attempts expected-policy"],
   "scheduler pause": ["/api/orchestrator/scheduler", ""],
-  "scheduler resume": ["/api/orchestrator/scheduler", ""],
+  "scheduler resume": ["/api/orchestrator/scheduler", "expected-policy"],
   "scheduler disable": ["/api/orchestrator/scheduler", ""],
   "scheduler run": ["/api/orchestrator/tasks/schedule", "task agent revision expected-agent"],
   "workspace changes": ["/api/workspace/changes", ""],
@@ -178,6 +178,12 @@ export async function runOperation(argv: string[]) {
       }
       break
     }
+  }
+  const expectedPolicy = args["expected-policy"]
+  if (expectedPolicy !== undefined && body) {
+    if (!/^[a-f0-9]{64}$/.test(expectedPolicy))
+      return invalid("Copy --expected-policy from policy_revision in scheduler status.")
+    body.expected_policy = expectedPolicy
   }
   const { payload, status } = await consoleRequest(path, body ? { method: "POST", body } : undefined, args.project)
   const output = body?.request_id ? { ...payload, operation_id: payload.request_id ?? body.request_id } : payload

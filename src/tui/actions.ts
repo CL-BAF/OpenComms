@@ -615,27 +615,31 @@ function operations(scope: Scope): Action[] {
           warning: "Creates dependent work. The scheduler may dispatch when enabled.",
         })
       if (typeof settings.enabled === "boolean") {
-        actions.push({
-          title: "Configure scheduler",
-          key: "e",
-          command: "scheduler_configure",
-          fields: [
-            toggle("enabled", "Enabled", settings.enabled),
-            toggle("paused", "Paused", settings.paused === true),
-            number("concurrency", "Concurrency", 1, 64, Number(settings.concurrency)),
-            toggle("fallback", "Allow eligible fallback", settings.fallback === true),
-          ],
-          warning: "When enabled and unpaused, work can be sent to eligible existing agents.",
-        })
+        const revision = settings.policy_revision
+        const guarded = typeof revision === "string" && /^[a-f0-9]{64}$/.test(revision)
+        if (guarded)
+          actions.push({
+            title: "Configure scheduler",
+            args: (v) => ({ ...v, expected_policy: revision }),
+            key: "e",
+            command: "scheduler_configure",
+            fields: [
+              toggle("enabled", "Enabled", settings.enabled),
+              toggle("paused", "Paused", settings.paused === true),
+              number("concurrency", "Concurrency", 1, 64, Number(settings.concurrency)),
+              toggle("fallback", "Allow eligible fallback", settings.fallback === true),
+            ],
+            warning: "When enabled and unpaused, work can be sent to eligible existing agents.",
+          })
         if (
           settings.enabled &&
-          (!settings.paused || (settings.controller_active === true && !settings.emergency_stopped))
+          (!settings.paused || (guarded && settings.controller_active === true && !settings.emergency_stopped))
         )
           actions.push({
             title: settings.paused ? "Resume scheduling" : "Pause scheduling",
             key: "p",
             command: "scheduler_configure",
-            args: () => ({ paused: !settings.paused }),
+            args: () => (settings.paused ? { paused: false, expected_policy: revision } : { paused: true }),
           })
         if (settings.controller_active === true && settings.enabled && !settings.paused && !settings.emergency_stopped)
           actions.push({

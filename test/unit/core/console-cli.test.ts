@@ -170,11 +170,21 @@ test("CLI proves the live console, checks the target, preserves timeline pages a
     await cli("workflow", "create", "--record-file", plan)
     assert.equal(managed.load().tasks.length, 4)
     assert.equal((await cli("workflow", "list")).data.workflows.length, 1)
-    await cli("scheduler", "enable", "--concurrency", "2", "--fallback", "off")
+    const disabled = (await cli("scheduler", "status")).data.policy_revision
+    assert.match(disabled, /^[a-f0-9]{64}$/)
+    await cli("scheduler", "enable", "--concurrency", "2", "--fallback", "off", "--expected-policy", disabled)
+    const active = (await cli("scheduler", "status")).data.policy_revision
     await cli("scheduler", "pause")
+    const stale = await run(server.port, dir, "scheduler", "resume", "--expected-policy", active)
+    assert.equal(stale.code, 3, stale.stdout)
+    assert.equal(JSON.parse(stale.stdout).code, "snapshot_changed")
+    assert.equal((await run(server.port, dir, "scheduler", "resume", "--expected-policy", "invalid")).code, 2)
     assert.equal(managed.load().scheduler?.paused, true)
     assert.equal(managed.load().scheduler?.concurrency, 2)
     assert.equal((await run(server.port, dir, "scheduler", "run")).code !== 0, true)
+    const paused = (await cli("scheduler", "status")).data.policy_revision
+    await cli("scheduler", "resume", "--expected-policy", paused)
+    await cli("scheduler", "pause")
     await cli("scheduler", "resume")
     await cli("scheduler", "run")
     await cli("scheduler", "disable")

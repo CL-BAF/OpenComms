@@ -1,6 +1,8 @@
 export const PLANNING = String.raw`
 const schedulerPath = "/api/orchestrator/scheduler"
 function openScheduler(settings) {
+  if (typeof settings.policy_revision !== "string" || !/^[a-f0-9]{64}$/.test(settings.policy_revision))
+    return toast("Refresh the scheduling policy and check the coordinator version before changing it.")
   const field = (key, title, min, max) =>
     '<label class="field">' +
     title +
@@ -34,6 +36,7 @@ function openScheduler(settings) {
     "Apply policy",
     async (fd) => {
       const body = {
+        expected_policy: settings.policy_revision,
         enabled: fd.has("enabled"),
         paused: fd.has("paused"),
         fallback: fd.has("fallback"),
@@ -42,6 +45,12 @@ function openScheduler(settings) {
         max_attempts: Number(fd.get("max_attempts")),
       }
       const result = await api(schedulerPath, { method: "POST", body: JSON.stringify(body) })
+      if (!result.ok && result.code === "snapshot_changed") {
+        const form = $("#modalForm")
+        if (form) form.dataset.requiresRefresh = "true"
+        formError("Scheduling policy changed. Close this form and review the latest policy before applying changes.")
+        return renderPlanning()
+      }
       if (!result.ok) return formError(result.message)
       closeModal()
       toast(result.message)
