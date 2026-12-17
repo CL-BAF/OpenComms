@@ -49,6 +49,9 @@ export interface MessageEnvelope {
   sender_endpoint?: string
   /** Digest of the membership and native identity at handover, required for safe replay. */
   delivery_recipient?: string
+  /** The original pull route changed during output. Preserve the original
+   * digest for task history, but never use it to retry a retired route. */
+  delivery_retired?: true
   /** Routing membership at enqueue if no native session has been bound yet. */
   addressed_membership?: string
   delivery_started_at?: number

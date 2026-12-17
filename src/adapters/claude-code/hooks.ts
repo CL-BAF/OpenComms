@@ -3,6 +3,7 @@
 import { realpathSync } from "node:fs"
 import { isAbsolute, relative, resolve } from "node:path"
 import { StateStore, recoverAbandonedDeliveries } from "../../core/store.js"
+import { capturePullReceipt, settlePullReceipt, type PullReceipt } from "../../core/delivery-lease.js"
 import { validNativeSession } from "../../core/identity.js"
 import { readBoundedInput, writeFrame } from "../../core/transport.js"
 import {
@@ -12,14 +13,7 @@ import {
   hostSessionId,
   invalidSessionEnvironment,
 } from "../../mcp/identity.js"
-import {
-  clearStale,
-  commitDelivery,
-  drainQueue,
-  formatUntrustedMessage,
-  markStale,
-  markDeliveryUncertain,
-} from "../../core/engine.js"
+import { clearStale, drainQueue, formatUntrustedMessage, markStale } from "../../core/engine.js"
 import type { Member, State } from "../../core/types.js"
 
 export interface ClaudeHookInput {
@@ -34,8 +28,8 @@ export interface ClaudeHookOutput {
   systemMessage?: string
   suppressOutput?: boolean
 }
-type Receipt = { store: StateStore; member: string; ids: string[] }
-const receipts = new WeakMap<ClaudeHookOutput, Receipt>()
+type Receipt = { store: StateStore; staged: PullReceipt }
+const receipts = new WeakMap<ClaudeHookOutput, Receipt | null>()
 
 /** The receipt is deliberately absent from JSON and is consumed once. */
 export async function flushHookOutput(
@@ -43,19 +37,25 @@ export async function flushHookOutput(
   stream: NodeJS.WritableStream = process.stdout,
 ): Promise<void> {
   const receipt = receipts.get(output)
-  receipts.delete(output)
+  if (receipt === null) return
+  // Consume before awaiting the pipe, including a failed or partial write.
+  if (receipt) receipts.set(output, null)
   let written = false
   try {
     await writeFrame(stream, JSON.stringify(output))
     written = true
   } finally {
     if (receipt) {
-      const { store, member, ids } = receipt
-      await store.update((state) => {
-        const own = ids.filter((id) => state.messages[id]?.delivery_owner_pid === process.pid)
-        if (written) commitDelivery(state, member, own, "pull")
-        else
-          markDeliveryUncertain(state, member, own, "Hook output interrupted. Verify the receiving host before replay.")
+      const { store, staged } = receipt
+      await store.withLock(() => {
+        const state = store.load()
+        const result = settlePullReceipt(
+          state,
+          staged,
+          written,
+          "Hook output interrupted. Verify the receiving host before replay.",
+        )
+        if (result.changed) store.save(state)
       })
     }
   }
@@ -198,15 +198,16 @@ export async function hookFromInput(
           return true
         },
       })
-      if (recovered.length || match.changed || stale || drained.length || before !== (state.queues[id]?.length ?? 0))
+      const staged = drained.length ? capturePullReceipt(state, id, drained) : undefined
+      if (recovered.length || match.changed || stale || staged || before !== (state.queues[id]?.length ?? 0))
         store.save(state)
-      if (!drained.length)
+      if (!staged)
         return oversized ? { systemMessage: "OpenComms has a large message. Use opencomms_pull for the channel." } : {}
       for (const msg of drained) parts.push(formatUntrustedMessage(msg, names.get(msg.channel_id)!))
       const output: ClaudeHookOutput = {
         hookSpecificOutput: { hookEventName: event!, additionalContext: parts.join("\n\n---\n\n") },
       }
-      receipts.set(output, { store, member: id, ids: drained.map((m) => m.message_id) })
+      receipts.set(output, { store, staged })
       return output
     })
   } catch {

@@ -3,9 +3,8 @@
  * Mutations require the state lock; protected reads are roster-scoped.
  */
 
+import { capturePullReceipt, settlePullReceipt, type PullReceipt, type PullSettlement } from "../core/delivery-lease.js"
 import {
-  commitDelivery,
-  markDeliveryUncertain,
   buildSessionArchive,
   commitSessionSave,
   createChannel,
@@ -42,6 +41,9 @@ export interface McpIo {
   mutate(mutate: (state: State) => ToolResult): Promise<ToolResult>
   /** Lock-free snapshot read. */
   readState(): State
+  /** Local callers can report stale attempts via their exit status. A
+   * protocol response already on the wire must never be sent twice. */
+  afterPullReceipt?(outcome: PullSettlement): void
 }
 
 export interface McpToolConfig {
@@ -536,13 +538,13 @@ export function buildMcpToolDefs(_store: McpStore, cfg: McpToolConfig, io: McpIo
       },
       execute: async (args) => {
         const channel = str(args["channel"])
-        let receipt: { ids: string[]; member: string } | undefined
+        let receipt: PullReceipt | undefined
         const payload = await run((state, memberId) => {
           const scoped = inbox(state, { channel, session_id: memberId, limit: 1 })
           if (!scoped.ok) return scoped
           recoverAbandonedDeliveries(state)
           const drained = drainForDelivery(state, memberId, channel)
-          if (drained.length) receipt = { ids: drained.map((d) => d.message_id), member: memberId }
+          if (drained.length) receipt = capturePullReceipt(state, memberId, drained)
           const framed = drained.map((pair) => {
             const envelope = state.messages[pair.message_id]
             if (!envelope) return null
@@ -571,19 +573,23 @@ export function buildMcpToolDefs(_store: McpStore, cfg: McpToolConfig, io: McpIo
           afterWrite: async (written: boolean) => {
             if (completed) return
             completed = true
+            let outcome: PullSettlement | undefined
             const saved = await io.mutate((state) => {
-              const ids = staged.ids.filter((id) => state.messages[id]?.delivery_owner_pid === process.pid)
-              if (written) commitDelivery(state, staged.member, ids, "pull")
-              else
-                markDeliveryUncertain(
-                  state,
-                  staged.member,
-                  ids,
-                  "MCP output interrupted. Verify the host before replay.",
-                )
-              return { ok: true, message: "MCP handover recorded." }
+              outcome = settlePullReceipt(
+                state,
+                staged,
+                written,
+                "MCP output interrupted. Verify the host before replay.",
+              )
+              // The store writes only on success. A completely superseded
+              // batch must not rewrite state or recreate a removed document.
+              return {
+                ok: outcome.changed,
+                message: outcome.changed ? "MCP handover recorded." : "Receipt superseded.",
+              }
             })
-            if (!saved.ok) throw new Error("MCP receipt could not be persisted.")
+            if (!outcome || (outcome.changed && !saved.ok)) throw new Error("MCP receipt could not be persisted.")
+            io.afterPullReceipt?.(outcome)
           },
         }
       },

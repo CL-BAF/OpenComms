@@ -3,7 +3,6 @@
 import { realpathSync } from "node:fs"
 import { isAbsolute, join, relative } from "node:path"
 import { documentRevision } from "../core/atomic-file.js"
-import { deliveryLease, ownsAttempt, type DeliveryLease } from "../core/delivery-lease.js"
 import { projectBinding } from "../core/document.js"
 import { handoverRecipient, normalizeChannelName } from "../core/engine.js"
 import { safeKey, validMemberId } from "../core/identity.js"
@@ -153,12 +152,7 @@ function identity(project: string, host: Request["host"]) {
   return { native, id, revision }
 }
 
-function checkedState(
-  store: StateStore,
-  request: Request,
-  actor: ReturnType<typeof identity>,
-  receipts?: DeliveryLease[],
-) {
+function checkedState(store: StateStore, request: Request, actor: ReturnType<typeof identity>, settling: boolean) {
   const { host, action, channel: name, args } = request
   const current = identity(store.projectDir, host)
   if (current.id !== actor.id || current.native !== actor.native || current.revision !== actor.revision)
@@ -166,6 +160,9 @@ function checkedState(
   if (!documentRevision(store.file)) throw unavailable()
   const state = store.load()
   if (state.recovery_required || state.project_binding !== projectBinding(store.projectDir)) throw unavailable()
+  // A receipt is internal to the exact pinned process and original project.
+  // MCP checks each attempt and membership separately, including retirement.
+  if (settling && action === "pull") return state
   const channel = state.channels[name]
   if (
     !channel ||
@@ -174,7 +171,7 @@ function checkedState(
     relative(store.projectDir, channel.worktree) !== ""
   )
     throw unavailable()
-  if (!receipts && action !== "inbox" && (channel.paused || state.coordination_stopped))
+  if (action !== "inbox" && (channel.paused || state.coordination_stopped))
     throw new Refusal(
       "temporarily_unavailable",
       "Coordination is stopped or the channel is paused. Inspect the channel before continuing.",
@@ -191,7 +188,7 @@ function checkedState(
         linked.surface !== "mcp" ||
         linked.delivery_mode !== "pull" ||
         linked.host_session_id !== actor.native ||
-        (linked.stale && !receipts) ||
+        linked.stale ||
         !isAbsolute(row.worktree) ||
         relative(store.projectDir, row.worktree) !== ""
       )
@@ -201,19 +198,7 @@ function checkedState(
   if (!member && action === "join") return state
   if (!member) throw unavailable()
   const endpoint = handoverRecipient(member)
-  if (receipts) {
-    if (
-      receipts.some(
-        (r) =>
-          r.channel_id !== channel.id ||
-          r.recipient_session_id !== actor.id ||
-          r.delivery_recipient !== endpoint ||
-          state.messages[r.message_id]?.delivery_recipient !== endpoint ||
-          !ownsAttempt(state.messages[r.message_id], r),
-      )
-    )
-      throw unavailable()
-  } else if (action === "send") {
+  if (action === "send") {
     // The MCP tool also accepts role names. This narrower command takes an
     // exact member ID only, and never targets process-based delivery.
     const target = channel.members.find((m) => m.session_id === args.to)
@@ -292,19 +277,18 @@ export async function runLinked(tokens: string[], output: NodeJS.WritableStream 
         OPENCOMMS_NO_SPAWN: "1",
         [host === "codex" ? "CODEX_THREAD_ID" : "CLAUDE_CODE_SESSION_ID"]: actor.native,
       }
-      let leases: DeliveryLease[] | undefined
-      const snapshot = () => checkedState(store, request, actor, leases)
+      let settling = false
+      const snapshot = () => checkedState(store, request, actor, settling)
       const io: McpIo = {
         readState: () => withProjectLockSync(store.dir, snapshot),
+        afterPullReceipt: ({ allCurrent }) => {
+          if (!allCurrent) exit = 6
+        },
         mutate: (fn) =>
           store.withLock(() => {
             const state = snapshot()
             const result = fn(state)
             if (result.ok) {
-              if (action === "pull" && !leases) {
-                const { message_ids } = result.data as { message_ids: string[] }
-                leases = message_ids.map((id) => deliveryLease(state.messages[id]!))
-              }
               saving = true
               store.save(state)
             }
@@ -318,7 +302,12 @@ export async function runLinked(tokens: string[], output: NodeJS.WritableStream 
       ).find((t) => t.name === "opencomms_" + action && !t.unavailable)
       if (!tool) throw unavailable()
       const payload = await tool.execute(request.args)
-      receipt = payload.afterWrite
+      const afterWrite = payload.afterWrite
+      if (afterWrite)
+        receipt = async (written) => {
+          settling = true
+          await afterWrite(written)
+        }
       const result = JSON.parse(payload.text) as ToolResult
       if (!result.ok || payload.isError) throw new Refusal("operation_refused", result.message, 3)
       response = {

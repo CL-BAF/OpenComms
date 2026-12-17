@@ -1156,6 +1156,8 @@ function enqueueMessage(state: State, input: SendInput, senderSessionId: string,
   if (input.reply_to) {
     const parent = state.messages[input.reply_to]
     if (!parent || parent.channel_id !== channel.id) return fail("The reply target does not exist on this channel.")
+    if (parent.delivery_retired)
+      return fail("The original delivery route changed. Verify the roster and start a new message.")
     if (operator) {
       const original = parent.operator_origin ? parent.recipient_session_id : parent.sender_session_id
       const endpoint = parent.operator_origin ? parent.delivery_recipient : parent.sender_endpoint
@@ -1433,6 +1435,10 @@ export function resolveUncertainDelivery(
   const msg = state.messages[input.message_id]
   if (!msg || msg.delivery_status !== "uncertain") return fail("Choose a delivery with an uncertain outcome.")
   if (input.decision === "retry") {
+    if (msg.delivery_retired)
+      return fail(
+        "The original delivery route is retired. Check the receiving host and record acceptance or rejection.",
+      )
     const channel = Object.values(state.channels).find((c) => c.id === msg.channel_id)
     const member = channel && memberOf(channel, msg.recipient_session_id)
     if (

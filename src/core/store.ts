@@ -28,6 +28,7 @@ import {
   STATE_DIR,
   STATE_FILE,
   type Channel,
+  type MessageEnvelope,
   type State,
   type StalePolicy,
 } from "./types.js"
@@ -155,6 +156,10 @@ export function isValidEnvelope(msg: unknown, id: string): boolean {
     typeof msg.delivery_status === "string" &&
     messageStatuses.has(msg.delivery_status) &&
     (msg.delivery_recovered === undefined || msg.delivery_recovered === true) &&
+    (msg.delivery_retired === undefined ||
+      (msg.delivery_retired === true &&
+        (Number(msg.attempts) > 0 || msg.delivery_recovered === true) &&
+        ["uncertain", "rejected", "delivered"].includes(msg.delivery_status))) &&
     (msg.sender_endpoint === undefined || (msg.operator_origin === undefined && hexId(msg.sender_endpoint, 64))) &&
     (msg.addressed_membership === undefined || hexId(msg.addressed_membership, 32)) &&
     (msg.delivery_recipient === undefined || hexId(msg.delivery_recipient, 64)) &&
@@ -163,6 +168,32 @@ export function isValidEnvelope(msg: unknown, id: string): boolean {
     (msg.delivery_started_at === undefined || Number.isFinite(msg.delivery_started_at)) &&
     (msg.operator_origin === undefined ||
       (msg.operator_origin === true && msg.sender_session_id === "operator" && msg.sender_role === "Operator"))
+  )
+}
+
+/** An earlier backup may predate native binding. Compare every enqueue
+ * field and any recipient digest known on both sides. Never infer a route. */
+function sameEnvelope(current: MessageEnvelope, restored: MessageEnvelope): boolean {
+  return (
+    current.message_id === restored.message_id &&
+    current.channel_id === restored.channel_id &&
+    current.sender_session_id === restored.sender_session_id &&
+    current.recipient_session_id === restored.recipient_session_id &&
+    current.sender_endpoint === restored.sender_endpoint &&
+    current.operator_origin === restored.operator_origin &&
+    current.sender_role === restored.sender_role &&
+    current.recipient_role === restored.recipient_role &&
+    current.addressed_membership === restored.addressed_membership &&
+    (!current.delivery_recipient ||
+      !restored.delivery_recipient ||
+      current.delivery_recipient === restored.delivery_recipient) &&
+    current.correlation_id === restored.correlation_id &&
+    current.timestamp === restored.timestamp &&
+    current.message_type === restored.message_type &&
+    current.content === restored.content &&
+    current.hop_count === restored.hop_count &&
+    current.root_message_id === restored.root_message_id &&
+    current.reply_to === restored.reply_to
   )
 }
 
@@ -533,6 +564,11 @@ export class StateStore {
     return this.withLock(() =>
       restoreDocument(this.file, backup, this.validate, (state) => {
         beforeRestore?.()
+        // A verified newer document may know that a route was retired
+        // after the selected backup. Inspect without migration or creating
+        // a corruption report. Only a retry veto may cross this boundary.
+        const prior = loadDocument(this.file, this.validate, () => emptyState(), undefined, "inspect")
+        const current = prior?.project_binding === this.binding ? prior.messages : undefined
         backfillState(state)
         state.project_binding = this.binding
         state.coordination_stopped = true
@@ -544,6 +580,16 @@ export class StateStore {
             delete msg.delivery_owner_pid
             delete state.delivered_to[msg.message_id]
             msg.delivery_error = "Restored from backup. Check the recipient before replay."
+          }
+          const known = current?.[msg.message_id]
+          if (
+            msg.delivery_status === "uncertain" &&
+            !msg.delivery_retired &&
+            known?.delivery_retired === true &&
+            sameEnvelope(known, msg)
+          ) {
+            msg.delivery_retired = true
+            msg.delivery_error = "The original route was retired after the backup. Check the host before resolving."
           }
         }
         state.queues = {}
