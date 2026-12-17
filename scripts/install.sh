@@ -37,9 +37,12 @@ project_arg=""
 service=0
 uninstall=0
 edit_path=1
+seen_options=" "
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --version|--bin-dir|--exe|--project)
+      case "$seen_options" in *" $1 "*) fail "Specify $1 only once." ;; esac
+      seen_options="$seen_options$1 "
       [ "$#" -ge 2 ] && [ -n "$2" ] || fail "$1 requires a value."
       case "$2" in --*) fail "$1 requires a value." ;; esac
       case "$1" in
@@ -123,7 +126,12 @@ profile="$HOME/.profile"
 if [ "$service" = 1 ]; then
   [ -n "$project_arg" ] && [ -d "$project_arg" ] || fail "--project <existing dir> is required with --service."
   case "$project_arg" in *[[:cntrl:]]*) fail "Unsafe project path." ;; esac
-  project=$(CDPATH= cd -- "$project_arg" && pwd -P) || fail "Cannot resolve project directory."
+  # Preserve trailing whitespace through command substitution. systemd strips it
+  # from single-path directives, unlike quoted arguments in ExecStart.
+  case "$project_arg" in /*) ;; *) project_arg="./$project_arg" ;; esac
+  project=$(CDPATH= cd -P -- "$project_arg" && printf '%s/' "$PWD") || fail "Cannot resolve project directory."
+  project=${project%/}
+  case "$project" in *[[:space:]]) fail "The service project path cannot end in whitespace." ;; esac
   safe_dir "$project" "--project"
   safe_dir "$unit_dir" "systemd directory"
   script_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)

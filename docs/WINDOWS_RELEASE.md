@@ -12,19 +12,37 @@ frontend served by the local loopback backend. It restores a valid recent
 project or presents a project picker; it never uses the install directory as a
 project merely because the shortcut was launched there.
 
-Build on Windows with Node 22.14.0 and Inno Setup 6.4.x:
+Build on Windows with Node 22.14.0 and Inno Setup 6.4.x. Run these commands in the source checkout.
 
-```text
-npm ci
-npm run build:release
-npm run test:windows-release
+```powershell
+npm.cmd ci
+npm.cmd run build:release
 ```
 
-The output is `dist-release/`, containing `opencomms.exe`,
-`OpenComms-Setup-x.y.z.exe`, and the executable SHA-256 checksum. The release
-smoke test installs into an isolated temporary directory, checks both shortcut
-targets and arguments, starts the installed GUI over loopback, uninstalls it,
-and verifies a separate project `.opencomms` state file is unchanged.
+The output in `dist-release/` includes `opencomms.exe`,
+`OpenComms-Setup-x.y.z.exe` and the executable SHA-256 checksum.
+
+**Run the installer smoke test only in a fresh disposable Windows account or VM.**
+Inno writes to the real per-user registry and the account's Desktop and Start
+Menu even when its destination is temporary. The test refuses a detected
+installation, existing shortcut locations or an account missing those folders.
+Keep the flag unset on your normal account. In the disposable account, use
+the checkout containing the built artifacts.
+
+```powershell
+$env:OPENCOMMS_DISPOSABLE_WINDOWS_PROFILE = "1"
+try {
+    npm.cmd run test:windows-release
+    if ($LASTEXITCODE) { throw "Installer smoke failed" }
+} finally {
+    Remove-Item -LiteralPath Env:OPENCOMMS_DISPOSABLE_WINDOWS_PROFILE
+}
+```
+
+The smoke test installs into a temporary directory, checks both shortcuts,
+starts the installed GUI over loopback, uninstalls and checks a separate
+project state file for changes. Inspect registration and shortcut cleanup
+before discarding the test account.
 
 Uninstall removes the installed application and shortcuts. It does not remove
 any project-local `.opencomms` state or archives.

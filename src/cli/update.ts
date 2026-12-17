@@ -295,19 +295,24 @@ export async function updateCommand(argv: string[], deps: UpdateDeps): Promise<U
   function fail(message: string): UpdateResult {
     return { code: 1, output: asJson ? JSON.stringify({ ok: false, error: message }) : message }
   }
-  if (argv.some((arg) => !["--json", "--check"].includes(arg)))
+  if (argv.some((arg) => !["--json", "--check"].includes(arg)) || new Set(argv).size !== argv.length)
     return fail("Usage: opencomms update [--check] [--json]")
   if (!VERSION.test(current)) return fail("The current version is not a stable X.Y.Z release.")
   try {
     if (!checkOnly) {
-      if (platform === "win32")
-        return fail("On Windows download the matching OpenComms installer from GitHub Releases.")
-      if (platform !== "linux" || (deps.arch ?? process.arch) !== "x64")
-        return fail("In-place update only supports Linux x86_64.")
       if (!deps.packaged)
         return fail(
-          "In-place updates require the standalone executable. Use npm update opencomms for npm installations.",
+          "In-place updates require the standalone Linux x86_64 executable. " +
+            "For registry packages use npm update opencomms locally or npm update -g opencomms for a global install. " +
+            "For a tarball, install the reviewed replacement in the same scope. For a source checkout, update and rebuild it.",
         )
+      if (platform === "win32")
+        return fail(
+          "On Windows use the matching GitHub release. Upgrade Inno installations with OpenComms-Setup, " +
+            "wizard installations with the new standalone executable's install-wizard command, and portable copies by replacing the closed executable.",
+        )
+      if (platform !== "linux" || (deps.arch ?? process.arch) !== "x64")
+        return fail("In-place update only supports Linux x86_64.")
       validateBinary(deps.execPath)
     }
     const latest = parseTagVersion(await io.fetchText(API_LATEST))

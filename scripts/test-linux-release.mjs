@@ -244,7 +244,7 @@ try {
   const doctor = execFileSync(exe, ["doctor", "--project", projectDir], { encoding: "utf8", env: smokeEnv })
   check(doctor.includes("OpenComms doctor"), "Exe did not answer to doctor.")
 
-  const spacedProject = join(root, "My Projects", "demo repo")
+  const spacedProject = join(root, "My Projects", "demo repo & lab | #1")
   mkdirSync(join(spacedProject, ".opencomms"), { recursive: true })
   mkdirSync(join(projectDir, ".opencomms"), { recursive: true })
   writeFileSync(projectState, preservedState, "utf8")
@@ -272,14 +272,33 @@ try {
   const unitFile = join(configDir, "systemd", "user", "opencomms.service")
   check(existsSync(unitFile), "install.sh did not write the unit.")
   const unit = readFileSync(unitFile, "utf8")
-  check(/^WorkingDirectory="[^"]+"$/m.test(unit), "Unit WorkingDirectory is not quoted (spaced paths would misparse).")
-  check(
-    /^ExecStart="[^"]+" gui --project "[^"]+" --server --no-open$/m.test(unit),
-    "Unit ExecStart is not the exact approved argv with quoted values.",
-  )
-  check(/^AssertPathIsDirectory="[^"]+"$/m.test(unit), "Unit AssertPathIsDirectory is not quoted.")
-  check(unit.includes(spacedProject), "Unit does not reference the spaced project path.")
+  // systemd consumes a raw path in the first two directives. Only ExecStart
+  // parses a list of arguments and removes surrounding quotation marks.
+  const directives = unit.split("\n")
+  for (const [key, expected] of [
+    ["WorkingDirectory", spacedProject],
+    ["AssertPathIsDirectory", spacedProject],
+    ["ExecStart", '"' + installedExe + '" gui --project "' + spacedProject + '" --server --no-open'],
+  ]) {
+    const lines = directives.filter((line) => line.startsWith(key + "="))
+    check(lines.length === 1 && lines[0] === key + "=" + expected, "Unexpected unit directive " + key)
+  }
   check(!/[@]BIN@|[@]PROJECT_DIR@/.test(unit), "Unit still contains unresolved placeholders.")
+  if (process.env.GITHUB_ACTIONS === "true") {
+    // The Linux release jobs use Ubuntu 24.04. Check syntax without registering,
+    // reloading, enabling or launching any service. Keep checks local to this unit.
+    const runtime = join(root, "runtime")
+    mkdirSync(runtime, { mode: 0o700 })
+    execFileSync(
+      "/usr/bin/systemd-analyze",
+      ["--user", "--man=no", "--generators=no", "--recursive-errors=no", "verify", unitFile],
+      {
+        env: { ...smokeEnv, XDG_RUNTIME_DIR: runtime, SYSTEMD_ENVIRONMENT_GENERATOR_PATH: runtime },
+        stdio: "inherit",
+        timeout: 30_000,
+      },
+    )
+  }
   // Only daemon-reload may run; service activation and privilege commands remain instructions.
   // Exclude comments, printed help and heredocs when inspecting executed commands.
   const rawInstaller = readFileSync(join(payloadDir, "install.sh"), "utf8")

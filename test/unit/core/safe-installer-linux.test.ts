@@ -36,6 +36,23 @@ function sourceRoot() {
   throw new Error("Cannot find Linux installation sources.")
 }
 
+test("Linux console template keeps whole paths literal and quotes only ExecStart arguments", () => {
+  const project = "/home/owner/My Projects/demo & lab | #1"
+  const bin = "/home/owner/Local Bin/opencomms"
+  const lines = readFileSync(join(sourceRoot(), "installer", "linux", "opencomms.service"), "utf8")
+    .replaceAll("@PROJECT_DIR@", project)
+    .replaceAll("@BIN@", bin)
+    .split(/\r?\n/)
+  assert.deepEqual(
+    lines.filter((line) => /^(AssertPathIsDirectory|WorkingDirectory|ExecStart)=/.test(line)),
+    [
+      "AssertPathIsDirectory=" + project,
+      "WorkingDirectory=" + project,
+      'ExecStart="' + bin + '" gui --project "' + project + '" --server --no-open',
+    ],
+  )
+})
+
 test(
   "Linux installer isolates ownership, rejects invalid setups before replacement and recovers failed upgrades" +
     (windows ? " (Git Bash fixture)" : ""),
@@ -119,10 +136,26 @@ test(
     run([...args, "--node-daemon", "wss://invalid.example"], /unsupported/)
     run([...args, "--version", "v1.6.0/other"], /expected a stable/)
     run([...args, "--bin-dir", "/tmp/$(unsafe)"], /Unsafe path/)
+    run(["--uninstall", "--bin-dir", "./first", "--bin-dir", "./second"], /--bin-dir only once/)
+    run([...args, "--exe", "./payload"], /--exe only once/)
+    run([...args, "--version", "v1.6.0", "--version", "v1.6.0"], /--version only once/)
+    run([...args, "--service", "--project", ".", "--project", "Project Folder"], /--project only once/)
+    for (const invalid of ["Specifier %u", "$HOME"]) {
+      mkdirSync(join(root, invalid))
+      run([...args, "--service", "--project", invalid], /Unsafe path/)
+    }
+    if (!windows) {
+      mkdirSync(join(root, "trimmed "))
+      run([...args, "--service", "--project", "trimmed "], /cannot end in whitespace/)
+    }
     assert.ok(!existsSync(dir))
     run([...args, "--service", "--project", "Project Folder"])
     const original = readFileSync(target, "utf8")
     const originalUnit = readFileSync(unit, "utf8")
+    const selected = /--project "([^"]+\/Project Folder)"/.exec(originalUnit)?.[1]
+    assert.ok(selected)
+    for (const key of ["AssertPathIsDirectory", "WorkingDirectory"])
+      assert.ok(originalUnit.split(/\r?\n/).includes(key + "=" + selected))
     assert.match(
       originalUnit,
       /^ExecStart=".*Test Bin\/opencomms" gui --project ".*Project Folder" --server --no-open$/m,

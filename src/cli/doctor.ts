@@ -4,9 +4,10 @@
  * The manager owns locking.
  */
 
-import { accessSync, constants, existsSync, lstatSync, readdirSync } from "node:fs"
+import { accessSync, constants, existsSync, lstatSync, readdirSync, realpathSync, statSync } from "node:fs"
 import { createServer } from "node:net"
-import { join, resolve } from "node:path"
+import { delimiter, isAbsolute, join, resolve } from "node:path"
+import { isSea } from "node:sea"
 import { checkPrivateDirectory } from "../core/atomic-file.js"
 import { diagnosticVersion, inspectProjectDocuments } from "../core/diagnostics.js"
 import { LEGACY_STATE_DIR, MIGRATION_MARKER, STATE_DIR, STATE_FILE, type State } from "../core/types.js"
@@ -333,18 +334,73 @@ async function portCheck(port: number): Promise<DoctorCheck> {
   })
 }
 
+// Keep this floor in sync with package.json engines.node. The SEA build
+// toolchain has a separate exact pin. Hook executables are checked passively.
+const MIN_NODE = "22.14.0"
+export function runtimeNodeCheck(nodeVersion: string, embedded: boolean): DoctorCheck {
+  const version = diagnosticVersion(nodeVersion)
+  const supported = version && !version.includes("-") && compareVersions(version, MIN_NODE) >= 0
+  return check(
+    "runtime:node",
+    "Node.js",
+    supported ? "ok" : "fail",
+    (embedded ? "Embedded Node " : "Running Node ") +
+      (version ?? "unknown") +
+      ". OpenComms requires Node " +
+      MIN_NODE +
+      " or newer." +
+      (supported
+        ? ""
+        : embedded
+          ? " Reinstall a supported standalone build."
+          : " Upgrade Node before repairing this project."),
+  )
+}
+
+/** Look for competing command locations without reading or executing their contents. */
+export function commandPathCheck(pathEnv: string): DoctorCheck {
+  const windows = process.platform === "win32"
+  const names = windows
+    ? ["opencomms.exe", "opencomms.cmd", "opencomms.ps1", "opencomms.bat", "opencomms.com"]
+    : ["opencomms"]
+  const commands = new Set<string>()
+  for (const entry of pathEnv.split(delimiter)) {
+    const dir = entry.replace(/^"(.*)"$/, "$1")
+    if (!isAbsolute(dir) || (windows && !/^[a-z]:[\\/]/i.test(dir))) continue
+    for (const name of names) {
+      try {
+        const file = join(dir, name)
+        if (!statSync(file).isFile()) continue
+        accessSync(file, constants.X_OK)
+        const canonical = realpathSync.native(file)
+        // Windows npm generates both cmd and PowerShell launchers for one command.
+        commands.add(windows ? canonical.toLowerCase().replace(/\.(?:cmd|ps1)$/, ".cmd") : canonical)
+        if (commands.size > 1)
+          return check(
+            "machine:opencomms",
+            "OpenComms command",
+            "warn",
+            "Multiple OpenComms commands on PATH. Check which build runs before updating or repairing integrations.",
+          )
+      } catch {
+        // Missing or inaccessible file. Never print command paths or filesystem errors.
+      }
+    }
+  }
+  return check(
+    "machine:opencomms",
+    "OpenComms command",
+    commands.size ? "ok" : "warn",
+    commands.size
+      ? "One command location on PATH. Version unverified."
+      : "No command found on PATH. Use the full executable path, a local npm command or the compiled CLI directly.",
+  )
+}
+
 function environmentChecks(): DoctorCheck[] {
-  const nodeVersion = process.versions.node
-  const supported = compareVersions(nodeVersion, "20.12.0") >= 0
   return [
-    check(
-      "runtime:node",
-      "Node.js",
-      supported ? "ok" : "fail",
-      supported
-        ? "Running " + nodeVersion + ". Standalone builds require Node 22.14.0."
-        : "Upgrade the runtime. The adapter loader requires Node 20.12 or newer for asset access.",
-    ),
+    runtimeNodeCheck(process.versions.node, isSea()),
+    commandPathCheck(process.env.PATH ?? ""),
     check(
       "machine:platform",
       "Operating system",
@@ -472,7 +528,7 @@ export async function doctorReportWithManager(
   const safeToRepair =
     !!currentVersion &&
     [docs.state.status, docs.orchestration.status].every((s) => s === "ok" || s === "absent") &&
-    !checks.some((c) => c.status === "fail" && ["pins", "perms", "migration"].includes(c.id))
+    !checks.some((c) => c.status === "fail" && ["pins", "perms", "migration", "runtime:node"].includes(c.id))
   if (existsSync(integrationFilePath(target)) && !readIntegrationMarkers(target))
     checks.push(
       check(
