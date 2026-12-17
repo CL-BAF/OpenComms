@@ -68,17 +68,20 @@ async function renderSessions() {
     return
   }
   const live = result.data.live || [],
-    saved = result.data.archived || []
+    saved = result.data.archived || [],
+    unresolved = holdCount(result.data.project_delivery)
   updateCounter("sessions", live.length)
   $("#view").innerHTML =
     '<div class="toolbar"><div><h2>Project channels</h2><p>Share messages, coordinate assignments and archive the work.</p></div><button class="primary" id="newBtnInline">' +
     icon("add") +
     "New channel</button></div>" +
-    '<div class="tabbar"><button data-stab="live">Active (' +
+    '<div class="tabbar channel-tabs"><button data-stab="live">Active (' +
     live.length +
     ')</button><button data-stab="saved">Saved (' +
     saved.length +
-    ')</button></div><div id="stabBody"></div>'
+    ')</button><button data-stab="unresolved">Unresolved' +
+    (unresolved === null ? "" : " (" + esc(unresolved) + ")") +
+    '</button></div><div id="stabBody"></div>'
   $("#newBtnInline").onclick = openNewModal
   const show = () => {
     const archived = selectedSessionTab === "saved",
@@ -88,6 +91,7 @@ async function renderSessions() {
       el.classList.toggle("active", active)
       el.setAttribute("aria-pressed", String(active))
     })
+    if (selectedSessionTab === "unresolved") return renderHolds($("#stabBody"))
     $("#stabBody").innerHTML = rows.length
       ? '<div class="grid">' + rows.map((ch) => channelCard(ch, archived)).join("") + "</div>"
       : archived
@@ -101,10 +105,11 @@ async function renderSessions() {
     )
   }
   bindAll("[data-stab]", (el) => {
+    resetHolds()
     selectedSessionTab = el.dataset.stab
     show()
   })
-  show()
+  await show()
 }
 function kv(label, value) {
   return (

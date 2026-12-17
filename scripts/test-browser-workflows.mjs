@@ -10,7 +10,15 @@ import { OrchestratorStore, newAgentId, pushEvent } from "../dist/orchestrator/s
 import { OrchestratorApi, newTaskId } from "../dist/orchestrator/api.js"
 import { logDiagnostic } from "../dist/core/diagnostics.js"
 import { StateStore } from "../dist/core/store.js"
-import { drainQueue, joinChannel, markDeliveryUncertain, sendMessage } from "../dist/core/engine.js"
+import {
+  newMessageId,
+  newChannelId,
+  newCorrelationId,
+  drainQueue,
+  joinChannel,
+  markDeliveryUncertain,
+  sendMessage,
+} from "../dist/core/engine.js"
 import { dispatchBridgeCommand } from "../dist/orchestrator/bridge.js"
 import { registerProjectMember } from "../dist/integrations/member-registration.js"
 import { VERSION } from "../dist/version.js"
@@ -406,6 +414,211 @@ async function channelWorkflow(page, store, channel, fixture, prefix) {
   await page.locator("#commandSearch").press("Enter")
   await page.locator("#newBtnInline").waitFor()
 }
+async function orphanWorkflow(page, store, prefix) {
+  // A pre-upgrade last disconnect could strand an outstanding envelope.
+  // Model its persisted shape without involving a worker or touching live mail.
+  const id = newChannelId()
+  const fresh = (i) => ({
+    message_id: newMessageId(),
+    channel_id: id,
+    timestamp: Date.now() + i,
+    delivery_started_at: Date.now() + i,
+    attempts: 1,
+    delivery_status: "uncertain",
+    message_type: "manual",
+    correlation_id: newCorrelationId(),
+    reply_to: null,
+    hop_count: 0,
+    sender_session_id: "private_sender",
+    recipient_session_id: "private_receiver",
+    sender_role: "Builder",
+    recipient_role: "Reviewer",
+    content: "private_orphan_text",
+    delivery_error: "private_orphan_error",
+  })
+  const legacy = { ...fresh(5), message_id: "private_legacy_" + prefix }
+  const owner = { ...fresh(10), delivery_status: "in_flight", delivery_owner_pid: process.pid }
+  const lost = { ...fresh(15), delivery_status: "in_flight" }
+  const review = { ...fresh(20), delivery_retired: true }
+  const older = Array.from({ length: 25 }, (_, i) => fresh(-100 - i))
+  const held = [legacy, owner, lost, review]
+  const insert = async (values) =>
+    store.update((s) => {
+      for (const m of values) s.messages[m.message_id] = m
+    })
+  const row = (m) => page.locator(".held-row").filter({ hasText: m.message_id })
+  const button = (m) => page.locator('[data-hold="' + m.message_id + '"]')
+  const modal = page.locator("#modalForm")
+  const submit = modal.getByRole("button", { name: "Record decision" })
+  // Hold one real read after it crossed the active transport, so the same
+  // pending state and focus transitions are checked on HTTP and the bridge.
+  const delayRead = async () =>
+    page.evaluate(() => {
+      const original = readHolds
+      readHolds = async (...args) => {
+        readHolds = original
+        const result = await original(...args)
+        await new Promise((resume) => {
+          window.releaseHoldRead = resume
+        })
+        return result
+      }
+    })
+  const awaitRead = async () => page.waitForFunction(() => typeof window.releaseHoldRead === "function")
+  const resumeRead = async () =>
+    page.evaluate(async () => {
+      window.releaseHoldRead()
+      delete window.releaseHoldRead
+      await new Promise(requestAnimationFrame)
+    })
+  const focusId = async () => page.evaluate(() => document.activeElement?.id)
+  const refreshHeld = async () => {
+    await page.locator("#refreshBtn").click()
+    await page.waitForFunction(() => !refreshQueued)
+    await page.locator("#holdsTitle").waitFor()
+  }
+  await insert(held)
+  // Drive concurrent changes explicitly while this operator uses manual refresh.
+  const savedRefresh = await page.evaluate(() => {
+    const interval = prefs.refresh
+    prefs.refresh = 0
+    return interval
+  })
+  try {
+    await page.locator('[data-nav="overview"]').click()
+    const total = Object.values(store.load().messages).filter((m) =>
+      ["uncertain", "in_flight"].includes(m.delivery_status),
+    ).length
+    await page.locator("#inspectHolds").waitFor()
+    assert.match(await page.locator("#inspectHolds").innerText(), new RegExp("\\(" + total + "\\)"))
+    await page.locator("#inspectHolds").click()
+    await page.locator("#holdsTitle").waitFor()
+    assert.equal(await page.locator('[data-stab="unresolved"]').getAttribute("aria-pressed"), "true")
+    assert.equal(await button(owner).count(), 0)
+    assert.match(await row(owner).innerText(), /Waiting/)
+    assert.equal(await button(legacy).count(), 0)
+    assert.match(await page.locator(".held").innerText(), /Message ID withheld/)
+    assert.doesNotMatch(
+      await page.locator(".held").innerHTML(),
+      /private_orphan|private_sender|private_receiver|private_legacy/,
+    )
+    assert.equal(await button(lost).count(), 1)
+    await row(review).locator("summary").click()
+    assert.match(await row(review).innerText(), /original channel is missing/)
+    await noPageOverflow(page, "delivery recovery")
+    await page.screenshot({ path: ".verification/" + prefix + "-unresolved.png", fullPage: true })
+    await page.setViewportSize({ width: 360, height: 800 })
+    await noPageOverflow(page, "mobile delivery recovery")
+    await page.screenshot({ path: ".verification/" + prefix + "-unresolved-mobile.png", fullPage: true })
+    await button(review).click()
+    await noPageOverflow(page, "mobile delivery decision")
+    assert.equal(await modal.locator("option[value=retry]").count(), 0)
+    assert.ok((await modal.innerText()).includes(review.correlation_id))
+    await page.locator("#decision").selectOption("accepted")
+    await submit.click()
+    assert.equal(store.load().messages[review.message_id].delivery_status, "uncertain")
+    await modal.getByRole("checkbox").check()
+    await store.update((s) => {
+      s.messages[review.message_id].attempts++
+    })
+    await delayRead()
+    await submit.click()
+    await awaitRead()
+    assert.equal(await page.locator("#decision").isDisabled(), true, "Pending decision stays locked")
+    assert.equal(await modal.getByRole("checkbox").isDisabled(), true, "Verification stays locked")
+    await resumeRead()
+    await modal.locator(".form-error").filter({ hasText: "changed" }).waitFor()
+    assert.equal(await submit.isDisabled(), true, "A stale review requires refreshing first")
+    assert.equal(await page.locator("#modalCancel").isEnabled(), true)
+    assert.equal(store.load().messages[review.message_id].delivery_status, "uncertain")
+    await page.locator("#modalCancel").click()
+    await page.setViewportSize({ width: 1400, height: 900 })
+    await refreshHeld()
+    await row(review).filter({ hasText: "2 attempts" }).waitFor()
+    await button(review).click()
+    await page.locator("#decision").selectOption("accepted")
+    await modal.getByRole("checkbox").check()
+    await submit.click()
+    await modal.waitFor({ state: "detached" })
+    assert.equal(store.load().messages[review.message_id].delivery_status, "delivered")
+    await button(lost).click()
+    await page.locator("#decision").selectOption("reject")
+    await modal.getByRole("checkbox").check()
+    await submit.click()
+    await modal.waitFor({ state: "detached" })
+    const after = store.load()
+    assert.equal(after.messages[lost.message_id].delivery_status, "rejected")
+    assert.equal(after.messages[owner.message_id].delivery_status, "in_flight")
+    assert.equal(after.messages[legacy.message_id].delivery_status, "uncertain")
+    assert.equal(after.coordination_stopped, true)
+    assert.ok(!after.queues.private_receiver?.length)
+    await insert(older)
+    await refreshHeld()
+    const activeTab = page.locator('[data-stab="live"]')
+    const holdTab = page.locator('[data-stab="unresolved"]')
+    await page.locator("#holdsOlder").waitFor()
+    await delayRead()
+    await page.locator("#holdsOlder").press("Enter")
+    await awaitRead()
+    await activeTab.press("Enter")
+    await resumeRead()
+    assert.equal(
+      await activeTab.evaluate((el) => el === document.activeElement),
+      true,
+      "A stale page cannot move focus",
+    )
+    await holdTab.press("Enter")
+    await page.locator("#holdsOlder").waitFor()
+    const extra = fresh(98)
+    held.push(extra)
+    await insert([extra])
+    await page.locator("#holdsOlder").click()
+    await row(older.at(-1)).waitFor()
+    assert.equal(await focusId(), "holdsTitle")
+    assert.equal(await holdTab.innerText(), "Unresolved (" + (total - 2 + older.length + 1) + ")")
+    assert.equal(await row(owner).count(), 0)
+    await page.locator("#holdsNewer").click()
+    await row(owner).waitFor()
+    const last = await page.locator(".held-row .held-id").last().textContent()
+    assert.ok(older.some((m) => m.message_id === last))
+    await store.update((state) => {
+      state.messages[last].delivery_status = "rejected"
+    })
+    await page.locator("#holdsOlder").press("Enter")
+    const retry = page.locator("#stabBody [data-retry]")
+    await retry.waitFor()
+    assert.equal(await retry.evaluate((el) => el === document.activeElement), true)
+    await retry.press("Enter")
+    await row(owner).waitFor()
+    assert.equal(await focusId(), "holdsTitle")
+    const visible = await page.locator(".held-row .held-id").allTextContents()
+    await store.update((state) => {
+      for (const message of older) {
+        if (!visible.includes(message.message_id)) state.messages[message.message_id].delivery_status = "rejected"
+      }
+    })
+    await page.locator("#holdsOlder").press("Enter")
+    await page.getByText("No older deliveries remain on hold").waitFor()
+    await page.locator("#holdsNewer").press("Enter")
+    await row(owner).waitFor()
+    await activeTab.click()
+    await page.keyboard.press("Control+k")
+    await page.locator("#commandSearch").fill("Unresolved deliveries")
+    await page.locator("#commandSearch").press("Enter")
+    await row(owner).waitFor()
+  } finally {
+    await page.evaluate((interval) => {
+      prefs.refresh = interval
+    }, savedRefresh)
+    await store.update((s) => {
+      for (const m of [...held, ...older]) {
+        delete s.messages[m.message_id]
+        delete s.delivered_to[m.message_id]
+      }
+    })
+  }
+}
+
 async function rosterWorkflow(page, fixture, prefix, orchestrator) {
   await page.locator('[data-nav="overview"]').click()
   await page.locator("#teamStrip").waitFor()
@@ -1522,6 +1735,7 @@ try {
       true,
     )
     await page.screenshot({ path: `.verification/${prefix}-emergency-stop.png`, fullPage: true })
+    await orphanWorkflow(page, store, prefix)
     if (native) {
       // A different coordinator has its own project epoch. Keep the same
       // page, shell and original view to exercise stale native reads.
@@ -1629,6 +1843,9 @@ try {
         "compact handoff of completed-task review and scoped context",
         "inert project text and narrow context layout",
         "emergency pause",
+        "project delivery holds including absent channels, filtered identifiers and live owners",
+        "guarded acceptance and rejection without retry, plus stale delivery refusal and recovery pages",
+        "slow decisions freeze verification, stale reads preserve keyboard focus and expired cursors recover",
       ],
       uncaught_errors: errors,
     })

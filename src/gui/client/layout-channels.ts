@@ -310,4 +310,80 @@ export const CHANNEL_STYLES = String.raw`
     height: clamp(590px, 82dvh, 900px);
   }
 }
+
+.held-list {
+  margin: 14px 0 0;
+  padding: 0;
+  list-style: none;
+}
+.held-link {
+  margin-top: 10px;
+}
+.held-row {
+  display: grid;
+  grid-template-columns: 108px minmax(0, 1fr) minmax(142px, auto) 79px;
+  align-items: start;
+  gap: 16px;
+  padding: var(--row) 0;
+  border-top: 1px solid var(--line);
+  font-size: 13px;
+}
+.held-row:last-child {
+  padding-bottom: 0;
+}
+.held-status,
+.held-time {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.held-status {
+  color: var(--muted);
+  font-size: 12px;
+}
+.held-id {
+  font-family: var(--mono, monospace);
+  font-variant-numeric: tabular-nums;
+  color: var(--text);
+}
+.held-record p,
+.held-record .tech {
+  margin-top: 6px;
+  color: var(--muted);
+}
+.held-list .tech-grid {
+  margin-top: 8px;
+}
+@media (max-width: 1040px) {
+  .held-row {
+    grid-template-columns: minmax(0, 1fr) auto;
+    gap: 12px;
+  }
+  .held-record {
+    grid-row: 2;
+    grid-column: 1/-1;
+  }
+  .held-time {
+    grid-row: 3;
+    grid-column: 1/-1;
+    flex-direction: row;
+    flex-wrap: wrap;
+    gap: 6px 16px;
+  }
+  .held-status {
+    flex-direction: row;
+    align-items: center;
+    flex-wrap: wrap;
+  }
+}
+@media (max-width: 660px) {
+  .channel-tabs {
+    gap: 1px;
+    flex-wrap: wrap;
+  }
+  .channel-tabs button {
+    padding-inline: 7px;
+    font-size: 12px;
+  }
+}
 `

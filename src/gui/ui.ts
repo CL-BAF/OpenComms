@@ -41,6 +41,7 @@ import { CONTEXT } from "./client/context.js"
 import { CONTEXT_EDIT } from "./client/context-edit.js"
 import { DIAGNOSTICS } from "./client/diagnostics.js"
 import { INTEGRATIONS } from "./client/integrations.js"
+import { HOLDS } from "./client/holds.js"
 import { SHELL } from "./client/shell.js"
 import { PLANNING } from "./client/planning.js"
 import { WORKSPACE } from "./client/workspace.js"
@@ -128,6 +129,7 @@ const client = [
   CONTEXT_EDIT,
   DIAGNOSTICS,
   INTEGRATIONS,
+  HOLDS,
   SHELL,
   "consoleLink.connect()",
 ].join(";\n")

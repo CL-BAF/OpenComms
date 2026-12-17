@@ -164,36 +164,84 @@ function messageRow(m, i, live, canReply) {
     "</article>"
   )
 }
-function resolveHandover(d, m) {
-  const canRetry = m.retry_blocker === null
-  modal(
-    "Resolve an uncertain delivery",
+function resolveHandover(d, m, checkHold) {
+  const paused = capabilityData.coordination_stopped === true
+  const canRetry = !!d && !paused && m.retry_blocker === null
+  const decisions = checkHold ? holdDecisions(m) : ["accepted", "reject", ...(canRetry ? ["retry"] : [])]
+  if (!decisions.length) return
+  const options = {
+    accepted: "Host confirmed receipt",
+    reject: "Reject and stop delivery",
+    retry: "Retry the original handover",
+  }
+  const project = projectEpoch,
+    revision = viewToken
+  const { form } = modal(
+    checkHold ? "Record a delivery outcome" : "Resolve an uncertain delivery",
     "<p>Check the receiving host before deciding.</p>" +
-      (canRetry
-        ? "<p>Retrying may send a duplicate.</p>"
-        : '<p class="notice warning">Retry unavailable. ' +
-          esc(m.retry_blocker || "Reload the timeline and verify the original endpoint.") +
-          "</p>") +
+      (checkHold
+        ? '<p class="muted">This records the outcome without sending the message again. Leave it unresolved if you cannot verify the result.</p>'
+        : canRetry
+          ? "<p>Retrying may send a duplicate.</p>"
+          : '<p class="notice warning">Retry unavailable. ' +
+            esc(
+              m.retry_blocker ||
+                (paused
+                  ? "Resume project coordination first."
+                  : "Reload the timeline and verify the original endpoint."),
+            ) +
+            "</p>") +
       '<div class="summary">' +
-      esc(m.message_id + " · " + m.recipient_role) +
-      '</div><div class="field"><label for="decision">Operator decision</label><select id="decision" name="decision" required><option value="">Choose an outcome</option><option value="accepted">Host confirmed receipt</option><option value="reject">Reject and stop delivery</option>' +
-      (canRetry ? '<option value="retry">Retry the original handover</option>' : "") +
-      '</select></div><label class="check"><input type="checkbox" required>I verified the original host outcome.</label>',
+      esc(m.message_id) +
+      (d ? " · " + esc(m.recipient_role) : "") +
+      "</div>" +
+      (checkHold
+        ? '<div class="tech-grid">' +
+          kv("Channel", m.channel_id || "Withheld") +
+          kv("Correlation", m.correlation_id || "Withheld") +
+          kv("Attempt", m.attempts) +
+          kv("Status", words(m.delivery_status)) +
+          "</div>"
+        : "") +
+      '<div class="field"><label for="decision">Operator decision</label><select id="decision" name="decision" required><option value="">Choose an outcome</option>' +
+      decisions.map((decision) => '<option value="' + decision + '">' + options[decision] + "</option>").join("") +
+      '</select></div><label class="check"><input type="checkbox" name="verified" required>I verified the original host outcome.</label>',
     "Record decision",
     async (fd) => {
+      const decision = fd.get("decision")
+      if (form.dataset.requiresRefresh)
+        return formError("Check the last request in Diagnostics and refresh before acting again.")
+      if (!decisions.includes(decision) || !fd.has("verified"))
+        return formError("Select and verify the outcome before recording it.")
+      form.dataset.requiresRefresh = "true"
+      const current = () =>
+        form.isConnected && project === projectEpoch && revision === viewToken && allowed("delivery_resolve")
+      if (!current() || (checkHold && !(await checkHold(decision))) || !current())
+        return formError(
+          "Delivery details changed or could not be verified. Close this dialog and refresh before acting.",
+        )
       const r = await postJson("/api/deliveries/" + encodeURIComponent(m.message_id) + "/resolve", {
-        channel: d.name,
-        channel_id: d.id,
-        expected_roster: d.roster_revision,
-        expected_lifecycle: "active",
-        decision: fd.get("decision"),
+        ...(d
+          ? { channel: d.name, channel_id: d.id, expected_roster: d.roster_revision, expected_lifecycle: "active" }
+          : {}),
+        decision,
         expected_attempts: m.attempts,
         confirm: true,
       })
-      if (!r.ok) return formError(r.message)
+      if (!form.isConnected) return
+      if (!r.ok) return formError(r.message + " Close and refresh before another decision.")
+      const expected = { accepted: "delivered", reject: "rejected", retry: "pending" }
+      if (r.data?.message_id !== m.message_id || r.data?.delivery_status !== expected[decision])
+        return formError("The decision receipt did not match. Inspect Diagnostics and refresh before retrying.")
       closeModal()
+      if (project !== projectEpoch || revision !== viewToken) return
       toast(r.message)
-      await openDetail(d.name, d.id)
+      if (d) await openDetail(d.name, d.id)
+      else {
+        resetHolds()
+        await renderSessions()
+        $("#holdsTitle")?.focus({ preventScroll: true })
+      }
     },
   )
 }

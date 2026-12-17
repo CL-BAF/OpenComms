@@ -134,6 +134,8 @@ const focusKeys = [
   "data-graph-task",
   "data-task-ref",
   "data-channel-id",
+  "data-hold-key",
+  "data-stab",
   "data-agent-ref",
   "data-connector",
   "data-layout",
@@ -338,6 +340,7 @@ const commandPalette = () => {
   if (hasProject())
     commands.push(
       { name: "New channel", action: openNewModal },
+      { name: "Unresolved deliveries", action: visitHolds },
       { name: "Team templates", action: () => renderRoute("team-templates") },
     )
   const choose = (item) => {

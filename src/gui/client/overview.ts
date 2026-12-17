@@ -185,12 +185,13 @@ function overviewControls(agents, requests, known) {
       .join("")
   )
 }
-function overviewHealth(live, valid, policy, boot, agents, managedKnown) {
-  const count = (key) => live.reduce((n, c) => n + (c.delivery?.[key] || 0), 0)
+function overviewHealth(live, valid, policy, boot, agents, managedKnown, totals) {
+  const count = (key) => totals?.[key] ?? 0
+  const holds = holdCount(totals)
   const failed = count("failed") + count("stale") + count("rejected")
   const configs = boot.data?.connectors || []
   const reported = agents.filter((a) => Number.isSafeInteger(a.health?.usage?.total_tokens))
-  const one = (label, value) => smallLabel(label, valid ? value : "Unknown")
+  const one = (label, value) => smallLabel(label, valid && totals ? value : "Unknown")
   return (
     '<div class="health-lines">' +
     smallLabel(
@@ -202,11 +203,22 @@ function overviewHealth(live, valid, policy, boot, agents, managedKnown) {
           : "Enabled",
     ) +
     smallLabel("Scheduler", policy.ok ? queueState(policy.data) : "Unknown") +
-    one("Channels", live.length + " open · " + live.filter((c) => c.paused).length + " paused") +
+    smallLabel(
+      "Channels",
+      valid ? live.length + " open · " + live.filter((c) => c.paused).length + " paused" : "Unknown",
+    ) +
     one("Delivery", count("pending") + " queued · " + count("in_flight") + " in flight") +
     one("Uncertain", count("uncertain")) +
     one("Failed, stale or rejected", failed) +
-    '</div><div class="sub-rule"></div><div class="health-lines">' +
+    "</div>" +
+    (holds > 0
+      ? '<button class="link held-link" id="inspectHolds">Inspect unresolved deliveries (' +
+        esc(holds) +
+        ")" +
+        icon("arrow") +
+        "</button>"
+      : "") +
+    '<div class="sub-rule"></div><div class="health-lines">' +
     smallLabel(
       "Configured connectors",
       boot.ok ? configs.filter((c) => c.stages.configuration_validated === true).length : "Unknown",
@@ -303,13 +315,14 @@ async function renderOverview() {
     "</section></div>" +
     '<div><section class="panel">' +
     sectionTitle("Coordination health", "settings-diagnostics", "Diagnostics") +
-    overviewHealth(live, sessions.ok, policy, boot, agents, ag.ok) +
+    overviewHealth(live, sessions.ok, policy, boot, agents, ag.ok, sessions.data?.project_delivery) +
     '</section><section class="panel">' +
     sectionTitle("Approvals") +
     overviewControls(agents, pending, ag.ok) +
     "</section></div></div>"
   $("#view").innerHTML = h
   wireJumps()
+  bindAll("#inspectHolds", visitHolds)
   bindAll("[data-total]", (el) => {
     visitTaskGroup(el.dataset.total)
   })

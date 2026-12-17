@@ -422,12 +422,16 @@ export function startGuiServer(deps: GuiDeps): Promise<GuiServerHandle> {
   const MUTATING = new Set(["POST", "PUT", "DELETE", "PATCH"])
   const sessionsPayload = () => {
     const state = load()
+    if (state.recovery_required)
+      return { ok: false, message: "Restore a verified project backup before inspecting channels or delivery counts." }
     const currentArchives = archives
+    const projectDelivery: Partial<Record<DeliveryStatus, number>> = {}
     const recent = new Map<string, MessageEnvelope>(),
       delivery = new Map<string, Partial<Record<DeliveryStatus, number>>>(),
       queued = new Map<string, Map<string, number>>()
     for (const m of Object.values(state.messages)) {
       if ((recent.get(m.channel_id)?.timestamp ?? -1) <= m.timestamp) recent.set(m.channel_id, m)
+      projectDelivery[m.delivery_status] = (projectDelivery[m.delivery_status] ?? 0) + 1
       const counts = delivery.get(m.channel_id) ?? {}
       counts[m.delivery_status] = (counts[m.delivery_status] ?? 0) + 1
       delivery.set(m.channel_id, counts)
@@ -482,6 +486,7 @@ export function startGuiServer(deps: GuiDeps): Promise<GuiServerHandle> {
       data: {
         project: projectDir,
         live,
+        project_delivery: projectDelivery,
         archived: currentArchives?.list() ?? [],
       },
     }

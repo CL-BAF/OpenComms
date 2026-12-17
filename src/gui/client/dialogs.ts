@@ -71,22 +71,31 @@ var modal = function (title, content, submitText, onSubmit) {
   const perform = async (fn) => {
     if (pending || !fn || !form.isConnected) return
     pending = true
-    const enabled = Array.from(dialog.querySelectorAll("button:enabled"))
+    // Capture FormData before locking the controls. Keep the reviewed
+    // inputs unchanged across asynchronous checks and the eventual write.
+    const enabled = Array.from(dialog.querySelectorAll("button:enabled,input:enabled,select:enabled,textarea:enabled"))
     enabled.forEach((b) => (b.disabled = true))
     form.setAttribute("aria-busy", "true")
     $("#modalPending").textContent = "Working…"
     formError("")
+    let restoreFocus
     try {
-      await fn()
+      restoreFocus = await fn()
     } catch {
       if (form.isConnected) formError("The operation failed. Check its outcome and Diagnostics before retrying.")
     } finally {
       pending = false
       if (form.isConnected) {
         form.removeAttribute("aria-busy")
-        enabled.forEach((b) => (b.disabled = false))
+        for (const control of enabled) {
+          if (form.dataset.requiresRefresh !== "true" || control.matches("#modalCancel,#modalClose"))
+            control.disabled = false
+        }
         $("#modalPending").textContent = ""
-        if (document.activeElement === document.body) $("#modalCancel").focus({ preventScroll: true })
+        // A failed picker may ask for focus on the editable path. Move
+        // focus only after enabling the controls on this same form.
+        if (restoreFocus?.isConnected && form.contains(restoreFocus)) restoreFocus.focus()
+        else if (document.activeElement === document.body) $("#modalCancel").focus({ preventScroll: true })
       }
     }
   }
@@ -141,7 +150,7 @@ var openProjectModal = async function () {
     }
     if (!x.ok) {
       formError(x.message || "Select an existing project.")
-      if (x.outcome === "not_executed") $("#projectPathInput")?.focus()
+      if (x.outcome === "not_executed") return $("#projectPathInput")
       return
     }
     ++projectEpoch
