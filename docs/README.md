@@ -1,6 +1,6 @@
 # OpenComms documentation
 
-Start with [project setup](ONBOARDING.md) to register a member, create a channel and verify a two-way exchange. Use the [capability matrix](CAPABILITIES.md) to check whether an operation is available for a particular host. The v1.6.0 release branch contains work under review.
+Choose an [installation](INSTALLATION.md) and follow [project setup](ONBOARDING.md) to register a member, create a channel and verify a two-way exchange. Use the [capability matrix](CAPABILITIES.md) to check whether an operation is available for a particular host. The v1.6.0 release branch contains work under review.
 
 ## Operate a project
 
@@ -36,4 +36,4 @@ The v1.6.0 [audit](engineering/v1.6.0/AUDIT.md) identifies the original v1.5.0 c
 
 For specific evidence see [host interoperability](engineering/v1.6.0/CONNECTOR_VERIFICATION.md), [terminal tests](engineering/v1.6.0/TUI_VERIFICATION.md), [browser measurements](engineering/v1.6.0/BROWSER_BENCHMARKS.md), [Windows installer checks](engineering/v1.6.0/INNO.md), [native desktop checks](engineering/v1.6.0/NATIVE_VERIFICATION.md) and [Linux checks](engineering/v1.6.0/LINUX_VERIFICATION.md).
 
-The [v1.5.0 release notes](releases/v1.5.0.md) and [v1.4.0 upgrade handoff](UPGRADE_HANDOFF.md) describe earlier versions. Use the current branch's evidence for release decisions.
+See the [v1.6.0 candidate notes](releases/v1.6.0.md) and [changelog](../CHANGELOG.md). The [v1.5.0 release notes](releases/v1.5.0.md) and [v1.4.0 upgrade handoff](UPGRADE_HANDOFF.md) describe earlier versions. Use the current branch's evidence for release decisions.

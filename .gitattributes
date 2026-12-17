@@ -8,6 +8,8 @@
 *.rs text eol=lf
 *.ico binary
 *.png binary
+# Keep contributor instructions independent of the checkout platform.
+/AGENTS.md text eol=lf
 # Copied verbatim into the npm tarball.
 /README.md text eol=lf
 /adapters/claude-desktop/manifest.json text eol=lf

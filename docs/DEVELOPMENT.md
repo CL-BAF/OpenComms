@@ -43,6 +43,10 @@ The package consumer defaults to offline installation from the checkout's `.npm-
 
 Browser tests exercise HTTP and a simulated desktop transport. Files named `native-contract-*` describe that simulation. A passing browser result leaves the native installer gate open. The [GUI action audit](GUI_ACTION_AUDIT.md) distinguishes those checks.
 
+### Restored history stress test
+
+After `npm run build:test`, run `node --test dist-test/test/fixtures/retained-history.js` in a disposable environment with sufficient memory. The fixture creates a 34.8 MB journal, starts a loopback console and launches local CLI readers. It checks refusal of incomplete data, continuity across pages, exact backup bytes and recovery after the first trim. It prints page duration and peak memory for the test process, which includes the coordinator. It does not launch a provider.
+
 ### Host verification
 
 Use the [connector matrix](CAPABILITIES.md) and [host setup guide](guides/providers.md). Keep a linked conversation in its original worktree. Check a fresh targeted challenge and correlated reply through the intended endpoints. Record provider login, model response and verified operations only when independently observed. A locally staged profile, tool listing or queued message provides different evidence.
@@ -64,11 +68,21 @@ The Linux release archive is `dist-release/opencomms-linux-1.6.0-x86_64.tar.gz`.
 
 Copied standalone checks write `.verification/standalone-artifacts.json`. Inspect generated evidence for private data before sharing any excerpt. Keep credentials, local member and conversation IDs, console keys, project journals and private transcripts out of Git.
 
+### Record a private inventory
+
+After building from a clean Git revision, select only the files actually staged in `dist-release/`. Choose a new output name for each run. For example, to inspect a Windows coordinator and its two installers, run
+
+```sh
+node scripts/record-verification.mjs --out .verification/windows-1.6.0.json --artifact windows-cli --artifact windows-installer --artifact windows-desktop
+```
+
+The other selectors are `linux-cli`, `linux-tar` and `npm-package`. The [inventory script](../scripts/record-verification.mjs) hashes committed Git blob bytes for the listed release inputs, checks for local changes to those inputs and records the chosen artifacts separately. The local Git objects must be available and fit the 64 MiB batch limit. Use a local filesystem supporting hard links. Existing reports and `SHA256SUMS` are preserved. An observed PE certificate table does not establish trust. Record test results, build provenance and signature verification separately.
+
 ## Prepare a review
 
 Record the commit, working tree changes, operating system, toolchain, commands, outcome and skipped or blocked checks. Reproduce a defect before fixing it where practical, add a regression case and have a second engineer inspect the change. Record unresolved findings and link the relevant [test evidence](engineering/v1.6.0/TEST_RESULTS.md). Operator task acceptance, branch push, merge and publication are separate decisions. Obtain the operator's independent review before pushing this candidate.
 
-Keep the numeric version `1.6.0` aligned across the root and desktop package manifests and lockfiles, `src/version-constants.ts`, the Claude Desktop manifest, the Inno fallback, the Tauri configuration and the desktop Cargo package and lockfile. Use `v1.6.0` for the release tag and `docs/releases/v1.6.0.md` for its notes. Update `CHANGELOG.md` and include upgrade steps, evidence and remaining limitations in the release notes. Retain the MIT notice.
+Keep the numeric version `1.6.0` aligned across the root and desktop package manifests and lockfiles, `src/version-constants.ts`, the Claude Desktop manifest, the Inno fallback, the Tauri configuration and the desktop Cargo package and lockfile. Use `v1.6.0` for the release tag and [the matching release notes](releases/v1.6.0.md). Update [the changelog](../CHANGELOG.md) and include upgrade steps, evidence and remaining limitations in the release notes. Retain the MIT notice.
 
 - The [Linux workflow](../.github/workflows/linux-release.yml) and [Windows workflow](../.github/workflows/windows-release.yml) can verify a branch. Leave `retain_artifacts` unchecked for verification alone. The optional Linux `verify_desktop` job checks WebKit and a Debian package.
 - The [reviewed release workflow](../.github/workflows/publish-release.yml) runs manually on `main`. It requires the exact tag, the independently reviewed 40-character main commit SHA, a matching remote head and nonempty release notes. An existing draft or release blocks it. Leave `publish` unchecked for verification.
