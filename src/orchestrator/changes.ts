@@ -14,7 +14,7 @@ import {
   type LocalCheckout,
 } from "./worktrees.js"
 
-const LIMIT = { worktrees: 8, changes: 512, commits: 8, paths: 3000, hunks: 128 }
+const LIMIT = { worktrees: 8, changes: 512, references: 128, commits: 8, paths: 3000, hunks: 128 }
 interface Delta {
   path: string
   added: number | null
@@ -262,63 +262,92 @@ function managedPaths(root: string) {
   return { paths, partial }
 }
 
-function taskReferences(tasks: TaskRecord[]) {
-  const refs = new Map<string, Set<string>>()
-  let partial = false
+/** A task link is an exact identifier, never a Git argument. */
+function* taskReferences(tasks: TaskRecord[]) {
   for (const task of tasks) {
     for (const value of [...task.artifacts, ...task.evidence.map((e) => e.reference)]) {
       const match = /^(?:(?:git|commit|git:commit):)?([0-9a-f]{40}|[0-9a-f]{64})$/i.exec(value.trim())
-      if (!match) continue
-      const revision = match[1]!.toLowerCase()
-      if (refs.size >= 128 && !refs.has(revision)) {
-        partial = true
-        continue
-      }
-      const ids = refs.get(revision) ?? new Set<string>()
-      ids.add(task.task_id)
-      refs.set(revision, ids)
+      if (match) yield { revision: match[1]!.toLowerCase(), taskId: task.task_id }
     }
   }
-  return { refs, partial }
 }
 
-/** References are lookup keys. Only object IDs from rev-list enter a Git argument list. */
+/** Read at most one existing 256-commit window per distinct inspected HEAD.
+ * Git provides a traversal order within each history, no cross-branch clock.
+ * Interleave by position with project-first, stable worktree order for ties. */
 async function evidence(tasks: TaskRecord[], checkouts: Checkout[], deadline: number) {
-  const collected = taskReferences(tasks)
-  const { refs } = collected
-  let partial = collected.partial
+  const refs = new Set<string>()
+  for (const { revision } of taskReferences(tasks)) {
+    refs.add(revision)
+    if (refs.size > LIMIT.references) break
+  }
+  const overflow = refs.size > LIMIT.references
+  const count = Math.min(refs.size, LIMIT.references)
+  let partial = overflow
   const commits: Array<{ commit: string; task_ids: string[]; worktree: string; files: Delta[]; partial: boolean }> = []
+  if (!count) return { commits, count, partial }
   const inspected = new Set<string>()
-  for (const checkout of checkouts) {
-    if (!refs.size || commits.length >= LIMIT.commits) break
+  const candidates = new Map<string, { position: number; sources: Checkout[] }>()
+  const trees = [...checkouts].sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0))
+  const heads = new Set(trees.map((tree) => tree.head))
+  for (const checkout of trees) {
+    if (count <= LIMIT.commits && candidates.size === count) break
     if (!checkout.head || inspected.has(checkout.head)) continue
     try {
       const history = await queryCheckout(checkout.repo, { kind: "history", head: checkout.head }, deadline)
-      for (const line of history.split(/\r?\n/)) {
-        if (!objectId(line) || !refs.has(line)) continue
-        try {
-          const stats = parseStats(await queryCheckout(checkout.repo, { kind: "commit", head: line }, deadline))
-          commits.push({
-            commit: line,
-            task_ids: [...refs.get(line)!],
-            worktree: checkout.path,
-            files: stats.files,
-            partial: stats.partial,
-          })
-          refs.delete(line)
-          partial ||= stats.partial
-        } catch {
-          // Preserve smaller, independent references if one commit exceeds our read budget.
-          partial = true
-        }
-        if (commits.length >= LIMIT.commits) break
+      for (const [index, revision] of history.split(/\r?\n/).entries()) {
+        if (!objectId(revision) || (!overflow && !refs.has(revision))) continue
+        const position = heads.has(revision) ? 0 : index
+        const prior = candidates.get(revision)
+        if (prior) {
+          prior.position = Math.min(prior.position, position)
+          prior.sources.push(checkout)
+        } else candidates.set(revision, { position, sources: [checkout] })
       }
       inspected.add(checkout.head)
     } catch {
       partial = true
     }
   }
-  return { commits, partial: partial || refs.size > 0, unresolved: refs.size }
+
+  // When input order cannot fit the lookup budget, intersect all references
+  // with the bounded Git windows before applying the 128-reference limit.
+  if (overflow) {
+    refs.clear()
+    for (const { revision } of taskReferences(tasks)) if (candidates.has(revision)) refs.add(revision)
+  }
+  const matches = [...candidates]
+    .filter(([revision]) => refs.has(revision))
+    .sort((a, b) => a[1].position - b[1].position)
+    .slice(0, LIMIT.references)
+  const links = new Map<string, Set<string>>()
+  for (const [revision, { sources }] of matches) {
+    if (commits.length >= LIMIT.commits) break
+    for (const checkout of sources) {
+      try {
+        const stats = parseStats(await queryCheckout(checkout.repo, { kind: "commit", head: revision }, deadline))
+        commits.push({
+          commit: revision,
+          worktree: checkout.path,
+          task_ids: [],
+          files: stats.files,
+          partial: stats.partial,
+        })
+        links.set(revision, new Set())
+        partial ||= stats.partial
+        break
+      } catch {
+        // A failed observation must not hide independent, smaller references.
+        partial = true
+      }
+    }
+  }
+  // Retain task associations only for summaries we can actually display.
+  if (links.size) {
+    for (const { revision, taskId } of taskReferences(tasks)) links.get(revision)?.add(taskId)
+    for (const commit of commits) commit.task_ids = [...links.get(commit.commit)!]
+  }
+  return { commits, count, partial: partial || commits.length < count }
 }
 
 const fileKey = (value: string) => value.toLowerCase()
@@ -550,7 +579,7 @@ export async function workspaceChanges(projectDir: string, records: TaskRecord[]
         conflicts,
         patches,
         commits: associated.commits,
-        unresolved_commit_references: associated.unresolved,
+        unresolved_commit_references: associated.count - associated.commits.length,
         partial,
       },
     }
