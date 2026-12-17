@@ -695,6 +695,8 @@ export function joinChannel(state: State, input: JoinInput): ToolResult {
 export function updateRole(state: State, input: UpdateRoleInput): ToolResult {
   const channel = findChannel(state, input.channel)
   if (!channel) return fail(`Channel "${input.channel}" does not exist.`)
+  const lifecycle = lifecycleRefusal(channel, "update a role")
+  if (lifecycle) return fail(lifecycle)
   const member = memberOf(channel, input.session_id)
   if (!member) {
     return fail(`This session is not a member of channel "${input.channel}".`)
@@ -778,6 +780,8 @@ export function changeSessionLimits(state: State, channelName: string, args: Rec
 export function pauseChannel(state: State, input: PauseInput): ToolResult {
   const channel = findChannel(state, input.channel)
   if (!channel) return fail(`Channel "${input.channel}" does not exist.`)
+  const lifecycle = lifecycleRefusal(channel, "pause")
+  if (lifecycle) return fail(lifecycle)
   const member = memberOf(channel, input.session_id)
   if (!member) {
     return fail(`This session is not a member of channel "${input.channel}".`)
@@ -791,6 +795,8 @@ export function pauseChannel(state: State, input: PauseInput): ToolResult {
 export function resumeChannel(state: State, input: ResumeInput): ToolResult {
   const channel = findChannel(state, input.channel)
   if (!channel) return fail(`Channel "${input.channel}" does not exist.`)
+  const lifecycle = lifecycleRefusal(channel, "unpause")
+  if (lifecycle) return fail(lifecycle)
   const member = memberOf(channel, input.session_id)
   if (!member) {
     return fail(`This session is not a member of channel "${input.channel}".`)
@@ -806,6 +812,8 @@ export function resumeChannel(state: State, input: ResumeInput): ToolResult {
 export function setSessionPausedAsOperator(state: State, input: { channel: string; paused: boolean }): ToolResult {
   const channel = findChannel(state, input.channel)
   if (!channel) return fail(`Channel "${input.channel}" does not exist.`)
+  const lifecycle = lifecycleRefusal(channel, "change pause state")
+  if (lifecycle) return fail(lifecycle)
   if (input.paused) {
     if (!channel.paused) {
       channel.paused = true
@@ -858,6 +866,8 @@ export function removeMember(state: State, channel: Channel, sessionId: string):
 export function disconnectChannel(state: State, input: DisconnectInput): ToolResult {
   const channel = findChannel(state, input.channel)
   if (!channel) return fail(`Channel "${input.channel}" does not exist.`)
+  const lifecycle = lifecycleRefusal(channel, "disconnect")
+  if (lifecycle) return fail(lifecycle)
   const member = memberOf(channel, input.session_id)
   if (!member) {
     return fail(`This session is not a member of channel "${input.channel}".`)
@@ -942,6 +952,8 @@ export function removeMemberAsOperator(
 ): ToolResult {
   const channel = findChannel(state, input.channel)
   if (!channel) return fail(`Channel "${input.channel}" does not exist.`)
+  const lifecycle = lifecycleRefusal(channel, "remove a member")
+  if (lifecycle) return fail(lifecycle)
   const wantedId = input.target_session_id?.trim()
   const wantedRole = input.target_role?.trim().toLowerCase()
   if (!wantedId && !wantedRole) return fail("Specify target_session_id or target_role.")
@@ -974,6 +986,8 @@ export function removeMemberAsOperator(
 export function kickChannel(state: State, input: KickInput): ToolResult {
   const channel = findChannel(state, input.channel)
   if (!channel) return fail(`Channel "${input.channel}" does not exist.`)
+  const lifecycle = lifecycleRefusal(channel, "remove a member")
+  if (lifecycle) return fail(lifecycle)
 
   const caller = memberOf(channel, input.session_id)
   if (!caller) {
@@ -1065,7 +1079,13 @@ export function sendOperatorMessage(state: State, input: SendInput): ToolResult 
 /** Match the original join, even if another host has since claimed the same
  * member ID. Used both for timeline actions and again under the writer lease. */
 export function operatorReplyMember(channel: Channel, parent: MessageEnvelope): string | null {
-  if (channel.id !== parent.channel_id || parent.delivery_retired || parent.message_type === "system") return null
+  if (
+    channel.lifecycle !== "active" ||
+    channel.id !== parent.channel_id ||
+    parent.delivery_retired ||
+    parent.message_type === "system"
+  )
+    return null
   const id = parent.operator_origin ? parent.recipient_session_id : parent.sender_session_id
   const target = memberOf(channel, id)
   if (!target || target.stale) return null
@@ -1448,6 +1468,8 @@ export function deliveryRetryBlocker(channel: Channel | undefined, msg: MessageE
   if (msg.delivery_status !== "uncertain") return "Choose a delivery with an uncertain outcome."
   if (msg.delivery_retired)
     return "The original delivery route is retired. Check the receiving host and record acceptance or rejection."
+  if (channel && channel.lifecycle !== "active")
+    return "The original channel is no longer active. Verify the receiving host before recording its outcome."
   const member = channel?.id === msg.channel_id && memberOf(channel, msg.recipient_session_id)
   if (!member || member.stale) return "The original recipient is unavailable. Check the receiving host before deciding."
   if (member.role !== msg.recipient_role)
@@ -1814,6 +1836,8 @@ export function deleteSession(
   }
   const channel = findChannel(state, input.channel)
   if (channel) {
+    const lifecycle = lifecycleRefusal(channel, "delete a live channel")
+    if (lifecycle) return fail(lifecycle)
     if (input.operator) {
       // Trusted local operator path: destructive on confirm, membership N/A.
       return ok(`Session "${channel.name}" marked for deletion (live state).`, {

@@ -7,10 +7,18 @@ import { test, type TestContext } from "node:test"
 import { runInNewContext } from "node:vm"
 import { ArchiveStore } from "../../../src/core/archive.js"
 import {
+  deleteSession,
+  disconnectChannel,
   drainQueue,
   handoverRecipient,
   joinChannel,
+  kickChannel,
   markDeliveryUncertain,
+  pauseChannel,
+  removeMemberAsOperator,
+  resumeChannel,
+  setSessionPausedAsOperator,
+  updateRole,
   sendMessage,
 } from "../../../src/core/engine.js"
 import { StateStore } from "../../../src/core/store.js"
@@ -629,3 +637,61 @@ test("ID-scoped live and saved rosters fit the native response limit with full m
     assert.ok(Math.max(live, saved) <= 4_000_000, "live " + live + " and saved " + saved + " bytes")
   })
 })
+
+for (const status of ["deleted", "saved"] as const) {
+  test("a retained " + status + " channel cannot authorize a stale live operation or retry", async (t) => {
+    const { ops, store, original, history } = await fixture(t)
+    data(await ops.messageSend({ ...original, to: "first", content: "original signal" }))
+    const s = store.load()
+    const [m] = drainQueue(s, "first")
+    assert.ok(m)
+    markDeliveryUncertain(s, "first", [m.message_id], "transport ended")
+    s.channels.work!.lifecycle = status
+    store.save(s)
+    const item = history().messages[0]!
+    assert.equal(item.reply_member_id, null)
+    assert.match(item.retry_blocker ?? "", /active|retired|saved|deleted/i)
+    const proof = { message_id: m.message_id, expected_attempts: m.attempts, confirm: true }
+    const actions = [
+      () => ops.setSessionPaused(original, true),
+      () => ops.setSessionPaused(original, false),
+      () => ops.memberRemove({ ...original, confirm: true, target_session_id: "second" }),
+      () => ops.sessionDelete({ ...original, confirm: true }),
+      ...["accepted", "reject", "retry"].map(
+        (decision) => () => ops.deliveryResolve({ ...original, ...proof, decision }),
+      ),
+      () => ops.deliveryResolve({ ...proof, decision: "retry" }),
+    ]
+    for (const invoke of actions) {
+      const result = await invoke()
+      assert.equal(result.ok, false, result.message)
+    }
+    const after = store.load()
+    assert.equal(after.channels.work!.members.length, 2)
+    assert.equal(after.channels.work!.paused, false)
+    assert.equal(after.messages[m.message_id]!.delivery_status, "uncertain")
+    // The explicit ID still supports recording an inspected host outcome
+    // without asserting the old record is active or delivering anything.
+    data(await ops.deliveryResolve({ ...proof, decision: "reject" }))
+    assert.equal(store.load().messages[m.message_id]!.delivery_status, "rejected")
+  })
+  test("engine rejects live membership controls on " + status + " records", async (t) => {
+    const { store, channel } = await fixture(t)
+    const s = store.load()
+    s.channels.work!.lifecycle = status
+    const current = { channel, session_id: "first" }
+    const before = structuredClone(s)
+    for (const result of [
+      pauseChannel(s, current),
+      resumeChannel(s, current),
+      updateRole(s, { ...current, role_prompt: "new prompt" }),
+      kickChannel(s, { ...current, target_session_id: "second" }),
+      disconnectChannel(s, current),
+      removeMemberAsOperator(s, { channel, target_session_id: "second" }),
+      setSessionPausedAsOperator(s, { channel, paused: true }),
+      deleteSession(s, { channel, operator: true, confirm: true }),
+    ])
+      assert.equal(result.ok, false, result.message)
+    assert.deepEqual(s, before)
+  })
+}

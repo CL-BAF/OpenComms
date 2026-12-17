@@ -433,7 +433,7 @@ export function startGuiServer(deps: GuiDeps): Promise<GuiServerHandle> {
       queued.set(id, counts)
     }
     const live = Object.values(state.channels)
-      .filter((c) => c.lifecycle !== "deleted")
+      .filter((c) => c.lifecycle === "active")
       .map((c) => ({
         id: c.id,
         channel_id: c.id,
@@ -589,6 +589,12 @@ export function startGuiServer(deps: GuiDeps): Promise<GuiServerHandle> {
     const state = load()
     const key = normalizeChannelName(name)
     const live = Object.hasOwn(state.channels, key) ? state.channels[key] : undefined
+    if (live && live.lifecycle !== "active")
+      return {
+        ok: false,
+        message:
+          "This retained channel is inactive. Review the saved archive by ID or inspect the local session record.",
+      }
     if (live && channelId && live.id !== channelId)
       return { ok: false, message: "Channel identity changed. Review the current roster before continuing." }
     // Identity-scoped calls use the compact roster. The full record (including

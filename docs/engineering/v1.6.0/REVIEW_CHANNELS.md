@@ -37,3 +37,11 @@ Windows verification used the following sequence.
 1. Twelve of 41 cases failed on the previous implementation, including a rejoined member, missing receipt, changed role, unbound inbox, lost host and capped handover.
 2. The first integration run passed 194 of 195. The new keyboard test stopped before the confirmation word. The test now proves that no message was sent before confirmation and checks the exact channel and original recipient after confirmation. A broader run passed 251/251, including packaged bridge parity.
 3. Chrome passed 66 checks each over authenticated HTTP and the simulated native invocation channel. The disposable fixture retired an uncertain route with a retry preview already open. The backend refused replay, the refreshed form retained the text and cleared the target, and the operator could reject the handover only after confirming the original outcome. No host acted on the fixture.
+
+## Lifecycle and CLI argument checks
+
+A retained record can be marked saved or deleted in state. It is distinct from a saved archive file. An internal review reproduced stale live edits on such records despite a matching channel ID and roster. The engine and operator dispatcher now refuse live changes, retries and replies. The retained record remains inspectable in the local CLI under `inactive`. An operator can still acknowledge or reject an uncertain message by exact ID and attempt count after inspecting the original host. Unknown explicit lifecycle values require recovery. A missing field in an older valid record keeps the previous migration behavior.
+
+CLI inspection and mutation now share channel normalization. Selecting a name with surrounding spaces resolves to the same current channel on both paths. Archive IDs disambiguate reused names. The argument parser no longer moves `--project` out of a missing value position and thereby interprets a different positional argument as the intended value.
+
+Seven new lifecycle and parser cases failed in a 36-case control run. The corrected build passed 631/631 including a name-reuse test, migrations, delivery and membership lifecycles, protected CLI writes, terminal views and native bridge parity.

@@ -103,6 +103,10 @@ function isValidChannel(ch: unknown, legacy = false): boolean {
     if (ch[key] !== undefined && (!Number.isSafeInteger(ch[key]) || Number(ch[key]) < 0)) return false
   }
   if (typeof ch["project_id"] !== "string" || typeof ch["worktree"] !== "string") return false
+  // Only legacy absence may default to active. An unknown explicit state
+  // must never turn a retained channel into a live delivery target.
+  if (ch.lifecycle !== undefined && ch.lifecycle !== "active" && ch.lifecycle !== "saved" && ch.lifecycle !== "deleted")
+    return false
   if (!Array.isArray(ch["members"])) return false
   const members = ch["members"] as unknown[]
   // Empty ACTIVE sessions are legitimate: the GUI/operator creates a session
@@ -328,9 +332,7 @@ function backfillState(state: State): void {
       if (!Number.isFinite(channel.budgets.max_runtime_ms)) channel.budgets.max_runtime_ms = null
       if (!Number.isFinite(channel.budgets.max_delivered_messages)) channel.budgets.max_delivered_messages = null
     }
-    if (channel.lifecycle !== "active" && channel.lifecycle !== "saved" && channel.lifecycle !== "deleted") {
-      channel.lifecycle = "active"
-    }
+    if (channel.lifecycle === undefined) channel.lifecycle = "active"
     if (channel.description === undefined) channel.description = null
     if (channel.parent_channel_id === undefined) channel.parent_channel_id = null
     if (typeof channel.delivered_total !== "number" || !Number.isFinite(channel.delivered_total)) {

@@ -2,6 +2,7 @@
  * mutations go through the same locked operations as the operator console. */
 import { ArchiveStore } from "../core/archive.js"
 import { cleanDisplayLine as clean } from "../core/display.js"
+import { normalizeChannelName } from "../core/engine.js"
 import { StateStore } from "../core/store.js"
 import type { Member, Channel } from "../core/types.js"
 import { channelOperations, rosterRevision } from "../orchestrator/channels.js"
@@ -25,11 +26,11 @@ function inspectMember(m: Member) {
     stale: m.stale,
   }
 }
-function activeSummary(channel: Channel) {
+function channelSummary(channel: Channel) {
   return {
     name: channel.name,
     channel_id: channel.id,
-    roster_revision: rosterRevision(channel),
+    roster_revision: channel.lifecycle === "active" ? rosterRevision(channel) : null,
     lifecycle: channel.lifecycle,
     paused: channel.paused,
     member_count: channel.members.length,
@@ -111,7 +112,9 @@ export async function runSession(tokens: string[], projectDir: string) {
       const state = store.load()
       if (state.recovery_required) return failure("Repair project state before inspecting channels.")
       if (sub === "list") {
-        const live = Object.values(state.channels).map(activeSummary)
+        const summaries = Object.values(state.channels).map(channelSummary)
+        const live = summaries.filter((s) => s.lifecycle === "active")
+        const inactive = summaries.filter((s) => s.lifecycle !== "active")
         const saved = archives.list().map((a) => ({
           channel_id: a.channel_id,
           name: clean(a.name),
@@ -122,7 +125,7 @@ export async function runSession(tokens: string[], projectDir: string) {
           saved_at: a.saved_at,
           parent_channel_id: a.parent_channel_id,
         }))
-        return read({ live, saved }, [
+        return read({ live, saved, inactive }, [
           "Live sessions:",
           ...(live.length
             ? live.map(
@@ -131,6 +134,13 @@ export async function runSession(tokens: string[], projectDir: string) {
               )
             : ["  (none)"]),
           "",
+          ...(inactive.length
+            ? [
+                "Retained inactive records (read only):",
+                ...inactive.map((s) => "  " + s.name + " [" + s.lifecycle + "]"),
+                "",
+              ]
+            : []),
           "Archived sessions:",
           ...(saved.length
             ? saved.map(
@@ -142,11 +152,12 @@ export async function runSession(tokens: string[], projectDir: string) {
       }
       const changed = () =>
         failure("Channel identity changed. Inspect the current roster or select a saved archive ID.")
-      const ch = Object.values(state.channels).find((c) => c.name === name.toLowerCase())
+      const key = normalizeChannelName(name)
+      const ch = Object.hasOwn(state.channels, key) ? state.channels[key] : undefined
       if (ch) {
         if (channel_id && ch.id !== channel_id) return changed()
         const detail = {
-          ...activeSummary(ch),
+          ...channelSummary(ch),
           members: ch.members.map(inspectMember),
           rate_limit: ch.rate_limit,
           max_hops: ch.max_hops,
@@ -162,7 +173,7 @@ export async function runSession(tokens: string[], projectDir: string) {
           ),
         ])
       }
-      const archive = archives.get(name) ?? archives.findByName(name)
+      const archive = archives.get(key) ?? archives.findByName(key)
       if (!archive) return failure("No live or archived session matches the requested name or ID.")
       if (channel_id && archive.channel_id !== channel_id) return changed()
       const detail = {

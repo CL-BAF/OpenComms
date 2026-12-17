@@ -1,7 +1,7 @@
 /** Local CLI safety checks. No host, network service or existing project needed. */
 import { test, type TestContext } from "node:test"
 import assert from "node:assert/strict"
-import { mkdtempSync, readFileSync, realpathSync, rmSync } from "node:fs"
+import { mkdtempSync, readFileSync, writeFileSync, realpathSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { spawnSync } from "node:child_process"
@@ -106,6 +106,8 @@ test("CLI retains the reviewed channel through stale rosters, archival and name 
   assert.match(json(1, "delete", "demo", ...latest, "--confirm").message, /lifecycle changed/i)
   const next = json(0, "create", "demo").data.channel_id
   assert.notEqual(id, next)
+  assert.equal(json(0, "get", " DEMO ").data.channel_id, next)
+  assert.match(json(1, "delete", " demo ", "--channel-id", id, "--confirm").message, /identity changed/i)
   assert.match(json(1, "get", "demo", "--channel-id", id).message, /identity changed/i)
   assert.match(json(1, "pause", "demo", ...latest).message, /identity changed/i)
   json(0, "resume", id, "--as", "resumed", "--channel-id", id)
@@ -132,4 +134,43 @@ test("invalid selectors stop before any mutation and session JSON errors remain 
   assert.equal(invalidArguments(["session", "save", "--summary", "--confirm", "demo"]) !== undefined, true)
   assert.deepEqual(before, readFileSync(store.file))
   assert.match(json(1, "get", "not-here").message, /no live or archived/i)
+})
+
+test("project option never supplies or displaces a required value", (t) => {
+  const { invoke, store, project } = fixture(t)
+  const before = readFileSync(store.file)
+  const run = spawnSync(
+    process.execPath,
+    [main, "session", "save", "--summary", "--project", project, "alpha", "demo", "--json"],
+    { cwd: project, encoding: "utf8", windowsHide: true, timeout: 15000 },
+  )
+  assert.equal(run.status, 2, run.stdout)
+  assert.match(JSON.parse(run.stdout).message, /summary/)
+  assert.deepEqual(before, readFileSync(store.file))
+  assert.equal(invoke("list").status, 0)
+})
+
+test("CLI separates inactive retained records from live channels and real archives", (t) => {
+  const { json, store } = fixture(t)
+  const state = store.load()
+  state.channels.demo!.lifecycle = "deleted"
+  store.save(state)
+  const { live, saved, inactive } = json(0, "list").data
+  assert.deepEqual(live, [])
+  assert.deepEqual(saved, [])
+  assert.equal(inactive[0].lifecycle, "deleted")
+  assert.equal(json(0, "get", "demo").data.roster_revision, null)
+})
+
+test("unknown lifecycle cannot reactivate mail while absent legacy lifecycle still loads", (t) => {
+  const { store } = fixture(t)
+  const s = JSON.parse(readFileSync(store.file, "utf8"))
+  delete s.channels.demo.lifecycle
+  writeFileSync(store.file, JSON.stringify(s))
+  assert.equal(store.load().channels.demo!.lifecycle, "active")
+  s.channels.demo.lifecycle = "unrecognized"
+  const damaged = JSON.stringify(s)
+  writeFileSync(store.file, damaged)
+  assert.equal(store.load().recovery_required, true)
+  assert.equal(readFileSync(store.file, "utf8"), damaged)
 })

@@ -17,6 +17,7 @@ import {
   deliveryRetryBlocker,
   editLinkedRole,
   handoverRecipient,
+  lifecycleRefusal,
   normalizeChannelName,
   operatorReplyMember,
   removeMemberAsOperator,
@@ -35,7 +36,7 @@ type Args = Record<string, unknown>
 const text = (v: unknown) => (typeof v === "string" ? v : "")
 const fail = (message: string): ApiResult => ({ ok: false, message })
 const name = (body: Args) => normalizeChannelName(text(body.channel ?? body.name))
-function active(state: State, key: string) {
+function retainedChannel(state: State, key: string) {
   return Object.hasOwn(state.channels, key) ? state.channels[key] : undefined
 }
 
@@ -60,18 +61,21 @@ export function channelOperations(store: StateStore, archives: ArchiveStore, orc
       const channel = name(args)
       if (args.name !== undefined && args.channel !== undefined && args.name !== args.channel)
         return fail("Conflicting channel targets.")
+      const live = retainedChannel(state, channel)
+      if (live) {
+        const refusal = lifecycleRefusal(live, "perform a live operation")
+        if (refusal) return fail(refusal)
+      }
       if (args.expected_lifecycle !== undefined) {
-        if (!args.channel_id || args.expected_lifecycle !== (active(state, channel) ? "active" : "saved"))
+        if (!args.channel_id || args.expected_lifecycle !== (live ? "active" : "saved"))
           return fail("The channel lifecycle changed. Review the current channel or saved archive before continuing.")
       }
       if (args.channel_id !== undefined) {
-        const live = active(state, channel)
         const actual = live?.id ?? (archives.get(channel) ?? archives.findByName(channel))?.channel_id
         if (!actual || args.channel_id !== actual)
           return fail("Channel identity changed. Refresh and verify the current members.")
       }
       if (args.expected_roster !== undefined) {
-        const live = active(state, channel)
         if (!live || !args.channel_id || args.expected_roster !== rosterRevision(live))
           return fail("The roster changed. Refresh and review the members and their host sessions before continuing.")
       }
@@ -131,7 +135,7 @@ export function channelOperations(store: StateStore, archives: ArchiveStore, orc
       const state = store.load()
       if (state.recovery_required) return fail("Channel history is unavailable until recovery.")
       const key = name(body)
-      const live = active(state, key)
+      const live = retainedChannel(state, key)
       const saved = !live ? (archives.get(key) ?? archives.findByName(key)) : null
       if (!live && !saved) return fail("Choose a channel or archive.")
       if (body.channel_id !== undefined && body.channel_id !== (live?.id ?? saved?.channel_id))
@@ -188,7 +192,8 @@ export function channelOperations(store: StateStore, archives: ArchiveStore, orc
         data: {
           channel: key,
           channel_id: live?.id ?? saved?.channel_id,
-          roster_revision: live ? rosterRevision(live) : null,
+          lifecycle: live?.lifecycle ?? "saved",
+          roster_revision: live?.lifecycle === "active" ? rosterRevision(live) : null,
           total: filtered.length,
           next_before_id: messages.length && end > messages.length ? messages.at(-1)!.message_id : null,
           messages: messages.reverse(),
@@ -201,7 +206,7 @@ export function channelOperations(store: StateStore, archives: ArchiveStore, orc
         const managed = orchestrator.load()
         if (managed.recovery_required || managed.coordination?.stopped)
           return fail("Resume coordination before sending messages.")
-        const live = active(state, channel)
+        const live = retainedChannel(state, channel)
         if (!live) return fail("Select an active channel.")
         if (body.broadcast !== undefined && typeof body.broadcast !== "boolean")
           return fail("broadcast must be boolean.")
@@ -263,7 +268,7 @@ export function channelOperations(store: StateStore, archives: ArchiveStore, orc
       write(body, (state, channel) => {
         const built = buildSessionArchive(state, { channel, session_id: null, summary: text(body.summary) })
         if (!built.ok) return built
-        const live = active(state, channel)!
+        const live = retainedChannel(state, channel)!
         const archive = archives.fromChannel(
           live,
           Object.values(state.messages).filter((m) => m.channel_id === live.id),
@@ -324,7 +329,7 @@ export function channelOperations(store: StateStore, archives: ArchiveStore, orc
         if (result.ok && paused && state.coordination_stopped) {
           // An explicit manual pause supersedes emergency auto-resume.
           state.emergency_pause_ids = (state.emergency_pause_ids ?? []).filter(
-            (id) => id !== active(state, channel)?.id,
+            (id) => id !== retainedChannel(state, channel)?.id,
           )
         }
         return result

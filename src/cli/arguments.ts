@@ -74,6 +74,9 @@ export function projectArguments(original: string[]): string[] {
   const first = argv.indexOf("--project")
   if (
     first >= 0 &&
+    // Preserve an adjacent option pair so the command parser still sees a
+    // missing value. Moving --project past a positional could mask it.
+    (first === 0 || !argv[first - 1]?.startsWith("--")) &&
     first === argv.lastIndexOf("--project") &&
     first + 1 < argv.length &&
     argv[first + 1]?.trim() &&
