@@ -1,50 +1,39 @@
-﻿# docs â€” Navigation Hub
+# OpenComms documentation
 
-> Start at `../AGENTS.md` for the 30-second overview. This file routes you to the right detail doc without re-reading source.
+Start with [project setup](ONBOARDING.md) to register a member, create a channel and verify a two-way exchange. Use the [capability matrix](CAPABILITIES.md) to check whether an operation is available for a particular host. The v1.6.0 release branch contains work under review.
 
-## Doc Index
+## Operate a project
 
-| Doc | Purpose | When to use |
-|-----|---------|-------------|
-| [`AGENTS.md`](../AGENTS.md) | Root AI entry point, invariants, file map | **Read first** for any task |
-| `docs/README.md` | This file â€” navigation | Finding which doc to read |
-| `docs/ARCHITECTURE.md` | System design, state diagram, lifecycles, invariants, delivery flow | Before architectural changes or debugging delivery |
-| `docs/API_REFERENCE.md` | Every exported function/type/constant with `file:line` + signature | Looking up exact args/returns without opening `src/*` |
-| `docs/TOOLS_AND_COMMANDS.md` | 12 tools + `/OpenComms` slash command, schemas, examples | Adding/modifying tools or commands |
-| [docs/CAPABILITIES.md](CAPABILITIES.md) | Honest per-surface capability matrix with citations | Before claiming host support |
-| [UPGRADE_HANDOFF.md](UPGRADE_HANDOFF.md) | Current build, exact evidence, artifacts and outstanding acceptance gates | Reviewing this upgrade |
-| [GUI_ACTION_AUDIT.md](GUI_ACTION_AUDIT.md) | Every visible control, named backend action and verification level | Browser/native parity |
-| [TASK_EXECUTION.md](TASK_EXECUTION.md) | Task execution, criteria/evidence/review, migration and evaluation | Assigning and verifying work |
-| [INTEGRATION_VERIFICATION.md](INTEGRATION_VERIFICATION.md) / [MCP_PROFILES.md](MCP_PROFILES.md) | Current official host contracts, live prerequisites and manual profiles | Installing/testing integrations |
-| [docs/ADAPTERS.md](ADAPTERS.md) | Adapter contract, identity models, shared MCP tools | Writing/changing any adapter |
-| [docs/SECURITY.md](SECURITY.md) | Threat model, trust boundaries, residual risks | Security review |
-| [docs/PROTOCOL.md](PROTOCOL.md) | Envelope, delivery semantics, MCP wire surface | Changing message/transport behavior |
-| [docs/MIGRATION.md](MIGRATION.md) | v1->v2 migration + cutover discipline | Upgrading projects |
-| [docs/OPENCODE.md](OPENCODE.md) / [CLAUDE_CODE.md](CLAUDE_CODE.md) / [CLAUDE_DESKTOP.md](CLAUDE_DESKTOP.md) / [CODEX.md](CODEX.md) / [CHATGPT.md](CHATGPT.md) | Per-host adapter guides | Working on a specific host |
+| Goal                                | Guides                                                                                                         |
+| ----------------------------------- | -------------------------------------------------------------------------------------------------------------- |
+| Choose an interface                 | [CLI](CLI.md), [terminal interface](TUI.md), [browser console](GUI.md), [native desktop](../desktop/README.md) |
+| Connect an existing session         | [Provider setup](guides/providers.md), [verification and trust](INTEGRATION_VERIFICATION.md)                   |
+| Coordinate work                     | [Assignment, scheduling and review](TASK_EXECUTION.md), [operator actions](GUI_ACTION_AUDIT.md)                |
+| Upgrade or restore a project        | [Migration and recovery](MIGRATION.md), [Windows releases](WINDOWS_RELEASE.md)                                 |
+| Check permissions and data handling | [Security](SECURITY.md), [delivery and identity](PROTOCOL.md)                                                  |
 
-## Quick Routing
+### Provider guides
 
-| I need to... | Read | Then edit |
-|--------------|------|-----------|
-| Understand the whole system in 2 min | `ARCHITECTURE.md` Â§ Overview + Â§ Data Flow | â€” |
-| Find a function's signature | `API_REFERENCE.md` table | `src/core/engine.ts` or `src/core/store.ts` |
-| Add a new tool | `TOOLS_AND_COMMANDS.md` + `API_REFERENCE.md` plugin section | `src/plugin.ts` then `src/core/engine.ts` |
-| Change persistence / file location | `ARCHITECTURE.md` Â§ State Persistence | `src/core/store.ts`, `src/core/types.ts` |
-| Fix delivery / queue bug | `ARCHITECTURE.md` Â§ Delivery Pipeline + Gotchas | `src/core/engine.ts` `drainQueue`, `src/plugin.ts` `deliverPending` |
-| Change channel validation | `ARCHITECTURE.md` Â§ Invariants | `src/core/engine.ts` `createChannel`, `src/core/types.ts` |
-| Add a message type | `API_REFERENCE.md` Â§ Types â†’ `MessageType` | `src/core/types.ts` `MessageType` + `src/plugin.ts` |
+- [Claude Code](CLAUDE_CODE.md), [Codex](CODEX.md) and [OpenCode V1](OPENCODE.md) document linked-session behavior. The Codex and OpenCode guides also cover separately managed runtimes.
+- [Gemini CLI](guides/providers.md#gemini-cli) covers project settings, hook boundaries and explicit inbox pulls.
+- [Claude Desktop](CLAUDE_DESKTOP.md), [manual MCP profiles](MCP_PROFILES.md) and the [ChatGPT scaffold](CHATGPT.md) describe setup requirements and client-specific limits.
+- [Managed ACP](INTEGRATION_VERIFICATION.md#configured-acp-managed-mode) requires an explicitly configured command. Confirm permitted operations in the chosen runtime.
 
-## Source of Truth
+## Develop and maintain OpenComms
 
-The upgrade started from an archive without Git metadata; repository history was restored for publication. Older generated `file:line` references and historical milestone reports can drift; current source wins. The upgrade handoff identifies the tested local source by a SHA256 inventory. Run `npm run typecheck` after edits.
+Read the [development guide](DEVELOPMENT.md) for a clean build, local checks and release review. [AGENTS.md](../AGENTS.md) contains repository instructions for coding agents.
 
-## Build & Test Recap
+| Area                                     | Reference                                                                                                                              |
+| ---------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------- |
+| Project boundaries, storage and delivery | [Architecture](ARCHITECTURE.md), [protocol](PROTOCOL.md), [developer reference](API_REFERENCE.md)                                      |
+| Local coordinator and clients            | [Operator API](orchestrator-api.md), [orchestrator design](orchestrator-design.md)                                                     |
+| Host integrations                        | [Adapters](ADAPTERS.md), [OpenCode commands](TOOLS_AND_COMMANDS.md), [MCP tools and permissions](mcp-orchestrator-tools.md)            |
+| Build and packaging                      | [Windows installers](WINDOWS_RELEASE.md), [desktop build](../desktop/README.md), [release workflows](engineering/v1.6.0/RELEASE_CI.md) |
 
-```bash
-npm run build       # tsc -p tsconfig.build.json
-npm run typecheck   # tsc --noEmit (strict, noUncheckedIndexedAccess)
-npm run test        # fresh source/bundles + complete unit suite
-npm run test:all    # unit + guarded linked live + opt-in managed vendor tests
-```
+## Check the evidence
 
-Tests span `test/unit/`, `test/contract/` and `test/live/`. Browser and artifact harnesses live in `scripts/`. Exact final counts, skips and blocked checks are in the current handoff; a skipped live test is never interoperability evidence.
+The v1.6.0 [audit](engineering/v1.6.0/AUDIT.md) identifies the original v1.5.0 checkout. Follow the [task ledger](engineering/v1.6.0/TASK_LEDGER.md) to changes, [test results](engineering/v1.6.0/TEST_RESULTS.md), [benchmarks](engineering/v1.6.0/BENCHMARKS.md) and [open verification gates](engineering/v1.6.0/KNOWN_LIMITATIONS.md). Match each result to its source revision and platform.
+
+For specific evidence see [host interoperability](engineering/v1.6.0/CONNECTOR_VERIFICATION.md), [terminal tests](engineering/v1.6.0/TUI_VERIFICATION.md), [browser measurements](engineering/v1.6.0/BROWSER_BENCHMARKS.md), [Windows installer checks](engineering/v1.6.0/INNO.md), [native desktop checks](engineering/v1.6.0/NATIVE_VERIFICATION.md) and [Linux checks](engineering/v1.6.0/LINUX_VERIFICATION.md).
+
+The [v1.5.0 release notes](releases/v1.5.0.md) and [v1.4.0 upgrade handoff](UPGRADE_HANDOFF.md) describe earlier versions. Use the current branch's evidence for release decisions.
