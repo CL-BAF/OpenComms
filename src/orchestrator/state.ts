@@ -5,6 +5,7 @@
  * The owner token never appears in read APIs or agent-facing tools.
  */
 
+import { displayEvent } from "../core/display.js"
 import { validNativeSession, validMemberId } from "../core/identity.js"
 import { join, resolve } from "node:path"
 import { createPrivateFile, ensurePrivateDirectory } from "../core/atomic-file.js"
@@ -672,7 +673,14 @@ export function nextEventSeq(state: OrchestratorState): number {
 }
 
 export function pushEvent(state: OrchestratorState, event: Omit<OrchestrationEvent, "seq" | "at">): void {
-  state.events.push({ ...event, seq: nextEventSeq(state), at: Date.now() })
+  const secrets = [state.trust.owner_confirm_token]
+  state.events.push({
+    ...event,
+    type: displayEvent(event.type, secrets, 112),
+    message: displayEvent(event.message, secrets),
+    seq: nextEventSeq(state),
+    at: Date.now(),
+  })
   if (state.events.length > MAX_ORCHESTRATOR_EVENTS) {
     state.events = state.events.slice(-MAX_ORCHESTRATOR_EVENTS)
   }

@@ -20,3 +20,15 @@ export function cleanDisplayLine(value: unknown): string {
       "[REDACTED]",
     )
 }
+
+/** Bounded operator-facing event text. Remove known project capabilities
+ * before applying the generic line filter or shortening the preview. */
+export function displayEvent(value: unknown, secrets: string[], max = 3000) {
+  if (typeof value !== "string") return ""
+  let text = value
+  for (const secret of secrets) if (secret) text = text.split(secret).join("[REDACTED]")
+  const line = cleanDisplayLine(text)
+  if (line.length <= max) return line
+  const end = /[\uD800-\uDBFF]/.test(line[max - 1]!) ? max - 1 : max
+  return line.slice(0, end) + "…"
+}

@@ -2,7 +2,7 @@
  * The scripts below run in the same lexical scope. Each view delegates to the shared commands.
  * Keep script source static. Untrusted project data is always fetched after startup. */
 import { permissionView } from "./permission-view.js"
-import { cleanDisplayLine } from "./display.js"
+import { cleanDisplayLine } from "../core/display.js"
 import { ACTION_ROUTES, resolveAction } from "./contracts.js"
 import { WORKFLOW_SCRIPT } from "./workflows.js"
 import { TEAM_WORKFLOW_SCRIPT } from "./team-workflows.js"

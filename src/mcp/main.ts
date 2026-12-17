@@ -130,17 +130,22 @@ const invoked = process.argv[1]?.replace(/\\/g, "/") ?? ""
 /** Construct the orchestrator API over the same project state as channel tools. */
 import { OrchestratorApi } from "../orchestrator/api.js"
 import { OrchestratorStore } from "../orchestrator/state.js"
+import { logDiagnostic } from "../core/diagnostics.js"
 import { createOrchestratorFeed } from "../orchestrator/events.js"
 
 export function buildOrchestratorApi(projectDir: string, store: StateStore): OrchestratorApi {
   const orchStore = new OrchestratorStore(resolve(projectDir), store)
-  const feed = createOrchestratorFeed((fn) =>
-    orchStore.withLock(() => {
-      const s = orchStore.load()
-      const seq = fn(s)
-      orchStore.save(s)
-      return seq
-    }),
+  const feed = createOrchestratorFeed(
+    (fn) =>
+      orchStore.withLock(() => {
+        const s = orchStore.load()
+        const seq = fn(s)
+        orchStore.save(s)
+        return seq
+      }),
+    () => {
+      logDiagnostic(store.projectDir, { component: "storage", level: "error", code: "storage_failed" })
+    },
   )
   return new OrchestratorApi({
     projectDir: resolve(projectDir),

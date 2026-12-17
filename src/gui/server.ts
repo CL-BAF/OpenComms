@@ -200,14 +200,18 @@ export function startGuiServer(deps: GuiDeps): Promise<GuiServerHandle> {
   // Capture immutable project dependencies. Never let an old completion use
   // the new workspace's stores, feed or runtime after a project switch.
   function projectApi(local: StateStore, orch: OrchestratorStore): OrchestratorApi {
-    const feed = createOrchestratorFeed((fn) =>
-      orch.withLock(() => {
-        const state = orch.load()
-        const seq = fn(state)
-        orch.save(state)
-        if (store === local) onStatChange()
-        return seq
-      }),
+    const feed = createOrchestratorFeed(
+      (fn) =>
+        orch.withLock(() => {
+          const state = orch.load()
+          const seq = fn(state)
+          orch.save(state)
+          if (store === local) onStatChange()
+          return seq
+        }),
+      () => {
+        logDiagnostic(local.projectDir, { component: "storage", level: "error", code: "storage_failed" })
+      },
     )
     return new OrchestratorApi({
       projectDir: local.projectDir,

@@ -1,7 +1,7 @@
 import { test } from "node:test"
 import assert from "node:assert/strict"
 import { permissionView } from "../../../src/gui/permission-view.js"
-import { cleanDisplayLine } from "../../../src/gui/display.js"
+import { cleanDisplayLine } from "../../../src/core/display.js"
 
 const preview = (request: unknown) => permissionView(request, cleanDisplayLine)
 const command = (text: string) => ({ type: "commandExecution", cwd: ".", scope: "once", command: text })

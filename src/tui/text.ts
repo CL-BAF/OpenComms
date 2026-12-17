@@ -1,5 +1,5 @@
 import { stripVTControlCharacters } from "node:util"
-import { cleanDisplayLine } from "../gui/display.js"
+import { cleanDisplayLine } from "../core/display.js"
 import { redactDiagnostic } from "../gui/contracts.js"
 
 /** Never pass data from a project, host, transcript or user through to the terminal control plane. */

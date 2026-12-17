@@ -1111,8 +1111,7 @@ export class OrchestratorApi {
   /** GET /api/orchestrator/events?since= */
   listEvents(since: number): ApiResult {
     const state = this.deps.loadOrchestrator()
-    const page = listEvents(state, Number.isFinite(since) ? since : 0)
-    return pass("ok", { events: page.events, cursor: page.cursor })
+    return pass("ok", listEvents(state, since, [this.deps.servePassword()]))
   }
 
   /** GET /api/orchestrator/trust — token NEVER included (read APIs cannot leak it). */
@@ -1260,10 +1259,10 @@ export class OrchestratorApi {
       return { ok: false, message: "Owner approval required (confirm token missing or wrong)." }
     }
     const since = Number(body["since"] ?? "0")
-    const page = listEvents(state, Number.isFinite(since) ? since : 0)
+    const { events, ...page } = listEvents(state, since, [this.deps.servePassword()])
     return pass("ok", {
-      audit: page.events,
-      cursor: page.cursor,
+      audit: events,
+      ...page,
       total: state.events.length,
       append_only: true,
     })
