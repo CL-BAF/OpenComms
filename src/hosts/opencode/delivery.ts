@@ -4,12 +4,14 @@
  * never grants this instance permission to prompt that session.
  */
 import { unwatchFile, watchFile, type Stats } from "node:fs"
-import { LEGACY_HOST_ID, type Member, type State } from "../../core/types.js"
+import { LEGACY_HOST_ID, type Channel, type Member, type MessageEnvelope, type State } from "../../core/types.js"
 import { processIsGone } from "../../core/project-lock.js"
 import {
   commitDelivery,
   drainQueue,
   formatUntrustedMessage,
+  handoverRecipient,
+  isSentinelProjectId,
   markDeliveryUncertain,
   pendingRecipients,
   requeueFailedDelivery,
@@ -26,6 +28,7 @@ export interface DeliveryClient {
   }
 }
 export interface DeliveryControllerOptions {
+  scope?: { projectId: string; worktree: string }
   store: {
     dir: string
     file: string
@@ -40,7 +43,7 @@ export interface DeliveryControllerOptions {
 export interface DeliveryController {
   markLocal(sessionId: string | undefined | null): void
   markBusy(sessionId: string): void
-  markIdle(sessionId: string): void
+  markIdle(sessionId: string, snapshot?: State): void
   forget(sessionId: string): void
   deliverPending(sessionId: string, opts?: { allowCrossServer?: boolean }): Promise<void>
   notifyRecipient(recipientSessionId: string): void
@@ -55,6 +58,57 @@ export function linkedEndpoint(member: Member, sessionId: string): boolean {
     (member.host === "opencode" || member.host === LEGACY_HOST_ID) &&
     member.delivery_mode === "push" &&
     (member.host_session_id === sessionId || member.host_session_id === null)
+  )
+}
+
+interface LinkedRoute {
+  channel: Channel
+  member: Member
+  fingerprint: string
+}
+
+/** One OpenCode session can join several channels. Never use an idle event
+ * from a different project, transport or earlier join to authorise a prompt. */
+export function linkedRoutes(state: State, id: string, scope?: DeliveryControllerOptions["scope"]): LinkedRoute[] {
+  const routes: LinkedRoute[] = []
+  for (const channel of Object.values(state.channels)) {
+    if (channel.lifecycle !== "active") continue
+    const members = channel.members.filter((m) => m.session_id === id)
+    const member = members[0]
+    if (!member) continue
+    if (members.length !== 1 || !linkedEndpoint(member, id)) return []
+    if (
+      scope &&
+      (channel.worktree !== scope.worktree ||
+        (channel.project_id !== scope.projectId && !isSentinelProjectId(channel.project_id)))
+    )
+      return []
+    routes.push({
+      channel,
+      member,
+      fingerprint: JSON.stringify([
+        channel.id,
+        channel.project_id,
+        channel.worktree,
+        member.role,
+        handoverRecipient(member),
+      ]),
+    })
+  }
+  return routes
+}
+
+/** A completion from an earlier attempt cannot consume a later lease, even inside this PID. */
+function ownsAttempt(current: MessageEnvelope | undefined, lease: MessageEnvelope) {
+  return (
+    current?.delivery_status === "in_flight" &&
+    current.delivery_owner_pid === process.pid &&
+    current.channel_id === lease.channel_id &&
+    current.recipient_session_id === lease.recipient_session_id &&
+    current.attempts === lease.attempts &&
+    current.delivery_started_at === lease.delivery_started_at &&
+    // Removing an in-flight recipient drops the retry target but keeps the attempt.
+    (!current.delivery_recipient || current.delivery_recipient === lease.delivery_recipient)
   )
 }
 
@@ -83,6 +137,7 @@ async function submit(client: DeliveryClient, id: string, text: string): Promise
 export function createDeliveryController(opts: DeliveryControllerOptions): DeliveryController {
   const { store, client, load, recordError } = opts
   const local = new Map<string, "unknown" | "busy" | "submitting" | "idle">()
+  const idleRoutes = new Map<string, Set<string>>()
   const delivering = new Set<string>()
   const timers = new Map<string, NodeJS.Timeout>()
   let disposed = false
@@ -133,6 +188,7 @@ export function createDeliveryController(opts: DeliveryControllerOptions): Deliv
   }
   function forget(id: string) {
     local.delete(id)
+    idleRoutes.delete(id)
     cancelTimer(id)
     if (watching && !local.size) {
       unwatchFile(store.file, onWake)
@@ -147,27 +203,45 @@ export function createDeliveryController(opts: DeliveryControllerOptions): Deliv
   function markBusy(id: string) {
     if (disposed || !id) return
     markLocal(id)
+    idleRoutes.delete(id)
     local.set(id, "busy")
     cancelTimer(id)
   }
-  function markIdle(id: string) {
+  function markIdle(id: string, snapshot?: State) {
     if (disposed || !id) return
+    const current = linkedRoutes(snapshot ?? load(), id, opts.scope).filter(({ member }) => !member.stale)
+    if (!current.length) return forget(id)
+    // Hosts can report both session.status(idle) and session.idle.
+    // Do not invalidate an in-progress drain for the same observation.
+    const existing = idleRoutes.get(id)
+    if (
+      local.get(id) === "idle" &&
+      existing?.size === current.length &&
+      current.every(({ fingerprint }) => existing.has(fingerprint))
+    )
+      return
     markLocal(id)
+    idleRoutes.set(id, new Set(current.map((route) => route.fingerprint)))
     local.set(id, "idle")
   }
 
   async function deliverPending(id: string): Promise<void> {
-    if (disposed || local.get(id) !== "idle" || delivering.has(id) || timers.has(id)) return
+    const approved = idleRoutes.get(id)
+    if (!approved || disposed || local.get(id) !== "idle" || delivering.has(id) || timers.has(id)) return
     delivering.add(id)
     try {
       const batch = await store.withLock(() => {
-        if (local.get(id) !== "idle" || disposed) return null
+        if (local.get(id) !== "idle" || idleRoutes.get(id) !== approved || disposed) return null
         const state = load()
-        if (state.coordination_stopped || !state.queues[id]?.length) return null
-        const channels = Object.values(state.channels).filter((c) => c.members.some((m) => m.session_id === id))
-        if (!channels.length || channels.some((c) => !c.members.some((m) => linkedEndpoint(m, id)))) return null
+        if (state.coordination_stopped || state.recovery_required || !state.queues[id]?.length) return null
+        const channels = linkedRoutes(state, id, opts.scope)
+          .filter(({ member, fingerprint }) => !member.stale && approved.has(fingerprint))
+          .map(({ channel }) => channel)
+        if (!channels.length) return null
         const before = state.queues[id]!.length
-        const drained = drainQueue(state, id, { canDeliver: (m) => channels.some((c) => c.id === m.channel_id) })
+        const drained = drainQueue(state, id, { canDeliver: (m) => channels.some((c) => c.id === m.channel_id) }).map(
+          (message) => ({ ...message }),
+        )
         const text = drained
           .map((m) => formatUntrustedMessage(m, channels.find((c) => c.id === m.channel_id)!.name))
           .join("\n\n---\n\n")
@@ -181,29 +255,30 @@ export function createDeliveryController(opts: DeliveryControllerOptions): Deliv
           if (waits.length) schedule(id, Math.min(...waits))
           return null
         }
-        return { ids: drained.map((m) => m.message_id), text }
+        return { leases: drained, text }
       })
       if (!batch) return
-      const { ids, text } = batch
+      const { leases, text } = batch
+      const ownLeases = (state: State) => leases.filter((lease) => ownsAttempt(state.messages[lease.message_id], lease))
+      const sameTarget = (state: State, routes: LinkedRoute[], lease: MessageEnvelope) =>
+        state.messages[lease.message_id]?.delivery_recipient === lease.delivery_recipient &&
+        routes.find(({ channel, fingerprint }) => channel.id === lease.channel_id && approved.has(fingerprint))
       // A busy/delete event or stop may have arrived while waiting for the lock.
       let outcome: Outcome = "rejected"
       let attempted = false
       try {
         const current = load()
+        const routes = linkedRoutes(current, id, opts.scope)
         if (
           !disposed &&
           local.get(id) === "idle" &&
+          idleRoutes.get(id) === approved &&
           !current.coordination_stopped &&
-          ids.every((mid) => {
-            const msg = current.messages[mid]
-            return (
-              msg &&
-              msg.delivery_status === "in_flight" &&
-              msg.delivery_owner_pid === process.pid &&
-              Object.values(current.channels).some(
-                (c) => c.id === msg.channel_id && !c.paused && c.members.some((m) => !m.stale && linkedEndpoint(m, id)),
-              )
-            )
+          !current.recovery_required &&
+          ownLeases(current).length === leases.length &&
+          leases.every((lease) => {
+            const route = sameTarget(current, routes, lease)
+            return route && !route.channel.paused && !route.member.stale
           })
         ) {
           local.set(id, "submitting")
@@ -213,9 +288,12 @@ export function createDeliveryController(opts: DeliveryControllerOptions): Deliv
       } catch {
         outcome = attempted ? "uncertain" : "rejected"
       }
-      try {
-        await store.withLock(() => {
+      const persistOutcome = () =>
+        store.withLock(() => {
           const state = load()
+          const owned = ownLeases(state)
+          if (!owned.length) return
+          const ids = owned.map(({ message_id }) => message_id)
           if (outcome === "accepted") commitDelivery(state, id, ids)
           else if (outcome === "uncertain")
             markDeliveryUncertain(
@@ -225,6 +303,17 @@ export function createDeliveryController(opts: DeliveryControllerOptions): Deliv
               "Host acceptance unknown. Inspect the native session before retrying.",
             )
           else {
+            const routes = linkedRoutes(state, id, opts.scope)
+            // A refused or unsent batch has no host side effect. A new join
+            // with the same native ID must never receive its predecessor's retry.
+            for (const lease of owned) {
+              if (sameTarget(state, routes, lease)) continue
+              const msg = state.messages[lease.message_id]!
+              msg.delivery_status = "rejected"
+              msg.delivery_error = "Original linked membership changed. Check the roster before sending again."
+              delete msg.delivery_owner_pid
+              delete msg.delivery_started_at
+            }
             requeueFailedDelivery(state, id, ids)
             if (attempted && local.get(id) === "submitting") local.set(id, "idle")
             for (const mid of ids) {
@@ -244,31 +333,28 @@ export function createDeliveryController(opts: DeliveryControllerOptions): Deliv
               message:
                 outcome === "uncertain"
                   ? "Host acceptance is uncertain. Check delivery " + ids[0] + " before replay."
-                  : "Delivery was refused. Check the host and the retry count for " + ids[0] + ".",
+                  : attempted
+                    ? "Delivery was refused. Check the host and the retry count for " + ids[0] + "."
+                    : "Delivery stopped before contacting the host. Check the roster and queue for " + ids[0] + ".",
             })
             state.errors = state.errors.slice(-200)
           }
           store.save(state)
           if (state.queues[id]?.length) schedule(id, outcome === "rejected" ? DELIVERY_RETRY_MS : 10)
         })
+      try {
+        await persistOutcome()
       } catch {
         // Only retry recording the result. Never issue the external prompt again.
         try {
-          await store.withLock(() => {
-            const state = load()
-            const own = ids.filter((mid) => state.messages[mid]?.delivery_owner_pid === process.pid)
-            if (!own.length) return
-            if (outcome === "accepted") commitDelivery(state, id, own)
-            else markDeliveryUncertain(state, id, own, "Failed to record a host result. Check the recipient.")
-            store.save(state)
-          })
+          await persistOutcome()
           return
         } catch {
           // An unrecoverable storage error leaves the lease in flight.
         }
         recordError(
           "Could not persist the host outcome for " +
-            ids[0] +
+            leases[0]!.message_id +
             ". Inspect the host and project storage before retrying.",
         )
       }
@@ -276,6 +362,7 @@ export function createDeliveryController(opts: DeliveryControllerOptions): Deliv
       recordError("Pending delivery could not acquire project state. Check storage and retry.")
     } finally {
       delivering.delete(id)
+      if (idleRoutes.get(id) !== approved) schedule(id, 10)
     }
   }
 
@@ -307,8 +394,8 @@ export function createDeliveryController(opts: DeliveryControllerOptions): Deliv
         state,
         (msg) =>
           (!msg.delivery_owner_pid || processIsGone(msg.delivery_owner_pid)) &&
-          Object.values(state.channels).some(
-            (c) => c.id === msg.channel_id && c.members.some((m) => linkedEndpoint(m, msg.recipient_session_id)),
+          linkedRoutes(state, msg.recipient_session_id, opts.scope).some(
+            ({ channel }) => channel.id === msg.channel_id,
           ),
       )
       if (ids.length) store.save(state)
