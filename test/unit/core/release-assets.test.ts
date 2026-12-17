@@ -12,6 +12,7 @@ import {
   readdirSync,
   realpathSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs"
 import { dirname, join } from "node:path"
@@ -328,4 +329,100 @@ test("a missing Windows SDK stops a signed Node release before compilation and p
   assert.doesNotMatch(result.stderr, /Unexpected npm invocation/)
   assert.deepEqual(readdirSync(target), ["opencomms.exe"])
   assert.equal(readFileSync(join(target, "opencomms.exe"), "utf8"), "previous output")
+})
+
+const publicPackage = {
+  name: "opencomms",
+  version: "1.6.0",
+  type: "module",
+  license: "MIT",
+  main: "./dist/plugin.js",
+  exports: { ".": { import: "./dist/plugin.js" } },
+  bin: { opencomms: "./dist/cli/main.js" },
+}
+
+test("the npm package inventory rejects missing, stale, duplicate and unrelated members", async () => {
+  const { verifyInventory } = await import(pathToFileURL(join(scripts, "test-npm-package.mjs")).href)
+  const paths = [
+    "LICENSE",
+    "README.md",
+    "package.json",
+    "dist/adapters/claude-desktop/manifest.json",
+    "dist/plugin.bundled.js",
+    "dist/cli/main.js",
+    "dist/plugin.js",
+  ]
+  const read = (members: string[], changes: object = {}) =>
+    verifyInventory(
+      {
+        ...publicPackage,
+        filename: "opencomms-1.6.0.tgz",
+        entryCount: members.length,
+        files: members.map((path) => ({ path, size: 1 })),
+      },
+      { ...publicPackage, ...changes },
+      ["cli/main.ts", "plugin.ts", "types.d.ts"],
+    )
+  read(paths)
+  for (const entries of [
+    paths.slice(1),
+    [...paths, "dist/stale.js"],
+    [...paths, ".opencomms/state.json"],
+    [...paths, "dist/cli/cli-bundle.cjs"],
+    [...paths.slice(0, -1), "LICENSE"],
+  ])
+    assert.throws(() => read(entries), /Unexpected npm inventory/)
+  for (const changes of [
+    { bin: { opencomms: "./dist/missing.js" } },
+    { bin: undefined },
+    { main: "./dist/missing.js" },
+    { exports: { ".": { import: "./dist/missing.js" } } },
+    { exports: {} },
+    { type: "commonjs" },
+    { license: undefined },
+  ])
+    assert.throws(() => read(paths, changes), /npm package/)
+})
+
+test("the npm consumer check uses the public executable and bare plugin import", async (t) => {
+  const { verifyPublicInstall } = await import(pathToFileURL(join(scripts, "test-npm-package.mjs")).href)
+  const install = join(fixture(t), "consumer with spaces")
+  const base = join(install, "node_modules", "opencomms")
+  const cli = join(base, "dist", "cli", "main.js")
+  const plugin = join(base, "dist", "plugin.js")
+  const bins = join(install, "node_modules", ".bin")
+  mkdirSync(dirname(cli), { recursive: true })
+  mkdirSync(bins)
+  const manifest = join(base, "package.json")
+  writeFileSync(manifest, JSON.stringify(publicPackage))
+  writeFileSync(
+    cli,
+    '#!/usr/bin/env node\nif(process.argv[2] !== "version") process.exit(2)\nconsole.log("opencomms 1.6.0")\n',
+    { mode: 0o755 },
+  )
+  writeFileSync(plugin, "export function OpenCommsPlugin() {}\nexport default OpenCommsPlugin\n")
+  const check = () => verifyPublicInstall(install, publicPackage.version)
+  assert.throws(check, /npm command/)
+  if (process.platform === "win32") {
+    writeFileSync(join(bins, "opencomms.cmd"), '@node "node_modules\\opencomms\\dist\\cli\\main.js" %*\r\n')
+  } else symlinkSync("../opencomms/dist/cli/main.js", join(bins, "opencomms"))
+  // The enclosing checkout is itself named "opencomms". Matching exports
+  // from a self-reference must not pass in place of the installed package.
+  const consumer = join(install, "package.json")
+  writeFileSync(consumer, JSON.stringify({ name: "opencomms", exports: "./self.mjs" }))
+  copyFileSync(plugin, join(install, "self.mjs"))
+  assert.throws(check, /plugin import/)
+  writeFileSync(consumer, JSON.stringify({ name: "isolated-consumer", private: true }))
+  check()
+  // A working direct script or dist path cannot substitute for either public entry point.
+  writeFileSync(manifest, JSON.stringify({ ...publicPackage, bin: {} }))
+  assert.throws(check, /npm package/)
+  writeFileSync(manifest, JSON.stringify(publicPackage))
+  writeFileSync(plugin, "export function OpenCommsPlugin() {}\nexport default function unrelated() {}\n")
+  assert.throws(check, /plugin import/)
+  writeFileSync(plugin, "export function OpenCommsPlugin() {}\nexport default OpenCommsPlugin\n")
+  writeFileSync(cli, '#!/usr/bin/env node\nconsole.log("opencomms 1.5.0")\n')
+  assert.throws(check, /npm command/)
+  writeFileSync(cli, "#!/usr/bin/env node\nprocess.exit(3)\n")
+  assert.throws(check, /npm command/)
 })

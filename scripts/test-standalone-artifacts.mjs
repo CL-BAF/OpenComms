@@ -84,6 +84,11 @@ try {
       { encoding: "utf8", timeout: 60000 },
     )
     assert.equal(installed.status, 0, installed.stdout + installed.stderr)
+    const { verifyPublicInstall } = await import("./test-npm-package.mjs")
+    verifyPublicInstall(install, packageVersion)
+    actions.push({ action: "Run installed npm command and import opencomms by name", verified: true })
+    // Keep direct control of the Node process for the long-running GUI
+    // smoke. Terminating a Windows command wrapper can leave its child alive.
     prefix = [join(install, "node_modules", "opencomms", "dist", "cli", "main.js")]
   }
   assert.equal(execute(["version"]).match(/^opencomms ([^\s]+)/)?.[1], packageVersion)
