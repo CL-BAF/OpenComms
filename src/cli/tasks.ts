@@ -1,8 +1,15 @@
 /** Loopback clients for task, member and session operations. */
 
 import { consoleRequest, exitCodeForStatus } from "./console-client.js"
-import { invalidArguments, taskPositionals } from "./arguments.js"
-import { positiveDecimal, readTaskInput, requestIdIssue, validAgentRevision, validChannelIdentity } from "./input.js"
+import { invalidArguments, removalPositionals, taskPositionals } from "./arguments.js"
+import {
+  channelSelectionIssue,
+  positiveDecimal,
+  readTaskInput,
+  requestIdIssue,
+  validAgentRevision,
+  validChannelIdentity,
+} from "./input.js"
 import { randomUUID } from "node:crypto"
 
 export interface TaskCliResult {
@@ -334,16 +341,24 @@ export async function taskContext(argv: string[]): Promise<TaskCliResult> {
 }
 
 export async function membersRemove(argv: string[]): Promise<TaskCliResult> {
-  const positional = argv.filter((t, i) => !t.startsWith("--") && argv[i - 1] !== "--project")
-  const channel = positional[0]
-  const sessionId = positional[1]
+  const channel_id = flagValue(argv, "--channel-id")
+  const expected_roster = flagValue(argv, "--expected-roster")
+  const issue = invalidArguments(["members", "remove", ...argv]) ?? channelSelectionIssue(channel_id, expected_roster)
+  if (issue) return invalid(argv, issue)
+  const [channel, sessionId] = removalPositionals(argv)
   if (!channel || !sessionId || !argv.includes("--confirm")) {
     return invalid(argv, "Usage: opencomms members remove <channel> <session_id> --confirm [--json]")
   }
   const asJson = argv.includes("--json")
   const { status, payload } = await fetchJson(argv, `/api/sessions/${encodeURIComponent(channel)}/members/remove`, {
     method: "POST",
-    body: { target_session_id: sessionId, confirm: true },
+    body: {
+      target_session_id: sessionId,
+      confirm: true,
+      channel_id,
+      expected_roster,
+      expected_lifecycle: channel_id ? "active" : undefined,
+    },
   })
   if (asJson)
     return { code: status === 200 && payload.ok ? 0 : exitCodeForStatus(status), output: JSON.stringify(payload) }

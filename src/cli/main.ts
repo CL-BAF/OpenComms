@@ -425,114 +425,6 @@ function runInstallMember(projectDir: string, tokens: string[]): CliResult {
   )
 }
 
-async function runSession(tokens: string[], projectDir: string): Promise<CliResult> {
-  const sub = tokens[0] && tokens[0] !== "--project" ? tokens[0] : "list"
-  const rest = tokens.slice(1)
-  const options = new Set([
-    "--project",
-    "--summary",
-    "--as",
-    "--channel",
-    "--name",
-    "--max-members",
-    "--rate-limit",
-    "--max-hops",
-  ])
-  const name =
-    flagValue(rest, "--channel") ??
-    flagValue(rest, "--name") ??
-    rest.find((t, i) => !t.startsWith("--") && !options.has(rest[i - 1] ?? ""))
-  try {
-    const { ArchiveStore } = await import("../core/archive.js")
-    const store = new StateStore(resolve(projectDir))
-    const archives = new ArchiveStore(store.projectDir)
-    if (sub !== "list" && sub !== "get") {
-      if (!name) return fail("Choose a session name.")
-      const { channelOperations } = await import("../orchestrator/channels.js")
-      const { OrchestratorStore } = await import("../orchestrator/state.js")
-      const channels = channelOperations(store, archives, new OrchestratorStore(store.projectDir, store))
-      const numeric = (key: string) => (rest.includes(key) ? Number(flagValue(rest, key)) : undefined)
-      const result =
-        sub === "create"
-          ? await channels.sessionCreate({
-              name,
-              max_members: numeric("--max-members"),
-              max_hops: numeric("--max-hops"),
-              rate_limit: numeric("--rate-limit"),
-            })
-          : sub === "save"
-            ? await channels.sessionSave({ name, summary: flagValue(rest, "--summary") })
-            : sub === "resume"
-              ? await channels.sessionResume({ name, new_name: flagValue(rest, "--as") })
-              : sub === "delete"
-                ? await channels.sessionDelete({ name, confirm: rest.includes("--confirm") })
-                : sub === "pause" || sub === "unpause"
-                  ? await channels.setSessionPaused({ name }, sub === "pause")
-                  : { ok: false, message: "Choose a valid session command." }
-      return (result.ok ? ok : fail)(rest.includes("--json") ? JSON.stringify(result) : result.message)
-    }
-    return await store.withLock(() => {
-      const state = store.load()
-      if (state.recovery_required) return fail("Repair project state before inspecting channels.")
-      switch (sub) {
-        case "list": {
-          const live = Object.values(state.channels).map((c) => ({
-            name: c.name,
-            lifecycle: c.lifecycle,
-            members: `${c.members.length}/${c.max_members}`,
-            description: c.description ?? "No description yet",
-            parent: c.parent_channel_id ?? "-",
-          }))
-          const saved = archives.list()
-          const lines = [
-            "Live sessions:",
-            ...(live.length > 0
-              ? live.map((s) => `  ${s.name} [${s.lifecycle}] ${s.members} agents — ${s.description}`)
-              : ["  (none)"]),
-            "",
-            "Archived sessions:",
-            ...(saved.length > 0
-              ? saved.map(
-                  (a) =>
-                    `  ${a.name} [saved ${new Date(a.saved_at).toISOString().slice(0, 10)}] ${a.message_count} messages — ${a.description ?? "No description yet"}`,
-                )
-              : ["  (none)"]),
-          ]
-          return ok(lines.join("\n"))
-        }
-        case "get": {
-          if (!name) return fail("Usage: opencomms session get <name>")
-          const ch = Object.values(state.channels).find((c) => c.name === name.toLowerCase())
-          if (ch) {
-            return ok(
-              [
-                `Session: ${ch.name} [${ch.lifecycle}]`,
-                `Description: ${ch.description ?? "No description yet"}`,
-                `Members (${ch.members.length}/${ch.max_members}):`,
-                ...ch.members.map(
-                  (m) => `  ${m.session_id} | ${m.role} | ${m.host} | ${m.delivery_mode}${m.stale ? " | STALE" : ""}`,
-                ),
-              ].join("\n"),
-            )
-          }
-          const archive = archives.findByName(name) ?? archives.get(name)
-          if (!archive) return fail(`No live or archived session matches "${name}".`)
-          return ok(
-            [
-              `Archived session: ${archive.name} (saved ${new Date(archive.saved_at).toISOString()})`,
-              `Description: ${archive.description ?? "No description yet"}`,
-              `Summary: ${archive.summary || "(none recorded)"}`,
-              `Messages archived: ${archive.message_count} | Roster: ${archive.members.map((m) => `${m.role}(${m.host})`).join(", ")}`,
-            ].join("\n"),
-          )
-        }
-      }
-    })
-  } catch (error) {
-    return fail("Session command failed. " + (error as Error).message)
-  }
-}
-
 function runJoinCommand(sessionName: string | undefined, host: string | undefined): CliResult {
   if (!sessionName)
     return fail(
@@ -839,7 +731,9 @@ export function runCli(argv: string[]): CliResult {
           "  opencomms install-member --host <manual-profile> --id <member> --with-mcp [--project <dir>]  # stage local server and pin",
           `  opencomms mcp-profile <${MCP_PROFILE_HOSTS.join("|")}> --id <member> [--project <dir>] [--server <bundle>] [--node <executable>]  # read-only config export`,
           "  opencomms session create <name> [--max-members <n>] [--rate-limit <n>] [--max-hops <n>] [--project <dir>]",
-          "  opencomms session <list|get|save|delete|resume|pause|unpause> [name] [--summary ...] [--as name] [--confirm]",
+          "  opencomms session <list|get|save|delete|resume|pause|unpause> [name] [--summary ...] [--as name] [--confirm] [--json]",
+          "    Review session get <name> --json before a change. Pin live writes with --channel-id <id> --expected-roster <roster_revision>.",
+          "    Use the archive ID for saved sessions. Pin deletion with --channel-id <id> --lifecycle active|saved.",
           "  opencomms linked <join|inbox|pull|send> <channel> --host <claude-code|codex> [...]  # exact bound host shell, linked --help",
           "  opencomms task <list|show|assign|transition|reassign|recover|context> [...] [--project <dir>] [--json]",
           "  opencomms task recover <task_id> --handoff-request <id> --revision <n> --decision <restore_previous|confirm_queued> --confirm",
@@ -847,9 +741,10 @@ export function runCli(argv: string[]): CliResult {
           "  opencomms workflow list | workflow create --record-file <workflow.json>",
           "  opencomms scheduler <status|enable|pause|resume|disable|run> [--json]",
           "  opencomms workspace changes [--project <dir>] [--json]",
-          "  opencomms message list --channel <name> [--search <text>] [--limit <n>]",
-          "  opencomms message send --channel <name> (--to <member> | --broadcast) (--text <message> | --file <file>)",
-          "  opencomms message resolve --id <message> --decision accepted|retry|reject --confirm [--attempts <count>]",
+          "  opencomms message list --channel <name> [--channel-id <id>] [--search <text>] [--limit <n>] [--before-id <message>]",
+          "  opencomms message send --channel <name> (--to <member> | --broadcast) (--text <message> | --file <file>) [--reply-to <message>]",
+          "  opencomms message resolve --id <message> --decision accepted|retry|reject --confirm --attempts <count> [--channel <name> --channel-id <id>]",
+          "    For send, resolve or members remove, add --channel-id <id> --expected-roster <roster_revision> from the reviewed channel.",
           "  opencomms members remove <channel> <member> --confirm [--project <dir>] [--json]",
           "  opencomms gui [--project <dir>] [--port <port>] [--server]  # embedded HTML console",
           "  opencomms bridge [--project <dir>]  # native GUI stdio sidecar",
@@ -959,6 +854,7 @@ async function dispatchEntry(): Promise<void> {
       .then(emit)
       .catch(() => emit(fail("Project operation failed. Check the selected project and permissions.")))
   } else if (argv[0] === "session") {
+    const { runSession } = await import("./sessions.js")
     emit(await runSession(argv.slice(1), projectDirFromFlag(argv, "--project") ?? process.cwd()))
   } else if (argv[0] === "update") {
     const { updateCommand } = await import("./update.js")

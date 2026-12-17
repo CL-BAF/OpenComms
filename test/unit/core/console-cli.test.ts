@@ -11,7 +11,7 @@ import { join } from "node:path"
 import { exposeConsoleKey } from "../../../src/gui/access.js"
 import { startGuiServer } from "../../../src/gui/server.js"
 import { StateStore } from "../../../src/core/store.js"
-import { joinChannel } from "../../../src/core/engine.js"
+import { drainQueue, joinChannel, markDeliveryUncertain } from "../../../src/core/engine.js"
 import { OrchestratorStore } from "../../../src/orchestrator/state.js"
 import { consoleRequest } from "../../../src/cli/console-client.js"
 
@@ -87,7 +87,9 @@ test("CLI proves the live console, checks the target, preserves timeline pages a
     assert.equal(last.messages[0].operator_origin, true)
     assert.equal(last.messages[0].delivery_status, "pending")
     assert.equal(last.next_before_id, last.messages[0].message_id)
-    const first = (await cli(...history, "--before-id", last.next_before_id)).data
+    assert.match(last.roster_revision, /^[a-f0-9]{64}$/)
+    const reviewed = ["--channel-id", last.channel_id, "--expected-roster", last.roster_revision]
+    const first = (await cli(...history, "--channel-id", last.channel_id, "--before-id", last.next_before_id)).data
     assert.equal(first.next_before_id, null)
     assert.equal(first.messages[0].timestamp, last.messages[0].timestamp)
     assert.notEqual(first.messages[0].message_id, last.messages[0].message_id)
@@ -102,6 +104,7 @@ test("CLI proves the live console, checks the target, preserves timeline pages a
       "A follow-up",
       "--reply-to",
       first.messages[0].message_id,
+      ...reviewed,
     )
     assert.equal(reply.data.correlation_id, sent.data.correlation_id)
     const plan = join(dir, "scope.json")
@@ -133,6 +136,69 @@ test("CLI proves the live console, checks the target, preserves timeline pages a
       true,
     )
     assert.equal(Object.keys(store.load().messages).length, 3)
+    const messageId = first.messages[0].message_id
+    await store.update((state) => {
+      const [attempt] = drainQueue(state, "alex", { limit: 1 })
+      assert.equal(attempt?.message_id, messageId)
+      markDeliveryUncertain(state, "alex", [messageId], "fixture handover")
+      state.channels.standup!.members[1]!.host_session_id = "new-member-session"
+    })
+    const resolve = [
+      "message",
+      "resolve",
+      "--id",
+      messageId,
+      "--channel",
+      "standup",
+      "--decision",
+      "reject",
+      "--confirm",
+    ]
+    const remove = ["members", "remove", "--confirm", "standup", "alex"]
+    for (const args of [
+      ["message", "send", "--channel", "standup", "--broadcast", "--text", "No stale send", ...reviewed],
+      [...remove, ...reviewed],
+      [...resolve, "--attempts", "1", ...reviewed],
+    ]) {
+      const result = await run(server.port, dir, ...args)
+      assert.notEqual(result.code, 0)
+      assert.match(JSON.parse(result.stdout).message, /roster changed/i)
+    }
+    const latest = (await cli(...history)).data
+    const current = ["--channel-id", last.channel_id, "--expected-roster", latest.roster_revision]
+    const incorrect = await run(server.port, dir, ...resolve, "--attempts", "0", ...current)
+    assert.match(JSON.parse(incorrect.stdout).message, /attempt changed/i)
+    assert.equal(store.load().messages[messageId]!.delivery_status, "uncertain")
+    for (const args of [
+      [...resolve, ...current],
+      [...resolve, "--attempts", "1"],
+      [...remove, "--expected-roster", last.roster_revision],
+      ["message", "list", "--channel", "standup", "--limit", "0x2"],
+      [
+        "message",
+        "send",
+        "--channel",
+        "standup",
+        "--to",
+        "alex",
+        "--text",
+        "Refuse invalid selection",
+        "--expected-roster",
+        last.roster_revision,
+      ],
+    ]) {
+      const result = await run(server.port, dir, ...args)
+      assert.equal(result.code, 2, result.stdout)
+      assert.equal(JSON.parse(result.stdout).ok, false)
+    }
+    assert.equal(Object.keys(store.load().messages).length, 3)
+    await cli(...resolve, "--attempts", "1", ...current)
+    assert.equal(store.load().messages[messageId]!.delivery_status, "rejected")
+    await cli("members", "remove", ...current, "standup", "alex", "--confirm")
+    assert.deepEqual(
+      store.load().channels.standup!.members.map((m) => m.session_id),
+      ["jo"],
+    )
     key.close()
     assert.equal((await run(server.port, dir, "agent", "list")).code, 4)
   } finally {

@@ -1,6 +1,13 @@
 /** Scriptable operator actions share the authenticated console and its project checks. */
 import { randomUUID } from "node:crypto"
-import { positiveDecimal, readCliText, requestIdIssue, validAgentRevision, validChannelIdentity } from "./input.js"
+import {
+  channelSelectionIssue,
+  positiveDecimal,
+  readCliText,
+  requestIdIssue,
+  validAgentRevision,
+  validChannelIdentity,
+} from "./input.js"
 import { parseJsonDocument } from "../core/json-document.js"
 import { consoleRequest, exitCodeForStatus } from "./console-client.js"
 
@@ -15,9 +22,9 @@ const routes = {
   "scheduler disable": ["/api/orchestrator/scheduler", ""],
   "scheduler run": ["/api/orchestrator/tasks/schedule", "task agent revision expected-agent"],
   "workspace changes": ["/api/workspace/changes", ""],
-  "message list": ["", "channel search limit before-id"],
-  "message send": ["", "channel to broadcast text file reply-to"],
-  "message resolve": ["", "id decision confirm attempts"],
+  "message list": ["", "channel search limit before-id channel-id"],
+  "message send": ["", "channel to broadcast text file reply-to channel-id expected-roster"],
+  "message resolve": ["", "id decision confirm attempts channel channel-id expected-roster"],
 } as const
 
 type Command = keyof typeof routes
@@ -42,6 +49,11 @@ export async function runOperation(argv: string[]) {
       args[key] = next
     }
   }
+  const channel_id = args["channel-id"],
+    expected_roster = args["expected-roster"]
+  const selectionError = channelSelectionIssue(channel_id, expected_roster)
+  if (selectionError) return invalid(selectionError)
+  const guard = channel_id ? { channel_id, expected_roster, expected_lifecycle: "active" } : {}
   let path: string = route
   let body: Record<string, unknown> | undefined
   switch (cmd) {
@@ -111,7 +123,12 @@ export async function runOperation(argv: string[]) {
       if (cmd === "message list") {
         const query = new URLSearchParams()
         if (args.search) query.set("search", args.search)
-        if (args.limit) query.set("limit", args.limit)
+        if (channel_id) query.set("channel_id", channel_id)
+        if (args.limit) {
+          const limit = positiveDecimal(args.limit)
+          if (!limit || limit > 500) return invalid("Use a decimal message limit from 1 to 500.")
+          query.set("limit", args.limit)
+        }
         if (args["before-id"]) query.set("before_id", args["before-id"])
         if (query.size) path += "?" + query
       } else {
@@ -124,7 +141,7 @@ export async function runOperation(argv: string[]) {
         } catch {
           return invalid("Provide a local UTF-8 message file.")
         }
-        body = { content, to: args.to, broadcast: !!args.broadcast, reply_to: args["reply-to"] }
+        body = { ...guard, content, to: args.to, broadcast: !!args.broadcast, reply_to: args["reply-to"] }
       }
       break
     }
@@ -138,13 +155,17 @@ export async function runOperation(argv: string[]) {
         return invalid(
           "Verify delivery with the host first. Provide --id <message> --decision accepted|retry|reject --confirm.",
         )
+      if (!!args.channel !== !!channel_id || (args.channel && !/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$/.test(args.channel)))
+        return invalid("Provide both --channel and --channel-id to scope a delivery decision.")
       path = "/api/deliveries/" + args.id + "/resolve"
-      if (args.attempts && !/^(0|[1-9][0-9]{0,5})$/.test(args.attempts))
-        return invalid("Use the attempt count from message list.")
+      if (!args.attempts || !/^(0|[1-9][0-9]{0,5})$/.test(args.attempts))
+        return invalid("Provide --attempts with the exact attempt count from message list.")
       body = {
         confirm: true,
         decision: args.decision,
-        ...(args.attempts ? { expected_attempts: Number(args.attempts) } : {}),
+        ...guard,
+        channel: args.channel,
+        expected_attempts: Number(args.attempts),
       }
       break
     }

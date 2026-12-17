@@ -51,3 +51,27 @@ Set each request variable to a distinct public identifier of 1–128 ASCII lette
 The review reproduced silent loss of a task filter on context writes, rounded revisions, stale handoff destinations and duplicate plans when only `operation_id` was set. An authenticated loopback fixture repeated a 16-stage multibyte workflow and verified one stored workflow, complete records and a compact receipt. No provider was launched.
 
 `test/unit/core/cli-context-scope.test.ts` adds 13 cases. They cover preflight checks with an injected transport, in-memory API and engine handoffs, and actual local console requests with a disposable project. The combined Windows run passed **109 tests with zero failures or skips** in 10.52 seconds after an isolated TypeScript build. The run also covered `context-transports`, `context-history`, `review-context`, `tasks`, `review-operator-cli`, `console-cli`, `review-board`, `scheduling-workflows` and `cli-startup`. An interim fixture expected an explicit disabled settings object before configuration. It now checks that invalid input leaves storage unchanged and the public scheduler status remains disabled.
+
+## Session inspection and message decisions
+
+`session list --json` returns live and saved summaries. `session get <name> --json` returns the current routing members, native IDs when available, host surfaces, stale flags and limits. It omits role instructions and message bodies. `data.members[].member_id` is the routing key. A native identity is evidence for review only. Redacted identifiers have a null value. An archive has a null roster revision.
+
+Read the current channel before issuing a guarded command. Set the variables below from that review. The session queries work on the local state store. Message and member operations require the authenticated loopback console for the same project.
+
+```sh
+opencomms session get work --project . --json
+opencomms message list --channel work --channel-id "$CHANNEL_ID" --limit 30 --project . --json
+opencomms message send --channel work --channel-id "$CHANNEL_ID" --expected-roster "$ROSTER" --to "$MEMBER" --text "Please review the patch." --project . --json
+```
+
+The roster revision includes original joins, role settings and stale status. After a rejection, inspect the roster again. Do not automatically substitute new values. Use `--before-id` for older messages, including broadcasts with equal timestamps.
+
+An uncertain handover requires inspecting the original host. A retry can duplicate work. Only record `accepted` once the host has confirmed receipt. Use `reject` to close the handover without replay. Use `retry` only if the original host did not receive the message and `retry_blocker` is null. Copy the exact count from `attempts`. Scripts can supply both channel selectors and the reviewed roster.
+
+```sh
+opencomms message resolve --id "$MESSAGE" --attempts "$COUNT" --channel work --channel-id "$CHANNEL_ID" --expected-roster "$ROSTER" --decision "$OUTCOME" --confirm --project . --json
+```
+
+The same optional identity pair is available for `session pause`, `session unpause`, `session save`, `session delete` and `members remove`. A guarded delete defaults to the active channel. An archive must be selected by its archive ID with `--channel-id <archive-id> --lifecycle saved` for guarded removal. A guarded resume uses `--channel-id <archive-id>` and creates a new channel. All deletions and member removals still require `--confirm`.
+
+The original CLI failed four of five checks with the new tests. The updated Windows build passed 179/179 cases, then 404/404 with scheduler and release changes. These tests exercised real CLI processes, a temporary local console and synthetic members.

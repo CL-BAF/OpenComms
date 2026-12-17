@@ -20,6 +20,17 @@ export function validChannelIdentity(value: unknown): boolean {
   return safeKey(value) && value.length <= 200 && value === value.trim()
 }
 
+/** Accept only a matched channel and roster pair for a guarded write. */
+export function channelSelectionIssue(channelId?: string, roster?: string, lifecycle?: string): string | undefined {
+  if (channelId !== undefined && !validChannelIdentity(channelId))
+    return "Use the exact channel identity for --channel-id."
+  if (roster !== undefined && (!channelId || !/^[a-f0-9]{64}$/.test(roster)))
+    return "Use --channel-id with the roster_revision from session get --json for --expected-roster."
+  if (lifecycle !== undefined && (!channelId || !["active", "saved"].includes(lifecycle)))
+    return "Use --lifecycle active or saved together with --channel-id."
+  if (roster && lifecycle === "saved") return "A saved archive has no live roster revision."
+}
+
 /** The HTTP receipt and the durable task operation must identify the same write.
  * Never interpolate a rejected identifier into an operator diagnostic. */
 export function requestIdIssue(...values: unknown[]): string | undefined {

@@ -188,6 +188,7 @@ export function channelOperations(store: StateStore, archives: ArchiveStore, orc
         data: {
           channel: key,
           channel_id: live?.id ?? saved?.channel_id,
+          roster_revision: live ? rosterRevision(live) : null,
           total: filtered.length,
           next_before_id: messages.length && end > messages.length ? messages.at(-1)!.message_id : null,
           messages: messages.reverse(),

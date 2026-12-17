@@ -12,13 +12,13 @@ interface Options {
 
 const sessionOptions: Record<string, Options> = {
   list: {},
-  get: { arguments: 1 },
-  create: { arguments: 1, minArguments: 0, values: "channel name max-members max-hops rate-limit", switches: "json" },
-  save: { arguments: 1, values: "summary" },
-  delete: { arguments: 1, switches: "confirm" },
-  resume: { arguments: 1, values: "as" },
-  pause: { arguments: 1 },
-  unpause: { arguments: 1 },
+  get: { arguments: 1, values: "channel-id" },
+  create: { arguments: 1, minArguments: 0, values: "channel name max-members max-hops rate-limit" },
+  save: { arguments: 1, values: "summary channel-id expected-roster" },
+  delete: { arguments: 1, values: "channel-id expected-roster lifecycle", switches: "confirm" },
+  resume: { arguments: 1, values: "as channel-id" },
+  pause: { arguments: 1, values: "channel-id expected-roster" },
+  unpause: { arguments: 1, values: "channel-id expected-roster" },
 }
 const agentOptions: Record<string, Options> = {
   list: {},
@@ -85,11 +85,12 @@ export function projectArguments(original: string[]): string[] {
   return argv
 }
 
+const removeOptions = { arguments: 2, switches: "json confirm", values: "channel-id expected-roster" }
+
 const wordSet = (list?: string) => new Set((list ?? "").split(" ").filter(Boolean))
 /** Use the same option schema for dispatch as for validation. A value such
  * as a blocker, reason or path can be indistinguishable from a task ID. */
-export function taskPositionals(action: string, tokens: string[]): string[] {
-  const options = Object.hasOwn(taskOptions, action) ? taskOptions[action] : undefined
+function positionals(options: Options | undefined, tokens: string[]): string[] {
   const values = wordSet("project " + (options?.values ?? "") + " " + (options?.repeated ?? ""))
   const positional: string[] = []
   for (let i = 0; i < tokens.length; i++) {
@@ -98,6 +99,18 @@ export function taskPositionals(action: string, tokens: string[]): string[] {
     else if (values.has(token.slice(2))) i++
   }
   return positional
+}
+
+export function taskPositionals(action: string, tokens: string[]) {
+  return positionals(Object.hasOwn(taskOptions, action) ? taskOptions[action] : undefined, tokens)
+}
+
+export function sessionPositionals(action: string, tokens: string[]) {
+  return positionals(Object.hasOwn(sessionOptions, action) ? sessionOptions[action] : undefined, tokens)
+}
+
+export function removalPositionals(tokens: string[]) {
+  return positionals(removeOptions, tokens)
 }
 
 export function invalidArguments(argv: string[]): string | undefined {
@@ -119,11 +132,11 @@ export function invalidArguments(argv: string[]): string | undefined {
   let options: Options | undefined = Object.hasOwn(baseOptions, command) ? baseOptions[command] : undefined
   if (command === "session" || command === "task" || command === "agent") {
     const table = command === "session" ? sessionOptions : command === "task" ? taskOptions : agentOptions
-    const action = command === "session" && (!sub || sub === "--project") ? "list" : sub
+    const action = command === "session" && (!sub || sub === "--project" || sub === "--json") ? "list" : sub
     if (!Object.hasOwn(table, action)) return "Choose a supported " + command + " operation. See opencomms help."
     offset = sub === action ? 2 : 1
     options = table[action]!
-    if (command !== "session") options = { ...options, switches: "json " + (options.switches ?? "") }
+    options = { ...options, switches: "json " + (options.switches ?? "") }
     if (
       command === "session" &&
       action === "create" &&
@@ -133,7 +146,7 @@ export function invalidArguments(argv: string[]): string | undefined {
   }
   if (command === "members" && sub === "remove") {
     offset = 2
-    options = { arguments: 2, switches: "json confirm" }
+    options = removeOptions
   }
   if (!options) return
   const switches = wordSet(options.switches),
