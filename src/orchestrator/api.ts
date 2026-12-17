@@ -7,6 +7,7 @@
 import { randomBytes, createHash, createPublicKey } from "node:crypto"
 import { removeMember, handoverRecipient } from "../core/engine.js"
 import type { State } from "../core/types.js"
+import { withdrawnReason } from "../core/task-receipts.js"
 import {
   newAgentId,
   newNodeId,
@@ -37,11 +38,13 @@ import { appendContext, browseContext, memberTaskAccess, type ContextScope } fro
 import { createAcpRuntime } from "./runtimes/acp.js"
 import { createManagedWorktree } from "./worktrees.js"
 import { taskActivity, taskBoardPage } from "./task-board.js"
+import { dispatchRecovery, reconcileDispatch } from "./dispatch-recovery.js"
 import { handoffRecovery, reconcileTask } from "./task-recovery.js"
 import { managedCapabilities, requiredCapabilityIssue } from "./managed-capabilities.js"
 import { NodeCertificateAuthority, fingerprintForPublicKeyPem } from "./node-ca.js"
 import {
   taskViews,
+  publicTask,
   journalTasks,
   taskRecipient,
   hasDeliveryDecision,
@@ -117,7 +120,6 @@ const stopped = (): ApiResult => ({
 })
 const unsupported = (message: string): ApiResult => ({ ...fail(message), code: "unsupported" })
 
-const withdrawnReason = "Assignment withdrawn when the task closed."
 function revokePending(engine: TaskEngineSnapshot, recipient: string, messageId: string | null): boolean {
   if (!messageId) return false
   const message = engine.messages[messageId]
@@ -1679,7 +1681,13 @@ export class OrchestratorApi {
       if (state.tasks?.some((t) => t.reassignments?.some((r) => r.request_id === requestId)))
         return fail("request_id was already used for a task handoff; use a distinct assignment operation id.")
       const channelState = this.deps.loadChannelEngineState()
-      const previous = journalTasks(state, channelState).find((t) => t.request_id === requestId)
+      const previous = taskViews(
+        state.tasks ?? [],
+        channelState.messages,
+        state.agents,
+        state.local_node_id,
+        channelState,
+      ).find((t) => t.request_id === requestId)
       if (previous) {
         if (!sameAssignment(previous)) return fail("request_id was already used for a different assignment.")
         if (previous.dispatch_state === "dispatching")
@@ -1744,7 +1752,12 @@ export class OrchestratorApi {
       fresh.tasks = journalTasks(fresh, channelState)
       if (requestId !== null && fresh.tasks.some((t) => t.reassignments?.some((r) => r.request_id === requestId)))
         return fail("request_id was already used for a task handoff; use a distinct assignment operation id.")
-      const previous = requestId === null ? undefined : fresh.tasks.find((t) => t.request_id === requestId)
+      const previous =
+        requestId === null
+          ? undefined
+          : taskViews(fresh.tasks, channelState.messages, fresh.agents, fresh.local_node_id, channelState).find(
+              (t) => t.request_id === requestId,
+            )
       if (previous) {
         if (!sameAssignment(previous)) return fail("request_id was already used for a different assignment.")
         if (previous.dispatch_state === "dispatching")
@@ -1827,7 +1840,7 @@ export class OrchestratorApi {
         task_id: taskRecord.task_id,
         agent_id: currentAgent.id,
         channel,
-        task: fresh.tasks.find((t) => t.task_id === taskRecord.task_id),
+        task: publicTask(taskRecord),
         ownership_conflicts: conflicts,
       })
     })
@@ -1850,23 +1863,31 @@ export class OrchestratorApi {
   private taskSnapshot() {
     const state = this.deps.loadOrchestrator()
     const engineState = this.deps.loadChannelEngineState()
-    const constraints = indexTaskConstraints(state.tasks ?? [])
-    const tasks = taskViews(
-      state.tasks ?? [],
-      engineState.messages,
-      state.agents,
-      state.local_node_id,
-      engineState,
-    ).map((t) => ({
+    const retiredWithdrawals = new Set(
+      (state.tasks ?? [])
+        .filter(
+          (t) =>
+            t.message_id &&
+            !engineState.messages[t.message_id] &&
+            t.assignment_digest &&
+            engineState.task_delivery_receipts?.[t.assignment_digest] === "withdrawn",
+        )
+        .map((t) => t.task_id),
+    )
+    const views = taskViews(state.tasks ?? [], engineState.messages, state.agents, state.local_node_id, engineState)
+    const constraints = indexTaskConstraints(views)
+    const tasks = views.map((t) => ({
       ...t,
       assignment_withdrawn:
-        !!t.message_id &&
-        engineState.messages[t.message_id]?.delivery_status === "rejected" &&
-        engineState.messages[t.message_id]?.delivery_error === withdrawnReason,
+        retiredWithdrawals.has(t.task_id) ||
+        (t.delivery_state === "failed" &&
+          !!t.message_id &&
+          engineState.messages[t.message_id]?.delivery_status === "rejected" &&
+          engineState.messages[t.message_id]?.delivery_error === withdrawnReason),
       // Backward compatible delivery alias; clients must label it Delivery.
       status: t.delivery_state === "acknowledged" ? "acked" : t.delivery_state,
-      dependency_blockers: dependencyBlockers(t, state.tasks ?? [], constraints),
-      ownership_conflicts: ownershipConflicts(t.ownership, state.tasks ?? [], t.task_id, constraints),
+      dependency_blockers: dependencyBlockers(t, views, constraints),
+      ownership_conflicts: ownershipConflicts(t.ownership, views, t.task_id, constraints),
     }))
     return { state, engineState, tasks }
   }
@@ -1908,10 +1929,17 @@ export class OrchestratorApi {
       engineState,
       state.tasks.find((t) => t.task_id === taskId),
     )
-    if (!detail) return pass("ok", { task, messages: related, recovery })
+    const dispatch_recovery = dispatchRecovery(
+      this.deps.projectDir,
+      state,
+      engineState,
+      state.tasks.find((t) => t.task_id === taskId),
+    )
+    if (!detail) return pass("ok", { task, messages: related, recovery, dispatch_recovery })
     const history = taskActivity(task, state.events)
     const dispatching =
       !!recovery ||
+      !!dispatch_recovery ||
       task.dispatch_state === "dispatching" ||
       task.reassignments?.some((r) => r.dispatch_state === "dispatching")
     const uncertain = uncertainDelivery(task, engineState)
@@ -1947,6 +1975,7 @@ export class OrchestratorApi {
     return pass("ok", {
       task,
       recovery,
+      dispatch_recovery,
       ...history,
       active_count: tasks.filter((t) => !["verified_complete", "failed", "cancelled"].includes(t.execution_state))
         .length,
@@ -1964,7 +1993,7 @@ export class OrchestratorApi {
       return {
         ok: false,
         code: "permission_denied",
-        message: "Only the local operator may explicitly confirm handoff recovery.",
+        message: "Only the local operator may explicitly confirm task recovery.",
       }
     if (containsCredential(body, this.deps.servePassword()))
       return fail("Remove coordinator credentials before requesting task recovery.")
@@ -1974,25 +2003,20 @@ export class OrchestratorApi {
         const state = this.deps.loadOrchestrator()
         if (containsCredential(body, state.trust.owner_confirm_token))
           return fail("Remove owner credentials before requesting task recovery.")
-        return reconcileTask(
-          this.deps.projectDir,
-          state,
-          this.deps.loadChannelEngineState(),
-          taskId,
-          body,
-          (updated) => {
-            writing = true
-            this.deps.saveOrchestrator(updated)
-          },
-        )
+        const reconcile = Object.hasOwn(body, "dispatch_id") ? reconcileDispatch : reconcileTask
+        return reconcile(this.deps.projectDir, state, this.deps.loadChannelEngineState(), taskId, body, (updated) => {
+          writing = true
+          this.deps.saveOrchestrator(updated)
+        })
       })
     } catch {
       return writing
         ? {
             ok: false,
             code: "outcome_uncertain",
-            message:
-              "Handoff recovery write is uncertain. Inspect the same task and handoff receipt before retrying the identical decision.",
+            message: Object.hasOwn(body, "dispatch_id")
+              ? "Assignment recovery write is uncertain. Inspect the task and dispatch receipt before retrying the identical decision."
+              : "Handoff recovery write is uncertain. Inspect the same task and handoff receipt before retrying the identical decision.",
           }
         : {
             ok: false,
@@ -2019,6 +2043,8 @@ export class OrchestratorApi {
         )
       const task = state.tasks.find((t) => t.task_id === taskId)
       if (!task) return fail(`Unknown task "${taskId}".`)
+      if (task.dispatch_checkpoint)
+        return fail("Inspect and resolve the pending initial assignment before updating execution.")
       if (task.reassignments?.some((r) => r.dispatch_state === "dispatching"))
         return fail("Task handoff outcome is uncertain; inspect its delivery before updating execution.")
       if (this.halted(state) && ["assigned", "running"].includes(String(body["state"]))) return stopped()
@@ -2057,7 +2083,7 @@ export class OrchestratorApi {
         if (task.acknowledged_at === null) task.delivery_state = "failed"
       }
       this.deps.saveOrchestrator(state)
-      return pass(`Task ${taskId} is ${task.execution_state}.`, { task })
+      return pass(`Task ${taskId} is ${task.execution_state}.`, { task: publicTask(task) })
     })
     if (result.ok) this.deps.feed.emit({ type: "task_execution_changed", message: result.message, task_id: taskId })
     return result

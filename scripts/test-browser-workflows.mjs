@@ -1104,6 +1104,124 @@ async function planningBoardWorkflow(page, store, orchestrator, channel, prefix,
   assert.equal(orchestrator.load().scheduler.enabled, false)
 }
 
+/** Interrupt the first assignment at reservation, staging and publication.
+ * Every run uses an isolated project and the same operator UI as handoffs. */
+async function dispatchRecoveryWorkflow(page, store, orchestrator, channel, source, prefix) {
+  const api = server.bridgeDeps().api
+  const modal = page.locator("#modalForm")
+  const review = page.locator("#dispatchRecover")
+  for (const phase of ["reserved", "staged", "published"]) {
+    const published = phase === "published"
+    const request = prefix + "-dispatch-" + phase
+    const fault = new OrchestratorApi({
+      ...api.deps,
+      engineSend(...args) {
+        if (phase === "reserved") throw new Error("Fixture interruption before assigning a message ID")
+        return api.deps.engineSend(...args)
+      },
+      saveChannelEngineState(state) {
+        if (published) api.deps.saveChannelEngineState(state)
+        throw new Error("Fixture interruption at queue publication")
+      },
+    })
+    const interrupted = await fault.assignTask({
+      agent_id: source.id,
+      request_id: request,
+      task: {
+        title: "Interrupted assignment · " + phase,
+        body: "Check the original queue and receiving host.",
+        channel,
+      },
+    })
+    assert.equal(interrupted.ok, false)
+    const state = () => orchestrator.load().tasks.find((t) => t.request_id === request)
+    const staged = state()
+    assert.ok(staged?.dispatch_checkpoint, interrupted.message)
+    assert.equal(staged.message_id === null, phase === "reserved")
+    const task = staged.task_id
+    const before = store.load()
+    const dispatch = staged.dispatch_checkpoint.dispatch_id
+    const decision = published ? "confirm_queued" : "cancel_unpublished"
+    const preview = api.getTask(task, true).data.dispatch_recovery
+    assert.equal(preview[decision].allowed, true, preview[decision].reason)
+    await page.locator("#taskBack").click()
+    await page.locator('[data-task-detail="' + task + '"]').click()
+    await review.waitFor()
+    assert.equal(await page.locator("#taskUpdate,#taskReassign,#taskRecover").count(), 0)
+    if (published) assert.match(await page.locator("#view").innerText(), /awaiting operator confirmation/i)
+    await review.click()
+    const confirmation = modal.locator("#reviewDispatchRecovery")
+    const label = published ? "Confirm queued assignment" : "Cancel unpublished assignment"
+    const confirm = modal.getByRole("button", { name: label, exact: true })
+    assert.equal(await confirmation.isChecked(), false)
+    const details = await modal.innerText()
+    for (const text of [source.id, task, dispatch, staged.channel_id, staged.message_id ?? "No message ID recorded"])
+      assert.ok(details.includes(text), "Missing inspected dispatch detail")
+    assert.ok(!details.includes(staged.dispatch_checkpoint.staged_digest))
+    if (!published) assert.match(details, /Dependent tasks stay blocked/)
+    await confirm.click()
+    assert.ok(await modal.isVisible())
+    await page.locator("#modalCancel").click()
+    assert.deepEqual(state(), staged)
+    if (phase === "reserved") {
+      // The preview becomes unsafe while the dialog is open, even when the
+      // original task revision and dispatch ID have not changed.
+      await review.click()
+      await confirmation.check()
+      const role = orchestrator.load().agents.find((a) => a.id === source.id).role
+      const setRole = (value) =>
+        orchestrator.update((s) => {
+          s.agents.find((a) => a.id === source.id).role = value
+        })
+      await setRole("Disconnected fixture")
+      try {
+        await confirm.click()
+        await modal.getByText(/Assignment details changed/).waitFor()
+        assert.ok(await confirm.isDisabled())
+        await page.locator("#modalCancel").click()
+        await page.locator("#refreshBtn").click()
+        await review.waitFor({ state: "detached" })
+        const held = api.getTask(task, true).data.dispatch_recovery
+        for (const gate of [held.confirm_queued, held.cancel_unpublished]) {
+          assert.equal(gate.allowed, false)
+          assert.ok((await page.locator(".task-recovery").innerText()).includes(gate.reason))
+        }
+        assert.equal(await review.count(), 0)
+        assert.deepEqual(state(), staged)
+      } finally {
+        await setRole(role)
+      }
+      await page.locator("#refreshBtn").click()
+    }
+    await review.click()
+    if (phase === "staged") {
+      await page.setViewportSize({ width: 375, height: 800 })
+      await noPageOverflow(page, "initial assignment on mobile")
+      await page.screenshot({ path: ".verification/" + prefix + "-dispatch-mobile.png" })
+      await page.setViewportSize({ width: 1400, height: 900 })
+    } else if (published) await page.screenshot({ path: ".verification/" + prefix + "-dispatch.png" })
+    await confirmation.check()
+    await confirm.click()
+    await modal.waitFor({ state: "detached" })
+    await page
+      .getByText(published ? "Queued assignment confirmed" : "Unpublished assignment cancelled", { exact: true })
+      .waitFor()
+    assert.equal(await review.count(), 0)
+    const resolved = state()
+    assert.equal(resolved.dispatch_resolution.dispatch_id, dispatch)
+    assert.equal(resolved.dispatch_resolution.decision, decision)
+    assert.equal(resolved.dispatch_state, published ? "sent" : "failed")
+    assert.equal(resolved.execution_state, published ? "assigned" : "cancelled")
+    assert.equal(resolved.revision, staged.revision + 1)
+    assert.deepEqual(store.load(), before)
+    assert.equal(
+      orchestrator.load().events.filter((e) => e.type === "task_dispatch_recovered" && e.task_id === task).length,
+      1,
+    )
+    if (published) await transitionTask(page, "cancelled", (form) => form.locator("#operatorDecision").check())
+  }
+}
+
 /** Stop on either side of the real queue write. Neither the failed handoff
  * nor the recovery uses a provider process or changes a user-owned project. */
 async function recoveryWorkflow(page, store, orchestrator, channel, second, source, target, prefix) {
@@ -1185,6 +1303,7 @@ async function recoveryWorkflow(page, store, orchestrator, channel, second, sour
     )
     await transitionTask(page, "cancelled", (form) => form.locator("#operatorDecision").check())
   }
+  await dispatchRecoveryWorkflow(page, store, orchestrator, channel, source, prefix)
 }
 
 async function handoffWorkflow(page, store, orchestrator, channel, prefix, fixture, completed) {
@@ -1248,6 +1367,8 @@ async function handoffWorkflow(page, store, orchestrator, channel, prefix, fixtu
       })),
     ],
   }
+  // This synthetic copy has no message and cannot retain the original envelope's digest.
+  delete data.assignment_digest
   assert.ok(Buffer.byteLength(JSON.stringify(data)) > 4000000)
   await orchestrator.update((s) => {
     s.tasks.push(data)

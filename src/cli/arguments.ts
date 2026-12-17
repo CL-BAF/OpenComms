@@ -43,7 +43,7 @@ const taskOptions: Record<string, Options> = {
   recover: {
     arguments: 1,
     minArguments: 0,
-    values: "id revision handoff-request decision",
+    values: "id revision handoff-request dispatch-id decision",
     switches: "confirm",
   },
   reassign: {

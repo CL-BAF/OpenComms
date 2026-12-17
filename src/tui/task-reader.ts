@@ -1,5 +1,6 @@
 /** A frozen detail view stays usable for large reports. Lay out only the selected
  * item. References and peer content are inert text, including in history. */
+import { dispatchView } from "../gui/dispatch-view.js"
 import { handoffView } from "../gui/handoff-view.js"
 import { cleanDisplayLine } from "../core/display.js"
 import type { Fields } from "./backend.js"
@@ -48,6 +49,12 @@ function records(detail: Fields) {
       "Execution · " + text(t.execution_state) + " · delivery " + text(t.delivery_state),
       ...(t.blocker ? ["Blocker · " + text(t.blocker)] : []),
       ...feedback(t.review),
+      ...(t.dispatch_resolution
+        ? [
+            "Initial assignment decision · " + text(object(t.dispatch_resolution).decision),
+            "Dispatch ID · " + text(object(t.dispatch_resolution).dispatch_id),
+          ]
+        : []),
       ...(t.history_omitted ? ["Earlier transitions omitted · " + text(t.history_omitted)] : []),
       ...(detail.omitted_messages ? ["Earlier messages omitted · " + text(detail.omitted_messages)] : []),
       ...(detail.omitted_events ? ["Earlier events omitted · " + text(detail.omitted_events)] : []),
@@ -58,11 +65,11 @@ function records(detail: Fields) {
       text(t.body),
     ],
   ])
-  const recovery = handoffView(detail, cleanDisplayLine)
+  const recovery = dispatchView(detail, cleanDisplayLine) ?? handoffView(detail, cleanDisplayLine)
   if (recovery)
     add("Recovery", [
       () => [
-        "Interrupted handoff",
+        detail.dispatch_recovery ? "Interrupted initial assignment" : "Interrupted handoff",
         ...recovery.fields.map((f) => f.label + " · " + f.value),
         recovery.reason,
         recovery.warning,

@@ -74,6 +74,15 @@ function priorProof(entry) {
 }
 function taskHistory(t, data) {
   const records = []
+  const resolution = t.dispatch_resolution
+  if (resolution && ["cancel_unpublished", "confirm_queued"].includes(resolution.decision))
+    records.push({
+      at: resolution.at,
+      label:
+        resolution.decision === "confirm_queued" ? "Queued assignment confirmed" : "Unpublished assignment cancelled",
+      by: "Operator · revision " + resolution.revision,
+      copy: "Initial dispatch " + cleanDisplayLine(resolution.dispatch_id),
+    })
   for (const r of t.history || [])
     records.push({
       at: r.at,
@@ -106,6 +115,7 @@ function taskHistory(t, data) {
   }
   for (const e of data.events || []) {
     if (
+      (e.type === "task_dispatch_recovered" && resolution && Math.abs(e.at - resolution.at) < 1000) ||
       (e.type === "task_handoff_recovered" &&
         t.reassignments?.some((r) => r.resolution && Math.abs(e.at - r.resolution.at) < 1000)) ||
       (e.type === "task_execution_changed" && t.history?.some((r) => Math.abs(e.at - r.at) < 1000)) ||
@@ -305,13 +315,14 @@ async function openTaskDetail(id) {
   const data = result.data,
     t = data.task
   if (Number.isInteger(data.active_count)) updateCounter("tasks", data.active_count)
-  const recovery = handoffView(data, cleanDisplayLine)
+  const dispatch = dispatchView(data, cleanDisplayLine)
+  const recovery = dispatch ? null : handoffView(data, cleanDisplayLine)
   const controls =
     '<button type="button" id="taskContext">' +
     icon("context") +
     "Context</button>" +
-    (data.handoff && allowed("task_reassign") ? '<button id="taskReassign">Reassign</button>' : "") +
-    (data.transitions?.length
+    (!dispatch && data.handoff && allowed("task_reassign") ? '<button id="taskReassign">Reassign</button>' : "") +
+    (!dispatch && data.transitions?.length
       ? '<button id="taskUpdate" class="primary">' + icon("check") + "Update task</button>"
       : "")
   const links = (ids) => ids.map((value) => taskRef(value)).join(" ")
@@ -326,7 +337,7 @@ async function openTaskDetail(id) {
     '</h2><div class="execution-line"><span data-execution="' +
     esc(t.execution_state) +
     '">' +
-    esc(taskStateLabel(t)) +
+    esc(dispatch ? dispatchStatus(t) : taskStateLabel(t)) +
     "</span>" +
     (data.assignment_withdrawn
       ? "<span>Queued message withdrawn on close</span>"
@@ -334,9 +345,12 @@ async function openTaskDetail(id) {
     '</div></div><div class="detail-actions">' +
     controls +
     "</div></div>" +
+    dispatchAlert(dispatch) +
     taskRecoveryAlert(recovery) +
-    (!recovery && t.blocker ? '<div class="notice warning">' + icon("warn") + esc(t.blocker) + "</div>" : "")
-  if (!recovery && !terminalTask(t) && !data.transitions?.length)
+    (!recovery && !dispatch && t.blocker
+      ? '<div class="notice warning">' + icon("warn") + esc(t.blocker) + "</div>"
+      : "")
+  if (!dispatch && !recovery && !terminalTask(t) && !data.transitions?.length)
     h +=
       '<div class="notice warning">Execution controls are unavailable. Check delivery, dependencies and project coordination before updating.</div>'
   h +=
@@ -371,7 +385,7 @@ async function openTaskDetail(id) {
         "</button>"
       : '<span class="secondary">Unassigned</span>') +
     kv("Recipient member", t.recipient_session_id || "Not assigned") +
-    kv("Dispatch", words(t.dispatch_state)) +
+    kv("Dispatch", dispatch ? dispatchStatus(t) : words(t.dispatch_state)) +
     kv("Acknowledged", t.acknowledged_at ? stamp(t.acknowledged_at) : "Unconfirmed") +
     kv("Advisory ownership", t.ownership.join(", ") || "No paths recorded") +
     "</div>" +
@@ -416,6 +430,7 @@ async function openTaskDetail(id) {
   $("#taskContext").onclick = () => openTaskContext(id)
   if ($("#taskReassign")) $("#taskReassign").onclick = () => openTaskReassign(t)
   if ($("#taskRecover")) $("#taskRecover").onclick = () => recoverHandoff(recovery)
+  if ($("#dispatchRecover")) $("#dispatchRecover").onclick = () => recoverDispatch(dispatch, token)
   if ($("#taskOwner")) $("#taskOwner").onclick = () => visitAgent(t.agent_id)
   bindAll("[data-copy-ref]", (el) => copyText(el.previousElementSibling.textContent, "Reference copied"))
   $("#taskGraph").onclick = () => {

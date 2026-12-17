@@ -33,6 +33,18 @@ export function rememberRevision<T extends object>(state: T, file: string, value
   return state
 }
 
+/** Bound to the exact physical document version, not just equivalent JSON.
+ * Only snapshots returned by this store can prove that no intervening
+ * queue publication or restore took place. Do not export file paths. */
+export function revisionWitness(state: object): string | null {
+  const rev = revisions.get(state)
+  return rev?.value
+    ? createHash("sha256")
+        .update(JSON.stringify([rev.file, rev.value]))
+        .digest("hex")
+    : null
+}
+
 function parse<T>(raw: Buffer, validate: (value: unknown) => Validation<T>): Validation<T> {
   try {
     return validate(JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(raw)))

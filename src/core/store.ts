@@ -14,6 +14,7 @@ import {
   writePrivateFile,
 } from "./atomic-file.js"
 import { loadDocument, saveDocument, restoreDocument, rememberRevision, projectBinding } from "./document.js"
+import { validAssignmentReceipts } from "./task-receipts.js"
 import { safeKey } from "./identity.js"
 import { assertLease, withProjectLockSync, withProjectLock, processIsGone } from "./project-lock.js"
 export { LOCK_TIMEOUT_MS, LOCK_STALE_MS } from "./project-lock.js"
@@ -225,6 +226,11 @@ export function validateState(
   const messages = parsed["messages"]
   const queues = parsed["queues"]
   const deliveredTo = parsed["delivered_to"]
+  if (
+    parsed.task_delivery_receipts !== undefined &&
+    (opts.legacy || !validAssignmentReceipts(parsed.task_delivery_receipts))
+  )
+    return { ok: false, reason: "invalid retired task delivery receipts" }
   const errors = parsed["errors"]
   if (!isRecord(channels)) return { ok: false, reason: "channels is not an object" }
   const ids = new Set<string>()
@@ -291,6 +297,7 @@ export function isEmptyOperatorState(state: State): boolean {
     !state.coordination_epoch &&
     Object.keys(state.messages).length === 0 &&
     Object.values(state.queues).every((queue) => queue.length === 0) &&
+    !Object.keys(state.task_delivery_receipts ?? {}).length &&
     Object.values(state.delivered_to).every((recipients) => recipients.length === 0) &&
     Object.values(state.channels).every(
       (channel) => channel.lifecycle === "active" && !channel.paused && channel.members.length === 0,

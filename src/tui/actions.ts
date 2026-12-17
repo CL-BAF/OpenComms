@@ -1,5 +1,6 @@
 /** Declarative operator forms. There is no shell or free-form bridge dispatch in the palette. */
 import { dispatchAvailability } from "../gui/contracts.js"
+import { dispatchView } from "../gui/dispatch-view.js"
 import { handoffView } from "../gui/handoff-view.js"
 import { cleanDisplayLine } from "../core/display.js"
 import type { BridgeCommand } from "../orchestrator/bridge.js"
@@ -428,7 +429,7 @@ function taskActions(scope: Scope, channel?: Field): Action[] {
   const task = object(scope.detail.task)
   if (!task.task_id || task.task_id !== scope.row?.value.task_id) return actions
   actions.unshift({ title: "Inspect task records", key: "i", local: "inspect" })
-  const preview = handoffView(scope.detail, cleanDisplayLine)
+  const preview = dispatchView(scope.detail, cleanDisplayLine) ?? handoffView(scope.detail, cleanDisplayLine)
   if (preview?.choice) {
     const { label, ...target } = preview.choice
     actions.push({

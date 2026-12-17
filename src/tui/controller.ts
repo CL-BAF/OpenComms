@@ -30,6 +30,7 @@ import { clean } from "./text.js"
 import { permissionView } from "../gui/permission-view.js"
 import { readTask } from "./task-pages.js"
 import { TaskReader } from "./task-reader.js"
+import { matchesDispatchReceipt } from "../gui/dispatch-view.js"
 import { matchesDeliveryReceipt, unresolved } from "./recovery.js"
 
 export type Modal =
@@ -558,6 +559,19 @@ export class TuiController {
       this.prefs = this.readSettings()
       await this.go("Overview")
     } else await this.refresh()
+    if (
+      action.command === "task_recover" &&
+      args.dispatch_id &&
+      response.ok &&
+      !matchesDispatchReceipt(args, object(response.data))
+    ) {
+      this.info("Assignment recovery unconfirmed", [
+        "The receipt does not match this task, dispatch, revision and decision.",
+        "Check the original host and refresh the task before acting again.",
+      ])
+      this.inform("Assignment recovery unconfirmed. Inspect the current task.", true)
+      return
+    }
     if (action.command === "delivery_resolve" && response.ok && !matchesDeliveryReceipt(args, object(response.data))) {
       this.info("Delivery outcome unconfirmed", [
         "The receipt is missing or does not match the reviewed message and decision.",

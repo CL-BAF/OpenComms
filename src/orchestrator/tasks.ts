@@ -2,6 +2,9 @@
 import { createHash, randomBytes } from "node:crypto"
 import { handoverRecipient, MAX_PROCESSED_CORRELATIONS } from "../core/engine.js"
 import { MAX_MESSAGE_CHARS, type Channel } from "../core/types.js"
+import { revisionWitness } from "../core/document.js"
+import { assignmentDigest, assignmentReply, type TaskMessage, type AssignmentReceipts } from "../core/task-receipts.js"
+export { assignmentDigest, type TaskMessage } from "../core/task-receipts.js"
 import { managedRevision } from "./runtime.js"
 import type { AgentRecord, OrchestratorState } from "./state.js"
 import { validWorkflowStage, type WorkflowStage } from "./workflows.js"
@@ -111,7 +114,27 @@ export interface TaskTransitionEntry {
 }
 export const MAX_TRANSITION_HISTORY = 64
 const HISTORY_BYTES = 12_000_000
+export type DispatchDecision = "confirm_queued" | "cancel_unpublished"
+export interface DispatchCheckpoint {
+  dispatch_id: string
+  /** Null if the engine snapshot cannot attest to a durable file version. */
+  before_revision: string | null
+  correlation_id: string | null
+  staged_digest: string
+}
+export interface DispatchResolution {
+  dispatch_id: string
+  actor_id: "operator"
+  decision: DispatchDecision
+  expected_revision: number
+  revision: number
+  at: number
+}
 export interface TaskRecord {
+  dispatch_checkpoint?: DispatchCheckpoint
+  dispatch_resolution?: DispatchResolution
+  /** Immutable assignment for matching a retired delivery receipt. */
+  assignment_digest?: string
   request_target?: TaskTarget
   /** Optional on earlier v1 journals. Handoffs have their own immutable records. */
   history?: TaskTransitionEntry[]
@@ -154,34 +177,8 @@ export interface TaskRecord {
   legacy: boolean
   reassignments?: TaskReassignment[]
 }
-export interface TaskMessage {
-  delivery_recovered?: true
-  addressed_membership?: string
-  attempts?: number
-  delivery_owner_pid?: number
-  delivery_started_at?: number
-  delivery_method?: string | null
-  delivered_at?: number | null
-  reply_to?: string | null
-  root_message_id?: string | null
-  delivery_error?: string
-  message_id: string
-  channel_id: string
-  sender_session_id: string
-  sender_endpoint?: string
-  delivery_recipient?: string
-  sender_role?: string
-  recipient_role?: string
-  operator_origin?: true
-  recipient_session_id: string
-  timestamp: number
-  message_type: string
-  content: string
-  hop_count: number
-  correlation_id: string
-  delivery_status: string
-}
 export interface TaskEngineSnapshot {
+  task_delivery_receipts?: AssignmentReceipts
   coordination_stopped?: boolean
   recovery_required?: boolean
   messages: Record<string, TaskMessage>
@@ -385,6 +382,47 @@ function validHistory(value: unknown, revision: number) {
   })
 }
 
+function validInitialDispatch(task: Record<string, unknown>) {
+  const { dispatch_checkpoint: point, dispatch_resolution: receipt, assignment_digest: digest } = task
+  if (digest !== undefined && (!isDigest(digest) || !task.message_id)) return false
+  const validId = (value: unknown) => typeof value === "string" && /^dsp_[a-f0-9]{32}$/.test(value)
+  if (point !== undefined) {
+    if (
+      receipt !== undefined ||
+      !record(point) ||
+      task.dispatch_state !== "dispatching" ||
+      task.legacy ||
+      !task.owner ||
+      !task.request_target ||
+      !task.channel_id ||
+      !task.recipient_endpoint ||
+      !validId(point.dispatch_id) ||
+      !isDigest(point.staged_digest) ||
+      !(point.before_revision === null || isDigest(point.before_revision))
+    )
+      return false
+    return task.message_id === null
+      ? !digest && point.correlation_id === null
+      : isDigest(digest) && text(point.correlation_id, 200)
+  }
+  if (receipt === undefined) return true
+  return (
+    record(receipt) &&
+    validId(receipt.dispatch_id) &&
+    receipt.actor_id === "operator" &&
+    Number.isSafeInteger(receipt.expected_revision) &&
+    Number(receipt.expected_revision) >= 1 &&
+    Number.isSafeInteger(receipt.revision) &&
+    receipt.revision === Number(receipt.expected_revision) + 1 &&
+    receipt.revision <= Number(task.revision) &&
+    Number.isFinite(receipt.at) &&
+    (receipt.decision === "confirm_queued" ||
+      (receipt.decision === "cancel_unpublished" &&
+        task.dispatch_state === "failed" &&
+        task.execution_state === "cancelled"))
+  )
+}
+
 export function validTask(value: unknown): value is TaskRecord {
   if (!record(value)) return false
   const shape =
@@ -449,7 +487,7 @@ export function validTask(value: unknown): value is TaskRecord {
           (entry) =>
             validReassignment(entry) && (!entry.resolution || entry.resolution.revision <= Number(value.revision)),
         )))
-  if (!shape) return false
+  if (!shape || !validInitialDispatch(value)) return false
   if ((value.workflow || value.dispatch_state === "planned") && !value.schedule) return false
   if (
     value.schedule &&
@@ -789,12 +827,33 @@ export function commitTaskDispatch(
   agent: AgentRecord,
   onRefused?: (message: string) => void,
 ): DispatchResult {
+  const channel = engine.channels?.[task.channel]
+  const member = taskMember(engine, agent, task.channel)
+  // Reserve a separate operation identity even before an envelope exists.
+  // This write must precede the send and bind the original owner and channel.
+  if (channel && member && task.owner === agent.id && member.session_id === task.recipient_session_id) {
+    task.channel_id = channel.id
+    task.request_target ??= { channel_id: channel.id, agent_revision: managedRevision(agent) }
+    task.recipient_endpoint = handoverRecipient(member)
+    task.dispatch_checkpoint = {
+      dispatch_id: "dsp_" + randomBytes(16).toString("hex"),
+      before_revision: revisionWitness(engine),
+      correlation_id: null,
+      staged_digest: "",
+    }
+    task.dispatch_checkpoint.staged_digest = stagedTaskDigest(task)
+  }
   deps.saveOrchestrator(state)
   try {
     const sent = dispatchTaskEnvelope(engine, task, agent, deps.engineSend)
     if (!sent.ok) {
       if (sent.uncertain) return sent
       const message = refusedDispatch(sent.message, deps, state)
+      delete task.dispatch_checkpoint
+      if (onRefused) {
+        delete task.recipient_endpoint
+        delete task.request_target
+      }
       if (onRefused) onRefused(message)
       else {
         task.dispatch_state = "failed"
@@ -812,8 +871,15 @@ export function commitTaskDispatch(
     else delete task.recipient_endpoint
     task.channel_id = sent.channel_id
     task.related_message_ids = [...new Set([...task.related_message_ids, sent.message_id])].slice(-256)
+    const staged = engine.messages[sent.message_id]!
+    task.assignment_digest = assignmentDigest(staged)
+    if (task.dispatch_checkpoint) {
+      task.dispatch_checkpoint.correlation_id = staged.correlation_id
+      task.dispatch_checkpoint.staged_digest = stagedTaskDigest(task)
+    }
     deps.saveOrchestrator(state)
     deps.saveChannelEngineState(engine)
+    delete task.dispatch_checkpoint
     task.dispatch_state = "sent"
     task.execution_state = "assigned"
     task.delivery_state = "queued"
@@ -826,34 +892,6 @@ export function commitTaskDispatch(
       message: "Task dispatch outcome is uncertain. Inspect the recorded queue before retrying.",
     }
   }
-}
-
-/** Bind immutable envelope fields independently of transport receipts.
- * Publication changes the previous status atomically with the new queue. */
-export function assignmentDigest(message: TaskMessage): string {
-  return createHash("sha256")
-    .update(
-      JSON.stringify([
-        message.message_id,
-        message.channel_id,
-        message.recipient_session_id,
-        message.delivery_recipient,
-        message.sender_session_id,
-        message.sender_role,
-        message.operator_origin,
-        message.recipient_role,
-        message.message_type,
-        message.timestamp,
-        message.correlation_id,
-        message.hop_count,
-        message.content,
-        message.reply_to,
-        message.root_message_id,
-        message.sender_endpoint,
-        message.addressed_membership,
-      ]),
-    )
-    .digest("hex")
 }
 
 /** Detect changes to the staged task and checkpoint, including retained
@@ -911,6 +949,8 @@ export function unattemptedSource(
   if (
     !source ||
     !from ||
+    !!task.dispatch_checkpoint ||
+    (task.assignment_digest && task.assignment_digest !== assignmentDigest(from)) ||
     task.delivery_state !== "queued" ||
     task.acknowledged_at !== null ||
     from.delivery_status !== "pending" ||
@@ -1028,6 +1068,7 @@ export function commitTaskHandoff(
     task.channel = handoff.to_channel
     task.channel_id = sent.channel_id
     task.message_id = sent.message_id
+    task.assignment_digest = assignmentDigest(engine.messages[sent.message_id]!)
     const endpoint = engine.messages[sent.message_id]?.delivery_recipient
     if (endpoint) task.recipient_endpoint = endpoint
     else delete task.recipient_endpoint
@@ -1132,11 +1173,106 @@ function publishedHandoff(
     : queueHasExactly(engine, message.message_id, null)
 }
 
+/** A staged ID alone cannot establish that the queue write committed.
+ * Require the exact immutable envelope and consistent current indexes.
+ * Final publication may also be proven by a compact receipt after eviction. */
+export function publishedInitial(task: TaskRecord, engine: TaskEngineSnapshot, message: TaskMessage): boolean {
+  const point = task.dispatch_checkpoint
+  if (
+    !point ||
+    point.staged_digest !== stagedTaskDigest(task) ||
+    !task.message_id ||
+    task.message_id !== message.message_id ||
+    !task.assignment_digest ||
+    assignmentDigest(message) !== task.assignment_digest ||
+    point.correlation_id !== message.correlation_id ||
+    message.recipient_session_id !== task.recipient_session_id ||
+    message.delivery_recipient !== task.recipient_endpoint ||
+    message.channel_id !== task.channel_id ||
+    !engine.delivered_to
+  )
+    return false
+  const recipients = engine.delivered_to[message.message_id]
+  if (message.delivery_status === "pending") {
+    const channel = engine.channels?.[task.channel]
+    return (
+      channel?.id === task.channel_id &&
+      channel?.lifecycle === "active" &&
+      channel.processed_correlations?.filter((id) => id === point.correlation_id).length === 1 &&
+      !hasDeliveryDecision(engine, message.message_id) &&
+      !recipients &&
+      unattemptedAssignment(message, task.task_id) &&
+      queueHasExactly(engine, message.message_id, message.recipient_session_id)
+    )
+  }
+  if (!queueHasExactly(engine, message.message_id, null)) return false
+  if (message.delivery_status === "delivered")
+    return (
+      Number.isFinite(message.delivered_at) &&
+      recipients?.length === 1 &&
+      recipients[0] === message.recipient_session_id
+    )
+  return !recipients && ["in_flight", "uncertain", "stale", "failed", "rejected"].includes(message.delivery_status)
+}
+
+/** Never infer receipt from a missing message. Verify the exact archived
+ * assignment digest and preserve the task's execution state and history. */
+function projectRetired(task: TaskRecord, engine: TaskEngineSnapshot) {
+  if (
+    !task.assignment_digest ||
+    !task.message_id ||
+    engine.messages[task.message_id] ||
+    task.dispatch_state === "failed" ||
+    task.reassignments?.some((h) => h.dispatch_state === "dispatching")
+  )
+    return
+  const outcome = engine.task_delivery_receipts?.[task.assignment_digest]
+  if (!outcome) {
+    if (task.dispatch_state === "sent" && task.delivery_state === "in_flight") task.delivery_state = "uncertain"
+    if (task.dispatch_state === "sent" && task.delivery_state === "queued") {
+      // A pre-upgrade channel may have been retired with no retained
+      // outcome. It can no longer prove a live queue or an attempt. A
+      // transfer requires explicit confirmation that prior work stopped.
+      // A missing entry on the original live channel is a different fault.
+      task.delivery_state = engine.channels?.[task.channel]?.id === task.channel_id ? "uncertain" : "unknown"
+    }
+    return
+  }
+  if (task.dispatch_state === "dispatching") {
+    if (!task.dispatch_checkpoint || task.dispatch_checkpoint.staged_digest !== stagedTaskDigest(task)) return
+    task.dispatch_state = "sent"
+    delete task.dispatch_checkpoint
+    if (task.execution_state === "ready") task.execution_state = "assigned"
+  }
+  if (typeof outcome === "object") {
+    task.acknowledged_at ??= outcome.acknowledged_at
+    task.related_message_ids = [...new Set([...task.related_message_ids, outcome.reply_id])].slice(-256)
+    task.delivery_state = "acknowledged"
+    return
+  }
+  task.delivery_state =
+    outcome === "delivered"
+      ? task.acknowledged_at === null
+        ? "delivered"
+        : "acknowledged"
+      : outcome === "stale"
+        ? "stale"
+        : "failed"
+}
+
 /** A queue snapshot can prove publication for readers. A writer must keep
  * the exact staged record, including its digest and prior ownership, until
  * the operator decision is committed. Never persist a read projection. */
 export function journalTasks(state: OrchestratorState, engine: TaskEngineSnapshot): TaskRecord[] {
   return taskViews(state.tasks ?? [], engine.messages, state.agents, state.local_node_id, engine, "journal")
+}
+
+/** A materialized task response must not publish a private journal proof. */
+export function publicTask(task: TaskRecord): TaskRecord {
+  const view = { ...task }
+  delete view.assignment_digest
+  delete view.dispatch_checkpoint
+  return view
 }
 
 /** Legacy acknowledgement carries no evidence about execution. Never mark it complete. */
@@ -1149,6 +1285,16 @@ export function taskViews(
   projection: "read" | "journal" = "read",
 ): TaskRecord[] {
   const tasks = stored.map((t) => structuredClone(t))
+  const mismatched = new Set<string>()
+  for (const task of tasks) {
+    const original = task.message_id && messages[task.message_id]
+    if (original && task.assignment_digest && task.assignment_digest !== assignmentDigest(original)) {
+      // Check by durable ID before parsing the marker. An edited envelope can
+      // also change or remove its marker. Never project it onto a different task.
+      mismatched.add(task.message_id!)
+      if (task.dispatch_state === "sent") task.delivery_state = "uncertain"
+    } else if (engine) projectRetired(task, engine)
+  }
   const byId = new Map(tasks.map((t) => [t.task_id, t]))
   const envelopes = Object.values(messages)
   const byCorrelation = new Map<string, TaskMessage[]>()
@@ -1159,6 +1305,7 @@ export function taskViews(
     byCorrelation.set(msg.correlation_id, replies)
   }
   for (const msg of envelopes) {
+    if (mismatched.has(msg.message_id)) continue
     if (msg.message_type !== "review_request" || msg.hop_count !== 0 || msg.sender_role !== "Operator") continue
     const trustedOperator = msg.sender_session_id === "operator" && msg.operator_origin === true
     const legacyOperator = localNodeId !== undefined && msg.sender_session_id === `operator-${localNodeId}`
@@ -1215,6 +1362,11 @@ export function taskViews(
     if (task.recipient_session_id !== msg.recipient_session_id || task.message_id !== msg.message_id) continue
     if (task.channel_id !== undefined && task.channel_id !== msg.channel_id) continue
     if (task.dispatch_state === "dispatching" && (!task.channel_id || !trustedOperator)) continue
+    if (task.dispatch_resolution?.decision === "cancel_unpublished") continue
+    if (task.dispatch_checkpoint) {
+      if (projection === "journal" && msg.delivery_status === "pending") continue
+      if (!engine || !publishedInitial(task, engine, msg)) continue
+    }
     if (task.recipient_endpoint && task.recipient_endpoint !== msg.delivery_recipient) continue
     const handoff = task.reassignments?.find(
       (r) => r.message_id === msg.message_id && r.dispatch_state === "dispatching",
@@ -1224,6 +1376,7 @@ export function taskViews(
     if (msg.delivery_recipient) task.recipient_endpoint = msg.delivery_recipient
     task.channel_id ??= msg.channel_id
     if (task.dispatch_state === "dispatching") {
+      delete task.dispatch_checkpoint
       task.dispatch_state = "sent"
       if (task.execution_state === "ready") task.execution_state = "assigned"
     }
@@ -1232,14 +1385,7 @@ export function taskViews(
       handoff.dispatch_state = "sent"
       task.blocker = null
     }
-    const replies = (byCorrelation.get(msg.correlation_id) ?? []).filter(
-      (m) =>
-        m.channel_id === msg.channel_id &&
-        m.sender_session_id === msg.recipient_session_id &&
-        !!msg.delivery_recipient &&
-        m.sender_endpoint === msg.delivery_recipient &&
-        m.timestamp >= msg.timestamp,
-    )
+    const replies = (byCorrelation.get(msg.correlation_id) ?? []).filter((m) => assignmentReply(msg, m))
     task.related_message_ids = [
       ...new Set([...task.related_message_ids, msg.message_id, ...replies.map((m) => m.message_id)]),
     ].slice(-256)
@@ -1261,6 +1407,11 @@ export function taskViews(
                     ? "queued"
                     : "unknown"
   }
+  if (projection === "read")
+    for (const task of tasks) {
+      delete task.dispatch_checkpoint
+      delete task.assignment_digest
+    }
   return tasks.sort(
     (a, b) => (b.assigned_at || b.schedule?.created_at || 0) - (a.assigned_at || a.schedule?.created_at || 0),
   )

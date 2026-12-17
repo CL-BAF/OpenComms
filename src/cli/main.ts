@@ -598,6 +598,7 @@ export function runCli(argv: string[]): CliResult {
           "    Use the archive ID for saved sessions. Pin deletion with --channel-id <id> --lifecycle active|saved.",
           "  opencomms linked <join|inbox|pull|send> <channel> --host <claude-code|codex> [...]  # exact bound host shell, linked --help",
           "  opencomms task <list|show|assign|transition|reassign|recover|context> [...] [--project <dir>] [--json]",
+          "  opencomms task recover <task_id> --dispatch-id <id> --revision <n> --decision <cancel_unpublished|confirm_queued> --confirm",
           "  opencomms task recover <task_id> --handoff-request <id> --revision <n> --decision <restore_previous|confirm_queued> --confirm",
           "  opencomms task plan --record-file <plan.json> [--request-id <id>]",
           "  opencomms workflow list | workflow create --record-file <workflow.json>",

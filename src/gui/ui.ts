@@ -3,6 +3,7 @@
  * Keep script source static. Untrusted project data is always fetched after startup. */
 import { gitView } from "./git-view.js"
 import { handoffView } from "./handoff-view.js"
+import { dispatchView, matchesDispatchReceipt } from "./dispatch-view.js"
 import { permissionView } from "./permission-view.js"
 import { cleanDisplayLine } from "../core/display.js"
 import { ACTION_ROUTES, resolveAction, dispatchAvailability, queueState } from "./contracts.js"
@@ -35,6 +36,7 @@ import { TIMELINE } from "./client/timeline.js"
 import { SNAPSHOT } from "./client/snapshot.js"
 import { AGENT_SETUP } from "./client/agent-setup.js"
 import { TASK_DETAIL } from "./client/task-detail.js"
+import { TASK_DISPATCH } from "./client/task-dispatch.js"
 import { TASK_EDIT } from "./client/task-edit.js"
 import { APPROVALS } from "./client/approvals.js"
 import { CONTEXT } from "./client/context.js"
@@ -102,6 +104,8 @@ const client = [
   "var permissionView=" + permissionView.toString(),
   "var gitView=" + gitView.toString(),
   "var handoffView=" + handoffView.toString(),
+  "var dispatchView=" + dispatchView.toString(),
+  "var matchesDispatchReceipt=" + matchesDispatchReceipt.toString(),
   "var cleanDisplayLine=" + cleanDisplayLine.toString(),
   "var iconPaths=" + JSON.stringify(paths) + ", drawIcon=" + drawIcon.toString(),
   "var icon=function(key){return drawIcon(key,iconPaths)}",
@@ -123,6 +127,7 @@ const client = [
   SNAPSHOT,
   AGENT_SETUP,
   TASK_DETAIL,
+  TASK_DISPATCH,
   TASK_EDIT,
   APPROVALS,
   CONTEXT,

@@ -1,3 +1,4 @@
+import { isAssignment, retireAssignments } from "./task-receipts.js"
 import { safeKey, validMemberId } from "./identity.js"
 import { boundedPage, formatUntrustedMessage, liveMessageView, UNTRUSTED_NOTE } from "./message-view.js"
 export { formatUntrustedMessage } from "./message-view.js"
@@ -339,8 +340,11 @@ function resolveRecipients(
 }
 
 const outstandingHandover = (status: DeliveryStatus) => status === "in_flight" || status === "uncertain"
+function holdsSession(m: MessageEnvelope): boolean {
+  return outstandingHandover(m.delivery_status) || (m.delivery_status === "pending" && isAssignment(m))
+}
 function hasOutstandingHandovers(state: State, channelId: string) {
-  return Object.values(state.messages).some((m) => m.channel_id === channelId && outstandingHandover(m.delivery_status))
+  return Object.values(state.messages).some((m) => m.channel_id === channelId && holdsSession(m))
 }
 const protectedStatus = (status: DeliveryStatus) => status === "pending" || outstandingHandover(status)
 
@@ -372,6 +376,7 @@ function retentionForSend(state: State, count: number): string[] | null {
 }
 
 function evictHistory(state: State, removable: string[]): void {
+  retireAssignments(state, removable)
   for (const id of removable) {
     delete state.messages[id]
     delete state.delivered_to[id]
@@ -845,8 +850,19 @@ export function removeMember(state: State, channel: Channel, sessionId: string):
       message.recipient_session_id === sessionId &&
       message.channel_id === channel.id &&
       outstandingHandover(message.delivery_status)
-    )
-      delete message.delivery_recipient
+    ) {
+      if (isAssignment(message) && message.delivery_recipient) {
+        // Preserve the immutable assignment identity for the operator's
+        // eventual decision. The retired route can never receive a retry.
+        markDeliveryUncertain(
+          state,
+          sessionId,
+          [message.message_id],
+          "Member removed during assignment delivery. Check the original host.",
+        )
+        message.delivery_retired = true
+      } else delete message.delivery_recipient
+    }
   }
 
   const remaining = (state.queues[sessionId] ?? []).filter((id) => {
@@ -1721,6 +1737,10 @@ export function buildSessionArchive(
     if (!member) return fail(`This session (${input.session_id}) is not a member of "${channel.name}".`)
   }
   const channelMessages = Object.values(state.messages).filter((m) => m.channel_id === channel.id)
+  if (channelMessages.some((m) => m.delivery_status === "pending" && isAssignment(m)))
+    return fail(
+      "A task assignment is still queued. Inspect the task and complete or cancel its delivery before saving.",
+    )
   if (channelMessages.some((m) => outstandingHandover(m.delivery_status)))
     return fail("Resolve in-flight and uncertain deliveries before saving this session.")
   return ok(`Session "${channel.name}" archive payload ready.`, {
@@ -1752,9 +1772,10 @@ export function commitSessionSave(state: State, channelId: string): void {
   const doomedMessages = new Set<string>()
   for (const m of Object.values(state.messages)) {
     if (m.channel_id !== channelId) continue
-    if (outstandingHandover(m.delivery_status)) throw new Error(heldSessionReason)
+    if (holdsSession(m)) throw new Error(heldSessionReason)
     doomedMessages.add(m.message_id)
   }
+  retireAssignments(state, doomedMessages)
   for (const id of doomedMessages) {
     delete state.messages[id]
     delete state.delivered_to[id]
@@ -1859,7 +1880,7 @@ export function resumeSession(
 }
 
 const heldSessionReason =
-  "Resolve outstanding handovers before deleting this channel. Wait for in-flight messages and verify uncertain delivery with the recipient."
+  "Resolve outstanding handovers before deleting this channel. Review queued task assignments, wait for in-flight messages and verify uncertain delivery with the recipient."
 const deleteConfirmation = "Deletion is destructive and permanent. Pass confirm=true (CLI: --confirm)."
 
 /**

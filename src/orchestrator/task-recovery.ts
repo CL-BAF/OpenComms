@@ -300,7 +300,13 @@ export function reconcileTask(
       : restoring
         ? "Restored previous ownership of the original queued assignment. No message sent."
         : "Confirmed the published replacement assignment. No message sent.",
-    data: { task_id: taskId, task, reassignment, replayed, resolution: restoring ? "restored" : "confirmed_queued" },
+    data: {
+      task_id: taskId,
+      task,
+      reassignment,
+      replayed,
+      resolution: restoring ? "restored" : "confirmed_queued",
+    },
   })
   if (receipt.resolution) {
     if (
@@ -331,6 +337,7 @@ export function reconcileTask(
     task.recipient_session_id = handoff.from_recipient_session_id
     task.recipient_endpoint = point.from_endpoint
     task.message_id = handoff.from_message_id
+    task.assignment_digest = point.from_digest
     task.related_message_ids = point.from_related_message_ids
     task.execution_state = handoff.from_execution_state
     task.review = handoff.from_review

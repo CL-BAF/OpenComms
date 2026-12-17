@@ -266,6 +266,8 @@ export interface ChannelTimer {
 }
 
 export interface State {
+  /** Terminal outcomes of retired assignments, keyed by the exact envelope digest. */
+  task_delivery_receipts?: import("./task-receipts.js").AssignmentReceipts
   schema_version: number
   project_binding?: string
   coordination_stopped?: boolean

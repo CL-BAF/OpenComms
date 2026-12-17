@@ -15,6 +15,7 @@ import {
   MAX_TASKS,
   MAX_TASK_REASSIGNMENTS,
   journalTasks,
+  publishedInitial,
   taskRecipient,
   currentTaskTarget,
   taskContributors,
@@ -370,6 +371,7 @@ export function hasSchedulingWork(state: OrchestratorState, engine: TaskEngineSn
   return state.tasks.some((task) => {
     if (
       !due(task.schedule) ||
+      heldForOperator(task) ||
       !task.owner ||
       !task.message_id ||
       (task.execution_state !== "assigned" &&
@@ -386,19 +388,25 @@ export function hasSchedulingWork(state: OrchestratorState, engine: TaskEngineSn
   })
 }
 
-/** Only a positively identified, never-drained operator envelope can move automatically. */
-function movable(task: TaskRecord, engine: TaskEngineSnapshot, owner: AgentRecord | undefined): boolean {
-  // A recovered assignment is an explicit operator decision. Preserve its
-  // original scheduling history without immediately undoing that decision
-  // on the next fallback pass. A later explicit handoff has a distinct ID.
-  if (
-    task.reassignments?.some(
+/** Never wake the timer or replace a reviewed delivery behind the operator.
+ * A later explicit transfer has a distinct message ID. */
+function heldForOperator(task: TaskRecord): boolean {
+  return (
+    !!task.dispatch_checkpoint ||
+    !!task.reassignments?.some((r) => r.dispatch_state === "dispatching") ||
+    (task.dispatch_resolution?.decision === "confirm_queued" &&
+      !task.reassignments?.some((r) => r.dispatch_state === "sent")) ||
+    !!task.reassignments?.some(
       (r) =>
         r.resolution &&
         (r.resolution.decision === "restore_previous" ? r.from_message_id : r.message_id) === task.message_id,
     )
   )
-    return false
+}
+
+/** Only a positively identified, never-drained operator envelope can move automatically. */
+function movable(task: TaskRecord, engine: TaskEngineSnapshot, owner: AgentRecord | undefined): boolean {
+  if (heldForOperator(task)) return false
   if (
     task.reassignments?.some(
       (r) =>
@@ -594,7 +602,8 @@ function inspect(
     const entry = queueEntry(task, fallback)
     if (!pending && !fallback) {
       if (task.execution_state === "cancelled" || task.execution_state === "verified_complete") continue
-      if (unconfirmed(task)) hold(entry, "Confirm the current delivery before any handoff or retry.")
+      if (unconfirmed(task))
+        hold(entry, "Reconcile the current delivery and confirm the outcome before any handoff or retry.")
       else if (task.execution_state === "failed")
         hold(entry, "Execution failed. Inspect evidence and scope follow-up work.")
       else if (task.execution_state === "blocked") hold(entry, "Resolve the task blocker or confirm a stopped handoff.")
@@ -694,15 +703,21 @@ function inspect(
     ready,
     blocked,
     cycle_blocked: [...cycles],
-    assignments: live.map((t) => ({
-      task_id: t.task_id,
-      agent_id: t.owner,
-      message_id: t.message_id,
-      execution_state: t.execution_state,
-      dispatch_state: t.dispatch_state,
-      delivery_state: t.delivery_state,
-      revision: t.revision,
-    })),
+    assignments: live.map((t) => {
+      // The read surface can report a proven queue while the journal
+      // keeps its original checkpoint and the scheduler holds the slot.
+      const envelope = t.dispatch_checkpoint && t.message_id && engine.messages[t.message_id]
+      const queued = envelope && envelope.delivery_status === "pending" && publishedInitial(t, engine, envelope)
+      return {
+        task_id: t.task_id,
+        agent_id: t.owner,
+        message_id: t.message_id,
+        execution_state: queued ? "assigned" : t.execution_state,
+        dispatch_state: queued ? "sent" : t.dispatch_state,
+        delivery_state: queued ? "queued" : t.delivery_state,
+        revision: t.revision,
+      }
+    }),
   }
 }
 

@@ -1,5 +1,6 @@
 /** Loopback clients for task, member and session operations. */
 
+import { matchesDispatchReceipt } from "../gui/dispatch-view.js"
 import { consoleRequest, exitCodeForStatus } from "./console-client.js"
 import { invalidArguments, removalPositionals, taskPositionals } from "./arguments.js"
 import {
@@ -186,7 +187,7 @@ export async function taskTransition(argv: string[]): Promise<TaskCliResult> {
   }
 }
 
-/** Reconcile only a reviewed, interrupted handoff, never send a new assignment. */
+/** Operator-only reconciliation for the exact initial assignment or handoff. */
 export async function taskRecover(argv: string[]): Promise<TaskCliResult> {
   const syntax = invalidArguments(["task", "recover", ...argv])
   if (syntax) return invalid(argv, syntax)
@@ -194,22 +195,32 @@ export async function taskRecover(argv: string[]): Promise<TaskCliResult> {
   const revision = positiveDecimal(flagValue(argv, "--revision"))
   const decision = flagValue(argv, "--decision")
   const handoff = flagValue(argv, "--handoff-request")
+  const dispatch = flagValue(argv, "--dispatch-id")
   if (
     !id ||
     !/^tsk_[a-f0-9]{24}$/.test(id) ||
     !revision ||
-    !handoff ||
-    requestIdIssue(handoff) ||
-    !["restore_previous", "confirm_queued"].includes(decision ?? "") ||
+    (handoff !== undefined) === (dispatch !== undefined) ||
+    (handoff !== undefined &&
+      (requestIdIssue(handoff) || !["restore_previous", "confirm_queued"].includes(decision ?? ""))) ||
+    (dispatch !== undefined &&
+      (!/^dsp_[a-f0-9]{32}$/.test(dispatch) || !["cancel_unpublished", "confirm_queued"].includes(decision ?? ""))) ||
     !argv.includes("--confirm")
   )
     return invalid(
       argv,
-      "Inspect task show first. Usage: opencomms task recover <task_id> --handoff-request <id> --revision <n> --decision <restore_previous|confirm_queued> --confirm [--project <dir>] [--json]",
+      "Inspect task show first. Use opencomms task recover <task_id> --revision <n> --confirm with exactly one selector. Use --handoff-request <id> --decision <restore_previous|confirm_queued> for a transfer, or --dispatch-id <id> --decision <cancel_unpublished|confirm_queued> for an initial assignment.",
     )
+  const body = {
+    actor_id: "operator",
+    expected_revision: revision,
+    ...(dispatch ? { dispatch_id: dispatch } : { handoff_request_id: handoff }),
+    decision,
+    confirm: true,
+  }
   const { status, payload } = await fetchJson(argv, `/api/orchestrator/tasks/${encodeURIComponent(id)}/recover`, {
     method: "POST",
-    body: { actor_id: "operator", expected_revision: revision, handoff_request_id: handoff, decision, confirm: true },
+    body,
   })
   const data = payload.data as
     | {
@@ -220,16 +231,18 @@ export async function taskRecover(argv: string[]): Promise<TaskCliResult> {
         replayed?: boolean
       }
     | undefined
-  const resolved = decision === "restore_previous" ? "restored" : "confirmed_queued"
+  const resolved = dispatch ? decision : decision === "restore_previous" ? "restored" : "confirmed_queued"
   if (
     payload.ok &&
     (data?.task_id !== id ||
-      (data.reassignment?.request_id ?? data.handoff_request_id) !== handoff ||
-      data.resolution !== resolved ||
-      typeof data.replayed !== "boolean")
+      typeof data.replayed !== "boolean" ||
+      (dispatch
+        ? !matchesDispatchReceipt({ ...body, task_id: id }, data)
+        : (data.reassignment?.request_id ?? data.handoff_request_id) !== handoff || data.resolution !== resolved))
   ) {
-    const message =
-      "Unconfirmed handoff recovery. Inspect the same task and request ID before retrying the identical decision."
+    const message = dispatch
+      ? "Unconfirmed assignment recovery. Inspect the same task and dispatch ID before retrying the identical decision."
+      : "Unconfirmed handoff recovery. Inspect the same task and request ID before retrying the identical decision."
     return fail(
       1,
       argv.includes("--json")
@@ -241,8 +254,10 @@ export async function taskRecover(argv: string[]): Promise<TaskCliResult> {
     code: payload.ok && status === 200 ? 0 : exitCodeForStatus(status),
     output: argv.includes("--json")
       ? JSON.stringify(payload)
-      : (payload.message || (payload.ok ? "Handoff recovery recorded." : "Handoff recovery failed.")) +
-        (payload.ok ? "\nhandoff_request_id=" + handoff + "  resolution=" + resolved : ""),
+      : (payload.message || (payload.ok ? "Task recovery recorded." : "Task recovery failed.")) +
+        (payload.ok
+          ? (dispatch ? "\ndispatch_id=" + dispatch : "\nhandoff_request_id=" + handoff) + "  resolution=" + resolved
+          : ""),
   }
 }
 
