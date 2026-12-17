@@ -1,5 +1,5 @@
 import type { TuiController } from "./controller.js"
-import { text, views } from "./data.js"
+import { pageInfo, text, views } from "./data.js"
 import { clean, fit, width, wrap } from "./text.js"
 
 export const minColumns = 36
@@ -83,6 +83,12 @@ export function render(model: TuiController, columns: number, rows: number, colo
   const scrim = (title: string, tone: Tone = "accent") => screen.push(line(" " + title, tone))
   const body = (lines: string[], scroll: number) => {
     for (let i = 0; i < room; i++) screen.push(line(" " + (lines[scroll + i] ?? "")))
+  }
+  if (model.inputIssue) {
+    scrim("Input rejected", "error")
+    body(wrap([model.inputIssue], w - 2), 0)
+    screen.push(line(" Esc review input   Ctrl+C quit", "accent"), line(" Input is paused.", "warn"))
+    return screen
   }
   if (modal?.kind === "reader") {
     const reader = modal.reader
@@ -227,6 +233,12 @@ export function render(model: TuiController, columns: number, rows: number, colo
     if (model.focus === "details") footer = " ↑↓ scroll   ← list   A actions   Esc back   Q quit"
     else if (quick) footer = " A actions   / search   " + quick + "   ? help"
     if (model.selection.timeline) footer = " Esc back   A actions   / search   " + quick
+    const page = pageInfo(model.selection, model.data)
+    if (page)
+      footer =
+        (page.next === undefined ? "" : " [ older  ") +
+        (page.number > 1 ? " ] newer   L latest  " : "") +
+        " A actions   / search   Esc back"
   }
   const status =
     model.notice ||

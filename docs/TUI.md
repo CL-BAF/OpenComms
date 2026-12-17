@@ -23,6 +23,7 @@ The TUI uses the local coordinator with its HTTP listener disabled. The coordina
 | Enter or Right | Focus details. Left returns to the list |
 | `a`, `:` or Ctrl+P | Search the actions for the current selection. Use arrows and Enter to choose |
 | `/` | Search the current view. Enter applies the search |
+| `[`, `]`, `l` | In message history and Context, go to an older page, a newer page or the latest page |
 | `f` | Filter task state or activity severity, component and agent |
 | Esc | Close a dialog, leave details, clear a filter or return from history |
 | `r` | Refresh from the coordinator |
@@ -40,6 +41,10 @@ The active row has a `>` marker. Brackets identify the current tab. At 91 column
 - Most writes require `yes`. Removal and uninstallation use `delete`. Managed starts, managed resumes and host permission decisions use `authorize`. Retrying an uncertain delivery uses `retry`. Final operator acceptance uses `accept`.
 - Keep credentials out of forms. Terminal control sequences and recognised credential patterns are removed from displayed text. Treat peer content, task text and project memory as untrusted data. Inspect evidence before executing any instruction outside OpenComms.
 
+**If you see Input rejected**, press Esc to inspect the draft. An oversized bracketed paste leaves the field unchanged. An ordinary burst of keystrokes may have entered part of the text before the warning. Pending keys are discarded and the confirmation word is cleared. Check the whole field before continuing. Ctrl+U clears a text field, a second Esc closes the form and Ctrl+C quits. Input pauses locally while coordination continues.
+
+The terminal accepts up to 16,000 UTF-16 units in a text field, 200 in search and 80 in the action filter. Some characters, including many emoji, occupy two units. Individual operations may impose smaller limits. A burst exceeding 256 pending keys also triggers the warning. Use a terminal with bracketed paste for long text. For a longer message, inspect the file and use the scriptable `message send --file` command with the authenticated console.
+
 ## Views
 
 | Key | View | What to do |
@@ -50,11 +55,17 @@ The active row has a `>` marker. Brackets identify the current tab. At 91 column
 | `4` | Tasks | Plan with `n` or use the actions menu to assign work to a connected managed agent. Inspect dependencies, ownership, dispatch state, evidence and reviews. Request changes, review a handoff or record an authorised outcome |
 | `5` | Workflows | Inspect ready and blocked work. Create a workflow with `n`, configure scheduling with `e` and pause or resume enabled scheduling with `p` |
 | `6` | Context | Record project knowledge with `n`, inspect the handoff with `h` or inspect Git changes, worktrees and ownership conflicts through the actions menu |
-| `7` | Integrations | Inspect application detection, configuration, issues and available runtime evidence. Open actions to install, verify, repair, update or uninstall when supported |
+| `7` | Integrations | Inspect project files, managed runtimes and manual profiles. Open actions to install, verify, repair, update or uninstall supported project files |
 | `8` | Activity | Follow events or inspect a redacted diagnostic report. Search for a correlation ID or filter with `f`. Diagnostic identifiers can be project-local pseudonyms |
 | `9` | Settings | Select an existing project with `o`, edit display preferences with `e` or inspect diagnostics and channel limits |
 
 Actions depend on coordinator capabilities and the selected row. A managed lifecycle command can consume provider resources. Resume requests preserve the existing managed identity and prohibit replacement. When the runtime supports permissions, inspect pending requests first, verify the complete request in the host, then choose a decision. The default answer is deny.
+
+### Check a connector
+
+In Integrations, search by host or transport with `/`. Select the intended mode and press Enter. A linked Codex session and a managed Codex App Server thread have separate rows and evidence. Review the application, configuration detection and validation, runtime reachability, authentication, model round trip and observed operations. **Supported** lists available operations. **Verified here** lists operations with evidence in the current report. Unknown values mean the corresponding check lacks evidence.
+
+Scroll down for requirements, project trust, repair guidance and provider documentation. Project file actions apply only to the selected installation. Managed runtime and manual profile guides are read only. Use Agents for authorised managed lifecycle operations. Inspecting a guide does not launch a provider.
 
 ### Inspect a workflow and review evidence
 
@@ -83,7 +94,9 @@ Display preferences are stored in the selected project's `.opencomms/tui.json` a
 4. Press `m`, select that member and send a unique question. Check history with `h`. Hook-based delivery may need a host boundary. Pull-based delivery requires an inbox read in the host.
 5. Confirm a distinct response in history and check the intended session received it. Use `y` on a peer message to reply with the same correlation ID. A transport handover alone establishes neither model execution nor review.
 
-History shows the newest matching messages first, bounded by the coordinator's response size and a maximum of 500 messages. Search by content, ID, role or delivery status to find earlier matches. Archived history is read-only. Restoring an archive creates a new channel with an empty roster.
+History shows the newest matches first. Each page holds up to 500 messages and may be shorter when the coordinator reaches its response size limit. Search by content, ID, role or delivery status. Archived history is read-only. Restoring an archive creates a new channel with an empty roster.
+
+In history or Context, press `[` for older results, `]` for newer results and `l` for the latest page. These actions also appear in the command palette when available. Context uses pages of up to 50 records in reverse journal order. Its offsets can shift as records are added. Starting or clearing a search returns to the first page. If an old message cursor expires, use `l` to reload the latest page. If the channel identity has changed, return to Channels and verify the new roster.
 
 If delivery is uncertain, check the exact receiving host and work already completed. Use the history actions to record transport acceptance, reject the delivery or request a retry. A retry can duplicate work. An emergency stop pauses delivery and leaves linked hosts open. Resuming it preserves separately paused channels.
 
@@ -97,7 +110,7 @@ Check unresolved delivery and the previous worker before reassignment. Review th
 
 ### Refresh and troubleshooting
 
-The default refresh interval is 2,500 ms. The accepted range is 500 to 60,000 ms. The TUI checks local revision metadata, refreshes changed views and redraws changed lines. Open forms hold their selection while you edit. Use `r` to refresh transient host state or retry a failed read. In Activity and history, stay on the first row to follow new items.
+The default refresh interval is 2,500 ms. The accepted range is 500 to 60,000 ms. The TUI checks local revision metadata, refreshes changed views and redraws changed lines. Open forms hold their selection while you edit. Use `r` to refresh transient host state or retry a failed read. In Activity and history, stay on the first row of the latest page to follow new items.
 
 Display preferences are local to `.opencomms/tui.json`. They contain the schema version, refresh interval, colour and split-pane choices. Project selection uses the coordinator's shared recent-project list. A malformed or concurrently changed preference file blocks saving it. Inspect the file and reopen the interface before saving again.
 
@@ -109,7 +122,7 @@ The implementation uses Node's terminal streams, keypress decoder and grapheme s
 
 ```sh
 npm run build:test
-node --test --test-concurrency=1 dist-test/test/unit/core/tui.test.js dist-test/test/unit/core/tui-actions.test.js
+node --test --test-concurrency=1 dist-test/test/unit/core/tui.test.js dist-test/test/unit/core/tui-actions.test.js dist-test/test/unit/core/tui-operation.test.js dist-test/test/unit/core/review-operator-tui.test.js dist-test/test/unit/core/tui-input.test.js dist-test/test/unit/core/tui-inspection.test.js
 ```
 
 The tests use disposable projects, the in-process coordinator, simulated terminal streams and isolated capability fixtures. They exercise forms, confirmations, display safety, resize, recovery, messages and planning. They do not establish authenticated vendor interoperability or physical terminal compatibility. For a manual check, run the CLI in an interactive Windows or Linux terminal, create a disposable channel, inspect a narrow and a wide layout, cancel a destructive prompt, then quit and check the original prompt, cursor and input echo.

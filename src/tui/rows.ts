@@ -323,26 +323,54 @@ function workflowRows(data: Snapshot) {
 }
 
 function integrationRows(data: Snapshot) {
-  return entries(data.integrations_overview?.hosts).map((host) => {
-    const onboarding = object(host.onboarding)
+  const hosts = entries(data.integrations_overview?.hosts)
+  const connectors = entries(data.integrations_overview?.connectors)
+  const sources: { host?: Fields; guide: Fields }[] = hosts.map((host) => ({
+    host,
+    guide: connectors.find((c) => c.id === host.id) ?? object(host.verification),
+  }))
+  // Match by connector ID. A managed runtime and a linked integration may
+  // report the same host while having entirely different observations.
+  for (const guide of connectors) {
+    if (!hosts.some((host) => host.id === guide.id)) sources.push({ guide })
+  }
+  return sources.map(({ host, guide }) => {
+    const onboarding = object(host?.onboarding)
+    const stages = object(guide.stages)
+    const stage = (value: unknown, yes: string, no: string, fallback?: unknown) =>
+      value === true ? yes : value === false ? no : value === undefined ? text(fallback) : "unknown"
+    const application = text(guide.application, text(onboarding.application))
+    const runtime = stage(stages.runtime_reachable, "reachable", "unavailable", onboarding.connection)
+    const id = key(host ?? guide, "id")
     return row(
-      key(host, "id"),
-      text(host.name),
-      text(onboarding.application) + " · " + text(onboarding.connection),
-      text(host.status),
-      host,
+      id,
+      text(host?.name, text(guide.name)),
+      application + " · " + runtime,
+      text(host?.status, text(guide.mode)),
+      host ?? { id, mode: guide.mode },
       () => [
-        "Application · " + text(onboarding.application),
-        "Configuration · " + text(onboarding.configuration),
-        "Files · " + text(host.status) + "   version · " + text(host.installedVersion),
-        "Runtime · " + text(onboarding.connection),
-        "Authentication · " + text(onboarding.authentication),
-        "Model round trip · " + text(onboarding.round_trip, "unverified"),
+        "Mode · " + text(guide.mode) + "   " + text(guide.transport, ""),
+        "Application · " + application,
+        ...(host ? ["Files · " + text(host.status) + "   version · " + text(host.installedVersion)] : []),
+        "Configuration detected · " + on(stages.configuration_detected),
+        "Configuration validated · " + stage(stages.configuration_validated, "yes", "no", onboarding.configuration),
+        "Runtime · " + runtime,
+        "Authentication · " + stage(stages.authentication_verified, "verified", "failed", onboarding.authentication),
+        "Model round trip · " +
+          stage(stages.model_communication_verified, "verified", "failed", onboarding.round_trip ?? "unverified"),
+        "Operations verified · " + on(stages.capabilities_verified),
+        "Supported · " + join(guide.supported_capabilities, "none reported"),
+        "Verified here · " + join(guide.verified_capabilities, "none reported"),
+        ...(guide.observed_at ? ["Observed · " + date(guide.observed_at)] : []),
         "",
-        ...strings(host.issues),
-        ...strings(host.details),
-        text(onboarding.detail, "Review project trust inside the provider before checking a targeted reply."),
-        "Use A for available setup and verification actions.",
+        ...strings(host?.issues),
+        ...strings(host?.details),
+        text(guide.detail, text(onboarding.detail, "Confirm project trust and test a targeted reply.")),
+        "Requirements · " + join(guide.requirements, "see provider documentation"),
+        "Trust · " + text(guide.trust),
+        ...strings(guide.guidance),
+        ...(guide.documentation ? [text(guide.documentation)] : []),
+        host ? "Use A for available setup and verification actions." : "Read-only guide. No project file actions.",
       ],
     )
   })
@@ -527,17 +555,15 @@ export function buildRows(selection: Selection, data: Snapshot, prefs: Preferenc
     case "Workflows":
       return workflowRows(data)
     case "Context":
-      return entries(data.context_list?.records)
-        .reverse()
-        .map((r) =>
-          row(key(r, "id"), text(r.title), text(r.kind), text(r.status), r, () => [
-            "Project context · untrusted",
-            date(r.created_at),
-            text(r.body),
-            "References · " + join(r.references),
-            text(r.id),
-          ]),
-        )
+      return entries(data.context_list?.records).map((r) =>
+        row(key(r, "id"), text(r.title), text(r.kind), text(r.status), r, () => [
+          "Project context · untrusted",
+          date(r.created_at),
+          text(r.body),
+          "References · " + join(r.references),
+          text(r.id),
+        ]),
+      )
     case "Integrations":
       return integrationRows(data)
     case "Activity":

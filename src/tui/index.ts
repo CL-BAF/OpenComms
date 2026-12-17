@@ -2,7 +2,7 @@
 import { emitKeypressEvents, type Key } from "node:readline"
 import { PassThrough } from "node:stream"
 import { openCoordinator } from "./backend.js"
-import { TuiController, type Stroke } from "./controller.js"
+import { fieldLimit, TuiController, type Stroke } from "./controller.js"
 import { render, tooSmall } from "./screen.js"
 import { clean } from "./text.js"
 
@@ -39,6 +39,8 @@ export async function runTui(options: TuiOptions): Promise<number> {
     done = false,
     blocked = false,
     pasting = false,
+    pasteOverflow = false,
+    scheduled = false,
     dirty = false
   let pasted = ""
   let previous: string[] = []
@@ -89,9 +91,10 @@ export async function runTui(options: TuiOptions): Promise<number> {
       while (!done && (queue.length || dirty)) {
         const stroke = queue.shift()
         if (stroke) {
-          if (tooSmall(columns(), rows())) {
+          if (!stroke.rejected && tooSmall(columns(), rows())) {
             if (stroke.name === "q") finish(0)
           } else if (await model.key(stroke, Math.max(1, rows() - 6))) finish(0)
+          if (model.inputIssue) queue.length = 0
           if (!queue.length) draw()
         } else {
           dirty = false
@@ -113,6 +116,21 @@ export async function runTui(options: TuiOptions): Promise<number> {
         }
       })
   }
+  function enqueue(stroke: Stroke) {
+    if (queue[0]?.rejected) return
+    if (queue.length >= 256) {
+      queue.length = 0
+      queue.push({ rejected: "buffer" })
+    } else queue.push(stroke)
+    // Decode the complete input burst before acting on its first keystroke.
+    // A busy controller also drains this queue after its current operation.
+    if (scheduled || active) return
+    scheduled = true
+    queueMicrotask(() => {
+      scheduled = false
+      startWork()
+    })
+  }
   const keypress = (character: string | undefined, key: Key) => {
     if (done) return
     if (key.ctrl && key.name === "c") {
@@ -121,26 +139,29 @@ export async function runTui(options: TuiOptions): Promise<number> {
     }
     if (key.name === "paste-start") {
       pasting = true
+      pasteOverflow = false
       pasted = ""
       return
     }
     if (key.name === "paste-end") {
-      if (pasting && pasted && queue.length < 256) queue.push({ paste: true, character: pasted })
+      if (pasting && pasteOverflow) enqueue({ rejected: "paste" })
+      else if (pasting && pasted) enqueue({ paste: true, character: pasted })
       pasting = false
       pasted = ""
-      startWork()
       return
     }
     if (pasting) {
-      if (pasted.length < 16000 && character && !key.ctrl && !key.meta) pasted += character.replace(/[\r\n\t]/g, " ")
+      if (!pasteOverflow && character && !key.ctrl && !key.meta) {
+        if (pasted.length + character.length > fieldLimit) pasteOverflow = true
+        else pasted += character.replace(/[\r\n\t]/g, " ")
+      }
       return
     }
     // Node's readline decoder marks even a standalone Escape as Meta.
     // Keep Alt chords out of forms while allowing the cancel key through.
     const escape = key.name === "escape" && key.sequence === "\x1b"
-    if ((key.meta && !escape) || queue.length >= 256) return
-    queue.push({ name: key.name === "enter" ? "return" : key.name, character, ctrl: key.ctrl, shift: key.shift })
-    startWork()
+    if (key.meta && !escape) return
+    enqueue({ name: key.name === "enter" ? "return" : key.name, character, ctrl: key.ctrl, shift: key.shift })
   }
   const data = (chunk: Buffer | string) => {
     try {

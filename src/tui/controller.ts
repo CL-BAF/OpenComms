@@ -14,6 +14,7 @@ import {
   entries,
   operationFeedback,
   object,
+  pageInfo,
   selectedDetail,
   snapshot,
   text,
@@ -36,7 +37,15 @@ export type Modal =
   | { kind: "confirm"; action: Action; values: string[]; args: Fields; input: string; word: string; scroll: number }
   | { kind: "info"; title: string; lines: string[]; scroll: number }
 
-export type Stroke = { name?: string; character?: string; ctrl?: boolean; shift?: boolean; paste?: boolean }
+export const fieldLimit = 16000
+export type Stroke = {
+  name?: string
+  character?: string
+  ctrl?: boolean
+  shift?: boolean
+  paste?: boolean
+  rejected?: "buffer" | "paste"
+}
 const readCommands = new Set([
   "session_join_command",
   "context_handoff",
@@ -65,6 +74,7 @@ const help = [
   "I   Inspect task records     O   Open a workflow stage",
   "Task reader · Tab / Shift+Tab sections   ← → records   ↑ ↓ scroll",
   "Activity · P pause or resume display   T trace IDs   E errors",
+  "History and Context · [ older page   ] newer page   L latest",
   "Esc   Cancel, clear filters or leave history     Q   Quit",
   "Ctrl+C   Exit     !   Emergency stop or resume (confirmation required)",
   "",
@@ -79,11 +89,15 @@ const help = [
   "Delivery records a transport handover. Check the response and task evidence separately.",
 ]
 
-function edited(previous: string, key: Stroke, max = 16000) {
+class InputIssue extends Error {}
+
+function edited(previous: string, key: Stroke, max: number, used = previous.length) {
   if (key.ctrl && key.name === "u") return ""
   if (key.name === "backspace") return Array.from(previous).slice(0, -1).join("")
   const ch = key.character
-  if (key.ctrl || !ch || /[\x00-\x1f\x7f-\x9f]/.test(ch) || previous.length + ch.length > max) return previous
+  if (key.ctrl || !ch || /[\x00-\x1f\x7f-\x9f]/.test(ch)) return previous
+  if (used + ch.length > max)
+    throw new InputIssue(`This field accepts up to ${max} UTF-16 units. Shorten the text and try again.`)
   return previous + ch
 }
 
@@ -105,7 +119,7 @@ function editField(modal: Extract<Modal, { kind: "form" }>, current: string, key
     modal.cursor = before()
     modal.values[modal.field] = current.slice(0, modal.cursor) + current.slice(cursor)
   } else {
-    const inserted = edited("", key, 16000 - current.length)
+    const inserted = edited("", key, fieldLimit, current.length)
     modal.values[modal.field] = current.slice(0, cursor) + inserted + current.slice(cursor)
     modal.cursor = cursor + inserted.length
   }
@@ -175,6 +189,7 @@ export class TuiController {
   focus: "list" | "details" = "list"
   scroll = 0
   modal?: Modal
+  inputIssue = ""
   notice = ""
   error = false
   private inspected?: Map<string, unknown>
@@ -219,9 +234,13 @@ export class TuiController {
   }
   get heading() {
     if (this.selection.view === "Activity") return this.activityPaused ? "Activity · paused" : "Activity · live"
-    return this.selection.timeline
+    const title = this.selection.timeline
       ? "#" + this.selection.timeline + (this.selection.archived ? " · archive" : " · history")
       : this.selection.view
+    const page = pageInfo(this.selection, this.data)
+    return page
+      ? title + " · page " + page.number + (page.total === undefined ? "" : " · " + page.total + " matches")
+      : title
   }
   get details() {
     return this.row?.details(this.detail) ?? []
@@ -236,7 +255,7 @@ export class TuiController {
   }
 
   async refresh(force = true, selectedTask?: string) {
-    if (this.modal || (!force && this.activityPaused)) return false
+    if (this.inputIssue || this.modal || (!force && this.activityPaused)) return false
     const signature = revision(this.project, this.selection.view === "Integrations")
     if (!force && signature === this.lastRevision) return false
     this.lastRevision = signature
@@ -347,6 +366,21 @@ export class TuiController {
       return
     }
     if (action.local === "history") return this.go("Channels", text(this.row?.value.name))
+    if (action.local === "older" || action.local === "newer" || action.local === "latest") {
+      const pages = this.selection.pages?.slice() ?? []
+      if (action.local === "older") {
+        const cursor = pageInfo(this.selection, this.data)?.next
+        if (cursor === undefined) throw new Error("Page unavailable. Refresh the current selection.")
+        pages.push(cursor)
+      } else if (action.local === "newer") pages.pop()
+      else pages.length = 0
+      this.selection.pages = pages
+      this.rows = []
+      this.index = this.scroll = 0
+      this.focus = "list"
+      await this.refresh()
+      return
+    }
     if (action.fields?.length) {
       this.modal = { kind: "form", action, field: 0, values: action.fields.map((field) => field.initial ?? "") }
       return
@@ -530,6 +564,7 @@ export class TuiController {
     } else if (modal.kind === "search") {
       if (name === "return") {
         this.selection.search = modal.input.trim()
+        this.selection.pages = undefined
         this.modal = undefined
         await this.refilter()
       } else modal.input = edited(modal.input, key, 200)
@@ -563,7 +598,15 @@ export class TuiController {
   async key(key: Stroke, page = 10): Promise<boolean> {
     const name = key.name
     if (key.ctrl && name === "c") return true
+    if (this.inputIssue) {
+      if (name === "escape") this.inputIssue = ""
+      return false
+    }
     try {
+      if (key.rejected === "buffer")
+        throw new InputIssue("Too many keys at once. Pending keys were discarded. Check the draft before continuing.")
+      if (key.rejected === "paste")
+        throw new InputIssue(`Paste exceeds ${fieldLimit} UTF-16 units. Shorten the text and try again.`)
       if (this.modal) {
         await this.modalKey(key, page)
         return false
@@ -578,6 +621,7 @@ export class TuiController {
         if (this.focus === "details") this.focus = "list"
         else if (this.selection.search || Object.keys(this.filters).length) {
           this.selection.search = ""
+          this.selection.pages = undefined
           this.filters = {}
           await this.refilter()
         } else if (this.selection.timeline) await this.go("Channels")
@@ -615,7 +659,12 @@ export class TuiController {
         if (action) await this.show(action)
       }
     } catch (error) {
-      this.inform(error instanceof Error ? error.message : "Request failed. Check the outcome before retrying.", true)
+      if (error instanceof InputIssue) {
+        // The user must see the warning before reviewing any partial draft.
+        this.inputIssue = error.message
+        if (this.modal?.kind === "confirm") this.modal.input = ""
+      } else
+        this.inform(error instanceof Error ? error.message : "Request failed. Check the outcome before retrying.", true)
     }
     return false
   }

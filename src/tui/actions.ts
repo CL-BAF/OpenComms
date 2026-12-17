@@ -3,7 +3,18 @@ import { handoffView } from "../gui/handoff-view.js"
 import { cleanDisplayLine } from "../core/display.js"
 import type { BridgeCommand } from "../orchestrator/bridge.js"
 import type { Fields, Preferences } from "./backend.js"
-import { entries, object, strings, stateOf, text, views, type Selection, type Snapshot, type View } from "./data.js"
+import {
+  entries,
+  object,
+  pageInfo,
+  strings,
+  stateOf,
+  text,
+  views,
+  type Selection,
+  type Snapshot,
+  type View,
+} from "./data.js"
 import type { Row } from "./rows.js"
 import { clean } from "./text.js"
 
@@ -22,7 +33,18 @@ export interface Action {
   key?: string
   command?: BridgeCommand
   target?: View
-  local?: "help" | "refresh" | "filter" | "history" | "preferences" | "inspect" | "stage" | "pause"
+  local?:
+    | "help"
+    | "refresh"
+    | "filter"
+    | "history"
+    | "preferences"
+    | "inspect"
+    | "stage"
+    | "pause"
+    | "older"
+    | "newer"
+    | "latest"
   fields?: Field[]
   warning?: string
   review?: string[]
@@ -674,6 +696,13 @@ function operations(scope: Scope): Action[] {
 
 export function actions(scope: Scope): Action[] {
   const selected = operations(scope)
+  const page = pageInfo(scope.selection, scope.data)
+  if (page?.next !== undefined) selected.push({ title: "Older page", key: "[", local: "older" })
+  if (page && page.number > 1)
+    selected.push(
+      { title: "Newer page", key: "]", local: "newer" },
+      { title: "Latest page", key: "l", local: "latest" },
+    )
   const paused = scope.data.capabilities?.coordination_stopped
   if (typeof paused === "boolean")
     selected.push({

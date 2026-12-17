@@ -16,7 +16,15 @@ export const views = [
   "Settings",
 ] as const
 export type View = (typeof views)[number]
-export type Selection = { view: View; timeline?: string; channelId?: string; archived?: boolean; search: string }
+export type Selection = {
+  view: View
+  timeline?: string
+  channelId?: string
+  archived?: boolean
+  search: string
+  /** History uses opaque message IDs. Context uses offsets into journal order. */
+  pages?: Array<string | number>
+}
 export type Snapshot = Partial<Record<BridgeCommand, Fields>> & { issues: string[] }
 
 export function object(value: unknown): Fields {
@@ -44,6 +52,26 @@ export function operationFeedback(response: { message: string }): string[] {
 }
 export function stateOf(data: Snapshot, cmd: BridgeCommand) {
   return object(object(data.capabilities?.actions)[cmd])
+}
+
+/** Only offer cursors returned for the current query. A stale read may still
+ * navigate back towards the latest page without reusing the failed cursor. */
+export function pageInfo(selection: Selection, data: Snapshot) {
+  if (!selection.timeline && selection.view !== "Context") return
+  const result = selection.timeline ? data.messages_list : data.context_list
+  const pages = selection.pages ?? []
+  const total = typeof result?.total === "number" ? result.total : undefined
+  const cursor = selection.timeline ? result?.next_before_id : result?.next_offset
+  const next = selection.timeline
+    ? typeof cursor === "string" && cursor
+      ? cursor
+      : undefined
+    : typeof cursor === "number" && Number.isSafeInteger(cursor) && cursor > Number(pages.at(-1) ?? 0)
+      ? cursor
+      : undefined
+  const older = next !== undefined && total !== undefined && pages.length < total && !pages.includes(next)
+  if (!older && !pages.length) return
+  return { number: pages.length + 1, total, next: older ? next : undefined }
 }
 
 /** Bound the amount of work per refresh. Request details and transcripts only for the active view. */
@@ -82,12 +110,18 @@ export async function snapshot(call: Call, selection: Selection) {
   if (wanted("Workflows")) result.workflows_list = await read("workflows_list")
   if (wanted("Integrations")) result.integrations_overview = await read("integrations_overview")
   if (wanted("Settings")) result.workspace_state = await read("workspace_state")
-  if (wanted("Context")) result.context_list = await read("context_list", search ? { query: search } : {})
+  const cursor = selection.pages?.at(-1)
+  if (wanted("Context"))
+    result.context_list = await read("context_list", {
+      ...(search ? { query: search } : {}),
+      ...(typeof cursor === "number" ? { offset: cursor } : {}),
+    })
   if (timeline)
     result.messages_list = await read("messages_list", {
       channel: selection.archived ? selection.channelId : timeline,
       ...(selection.channelId ? { channel_id: selection.channelId } : {}),
       limit: 500,
+      ...(typeof cursor === "string" ? { before_id: cursor } : {}),
       ...(search ? { search } : {}),
     })
   return result
