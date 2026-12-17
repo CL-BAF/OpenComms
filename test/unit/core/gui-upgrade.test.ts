@@ -251,6 +251,11 @@ test("GUI/native: operator assignment in a three-member channel targets the work
     const replay = await http(handle, "/api/orchestrator/tasks/assign", "POST", assignment)
     assert.equal(replay.payload.ok, true, replay.payload.message)
     assert.equal((replay.payload.data as { replayed: boolean }).replayed, true)
+    for (const conflict of [{ channel_id: "replaced" }, { expected_agent: "stale" }]) {
+      const mismatch = await invoke(native, "task_assign", { ...assignment, ...conflict })
+      assert.equal(mismatch.ok, false)
+      assert.match(mismatch.message, /different assignment/)
+    }
     const channelState = new StateStore(dir).load()
     const assignments = Object.values(channelState.messages).filter(
       (message) => message.message_type === "review_request",

@@ -33,7 +33,13 @@ export interface TaskReview {
   reviewer: string
   summary: string
 }
+/** Original dispatch target, retained independently of subsequent handoffs. */
+export interface TaskTarget {
+  channel_id: string
+  agent_revision: string
+}
 export interface TaskReassignment {
+  request_target?: TaskTarget
   request_id: string
   request_fingerprint: string
   from_owner: string | null
@@ -81,6 +87,7 @@ export interface TaskTransitionEntry {
 export const MAX_TRANSITION_HISTORY = 64
 const HISTORY_BYTES = 12_000_000
 export interface TaskRecord {
+  request_target?: TaskTarget
   /** Optional on earlier v1 journals. Handoffs have their own immutable records. */
   history?: TaskTransitionEntry[]
   history_omitted?: number
@@ -205,9 +212,19 @@ export function validReview(value: unknown): value is TaskReview {
     text(value["summary"], 4_000)
   )
 }
+function validTarget(target: unknown) {
+  return (
+    target === undefined ||
+    (record(target) &&
+      text(target.channel_id, 200) &&
+      typeof target.agent_revision === "string" &&
+      /^[a-f0-9]{64}$/.test(target.agent_revision))
+  )
+}
 export function validReassignment(value: unknown): value is TaskReassignment {
   return (
     record(value) &&
+    validTarget(value.request_target) &&
     typeof value["request_id"] === "string" &&
     /^[A-Za-z0-9_-]{1,128}$/.test(value["request_id"]) &&
     typeof value["request_fingerprint"] === "string" &&
@@ -342,6 +359,7 @@ export function validTask(value: unknown): value is TaskRecord {
     Number(value["max_review_rounds"]) <= 20 &&
     Number.isFinite(value["assigned_at"]) &&
     Number.isFinite(value["updated_at"]) &&
+    validTarget(value.request_target) &&
     (value["request_id"] === null || text(value["request_id"], 128)) &&
     (value["request_fingerprint"] === null || text(value["request_fingerprint"], 64)) &&
     typeof value["legacy"] === "boolean" &&

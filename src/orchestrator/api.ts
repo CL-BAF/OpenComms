@@ -201,6 +201,14 @@ function replacementRoutes(
   return null
 }
 
+// Preconditions guard the original write. A retry from an older transport
+// can omit them and recover that write, but cannot contradict the target.
+function targetChanged(body: Record<string, unknown>, original: TaskRecord["request_target"]) {
+  return (
+    (body.channel_id !== undefined && body.channel_id !== original?.channel_id) ||
+    (body.expected_agent !== undefined && body.expected_agent !== original?.agent_revision)
+  )
+}
 function staleAgent(body: Record<string, unknown>, agent: AgentRecord): boolean {
   return body.expected_agent !== undefined && body.expected_agent !== managedRevision(agent)
 }
@@ -1614,9 +1622,7 @@ export class OrchestratorApi {
       ownership: [...new Set((task["ownership"] as string[] | undefined) ?? [])],
       max_review_rounds: Number(maxReviewRounds),
     }
-    const requestFingerprint = createHash("sha256")
-      .update(JSON.stringify({ ...metadata, channel_id: body.channel_id, expected_agent: body.expected_agent }))
-      .digest("hex")
+    const requestFingerprint = createHash("sha256").update(JSON.stringify(metadata)).digest("hex")
     if (containsCredential(body, this.deps.servePassword()))
       return fail("Task content must not contain the coordinator credential; remove it before assigning work.")
 
@@ -1632,7 +1638,7 @@ export class OrchestratorApi {
         state.local_node_id,
       ).find((t) => t.request_id === requestId)
       if (previous) {
-        if (previous.request_fingerprint !== requestFingerprint)
+        if (previous.request_fingerprint !== requestFingerprint || targetChanged(body, previous.request_target))
           return fail("request_id was already used for a different assignment.")
         if (previous.dispatch_state === "dispatching")
           return fail(
@@ -1698,7 +1704,7 @@ export class OrchestratorApi {
         return fail("request_id was already used for a task handoff; use a distinct assignment operation id.")
       const previous = requestId === null ? undefined : fresh.tasks.find((t) => t.request_id === requestId)
       if (previous) {
-        if (previous.request_fingerprint !== requestFingerprint)
+        if (previous.request_fingerprint !== requestFingerprint || targetChanged(body, previous.request_target))
           return fail("request_id was already used for a different assignment.")
         if (previous.dispatch_state === "dispatching")
           return fail(
@@ -1757,6 +1763,10 @@ export class OrchestratorApi {
         revision: 1,
         request_id: requestId as string | null,
         request_fingerprint: requestFingerprint,
+        request_target: {
+          channel_id: channelState.channels![channel]!.id,
+          agent_revision: managedRevision(currentAgent),
+        },
         legacy: false,
       }
       const sizeIssue = dispatchSizeIssue(taskDispatchContent(taskRecord))
@@ -1979,8 +1989,6 @@ export class OrchestratorApi {
           task_id: taskId,
           agent_id: agentId,
           channel: body["channel"] ?? null,
-          channel_id: body.channel_id,
-          expected_agent: body.expected_agent,
           expected_revision: body["expected_revision"],
           reason,
           handoff_confirmed: body["handoff_confirmed"] === true,
@@ -2005,7 +2013,11 @@ export class OrchestratorApi {
       for (const existing of state.tasks) {
         const previous = existing.reassignments?.find((r) => r.request_id === requestId)
         if (previous) {
-          if (existing.task_id !== taskId || previous.request_fingerprint !== fingerprint)
+          if (
+            existing.task_id !== taskId ||
+            previous.request_fingerprint !== fingerprint ||
+            targetChanged(body, previous.request_target)
+          )
             return fail("request_id was already used for a different handoff.")
           if (previous.dispatch_state === "dispatching")
             return fail(`Task ${taskId} handoff outcome is uncertain; inspect host messages before replay.`)
@@ -2085,6 +2097,9 @@ export class OrchestratorApi {
       const handoff: TaskReassignment = {
         request_id: requestId,
         request_fingerprint: fingerprint,
+        ...(engine.channels?.[channel]
+          ? { request_target: { channel_id: engine.channels[channel].id, agent_revision: managedRevision(agent) } }
+          : {}),
         from_owner: task.owner,
         from_recipient_session_id: task.recipient_session_id,
         from_channel: task.channel,
