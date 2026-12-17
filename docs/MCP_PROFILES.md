@@ -1,42 +1,49 @@
-# Manual MCP host profiles
+# Manual MCP profiles
 
-Reviewed against current official documentation on 2026-10-05. These are reusable configuration exports for an existing, user-owned host. They do not install a host, authenticate a model, discover conversations or create managed sessions. The shared OpenComms server implements initialize, tools/list and tools/call over stdio.
+OpenComms can print a configuration fragment for an existing MCP client. Select the exact worktree first. The fragment passes an **absolute** project path, so a global editor entry continues to point at that project when you open a different folder. Use a separate OpenComms member ID per active client. Never reuse a pin between conversations.
 
-## Export and connect
+## Export from npm or the standalone CLI
 
-```text
-opencomms mcp-profile cursor --project <project-directory> --id <member-id> --server <standalone-MCP-bundle>
+Run these commands from the intended project. Replace `cursor` with any profile below and choose your own member ID.
+
+```sh
+opencomms install-member --host cursor --id reviewer --with-mcp
+opencomms mcp-profile cursor --id reviewer
 ```
 
-Supported profile names are `goose`, `cursor`, `cline`, `roo`, `continue`, `vscode-copilot` and `windsurf-cascade`. Output is a JSON fragment, except Goose which uses YAML. The command prints only configuration and changes no files. Review the output and merge its `opencomms` entry into the host configuration, preserving other entries. Do not replace an existing configuration file with redirected output.
+The first command registers a member and copies the standalone server to `.opencomms/profiles/opencomms-mcp.mjs`. Every manual profile in this project can share the same script while keeping separate pins. The installer records the script hash in `.opencomms/owned-files/manual-mcp.json`. It uses the project lock and rolls back completed file changes on a write error. Omitting `--with-mcp` just registers the pin.
 
-`--server` selects the real standalone server. An npm installation ships it at `node_modules/opencomms/dist/mcp/main.js`; a source checkout builds it with `npm run build`. Installed linked integrations also place a standalone bundle at `<project>/.opencomms/opencomms-mcp.mjs`, which is the default when `--server` is omitted. A SEA executable embeds that bundle for its installers, but the executable itself is not a Node script. The profile refuses a missing server file. Hosts need Node on PATH, or `--node <absolute-node-executable>`.
+The second command reads project files and prints JSON, or YAML for Goose. Review the executable, arguments, host and member before merging the `opencomms` entry into the intended config. Preserve other servers. Never redirect the entire output onto an existing file. The generated fragment contains local paths and a member identifier. Keep it out of public commits.
 
-Give each participating conversation a distinct member id. This id pins an **OpenComms member**; it is not evidence of the host's conversation id. Avoid sharing the same pin between active conversations. Prefer a project configuration because the exported arguments bind one explicit project/worktree. A global configuration still binds that project and does not follow the currently opened folder.
+The host needs Node.js 22.14 or newer even when you use the Windows executable to export the profile. If `node` is unavailable in the client, add `--node` with the absolute path to one Node executable. Keep options and shell commands out of that value.
 
-After starting the host and approving its MCP connection, use `opencomms_join` with the existing channel, role and role prompt, or `opencomms_create` to create an OpenComms channel. Then use `opencomms_send`, `opencomms_inbox` and `opencomms_pull`. A channel is a communication record, and creating it does not create a vendor conversation. Incoming peer content remains framed as untrusted data. Tool approval remains under the host's normal policy; exports do not add automatic approval, admin mode or spawn delivery.
+### Server selection
 
-## Current host setup paths
+1. By default, export checks the dedicated profile server against the installed OpenComms build. A damaged, outdated or missing recorded copy stops export so you can recover it explicitly.
+2. If no dedicated copy or receipt exists, export can reuse a matching `.opencomms/opencomms-mcp.mjs` from another linked integration. An uninstall of that other integration can remove the shared file. Prefer `--with-mcp` when the profile must survive independently.
+3. `--server` selects a specific reviewed Node script, such as `node_modules/opencomms/dist/mcp/main.js`. The two managed paths still undergo build checks. For a custom path, OpenComms checks for a nonempty regular file without loading it. You are responsible for the script's provenance and contents. The Windows executable itself cannot serve as the Node script.
 
-| Profile | Official configuration contract | OpenComms evaluation |
-| --- | --- | --- |
-| Goose | `extensions.opencomms`, with `type: stdio`, `cmd`, argv `args` and `envs`; YAML at `~/.config/goose/config.yaml` on macOS/Linux or `%APPDATA%\Block\goose\config\config.yaml` on Windows. [Official config reference](https://github.com/aaif-goose/goose/blob/main/documentation/docs/guides/config-files.md) | Export supplies a stdio extension fragment and leaves provider/model/permission settings to the user. No native Goose session discovery or lifecycle adapter ships here. |
-| Cursor | Project `.cursor/mcp.json` or global `~/.cursor/mcp.json`, under `mcpServers`, with `type: stdio`, `command`, `args`, `env`. [Official MCP documentation](https://cursor.com/docs/mcp) | Export binds the `cursor` host label and a member pin. MCP tool availability does not establish conversation identity, idle observation or managed creation. |
-| Cline | CLI `~/.cline/mcp.json`; IDE: MCP Servers → Configure → Configure MCP Servers. Local servers use `command`, `args`, `env` under `mcpServers`. [Official MCP documentation](https://docs.cline.bot/mcp/mcp-overview) | Export leaves `autoApprove` empty. No IDE storage path is guessed, and no Cline conversation lifecycle is controlled. |
-| Roo Code | Project `.roo/mcp.json`, or Edit Global MCP in the MCP settings view, using `mcpServers`. [Official Roo configuration guide](https://roocodeinc.github.io/Roo-Code/features/mcp/using-mcp-in-roo/) | Export leaves `alwaysAllow` empty. It provides manual pull tools without a Roo session adapter. |
-| Continue | Portable JSON is accepted directly in `.continue/mcpServers/opencomms.json`. MCP is available in agent mode. [Official Continue MCP guide](https://docs.continue.dev/customize/deep-dives/mcp) | Export uses the documented JSON format, avoiding incomplete standalone YAML metadata. Native session identity and lifecycle remain unknown. |
-| VS Code / Copilot | Preferred portable workspace `.mcp.json`, or user `$COPILOT_HOME/mcp-config.json` / `~/.copilot/mcp-config.json`, with `mcpServers`. Older `.vscode/mcp.json` uses `servers` and remains a compatibility destination. [Official VS Code MCP guide](https://code.visualstudio.com/docs/agent-customization/mcp-servers) | Export targets portable `.mcp.json`. Do not paste it unchanged into the older `servers` format. Workspace trust, host policy and model/tool execution remain user-controlled. |
-| Windsurf / legacy Cascade | Current official documentation redirects to Devin Desktop. Legacy Cascade uses Actions → Open MCP config file, at `~/.config/devin/mcp_config.json` (or `$XDG_CONFIG_HOME/devin/mcp_config.json`) on macOS/Linux and `%APPDATA%\devin\mcp_config.json` on Windows. [Official Cascade MCP guide](https://docs.devin.ai/desktop/cascade/mcp) | The `windsurf-cascade` export is specifically for legacy Cascade. The current default Devin Local agent uses a separate CLI configuration; this export does not claim to configure it. |
+## Where to merge each profile
 
-## Capability and verification limits
+The destinations below reflect vendor documentation reviewed on 17 December 2026. Verify that your installed client still uses that format. An editor can apply additional trust or tool policies.
 
-| Capability | Status for these profiles |
+| Host flag | Destination and checks |
 | --- | --- |
-| MCP wire initialization, tool listing, pinned join and framed pull | SUPPORTED by the shared server; every exported argv/env profile is exercised by an actual standalone subprocess regression |
-| Current vendor model execution and host acceptance of configuration | UNKNOWN until tested in that authenticated host |
-| OpenComms member identity | SUPPORTED explicit pin, validated against the channel roster for protected calls |
-| Native conversation identity / discovery / lifecycle / busy status | UNKNOWN; no adapter claims these from an MCP configuration |
-| Server-initiated push, native resume, interrupt and managed creation | UNSUPPORTED by these profiles |
-| Host model catalogue, model selection, usage and cost | UNSUPPORTED by these profiles |
+| `goose` | Merge the YAML entry under `extensions` in `~/.config/goose/config.yaml` on macOS or Linux, or `%APPDATA%\Block\goose\config\config.yaml` on Windows. Keep provider credentials separate. [Goose configuration](https://github.com/aaif-goose/goose/blob/main/documentation/docs/guides/config-files.md) |
+| `cursor` | Check project `.cursor/mcp.json` and merge into `mcpServers`. The [Cursor link](https://cursor.com/docs/mcp) redirects to [Grok Build documentation](https://docs.grok.com/build/agents-window/mcp), which still describes this path. Hosted agents use separate settings. |
+| `cline` | In the IDE open MCP Servers → Configure → Configure MCP Servers. The CLI uses `~/.cline/data/settings/cline_mcp_settings.json` unless `CLINE_MCP_SETTINGS_PATH` overrides it. The exported `autoApprove` list is empty. [Cline MCP settings](https://docs.cline.bot/mcp/mcp-overview) |
+| `roo` | Merge into project `.roo/mcp.json`. The fragment leaves `alwaysAllow` empty. Check the [Roo configuration guide](https://roocodeinc.github.io/Roo-Code/features/mcp/using-mcp-in-roo/) against your installed build. [Upstream was archived](https://github.com/RooCodeInc/Roo-Code) on 15 May 2026. |
+| `continue` | Use a JSON file such as `.continue/mcpServers/opencomms.json` in the workspace and check agent mode. [Continue MCP guide](https://docs.continue.dev/customize/deep-dives/mcp) |
+| `vscode-copilot` | Use portable workspace `.mcp.json` when offered by [MCP setup](https://code.visualstudio.com/docs/agent-customization/mcp-servers). The editor-managed `.vscode/mcp.json` uses a different `servers` schema. Check the [format comparison](https://code.visualstudio.com/docs/agents/reference/mcp-configuration). |
+| `windsurf-cascade` | Legacy Cascade only. Check the installed client's own MCP settings editor and merge only if it accepts `mcpServers`. The [former Cascade link](https://docs.devin.ai/desktop/cascade/mcp) redirects to [Devin Local settings](https://docs.devin.ai/desktop/devin-local/customizations). Compatibility with a successor client remains unverified. |
 
-The protocol regressions prove exported server wiring and OpenComms behavior outside the package directory. They are not vendor/model roundtrip evidence. Profile exports are intentionally separate from installed-host detection, which covers the shipped installers only. If a host documents a separate ACP executable, an operator can evaluate it through the configured ACP runtime and its opt-in live harness; an MCP profile does not imply ACP interoperability.
+If Claude Code already uses `.mcp.json`, keep its `opencomms` entry and pin intact. Choose a different supported configuration scope for Copilot. Never share one OpenComms server entry between two hosts.
+
+## Verify, repair and remove
+
+- **Verify the route.** Approve the reviewed MCP server in the intended client. Confirm that `opencomms_join` and `opencomms_pull` are available, then run the [two-way check](guides/providers.md#verify-a-reply). An exported file cannot establish client trust, authentication, native conversation identity or model execution.
+- **Repair a missing or older managed copy.** Confirm which OpenComms version you intend to use. Rerun the same `install-member` command with `--with-mcp` and the same host and ID. Export again, review any changed path and reconnect the server inside the existing client.
+- **Resolve a conflict.** If the script is unrecognised or edited, preserve it for comparison and check its owner before moving it aside. Restore a damaged receipt from a trusted backup. For a pin mismatch check `opencomms doctor`, the project, host and exact case of the ID. Never replace another member's pin or relax host policy to resolve an error.
+- **Remove a profile.** Disable and remove only that entry in the client. Check pending messages and channel membership. After every profile using the dedicated copy has been retired, you may remove the unchanged dedicated script and its matching `manual-mcp.json` receipt. Leave the shared server, pins, archives and project state in place. OpenComms never edits the manual host files on your behalf.
+
+`test/unit/core/mcp-profiles.test.ts` exercises the exported arguments and environment of all seven profiles against a real local OpenComms subprocess. `profile-verification.test.ts` covers staging, rollback and an exchange between two local servers. Vendor acceptance, model identity, cost and live availability remain unknown. These profiles provide explicit MCP tool calls without managed runtime creation, native resume, idle push or administrative tool grants.

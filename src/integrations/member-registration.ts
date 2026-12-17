@@ -17,6 +17,7 @@ import {
 import { prepareClaudePin } from "../adapters/claude-code/config.js"
 import { prepareCodexPin } from "../adapters/codex/install.js"
 import { prepareGeminiPin } from "./adapters/gemini-cli.js"
+import { isMcpProfileHost, prepareProfileBundle } from "./mcp-profiles.js"
 import { applyProjectChanges, readProjectFile, type ProjectFileChange } from "./owned-files.js"
 import { type PinConfigPlan } from "./shared-artifacts.js"
 
@@ -27,6 +28,8 @@ export interface MemberRegistration {
   nativeSessionId?: string
   previousSessionId?: string
   confirm?: boolean
+  /** Explicitly stage the self-contained server used by manual stdio profiles. */
+  withMcp?: boolean
 }
 export type MemberRegistrationResult =
   | { ok: true; memberId: string; pinFile: string; config: PinConfigPlan["status"]; binding: "bound" | "unbound" }
@@ -39,6 +42,8 @@ export function registerProjectMember(projectDir: string, opts: MemberRegistrati
   const target = resolve(projectDir)
   const { nativeSessionId: native, host } = opts
   if (!safeKey(host) || !/^[a-z0-9][a-z0-9_-]{0,63}$/.test(host)) return rejected("Provide a valid host identifier.")
+  if (opts.withMcp === true && !isMcpProfileHost(host))
+    return rejected("--with-mcp is only available for manual profile hosts. See opencomms mcp-profile in help.")
   if (opts.role !== undefined && !normalizeRole(opts.role))
     return rejected("Invalid role. Use a 1–32 character label beginning with a letter.")
   if (opts.memberId !== undefined && !isValidMemberId(opts.memberId))
@@ -138,6 +143,8 @@ export function registerProjectMember(projectDir: string, opts: MemberRegistrati
               ? prepareGeminiPin(target, memberId, opts.role)
               : { status: "absent" }
       const changes: ProjectFileChange[] = [
+        // The same project lock and rollback cover the server, receipt and pin.
+        ...(opts.withMcp === true ? prepareProfileBundle(target).installChanges() : []),
         {
           path: relative,
           before,

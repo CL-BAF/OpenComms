@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 /** Shared CLI entry point. Diagnostics summarize identities and never print secrets. */
 
-import { existsSync, mkdirSync, appendFileSync, statSync, realpathSync } from "node:fs"
+import { existsSync, mkdirSync, appendFileSync, realpathSync } from "node:fs"
 import { join, resolve, dirname } from "node:path"
 import { execFileSync, spawn } from "node:child_process"
 import { isSea } from "node:sea"
@@ -27,7 +27,12 @@ import { inspectProjectDocuments } from "../core/diagnostics.js"
 import { createDefaultManager } from "../integrations/registry.js"
 import { uninstallClaudeCode } from "../integrations/adapters/claude-code.js"
 import { hostSessionId } from "../mcp/identity.js"
-import { createMcpProfile, MCP_PROFILE_HOSTS } from "../integrations/mcp-profiles.js"
+import {
+  createMcpProfile,
+  isMcpProfileHost,
+  MCP_PROFILE_HOSTS,
+  PROFILE_BUNDLE_REL,
+} from "../integrations/mcp-profiles.js"
 
 // Keep runCli synchronous. Load controllers and async command families only on
 // their own path. Literal specifiers let the SEA bundler include them inline.
@@ -384,6 +389,7 @@ function runInstallMember(projectDir: string, tokens: string[]): CliResult {
   }
   const result = registerProjectMember(resolve(projectDir), {
     host,
+    withMcp: tokens.includes("--with-mcp"),
     memberId: flagValue(tokens, "--id") ?? flagValue(tokens, "--name"),
     role: flagValue(tokens, "--role"),
     nativeSessionId: native ?? undefined,
@@ -391,12 +397,22 @@ function runInstallMember(projectDir: string, tokens: string[]): CliResult {
     confirm: tokens.includes("--confirm"),
   })
   if (!result.ok) return fail(result.reason)
-  const guidance =
-    result.config === "other-member"
-      ? "Existing MCP registration preserved. This additional member needs its own host configuration."
-      : result.config === "absent"
-        ? "No matching project MCP entry. Install the integration, then run install-member again with this --id."
-        : "Check host trust and reconnect the MCP server before calling create or join."
+  let guidance = "Check host trust and reconnect the MCP server before calling create or join."
+  if (isMcpProfileHost(host)) {
+    const server = tokens.includes("--with-mcp")
+      ? `Checked ${PROFILE_BUNDLE_REL}. `
+      : "Use --with-mcp on install-member to stage a local server, or supply --server on export. "
+    guidance =
+      server +
+      `Review opencomms mcp-profile ${host} --id ${result.memberId} in this project and merge it in the intended client. No host settings changed.`
+  } else if (host === "claude-desktop") {
+    guidance =
+      "Set this project and member ID in the OpenComms desktop extension. Verify a pull in the intended conversation."
+  } else if (result.config === "other-member") {
+    guidance = "Existing MCP registration preserved. This additional member needs its own host configuration."
+  } else if (result.config === "absent") {
+    guidance = "No matching project MCP entry. Install the integration, then run install-member again with this --id."
+  }
   return ok(
     "Member registered: " +
       result.memberId +
@@ -672,7 +688,7 @@ export function runCli(argv: string[]): CliResult {
   let positional: string | undefined
   for (let i = 1; i < tokens.length; i++) {
     const t = tokens[i]!
-    if (t === "--project") {
+    if (t === "--project" || (cmd === "mcp-profile" && ["--id", "--node", "--server"].includes(t))) {
       i++
       continue
     }
@@ -701,18 +717,13 @@ export function runCli(argv: string[]): CliResult {
       const memberId = flagValue(tokens, "--id")
       if (!memberId)
         return fail("MCP profile requires --id <OpenComms-member-id>; native conversation identity is unknown.")
-      const serverPath = resolve(flagValue(tokens, "--server") ?? join(projectDir, ".opencomms/opencomms-mcp.mjs"))
-      if (!existsSync(serverPath) || !statSync(serverPath).isFile())
-        return fail(
-          "Standalone MCP bundle is missing. Pass --server <installed bundle or npm dist/mcp/main.js>; no configuration was changed.",
-        )
       try {
         return ok(
           createMcpProfile({
             host: positional ?? "",
             projectDir,
             memberId,
-            serverPath,
+            serverPath: flagValue(tokens, "--server"),
             nodeCommand: flagValue(tokens, "--node"),
           }).content.trimEnd(),
         )
@@ -773,6 +784,7 @@ export function runCli(argv: string[]): CliResult {
           "  opencomms restore --store state|orchestrator --file <backup-name> --confirm [--project <dir>] [--json]",
           "  opencomms install <opencode|claude-code|claude-desktop|codex|chatgpt|gemini-cli> [--project <dir>]",
           "  opencomms install-member [--host <id>] [--id <memberId>] [--role <label>] [--bind-current | --session <nativeId>] [--project <dir>]",
+          "  opencomms install-member --host <manual-profile> --id <member> --with-mcp [--project <dir>]  # stage local server and pin",
           `  opencomms mcp-profile <${MCP_PROFILE_HOSTS.join("|")}> --id <member> [--project <dir>] [--server <bundle>] [--node <executable>]  # read-only config export`,
           "  opencomms session create <name> [--max-members <n>] [--rate-limit <n>] [--max-hops <n>] [--project <dir>]",
           "  opencomms session <list|get|save|delete|resume|pause|unpause> [name] [--summary ...] [--as name] [--confirm]",

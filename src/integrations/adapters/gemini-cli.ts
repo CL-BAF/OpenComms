@@ -1,4 +1,5 @@
 import { readAdapterResource } from "../../cli/adapter-resources.js"
+import { matchesProjectPin } from "../../mcp/identity.js"
 import { compareVersions, getInstalledVersion, prepareIntegrationMarker } from "../versioning.js"
 import {
   parseProjectJson,
@@ -48,6 +49,53 @@ function record(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value)
 }
 
+// Gemini expands settings at load time. Keep the checked absolute project
+// path and role identical to what the runner will receive.
+function checkLiterals(projectDir: string, role?: string) {
+  const variable = /\$[A-Za-z_{]|%[^%]+%/
+  if (variable.test(projectMcpServer(projectDir, "gemini-cli").cwd) || (role && variable.test(role)))
+    throw new Error("Gemini expands environment variables in settings. Use a literal project path and role label.")
+}
+
+/** Inspect project policy only. Never change a user's allowlist or enable hooks on repair. */
+function checkSettings(
+  projectDir: string,
+  config: Record<string, unknown>,
+  server: ReturnType<typeof checkProjectMcp> | null,
+) {
+  checkLiterals(projectDir, server?.role)
+  if (
+    server &&
+    server.member !== MEMBER_PLACEHOLDER &&
+    !matchesProjectPin(projectDir, server.member, "gemini-cli", null)
+  )
+    throw new Error("Mismatched Gemini project pin. Run opencomms doctor and review the member ID before repair.")
+  const mcp = config.mcp === undefined ? {} : config.mcp
+  const hooks = config.hooksConfig === undefined ? {} : config.hooksConfig
+  if (!record(mcp) || !record(hooks) || (hooks.enabled !== undefined && typeof hooks.enabled !== "boolean"))
+    throw new Error("Invalid Gemini mcp or hooksConfig. Review the project policy manually.")
+  function list(value: unknown, name: string): string[] {
+    if (value === undefined) return []
+    if (!Array.isArray(value) || value.some((item) => typeof item !== "string"))
+      throw new Error("Invalid Gemini " + name + ". Expected a list of names.")
+    return value
+  }
+  const allowed = list(mcp.allowed, "mcp.allowed")
+  const excluded = list(mcp.excluded, "mcp.excluded")
+  const disabled = list(hooks.disabled, "hooksConfig.disabled")
+  const restrictions = []
+  if (allowed.length && !allowed.includes("opencomms")) restrictions.push("mcp.allowed omits opencomms")
+  if (excluded.includes("opencomms")) restrictions.push("mcp.excluded blocks opencomms")
+  if (hooks.enabled === false) restrictions.push("hooksConfig.enabled is false")
+  if (disabled.includes(hook.name)) restrictions.push("hooksConfig.disabled includes " + hook.name)
+  if (restrictions.length)
+    throw new Error(
+      "Custom Gemini policy limits this integration. " +
+        restrictions.join(". ") +
+        ". Review the project policy with its owner. OpenComms will not change these settings.",
+    )
+}
+
 /** Operate on individual hook definitions. An operator may have added other hooks to the same group. */
 function editHooks(hooks: Record<string, unknown>, action: "inspect" | "install" | "remove") {
   let present = 0
@@ -70,6 +118,8 @@ function editHooks(hooks: Record<string, unknown>, action: "inspect" | "install"
           continue
         }
         if (
+          (group.matcher !== undefined &&
+            (typeof group.matcher !== "string" || !["", "*"].includes(group.matcher.trim()))) ||
           found ||
           candidate.name !== hook.name ||
           candidate.type !== hook.type ||
@@ -123,8 +173,7 @@ export function prepareGeminiPin(projectDir: string, memberId: string, role?: st
   if (!server) return { status: "absent" }
   if (server.member !== MEMBER_PLACEHOLDER)
     return { status: server.member === memberId ? "already-bound" : "other-member" }
-  if (role && /\$[A-Za-z_{]|%[^%]+%/.test(role))
-    throw new Error("Gemini expands environment variables in MCP settings. Use a literal role label.")
+  checkLiterals(projectDir, role ?? server.role)
   const config = projectMcpServer(projectDir, "gemini-cli")
   config.env.OPENCOMMS_MEMBER_ID = memberId
   config.env.OPENCOMMS_MEMBER_ROLE = role ?? server.role ?? config.env.OPENCOMMS_MEMBER_ROLE
@@ -142,6 +191,7 @@ async function install(ctx: IntegrationContext): Promise<IntegrationReport> {
   try {
     const { projectDir, currentVersion } = ctx
     const { config, hooks, servers, server, change } = settings(projectDir)
+    checkSettings(projectDir, config, server)
     if (!server || !server.noSpawn) {
       const fresh = projectMcpServer(projectDir, "gemini-cli")
       if (server) {
@@ -191,13 +241,14 @@ async function detect({ projectDir, currentVersion }: IntegrationContext): Promi
   }
   try {
     projectFile(projectDir, ".opencomms/integration.json")
-    const { hooks, server } = settings(projectDir)
+    const { config, hooks, server } = settings(projectDir)
     const { present, legacy } = editHooks(hooks, "inspect")
     const runner = hookPlan(projectDir)
     if (!installedVersion && !server && !present && runner.missing.length) {
       result.status = "absent"
       return result
     }
+    checkSettings(projectDir, config, server)
     const bundle = prepareMcpBundle(projectDir)
     if (!server) result.issues.push("Missing Gemini MCP registration.")
     if (server?.member === MEMBER_PLACEHOLDER) result.issues.push(PLACEHOLDER_ISSUE)

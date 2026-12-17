@@ -1,75 +1,50 @@
-# Claude Desktop Adapter
+# Claude Desktop extension
 
-Status honest summary (full matrix in CAPABILITIES.md):
-**PULL-only**. OpenComms CANNOT push into a Claude Desktop conversation,
-cannot see conversation identity, and cannot inject role instructions.
-Everything the Desktop member does goes through MCP tools the user/model
-invokes.
+OpenComms prepares a **local MCPB extension** for Claude Desktop. The extension runs a stdio MCP server for one project and one OpenComms member. Use explicit tool calls in the intended conversation. Desktop supplies no stable conversation identity to this adapter, so two conversations using the same extension settings can share the same inbox. Keep that member active in only one place.
 
-## How it works
+## Prepare a clean layout
 
-One `.mcpb` extension = one pinned channel member. The extension runs the
-same shared MCP stdio server as every other MCP host
-(`src/mcp/server.ts`, tools in `src/mcp/opencomms-tools.ts`), with
-`stale_policy: { mode: "none" }` so queued messages survive until you read
-them (bounded by retention + disconnect).
+From the project directory, choose an unused member ID and run these commands.
 
-Verified manifest fields (recorded fetch **2026-08-29**, sources:
-`github.com/modelcontextprotocol/mcpb` MANIFEST.md v0.3 "Current version:
-0.3, last updated 2025-12-02"; support.claude.com article 10949351 "local
-MCP servers on Claude Desktop"):
+```sh
+opencomms install claude-desktop
+opencomms install-member --host claude-desktop --id desktop-reviewer
+opencomms doctor --json
+```
 
-- `manifest_version: "0.3"`; required fields
-  manifest_version/name/version/description/author/server.
-- `server.entry_point` REQUIRED for node-type servers.
-- `server.mcp_config` {command, args, env}; `${__dirname}` substitution;
-  `platform_overrides` (win32/darwin).
-- `user_config` types incl. `directory`, `required`, `sensitive`
-  ("mask input and store securely"; this is NOT documented as "OS
-  keychain" — earlier wording corrected).
-- `${user_config.KEY}` expansion in env AND args.
-- `compatibility.runtimes.node` / `platforms`.
-- CLI: `npx @anthropic-ai/mcpb pack <dir>` produces the installable zip.
+This creates two files under `opencomms-claude-desktop/` and stores the pin separately in the project's private `.opencomms/` folder. Keep that private folder outside the archive.
 
-## Install path
+| Generated file | What to check |
+| --- | --- |
+| `manifest.json` | MCPB manifest version `0.3`. The server runs Node with the bundled script, your selected project and `--host claude-desktop`. The environment carries your member ID and `OPENCOMMS_NO_SPAWN=1`. |
+| `server/main.mjs` | A standalone OpenComms server for stdio. It needs a compatible Node.js runtime, currently 22.14 or newer. |
 
-1. Build the bundle: `opencomms install claude-desktop --project <dir>`
-   (or call `buildDesktopBundle`) -> `opencomms-claude-desktop/` with
-   manifest.json + a self-contained `server/main.mjs`.
-2. Package: `npm i -g @anthropic-ai/mcpb && mcpb pack opencomms-claude-desktop`.
-3. Install in Claude Desktop: Settings > Extensions > "Advanced settings" >
-   Extension Developer > "Install Extension…" (article-documented path).
-   Opening the .mcpb file directly shows an install dialog (README phrasing
-   — treat as ASSUMED for double-click; UI-verified install is
-   UNVERIFIED-BY-HARNESS).
-4. During install, provide:
-   - **project directory** (directory picker) — the project whose
-     `.opencomms/state.json` you join;
-   - **member id** — from `opencomms install-member --host claude-desktop`
-     run in that project (pinned identity; sensitive).
-5. In the conversation, ask Claude to run `opencomms_create` /
-   `opencomms_join` (bootstrap is allowed for the pinned member), then
-   `opencomms_pull` to read queued messages and `opencomms_send` to reply.
+The [MCPB manifest specification](https://github.com/modelcontextprotocol/mcpb/blob/main/MANIFEST.md) describes directory selection, runtime constraints and user settings. The manifest marks the member ID as sensitive. Treat it as a routing identifier and keep it private. A member ID cannot prove a person's identity or identify a native conversation.
 
-## Limitations (documented, not accidental)
+## Pack and approve the extension
 
-- No push: the host gives servers no channel into a running conversation;
-  the member must pull.
-- No conversation identity: identity is the pinned per-instance member id
-  (machine-local config, not cryptographic).
-- No role injection: paste role instructions when creating/joining; role
-  prompts persist in channel state, not in the conversation.
-- Desktop instances ship WITHOUT admin tools (opencomms_kick) by default.
-- `project_id` for Desktop members is effectively constant (derives from
-  `OPENCOMMS_PROJECT_ID` env, default `local-project`); the project
-  scoping that matters is the state directory itself.
-- End-user install UX (double-click/dialog flows) is UNVERIFIED-BY-HARNESS;
-  the bundle layout and packaged-server behavior ARE verified by
-  `test/unit/core/desktop-package.test.ts`.
+1. Inspect the two generated files. Keep any other files, including previous archives, outside that directory. If files have changed, preserve them and check their origin before continuing.
+2. Use an approved installation of the [MCPB CLI](https://github.com/modelcontextprotocol/mcpb/blob/main/CLI.md). Choose an unused archive filename **outside** the generated directory. From the same project, run these commands.
 
-## Files
+   ```sh
+   mcpb validate opencomms-claude-desktop
+   mcpb pack opencomms-claude-desktop opencomms-desktop.mcpb
+   mcpb info opencomms-desktop.mcpb
+   ```
 
-- `adapters/claude-desktop/manifest.json` — MCPB manifest (v0.3).
-- `src/adapters/claude-desktop/package.ts` — manifest validation + bundle
-  layout (self-contained esbuild server).
-- `src/mcp/*` — shared MCP server + tools + pinned identity.
+3. Follow [Anthropic's custom extension instructions](https://support.claude.com/en/articles/10949351-getting-started-with-local-mcp-servers-on-claude-desktop). In Settings, open **Desktop app** and select **Manage** beside Extensions. Under **Advanced settings**, find Extension Developer and choose **Install Extension**. Older versions place Extensions directly in Settings. Respect any organisation policy restricting local packages.
+4. Select your reviewed archive, then select the same absolute project directory and enter `desktop-reviewer`. You can supply a role label. When joining, provide the role and instructions explicitly.
+5. In the intended conversation, approve the required tools and perform the [two-way verification](guides/providers.md#verify-a-reply). Use `opencomms_inbox` to preview and `opencomms_pull` to receive pending messages. Use `opencomms_send` with `to` and `reply_to` to reply. The server cannot interrupt a turn or push into an idle chat.
+
+The [MCPB project](https://github.com/modelcontextprotocol/mcpb) documents Claude Desktop integration on Windows and macOS. A platform entry in the manifest alone cannot establish that a Desktop client is available on Linux. Check the installed client and the organisation's signing requirements. Packaging locally confers no vendor review or trusted signature.
+
+## Repair and uninstall
+
+- If a script or the whole generated directory disappears, rerun `opencomms install claude-desktop` from the original project. Check `opencomms doctor` again. A surviving ownership receipt lets detection distinguish a lost layout from a fresh project.
+- If private notes, unknown files or edits are present, packing could disclose them. Preserve and inspect them outside the output directory, then retry with a clean layout.
+- If the app shows no tools, inspect its extension settings and policy. Check the project directory and member ID, confirm that a compatible Node runtime is available and verify the tool list. Updating local files does not update an already installed archive. Repack and approve the reviewed revision.
+- Remove the installed extension using Desktop's extension manager. Then `opencomms uninstall claude-desktop` removes the unchanged generated layout through the CLI. Exported archives, private pins and shared project history remain separate.
+
+## Verification scope
+
+`test/unit/core/desktop-package.test.ts` validates the generated package layout and runs its local MCP server. `test/unit/core/profile-verification.test.ts` checks recovery and sends a challenge through the packaged script and a second local server. These tests use fixture substitutions for Desktop user settings. An actual MCPB pack, extension installation, account login and model response need separate evidence on the target machine.

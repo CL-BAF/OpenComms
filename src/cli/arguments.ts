@@ -54,7 +54,8 @@ const taskOptions: Record<string, Options> = {
   },
 }
 const baseOptions: Record<string, Options> = {
-  "install-member": { values: "host id name role session previous-session", switches: "bind-current confirm" },
+  "install-member": { values: "host id name role session previous-session", switches: "bind-current confirm with-mcp" },
+  "mcp-profile": { arguments: 1, values: "id server node" },
   install: { arguments: 1 },
   uninstall: { arguments: 1 },
   gui: { values: "port", switches: "server no-open" },
