@@ -30,15 +30,26 @@ import { clean } from "./text.js"
 import { permissionView } from "../gui/permission-view.js"
 import { readTask } from "./task-pages.js"
 import { TaskReader } from "./task-reader.js"
+import { TaskEvidence, type RecordEdit } from "./task-evidence.js"
 import { matchesDispatchReceipt } from "../gui/dispatch-view.js"
 import { matchesDeliveryReceipt, unresolved } from "./recovery.js"
 
 export type Modal =
   | { kind: "reader"; reader: TaskReader }
+  | { kind: "evidence"; draft: TaskEvidence; discard?: boolean }
   | { kind: "commands"; input: string; index: number }
   | { kind: "search"; input: string }
-  | { kind: "form"; action: Action; field: number; values: string[]; cursor?: number }
-  | { kind: "confirm"; action: Action; values: string[]; args: Fields; input: string; word: string; scroll: number }
+  | { kind: "form"; action: Action; field: number; values: string[]; cursor?: number; edit?: RecordEdit }
+  | {
+      kind: "confirm"
+      action: Action
+      values: string[]
+      args: Fields
+      input: string
+      word: string
+      scroll: number
+      draft?: TaskEvidence
+    }
   | { kind: "info"; title: string; lines: string[]; scroll: number }
 
 export const fieldLimit = 16000
@@ -76,6 +87,8 @@ const help = [
   "A or :   Find an action for this view or selection",
   "/   Search     F   Filters on Tasks and Activity     R   Refresh",
   "I   Inspect task records     O   Open a workflow stage",
+  "E   Prepare evidence and request review for a running task",
+  "Draft · Tab section   ← → record   N add   E edit   U revert   Ctrl+S review",
   "Task reader · Tab / Shift+Tab sections   ← → records   ↑ ↓ scroll",
   "Activity · P pause or resume display   T trace IDs   E errors",
   "Channels · D unresolved project deliveries, even if the channel is gone",
@@ -387,6 +400,10 @@ export class TuiController {
       this.modal = { kind: "reader", reader: new TaskReader(this.detail) }
       return
     }
+    if (action.local === "evidence") {
+      this.modal = { kind: "evidence", draft: new TaskEvidence(object(this.detail.task)) }
+      return
+    }
     if (action.local === "help") return this.info("Keyboard help", help)
     if (action.local === "refresh") {
       await this.refresh()
@@ -409,14 +426,15 @@ export class TuiController {
       await this.refresh()
       return
     }
-    if (action.fields?.length) {
-      this.modal = { kind: "form", action, field: 0, values: action.fields.map((field) => field.initial ?? "") }
-      return
-    }
+    if (action.fields?.length) return this.form(action)
     await this.prepare(action, [])
   }
 
-  private async prepare(action: Action, values: string[]) {
+  private form(action: Action, edit?: RecordEdit) {
+    this.modal = { kind: "form", action, field: 0, values: action.fields!.map((field) => field.initial ?? ""), edit }
+  }
+
+  private async prepare(action: Action, values: string[], draft?: TaskEvidence) {
     const args = formValues(action, values)
     if (action.local === "stage") {
       if (typeof args.task_id !== "string" || !args.task_id) throw new Error("Choose an existing task.")
@@ -501,7 +519,7 @@ export class TuiController {
         throw new Error("This request is missing a complete preview. Only denial is available.")
       action = { ...action, review: preview.lines }
     }
-    this.modal = { kind: "confirm", action, values, args, input: "", word: action.confirm ?? "yes", scroll: 0 }
+    this.modal = { kind: "confirm", action, values, args, input: "", word: action.confirm ?? "yes", scroll: 0, draft }
     this.inform("")
   }
 
@@ -589,8 +607,28 @@ export class TuiController {
     const modal = this.modal!
     const name = key.name
     if (name === "escape") {
-      this.modal = undefined
+      if (modal.kind === "evidence" && modal.draft.changed && !modal.discard) {
+        modal.discard = true
+        this.inform("Esc again discards the draft.", true)
+        return
+      }
+      const draft = modal.kind === "form" ? modal.edit?.draft : modal.kind === "confirm" ? modal.draft : undefined
+      this.modal = draft ? { kind: "evidence", draft } : undefined
       this.inform("")
+      return
+    }
+    if (modal.kind === "evidence") {
+      if (key.paste) return
+      modal.discard = false
+      this.inform("")
+      const draft = modal.draft
+      if (key.ctrl && name === "s") return this.prepare(draft.submission(), [], draft)
+      if (key.ctrl) return
+      if (name === "n" || name === "e") {
+        const edit = draft.form(name === "n")
+        this.form(edit.action, edit)
+      } else if (name === "u") draft.revert()
+      else draft.move(name, key.shift === true, page)
       return
     }
     if (modal.kind === "reader") {
@@ -652,6 +690,12 @@ export class TuiController {
       const field = fields[modal.field]!
       const current = modal.values[modal.field]!
       if ((key.ctrl && name === "s") || (name === "return" && modal.field === fields.length - 1)) {
+        if (modal.edit) {
+          modal.edit.apply(formValues(modal.action, modal.values))
+          this.modal = { kind: "evidence", draft: modal.edit.draft }
+          this.inform("")
+          return
+        }
         await this.prepare(modal.action, modal.values)
       } else if (name === "up" || name === "down" || name === "tab" || name === "return") {
         modal.cursor = undefined

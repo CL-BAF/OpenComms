@@ -44,6 +44,7 @@ export interface Action {
     | "unresolved"
     | "preferences"
     | "inspect"
+    | "evidence"
     | "stage"
     | "pause"
     | "older"
@@ -55,19 +56,19 @@ export interface Action {
   confirm?: "yes" | "delete" | "authorize" | "accept" | "reject" | "retry" | "recover"
   args?: (values: Fields) => Fields
 }
-const input = (name: string, label: string, optional = false, initial = ""): Field => ({
+export const input = (name: string, label: string, optional = false, initial = ""): Field => ({
   name,
   label,
   optional,
   initial,
 })
-const choose = (name: string, label: string, options: string[], initial = options[0]): Field => ({
+export const choose = (name: string, label: string, options: string[], initial = options[0]): Field => ({
   name,
   label,
   options,
   initial,
 })
-const toggle = (name: string, label: string, current = false): Field => ({
+export const toggle = (name: string, label: string, current = false): Field => ({
   ...choose(name, label, ["no", "yes"], current ? "yes" : "no"),
   toggle: true,
 })
@@ -496,8 +497,21 @@ function taskActions(scope: Scope, channel?: Field): Action[] {
     transition("Accept verified completion", "verified_complete", fields, "accepted")
   } else transition("Mark running", "running")
   transition("Mark blocked", "blocked", [input("blocker", "Blocker")])
-  transition("Request review", "review")
-  transition("Record failure", "failed", [input("blocker", "Cause and recovery")])
+  if (transitions.includes("review"))
+    actions.push({
+      title: "Prepare evidence and request review",
+      key: "e",
+      command: "task_transition",
+      local: "evidence",
+    })
+  if (transitions.includes("failed") && clean(task.blocker).includes("[REDACTED]"))
+    actions.push({
+      title: "Record failure",
+      command: "task_transition",
+      warning: "Keep the existing masked blocker. Inspect its original record separately before deciding.",
+      args: () => ({ ...id, actor_id: "operator", state: "failed", blocker: task.blocker }),
+    })
+  else transition("Record failure", "failed", [input("blocker", "Cause and recovery")])
   transition("Cancel task", "cancelled")
   return actions
 }

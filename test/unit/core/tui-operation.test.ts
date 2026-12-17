@@ -17,6 +17,7 @@ import { TuiController } from "../../../src/tui/controller.js"
 import { runTui } from "../../../src/tui/index.js"
 import { readBoard, readTask } from "../../../src/tui/task-pages.js"
 import { width } from "../../../src/tui/text.js"
+import { dispatchFixture, ok } from "./dispatch-fixture.js"
 
 function fixture(t: TestContext) {
   const root = mkdtempSync(join(tmpdir(), "oc-tui-operation-"))
@@ -129,6 +130,70 @@ test("interactive workflow opens a paged task and reaches the final evidence rec
     const task = store.load().tasks[0]!
     assert.equal(task.evidence.length, 128)
     assert.equal(task.execution_state, "ready")
+  } finally {
+    tty.stop.abort()
+    await tty.running
+  }
+})
+
+test("raw terminal keys prepare multiple proofs, request a fix, and independently accept the second review", async (t) => {
+  fixture(t) // Isolated application settings for this terminal only.
+  const task = await dispatchFixture(t, "complete")
+  ok(await task.api.scheduler.configure({ enabled: false }))
+  const tty = terminal(task.deps.projectDir)
+  const key = tty.keys
+  try {
+    await key("", /OPENCOMMS/)
+    await key("4", /Execution · assigned/)
+    await key("aMark running\ryes\r", /Execution · running/)
+    await key("e", /Draft · Criteria 0\/0/)
+    await key("nBuild, test and verify\r", /Draft · Criteria 1\/1/)
+    await key("nRetain the receipt\r\t", /Draft · Evidence 0\/0/)
+    // Left selects the first criterion. The default outcome is a failed check.
+    await key("n\x1b[D\t\tbuild.log\tOne assertion failed\t\r", /FAIL · check/)
+    await key("n\t\x1b[C\treceipt.log\tReceipt persisted\t\x1b[C\r", /PASS · behavior/)
+    await key("\tnartifacts/run-one.txt\r", /Draft · Artifacts 1\/1/)
+    assert.deepEqual(task.read().evidence, [])
+    await key("\x13", /Failing evidence · 1/)
+    await key("\x1b", /Draft · Artifacts 1\/1/)
+    await key("\x13", /Confirm · Request review/)
+    await key("\x1b[200~yes\x1b[201~\r", /Type yes then Enter/)
+    assert.equal(task.read().execution_state, "running")
+    await key("yes\r", /Execution · review/)
+    const first = task.read()
+    assert.deepEqual(first.acceptance_criteria, ["Build, test and verify", "Retain the receipt"])
+    assert.deepEqual(
+      first.evidence.map((e) => e.criterion),
+      first.acceptance_criteria,
+    )
+    assert.deepEqual(first.artifacts, ["artifacts/run-one.txt"])
+    await key("aaccept verified\rIndependent reviewer\tInspect both results\raccept\r", /Resolve failing/)
+    assert.equal(task.read().review, null)
+    await key("\x1b", /Execution · review/)
+    await key("arequest changes\rIndependent reviewer\tFix the failing assertion\ryes\r", /Execution · running/)
+    await key("e\t", /Draft · Evidence 1\/2/)
+    await key("e\tfixed.log\tBoth assertions passed\t\x1b[C\r", /PASS · check/)
+    await key("\x13yes\r", /Execution · review/)
+    await key("aaccept verified\rIndependent reviewer\tChecked both logs\ryes\r", /Type accept then Enter/)
+    assert.equal(task.read().execution_state, "review")
+    await key("accept\r", /Execution · verified_complete/)
+    const done = task.read()
+    assert.equal(done.execution_state, "verified_complete")
+    assert.equal(done.review_rounds, 2)
+    assert.equal(done.review?.outcome, "accepted")
+    assert.ok(done.history)
+    assert.ok(done.history.some((entry) => entry.review?.outcome === "changes_requested"))
+    assert.deepEqual(
+      done.history.flatMap((h) => h.superseded_evidence ?? []),
+      [first.evidence[0]],
+    )
+    assert.deepEqual(done.evidence[1], first.evidence[1])
+    assert.equal(done.evidence[0]?.reference, "fixed.log")
+    assert.equal(done.acknowledged_at, null)
+    tty.input.write("q")
+    assert.equal(await tty.running, 0)
+    assert.equal(tty.input.isRaw, false)
+    assert.ok(tty.restored())
   } finally {
     tty.stop.abort()
     await tty.running

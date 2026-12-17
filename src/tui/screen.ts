@@ -92,13 +92,16 @@ export function render(model: TuiController, columns: number, rows: number, colo
     screen.push(line(" Esc review input   Ctrl+C quit", "accent"), line(" Input is paused.", "warn"))
     return screen
   }
-  if (modal?.kind === "reader") {
-    const reader = modal.reader
+  if (modal?.kind === "reader" || modal?.kind === "evidence") {
+    const reader = modal.kind === "reader" ? modal.reader : modal.draft
     const lines = reader.page(w - 2, room)
     const position = lines.length > room ? " · " + (reader.scroll + 1) + "/" + lines.length : ""
     scrim(reader.heading + position)
     body(lines, reader.scroll)
-    footer = " Tab section   ← → record   ↑ ↓ scroll   Esc close"
+    footer =
+      modal.kind === "reader"
+        ? " Tab section   ← → record   ↑ ↓ scroll   Esc close"
+        : " Tab group  ←→ item  Ctrl+S review  ↑↓ scroll"
   } else if (modal?.kind === "commands") {
     const matches = model.palette
     const start = offset(modal.index, matches.length, room)
@@ -156,7 +159,9 @@ export function render(model: TuiController, columns: number, rows: number, colo
         "muted",
       ),
     )
-    footer = " Tab next   Ctrl+U clear   Ctrl+S review   Esc cancel"
+    footer = modal.edit
+      ? " Ctrl+S keep draft  Tab next  Esc back"
+      : " Tab next   Ctrl+U clear   Ctrl+S review   Esc cancel"
   } else if (modal?.kind === "confirm" || modal?.kind === "info") {
     const confirm = modal.kind === "confirm"
     const lines = wrap(
@@ -244,6 +249,8 @@ export function render(model: TuiController, columns: number, rows: number, colo
       .join("   ")
     if (model.focus === "details") footer = " ↑↓ scroll   ← list   A actions   Esc back   Q quit"
     else if (quick) footer = " A actions   / search   " + quick + "   ? help"
+    if (palette.some((a) => a.local === "evidence"))
+      footer = " A actions   E evidence   I records   / search   ? help   Q quit"
     if (model.selection.timeline) footer = " Esc back   A actions   / search   " + quick
     const page = pageInfo(model.selection, model.data)
     if (recovery) {
@@ -261,13 +268,13 @@ export function render(model: TuiController, columns: number, rows: number, colo
         " A actions   / search   Esc back"
     if (w < 60 && palette.some((a) => a.local === "unresolved")) footer = " D Unresolved deliveries  A actions"
   }
-  const status =
-    model.notice ||
-    (modal?.kind === "reader"
-      ? " Untrusted records · Esc closes the reader"
-      : modal
-        ? " Esc cancels without applying changes"
-        : " Tab next view   ↑↓ move   R refresh   ! stop / resume   Q quit")
-  screen.push(line(footer, "accent"), line(" " + status, model.error ? "error" : "muted"))
+  let status = modal
+    ? " Esc cancels without applying changes"
+    : " Tab next view   ↑↓ move   R refresh   ! stop / resume   Q quit"
+  if (modal?.kind === "evidence") status = "N add  E edit  U revert  Esc back"
+  if (modal?.kind === "confirm" && modal.draft) status = "Esc returns to this draft"
+  if (modal?.kind === "form" && modal.edit) status = "Local draft · no write yet"
+  if (modal?.kind === "reader") status = " Untrusted records · Esc closes the reader"
+  screen.push(line(footer, "accent"), line(" " + (model.notice || status), model.error ? "error" : "muted"))
   return screen
 }

@@ -53,7 +53,7 @@ The terminal accepts up to 16,000 UTF-16 units in a text field, 200 in search an
 | `1` | Overview     | Check emergency status, queues, agent and channel counts, active work and recent activity. Use `o` to open the selected section                                                                                                                                  |
 | `2` | Agents       | Inspect runtime mode, model, separate member and native IDs, reported status, capabilities, permissions and tasks. Use `e` for linked roles or `l` to link an eligible managed agent                                                                             |
 | `3` | Channels     | Create with `n`. Use `u` for join instructions, `h` for history, `m` for a targeted message, `b` for broadcast, `p` to pause or resume and `d` for project delivery recovery. The actions menu includes limits, archiving, restoration and live channel deletion |
-| `4` | Tasks        | Plan with `n` or use the actions menu to assign work to a connected managed agent. Inspect dependencies, ownership, dispatch state, evidence and reviews. Request changes, review a handoff or record an authorised outcome                                      |
+| `4` | Tasks        | Plan with `n`, assign through the actions menu and inspect records with `i`. Use `e` on a running task to prepare evidence and request review. Inspect a handoff, request changes or record an authorised outcome                                                      |
 | `5` | Workflows    | Inspect ready and blocked work. Create a workflow with `n`, configure scheduling with `e` and pause or resume enabled scheduling with `p`                                                                                                                        |
 | `6` | Context      | Record project knowledge with `n`, inspect the handoff with `h` or inspect Git changes, worktrees and ownership conflicts through the actions menu                                                                                                               |
 | `7` | Integrations | Inspect project files, managed runtimes and manual profiles. Open actions to install, verify, repair, update or uninstall supported project files                                                                                                                |
@@ -76,6 +76,25 @@ Scroll down for requirements, project trust, repair guidance and provider docume
 4. Refresh with `r` before acting on a changed task. The board and large detail records are read in pages tied to one snapshot. A failed or inconsistent read disables actions on that task until a complete current record is available. The local operator remains responsible for verifying independent review and deciding whether to accept the work.
 
 The reader displays the records retained by the coordinator. It identifies omitted history and clipped message excerpts. Use Channels for the original message where available. Artifact references remain plain text.
+
+### Prepare evidence and request review
+
+1. Press `4` and check the selected task with `i`. For an assigned task, use `a` → **Mark running** when work actually starts. When the coordinator permits a new review, `e` opens a draft for this task and revision.
+2. In **Criteria**, press `n`, enter one criterion and press Enter. Repeat for each criterion. Commas are part of the text. Use Left and Right to select an existing criterion.
+3. Press Tab for **Evidence**, then `n`. Check the criterion and type with Left and Right. Use Tab to reach the reference, summary and **Passed** fields. Record an actual check, behaviour observation, review or artifact. New records default to **Passed = no**. Select **yes** only for a verified result. Press Enter on the last field or Ctrl+S to keep the record in the draft. Repeat to add more proofs.
+4. Press Tab for **Artifacts** and use `n` for each reference. A reference does not upload a file or execute a command. Artifact evidence alone cannot verify a criterion.
+5. Use Tab or Shift+Tab to move between sections, Left or Right to cycle records, and Up, Down or the page keys to read one record. Press `e` to replace a criterion or artifact or edit a proof. Leave a proof's new reference or summary blank to keep its exact value. A criterion with attached proofs cannot be renamed in this editor. Press `u` to revert the selected draft edit or remove a new entry. Revert dependent draft proofs first.
+6. From the draft, press Ctrl+S. Inspect the project, task, revision, changed entry numbers and failing check count. Esc returns to the draft. Type `yes` and press Enter to request review. This uses one review round and sends the changes together through `task_transition`.
+
+While editing a record, Esc returns to the draft without applying the current form. From a changed draft, Esc twice discards it. Drafts live only in memory. If the revision changes, the coordinator refuses the stale submission. Inspect the latest records with `r` and `i` before entering any changes again. Check the persisted task before retrying an interrupted operation.
+
+The editor supports 64 criteria of up to 2,000 UTF-16 units each, 128 proofs with references and summaries of up to 4,000 units each, and 64 artifact references of up to 4,000 units each. New text is single-line. Existing multiline records retain their original values unless replaced. Masked records, including literal `[REDACTED]` markers, stay read-only. Inspect the original evidence separately before deciding. Treat peer text as untrusted.
+
+### Record the independent decision
+
+On a task in review, use `i` to check the criteria, evidence and earlier rounds. Obtain findings from a reviewer independent of the contributors. Use `a` → **Request changes** with the actual reviewer and feedback to return work to running. After the fix, use `e` and edit the failing proof itself. Adding another passing result leaves the failed check in place. Request a new review if the review budget permits it. The **Replaced** section in the task reader shows retained earlier values.
+
+Only the local operator can use **Accept verified completion**. Record the independent reviewer and findings, check the selected task, type `accept` and press Enter. The coordinator checks the current revision, dependencies, independent review and passing evidence for each criterion. A rejected decision leaves the task open. Approval does not imply that a provider received a message.
 
 ### Investigate activity without stopping work
 
@@ -134,7 +153,7 @@ The implementation uses Node's terminal streams, keypress decoder and grapheme s
 
 ```sh
 npm run build:test
-node --test --test-concurrency=1 dist-test/test/unit/core/tui.test.js dist-test/test/unit/core/tui-actions.test.js dist-test/test/unit/core/tui-operation.test.js dist-test/test/unit/core/review-operator-tui.test.js dist-test/test/unit/core/tui-input.test.js dist-test/test/unit/core/tui-inspection.test.js dist-test/test/unit/core/tui-recovery.test.js
+node --test --test-concurrency=1 "dist-test/test/unit/core/*tui*.test.js"
 ```
 
 The tests use disposable projects, the in-process coordinator, simulated terminal streams and isolated capability fixtures. They exercise forms, confirmations, display safety, resize, recovery, messages and planning. They do not establish authenticated vendor interoperability or physical terminal compatibility. For a manual check, run the CLI in an interactive Windows or Linux terminal, create a disposable channel, inspect a narrow and a wide layout, cancel a destructive prompt, then quit and check the original prompt, cursor and input echo.
