@@ -22,7 +22,7 @@ export function joinCommandFor(sessionName: string, host: string = "opencode"): 
       return {
         host: hostId,
         where: "Inside an OpenCode session in this project (slash command, or let the agent call the tool)",
-        command: `/OpenComms Join Channel=${name} As=<role> [role instructions]`,
+        command: `/OpenComms Join Channel=${name} As=<role> RolePrompt="<instructions>"`,
       }
     case "claude-code":
       return {

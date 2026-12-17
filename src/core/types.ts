@@ -259,7 +259,7 @@ export interface ChannelTimer {
   segment_started_at: number | null
   /** Cumulative active ms keyed by member session id (excludes running segment). */
   elapsed_ms: Record<string, number>
-  /** Optional hard cap in ms; agents can query it and self-limit. */
+  /** Optional advisory threshold in ms. Agents can query it and self-limit. */
   limit_ms: number | null
   /** Session id the limit applies to (null = total across all members). */
   limit_member_id: string | null

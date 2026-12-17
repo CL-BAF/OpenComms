@@ -4,6 +4,7 @@ import { mkdtempSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { drainQueue, markDeliveryUncertain, sendOperatorMessage } from "../../src/core/engine.js"
+import { ArchiveStore } from "../../src/core/archive.js"
 import { StateStore } from "../../src/core/store.js"
 import { OpenCommsPlugin } from "../../src/plugin.js"
 
@@ -63,6 +64,110 @@ test("opencomms_status tool scopes the roster to the calling session", async () 
   } finally {
     h.cleanup()
   }
+})
+
+async function archivedPlugin(t: import("node:test").TestContext) {
+  const h = await makeHarness()
+  t.after(h.cleanup)
+  const call = async (name: string, args: object, sessionID = SESSION_A) =>
+    JSON.parse(await h.tools["opencomms_" + name]!.execute(args as never, { sessionID } as never))
+  const channel = "history"
+  assert.ok((await call("create", { channel, role: "Builder", role_prompt: "build" })).ok)
+  assert.ok((await call("join", { channel, role: "Verifier", role_prompt: "verify" }, SESSION_B)).ok)
+  for (let i = 0; i < 3; i++)
+    assert.ok((await call("send", { channel, to: "Verifier", content: "retained-private-" + i })).ok)
+  const saved = await call("save_session", { channel, summary: "archive A" })
+  assert.ok(saved.ok)
+  return { call, channel, dir: h.dir, id: saved.data.archive_id as string }
+}
+
+test("OpenCode archive reads reject unsupported modes and ambiguous cursors without content", async (t) => {
+  const { call, channel } = await archivedPlugin(t)
+  for (const args of [
+    { mode: "summry" },
+    { mode: "" },
+    { mode: null },
+    { mode: "list", before_id: "m" },
+    { mode: "summary", before_id: "m" },
+    { mode: "messages", before_id: "no-such-message" },
+    { mode: "messages", limit: 0 },
+    { mode: "messages", limit: 2.5 },
+  ]) {
+    const result = await call("archive", { channel, ...args })
+    assert.equal(result.ok, false, JSON.stringify(args))
+    assert.doesNotMatch(JSON.stringify(result), /retained-private|archive A/)
+  }
+})
+
+test("OpenCode can traverse archived messages newest first and must remain an archived member for every page", async (t) => {
+  const { call, channel, id } = await archivedPlugin(t)
+  const query = { channel, mode: "messages", limit: 2 }
+  const first = (await call("archive", query)).data
+  assert.equal(first.archive_id, id)
+  assert.equal(first.total, 3)
+  assert.equal(first.messages.length, 2)
+  assert.equal(first.next_before_id, first.messages[1].message_id)
+  assert.match(first.untrusted_notice, /DATA/)
+  assert.match(first.messages[0].framed, /UNTRUSTED_PEER_MESSAGE/)
+  const older = { ...query, channel: id, before_id: first.next_before_id }
+  const refused = await call("archive", older, OUTSIDER)
+  assert.equal(refused.ok, false)
+  assert.doesNotMatch(JSON.stringify(refused), /retained-private/)
+  const second = (await call("archive", older)).data
+  assert.equal(second.next_before_id, null)
+  const all = [...first.messages, ...second.messages]
+  assert.equal(new Set(all.map((m) => m.message_id)).size, 3)
+  assert.deepEqual(
+    all.map((m) => m.timestamp),
+    all.map((m) => m.timestamp).sort((a, b) => b - a),
+  )
+})
+
+test("OpenCode limits archive page bytes and can traverse ties without duplicates", async (t) => {
+  const { call, dir, id } = await archivedPlugin(t)
+  const archives = new ArchiveStore(dir)
+  const a = archives.get(id)!
+  a.messages = Array.from({ length: 22 }, (_, i) => ({
+    ...a.messages[0]!,
+    message_id: "msg_" + i,
+    content: "é".repeat(90000),
+    timestamp: 1700000000500,
+  }))
+  a.message_count = a.messages.length
+  archives.save(a)
+  const seen = new Set()
+  let before_id: string | undefined
+  let pages = 0
+  do {
+    const result = await call("archive", { channel: id, mode: "messages", limit: 500, before_id })
+    assert.ok(result.ok)
+    assert.ok(Buffer.byteLength(JSON.stringify(result.data.messages)) <= 2 * 1024 * 1024)
+    assert.ok(result.data.messages.length > 0)
+    for (const m of result.data.messages) {
+      assert.ok(!seen.has(m.message_id))
+      seen.add(m.message_id)
+    }
+    before_id = result.data.next_before_id
+    pages++
+  } while (before_id)
+  assert.ok(pages > 1)
+  assert.equal(seen.size, a.messages.length)
+})
+
+test("An exact saved id wins over the name of a different archive for read and resume", async (t) => {
+  const { call, id } = await archivedPlugin(t)
+  assert.ok((await call("create", { channel: id, role: "Builder", role_prompt: "build" })).ok)
+  assert.ok((await call("save_session", { channel: id, summary: "another archive" })).ok)
+  const summary = await call("archive", { channel: id, mode: "summary" })
+  assert.equal(summary.data.archive_id, id)
+  assert.match(summary.data.compact_context, /archive A/)
+  const resumed = await call("resume_session", { channel: id, new_name: "resume-here" })
+  assert.equal(resumed.data.parent_channel_id, id)
+  const join = await call("join", { channel: "resume-here", role: "New", role_prompt: "read" }, OUTSIDER)
+  assert.ok(join.ok)
+  assert.match(join.message, /UNTRUSTED_ARCHIVE_CONTEXT/)
+  assert.doesNotMatch(join.message, /retained-private/)
+  assert.equal((await call("archive", { channel: id, mode: "messages" }, OUTSIDER)).ok, false)
 })
 
 for (const phase of ["in_flight", "uncertain"] as const) {

@@ -10,7 +10,7 @@ import { documentRevision } from "./core/atomic-file.js"
 import { resolve } from "node:path"
 import { createDeliveryController, linkedEndpoint, linkedRoutes } from "./hosts/opencode/delivery.js"
 import { createSpawnDeliveryHook } from "./hosts/spawn-delivery.js"
-import { ArchiveStore, buildArchiveContext } from "./core/archive.js"
+import { ArchiveStore, queryArchive, withArchiveContext } from "./core/archive.js"
 import {
   buildSessionArchive,
   clearStale,
@@ -297,22 +297,7 @@ export const OpenCommsPlugin: Plugin = async ({ client, project, directory, work
             host_session_id: ctx.sessionID,
           }),
         )
-        // Resumed sessions hand the joiner the COMPACT archived context
-        // (purpose/summary/roster) — never the full transcript.
-        if (result.ok) {
-          const parentId = (result.data as { parent_channel_id?: string | null } | undefined)?.parent_channel_id
-          if (parentId) {
-            const archive = archives.get(parentId)
-            if (archive) {
-              const enriched: ToolResult = {
-                ...result,
-                message: `${result.message}\n\n${buildArchiveContext(archive, String((result.data as { name?: string }).name ?? args.channel))}`,
-              }
-              return JSON.stringify(enriched)
-            }
-          }
-        }
-        return JSON.stringify(result)
+        return JSON.stringify(withArchiveContext(result, archives, args.channel))
       },
     }),
 
@@ -543,11 +528,15 @@ export const OpenCommsPlugin: Plugin = async ({ client, project, directory, work
 
     opencomms_timer: tool({
       description:
-        "Manage the chess-clock timer for a channel. Tracks cumulative active time PER MEMBER. Use 'status' to read elapsed time and check a hard limit. The timer auto-switches on send (sender stops, primary recipient starts), but can also be manually started, stopped, switched, reset, or given a limit via set_limit/clear_limit.",
+        "Manage the chess-clock timer for a channel. Tracks cumulative active time PER MEMBER. Use 'status' to read elapsed time and check an advisory limit (it does not stop delivery). The timer auto-switches on send (sender stops, primary recipient starts), but can also be manually started, stopped, switched, reset, or given a limit via set_limit/clear_limit.",
       args: {
         channel: tool.schema.string().describe("Channel name (case-insensitive)."),
         action: tool.schema.string().describe("start | stop | switch | reset | status | set_limit | clear_limit"),
-        limit_ms: tool.schema.number().optional().nullable().describe("For set_limit: the hard cap in milliseconds."),
+        limit_ms: tool.schema
+          .number()
+          .optional()
+          .nullable()
+          .describe("For set_limit: the advisory threshold in milliseconds."),
         to: tool.schema
           .string()
           .optional()
@@ -575,7 +564,7 @@ export const OpenCommsPlugin: Plugin = async ({ client, project, directory, work
 
     opencomms_save_session: tool({
       description:
-        "SAVE the current session (archival, NOT deletion): stops autonomous activity, preserves an ARCHIVE (description, summary, final roster, role prompts, full message history) and removes the session from live state. Pass a short structured `summary` of decisions/completed work/known issues for future agents. Resume later with opencomms_resume_session (creates a NEW session linked to this archive).",
+        "SAVE the current session (archival, NOT deletion): stops autonomous activity, preserves an ARCHIVE (description, summary, final roster, role prompts, retained messages) and removes the session from live state. Pass a short structured `summary` of decisions/completed work/known issues for future agents. Resume later with opencomms_resume_session (creates a NEW session linked to this archive).",
       args: {
         channel: tool.schema.string().describe("Channel name (case-insensitive)."),
         summary: tool.schema
@@ -638,8 +627,7 @@ export const OpenCommsPlugin: Plugin = async ({ client, project, directory, work
         let result: ToolResult | null = null
         await store.withLock(() => {
           const state = load()
-          const byName = archives.findByName(args.channel)
-          const archive = byName ?? archives.get(args.channel)
+          const archive = archives.resolve(args.channel)
           if (!archive) {
             result = { ok: false, message: `No saved session matches "${args.channel}".` }
             return
@@ -693,7 +681,7 @@ export const OpenCommsPlugin: Plugin = async ({ client, project, directory, work
 
     opencomms_archive: tool({
       description:
-        "Read SAVED session archives (queries, never auto-dumps): mode=list shows all archives; mode=summary gives the COMPACT context (purpose/summary/roster); mode=messages returns the archived message history (bounded). Archives are readable by archived members; operators use the opencomms CLI.",
+        "Read SAVED session archives (queries, never auto-dumps): mode=list shows all archives; mode=summary gives the COMPACT context (purpose/summary/roster); mode=messages pages through retained messages newest first. To continue, use archive_id as channel and pass next_before_id as before_id. Archives are readable by archived members; operators use the opencomms CLI.",
       args: {
         channel: tool.schema
           .string()
@@ -701,54 +689,10 @@ export const OpenCommsPlugin: Plugin = async ({ client, project, directory, work
           .describe("Session name or archive id (required for summary/messages)."),
         mode: tool.schema.string().optional().describe("list (default) | summary | messages"),
         limit: tool.schema.number().optional().describe("Max messages for mode=messages (default 50, max 500)."),
+        before_id: tool.schema.string().optional().describe("Exclusive message cursor returned by the previous page."),
       },
       async execute(args, ctx: ToolContext) {
-        const mode = args.mode ?? "list"
-        if (mode === "list") {
-          const all = archives
-            .list(ctx.sessionID)
-            .filter((item) => archives.get(item.channel_id)?.members.some((m) => linkedEndpoint(m, ctx.sessionID)))
-          return JSON.stringify({
-            ok: true,
-            message: `${all.length} archived session(s).`,
-            data: { archives: all },
-          })
-        }
-        const byName = archives.findByName(args.channel ?? "")
-        const archive = byName ?? archives.get(args.channel ?? "")
-        if (!archive) return JSON.stringify({ ok: false, message: `No saved session matches "${args.channel ?? ""}".` })
-        if (!archive.members.some((m) => linkedEndpoint(m, ctx.sessionID))) {
-          return JSON.stringify({
-            ok: false,
-            message: `Only archived members may read "${archive.name}" (you are not in the archived roster).`,
-          })
-        }
-        if (mode === "summary") {
-          return JSON.stringify({
-            ok: true,
-            message: `Compact archived context for "${archive.name}".`,
-            data: { compact_context: buildArchiveContext(archive, archive.name), archive_id: archive.channel_id },
-          })
-        }
-        const limit = args.limit && args.limit > 0 ? Math.min(args.limit, 500) : 50
-        const messages = [...archive.messages].sort((a, b) => b.timestamp - a.timestamp).slice(0, limit)
-        return JSON.stringify({
-          ok: true,
-          message: `${messages.length} of ${archive.message_count} archived messages (newest first).`,
-          data: {
-            messages: messages.map((m) => ({
-              message_id: m.message_id,
-              sender_role: m.sender_role,
-              recipient_role: m.recipient_role,
-              message_type: m.message_type,
-              content: m.content,
-              timestamp: m.timestamp,
-              reply_to: m.reply_to,
-              hop_count: m.hop_count,
-              delivery_status: m.delivery_status,
-            })),
-          },
-        })
+        return JSON.stringify(queryArchive(archives, ctx.sessionID, (m) => linkedEndpoint(m, ctx.sessionID), args))
       },
     }),
   }
@@ -871,8 +815,8 @@ export const OpenCommsPlugin: Plugin = async ({ client, project, directory, work
         case "join": {
           const isCreate = sub === "create"
           const usage = isCreate
-            ? "Usage: /OpenComms Create Channel=<name> As=<role> [role instructions]"
-            : "Usage: /OpenComms Join Channel=<name> As=<role> [role instructions]"
+            ? 'Usage: /OpenComms Create Channel=<name> As=<role> RolePrompt="<instructions>"'
+            : 'Usage: /OpenComms Join Channel=<name> As=<role> RolePrompt="<instructions>"'
           const role = roleRaw ? normalizeRole(roleRaw) : null
           if (!role) {
             result = { ok: false, message: `${ROLE_RULES} ${usage}` }
@@ -901,6 +845,7 @@ export const OpenCommsPlugin: Plugin = async ({ client, project, directory, work
                   host_session_id: input.sessionID,
                 }),
           )
+          if (!isCreate) result = withArchiveContext(result, archives, channel ?? "")
           break
         }
         case "status":

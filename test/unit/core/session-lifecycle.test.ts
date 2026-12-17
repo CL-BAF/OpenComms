@@ -341,3 +341,17 @@ for (const phase of ["in_flight", "uncertain"] as const) {
     })
   }
 }
+
+test("Archive cursors require unique retained message ids and the prior file survives a refused save", (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "oc-pages-"))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  new StateStore(dir)
+  const store = new ArchiveStore(dir)
+  const s = emptyState()
+  seedTwo(s)
+  assert.ok(sendMessage(s, { channel: "life", content: "previous" }, "sess_b").ok)
+  const a = store.fromChannel(s.channels.life!, Object.values(s.messages), "sess_b", "Builder", "retain")
+  store.save(a)
+  assert.throws(() => store.save({ ...a, messages: [a.messages[0]!, a.messages[0]!], message_count: 2 }), /rejected/i)
+  assert.equal(store.get(a.channel_id)?.message_count, 1)
+})
