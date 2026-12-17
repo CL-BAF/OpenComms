@@ -1,6 +1,7 @@
 /** Compact delivery evidence kept when the live envelope is archived or
  * rotated. It proves an outcome for a specific assignment, never execution. */
 import { createHash } from "node:crypto"
+import { MAX_RETAINED_TASKS, MAX_TASK_REASSIGNMENTS } from "./task-limits.js"
 import type { MessageEnvelope, State } from "./types.js"
 
 export interface TaskMessage {
@@ -70,7 +71,8 @@ export function isAssignment(message: TaskMessage): boolean {
   )
 }
 
-export const MAX_ASSIGNMENT_RECEIPTS = 34_000 // 2,000 tasks with up to 16 handoffs each.
+// Include the first assignment and all handoffs, even for retained closed tasks.
+export const MAX_ASSIGNMENT_RECEIPTS = MAX_RETAINED_TASKS * (1 + MAX_TASK_REASSIGNMENTS)
 export const withdrawnReason = "Assignment withdrawn when the task closed."
 
 type Acknowledgement = { reply_id: string; acknowledged_at: number }

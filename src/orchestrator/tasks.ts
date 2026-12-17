@@ -10,9 +10,14 @@ import type { AgentRecord, OrchestratorState } from "./state.js"
 import { validWorkflowStage, type WorkflowStage } from "./workflows.js"
 
 export const TASK_SCHEMA_VERSION = 1
-export const MAX_TASKS = 2_000
-export const MAX_CONTEXT_RECORDS = 500
-export const MAX_TASK_REASSIGNMENTS = 16
+import { MAX_TASKS, MAX_TASK_REASSIGNMENTS } from "../core/task-limits.js"
+export {
+  MAX_TASKS,
+  MAX_CONTEXT_RECORDS,
+  MAX_TASK_REASSIGNMENTS,
+  MAX_RETAINED_TASKS,
+  MAX_RETAINED_CONTEXT,
+} from "../core/task-limits.js"
 export const EXECUTION_STATES = [
   "ready",
   "assigned",
