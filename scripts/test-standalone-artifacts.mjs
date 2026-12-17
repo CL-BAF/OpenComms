@@ -14,7 +14,7 @@ import {
 import { tmpdir } from "node:os"
 import { createServer } from "node:net"
 import { join, resolve } from "node:path"
-import { fileURLToPath } from "node:url"
+import { fileURLToPath, pathToFileURL } from "node:url"
 import { smokeConsoleHeaders } from "./console-access.mjs"
 import { createHash } from "node:crypto"
 
@@ -88,6 +88,18 @@ try {
   assert.equal(execute(["version"]).match(/^opencomms ([^\s]+)/)?.[1], packageVersion)
   for (const host of ["opencode", "claude-code", "codex", "gemini-cli", "claude-desktop"])
     execute(["install", host, "--project", project])
+  // Import exactly the installed file with no host process and no repository
+  // module resolution. A successful copy alone could still have missing imports.
+  const plugin = join(project, ".opencode", "plugins", "plugin.js")
+  const copied = await import(pathToFileURL(plugin).href)
+  assert.equal(typeof copied.default, "function")
+  assert.equal(copied.default, copied.OpenCommsPlugin)
+  if (npmMode) {
+    const npmPlugin = await import(pathToFileURL(join(install, "node_modules", "opencomms", "dist", "plugin.js")).href)
+    assert.equal(typeof npmPlugin.OpenCommsPlugin, "function")
+    assert.equal(npmPlugin.default, npmPlugin.OpenCommsPlugin)
+  }
+  actions.push({ action: "import installed OpenCode plugin", exported: true })
   const mcp = join(project, ".opencomms", "opencomms-mcp.mjs")
   assert.ok(existsSync(mcp), "Installed standalone MCP artifact must exist.")
   const initializeRequest =

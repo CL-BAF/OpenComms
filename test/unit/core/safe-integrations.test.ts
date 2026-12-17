@@ -327,6 +327,7 @@ test("source installer delegates to the compiled installer in its own checkout",
     "cli/install-opencode.js",
     "cli/paths.js",
     "core/atomic-file.js",
+    "core/json-document.js",
     "version-constants.js",
     "integrations/owned-files.js",
   ]) {

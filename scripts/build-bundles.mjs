@@ -4,7 +4,7 @@
 import { execFileSync } from "node:child_process"
 import { fileURLToPath } from "node:url"
 import { dirname, join } from "node:path"
-import { copyFileSync, mkdirSync } from "node:fs"
+import { copyFileSync, mkdirSync, writeFileSync } from "node:fs"
 
 const root = dirname(dirname(fileURLToPath(import.meta.url)))
 for (const [entry, outfile] of [
@@ -23,6 +23,9 @@ for (const [entry, outfile] of [
     },
   )
 }
+// Keep the historical package entry path. The copied and npm plugins use
+// the identical verified bundle, with no transitive SDK requirement at runtime.
+writeFileSync(join(root, "dist/plugin.js"), 'export { OpenCommsPlugin, default } from "./plugin.bundled.js"\n')
 mkdirSync(join(root, "dist/adapters/claude-desktop"), { recursive: true })
 copyFileSync(
   join(root, "adapters/claude-desktop/manifest.json"),
