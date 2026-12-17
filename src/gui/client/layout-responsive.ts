@@ -10,9 +10,20 @@ export const RESPONSIVE = String.raw`
     font-size: 10px;
   }
   .brand {
-    gap: 7px;
-    padding: 0 6px;
-    font-size: 16px;
+    gap: 0 5px;
+    padding: 0 3px;
+    font-size: 15px;
+  }
+  .brand-mark {
+    width: 22px;
+    height: 22px;
+  }
+  .project-switch {
+    gap: 5px;
+    padding-inline: 6px;
+  }
+  #projectPath {
+    font-weight: 500;
   }
   .agent-row,
   .data-row,

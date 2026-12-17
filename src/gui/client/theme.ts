@@ -144,7 +144,11 @@ textarea {
   max-width: 100%;
   min-width: 0;
   color: inherit;
-  font: inherit;
+  font-family: inherit;
+  font-size: inherit;
+  font-weight: inherit;
+  font-style: inherit;
+  line-height: inherit;
   border: 1px solid var(--line-strong);
   border-radius: 6px;
 }
@@ -384,19 +388,22 @@ summary:hover {
 }
 .brand {
   display: flex;
+  flex-wrap: wrap;
+  align-content: center;
   align-items: center;
-  gap: 9px;
+  gap: 0 6px;
+  white-space: nowrap;
   min-height: var(--bar);
   margin-bottom: -10px;
-  padding: 0 8px;
+  padding: 0 5px;
   font-weight: 600;
-  font-size: 17px;
+  font-size: 16px;
   letter-spacing: -0.04em;
 }
 .brand-mark {
   color: var(--accent);
-  width: 26px;
-  height: 26px;
+  width: 24px;
+  height: 24px;
 }
 .version {
   color: var(--dim);
@@ -410,8 +417,8 @@ summary:hover {
   grid-template-columns: auto minmax(0, 1fr) auto;
   text-align: left;
   align-items: center;
-  gap: 10px;
-  padding: 10px 11px;
+  gap: 7px;
+  padding: 10px 8px;
   border-color: var(--line);
   width: 100%;
   min-height: 59px;
@@ -434,7 +441,7 @@ summary:hover {
   text-overflow: ellipsis;
   overflow: hidden;
   white-space: nowrap;
-  font-size: 14px;
+  font-size: 13px;
 }
 .nav,
 .nav-group {

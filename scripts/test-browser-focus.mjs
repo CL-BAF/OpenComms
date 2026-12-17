@@ -21,12 +21,72 @@ function check(r) {
   assert.equal(r.ok, true, r.message)
 }
 
+async function consolePage(browser, origin) {
+  const page = await browser.newPage({ viewport: { width: 1280, height: 800 }, serviceWorkers: "block" })
+  page.setDefaultTimeout(8000)
+  await page.route("**/*", (route) =>
+    new URL(route.request().url()).origin === origin ? route.continue() : route.abort(),
+  )
+  return page
+}
+
+async function sidebarLayout(browser) {
+  process.env.OPENCOMMS_CONFIG_DIR = join(root, "unselected")
+  const { startGuiServer } = await load("gui/server")
+  const server = await startGuiServer({ hostname: "127.0.0.1", port: 0 })
+  const origin = "http://127.0.0.1:" + server.port
+  let page
+  try {
+    page = await consolePage(browser, origin)
+    await page.goto(origin + "/#ticket=" + server.issueTicket()).catch(() => assert.fail("Console navigation failed"))
+    await page.locator("#chooseProject").waitFor()
+    await page.locator("#version").filter({ hasText: /^v\d/ }).waitFor()
+    // Wider system fonts exposed a broken wordmark and clipped project choice in WebKitGTK.
+    for (const family of ["", 'Verdana, "DejaVu Sans", sans-serif']) {
+      await page.evaluate((family) => (document.body.style.fontFamily = family), family)
+      for (const width of [1280, 1024, 821, 360]) {
+        await page.setViewportSize({ width, height: 800 })
+        if (width === 360) await page.locator("#navToggle").click()
+        const failures = await page.evaluate(() => {
+          const find = (selector) => document.querySelector(selector)
+          const fits = (el) => {
+            const range = document.createRange()
+            range.selectNodeContents(el)
+            return range.getClientRects().length === 1 && el.scrollWidth <= el.clientWidth
+          }
+          const title = find(".brand > span")
+          const version = find("#version")
+          const project = find("#projectPath")
+          const left = title.getBoundingClientRect()
+          const right = version.getBoundingClientRect()
+          const issues = []
+          if (!fits(title) || !fits(version) || left.right > right.left || left.bottom <= right.top)
+            issues.push("wordmark or version wrapped")
+          if (project.textContent !== "Choose a project" || !fits(project)) issues.push("project label clipped")
+          if (find("#sidebar").scrollWidth > find("#sidebar").clientWidth) issues.push("sidebar overflow")
+          for (const selector of ["#projectBtn", "#chooseProject", "#healthBtn"]) {
+            if (getComputedStyle(find(selector)).fontFamily !== getComputedStyle(document.body).fontFamily)
+              issues.push(selector + " changed font")
+          }
+          return issues
+        })
+        assert.deepEqual(failures, [], "Sidebar at " + width + "px with " + (family || "default fonts"))
+        if (width === 360) await page.keyboard.press("Escape")
+      }
+    }
+    console.log("Empty project sidebar and button fonts passed at four widths")
+  } finally {
+    await page?.close()
+    await server.close()
+  }
+}
+
 async function run(browser, native) {
   process.env.OPENCOMMS_CONFIG_DIR = join(root, native ? "native" : "browser")
   const { startGuiServer } = await load("gui/server")
   const { dispatchBridgeCommand } = await load("orchestrator/bridge")
   const projectDir = mkdtempSync(join(root, "first-"))
-  const second = mkdtempSync(join(root, "second-"))
+  const second = mkdtempSync(join(root, "second-project-with-a-name-longer-than-the-sidebar-"))
   const server = await startGuiServer({ projectDir, hostname: "127.0.0.1", port: 0 })
   const origin = "http://127.0.0.1:" + server.port
   const errors = []
@@ -39,11 +99,7 @@ async function run(browser, native) {
     await add("reused")
     for (const name of ["First", "Second", "Third"]) await plan(name + " task")
 
-    page = await browser.newPage({ viewport: { width: 1250, height: 820 }, serviceWorkers: "block" })
-    page.setDefaultTimeout(8000)
-    await page.route("**/*", (route) =>
-      new URL(route.request().url()).origin === origin ? route.continue() : route.abort(),
-    )
+    page = await consolePage(browser, origin)
     page.on("pageerror", (e) => errors.push(e.message))
     if (native) {
       await page.exposeFunction("__focusInvoke", async (cmd, args) => {
@@ -211,6 +267,16 @@ async function run(browser, native) {
     await page.locator("#modalForm").waitFor({ state: "detached" })
     await matches(0)
     assert.equal(await query.inputValue(), "")
+    await page.setViewportSize({ width: 1280, height: 800 })
+    await page.locator("#projectPath").waitFor()
+    assert.equal(await page.locator("#projectBtn").getAttribute("title"), second)
+    assert.equal(await page.locator("#projectBtn").getAttribute("aria-label"), "Choose project. " + second)
+    assert.equal(
+      await page
+        .locator("#projectPath")
+        .evaluate((el) => el.scrollWidth > el.clientWidth && getComputedStyle(el).textOverflow === "ellipsis"),
+      true,
+    )
     assert.deepEqual(errors, [])
     console.log((native ? "Native JS contract" : "Loopback browser") + " keyboard checks passed")
   } finally {
@@ -243,6 +309,7 @@ try {
     OPENCOMMS_NO_WIZARD: "1",
     OPENCOMMS_NO_SPAWN: "1",
   }
+  await sidebarLayout(browser)
   await run(browser, false)
   await run(browser, true)
 } finally {
