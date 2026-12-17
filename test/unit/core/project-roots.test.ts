@@ -9,6 +9,7 @@ import { inspectProjectDocuments } from "../../../src/core/diagnostics.js"
 import { createSessionAsOperator, joinChannel } from "../../../src/core/engine.js"
 import { StateStore } from "../../../src/core/store.js"
 import { authorizeMember, saveMemberPin } from "../../../src/mcp/identity.js"
+import { registerProjectMember } from "../../../src/integrations/member-registration.js"
 import { memberTaskAccess } from "../../../src/orchestrator/context.js"
 
 function fixture(t: TestContext) {
@@ -76,6 +77,16 @@ test("the caller's cwd and current drive cannot supply a missing channel root", 
     assert.equal(inspectProjectDocuments(project)?.state.status, "wrong_project", worktree)
     assert.equal(authorizeMember(state, process.env, host, project).ok, false, worktree)
     assert.equal(memberTaskAccess(scope, state, project).hasAccess, false, worktree)
+    const pinFile = join(project, ".opencomms", "pins", scope.session_id + ".json")
+    const pinBefore = readFileSync(pinFile)
+    const registered = registerProjectMember(project, {
+      host,
+      memberId: scope.session_id,
+      nativeSessionId: scope.host_session_id,
+    })
+    assert.equal(registered.ok, false)
+    if (!registered.ok) assert.match(registered.reason, /worktree/)
+    assert.deepEqual(readFileSync(pinFile), pinBefore)
     await end()
     assert.deepEqual(readFileSync(store.file), before)
   }

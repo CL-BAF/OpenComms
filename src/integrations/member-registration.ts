@@ -1,7 +1,8 @@
 /** Installation binds a member to a project. It never creates a provider session.
  * Explicit rebinding requires the exact old identity and an inactive member. */
 import { randomBytes } from "node:crypto"
-import { join, resolve, relative as pathRelative } from "node:path"
+import { join, resolve } from "node:path"
+import { sameWorktree } from "../core/project-path.js"
 import { StateStore } from "../core/store.js"
 import { withProjectLockSync } from "../core/project-lock.js"
 import { normalizeRole } from "../core/engine.js"
@@ -88,9 +89,7 @@ export function registerProjectMember(projectDir: string, opts: MemberRegistrati
       const rows = all.filter((m) => m.session_id === memberId)
       if (
         rows.some((m) => m.host !== host || m.surface === "api") ||
-        channels.some(
-          (c) => c.members.some((m) => m.session_id === memberId) && pathRelative(target, c.worktree) !== "",
-        )
+        channels.some((c) => c.members.some((m) => m.session_id === memberId) && !sameWorktree(target, c.worktree))
       )
         return rejected("The member ID is already used by another host, managed agent or worktree.")
       const existing = new Set(
