@@ -5,20 +5,10 @@
  * The owner token never appears in read APIs or agent-facing tools.
  */
 
-import {
-  existsSync,
-  mkdirSync,
-  readFileSync,
-  writeFileSync,
-  openSync,
-  closeSync,
-  unlinkSync,
-  statSync,
-  copyFileSync,
-  constants,
-} from "node:fs"
-import { join } from "node:path"
-import { replaceStateFile } from "../core/atomic-file.js"
+import { join, resolve } from "node:path"
+import { createPrivateFile, ensurePrivateDirectory } from "../core/atomic-file.js"
+import { loadDocument, saveDocument, restoreDocument, projectBinding } from "../core/document.js"
+import { withProjectLock, LOCK_TIMEOUT_MS, LOCK_STALE_MS } from "../core/project-lock.js"
 import { randomBytes, createHash } from "node:crypto"
 import {
   TASK_SCHEMA_VERSION,
@@ -38,18 +28,12 @@ import {
 
 export const ORCHESTRATOR_FILE = "orchestrator.json"
 export const ORCHESTRATOR_SCHEMA_VERSION = 1
-const ORCHESTRATOR_LOCK = ".orchestrator.lock"
-/** Same lock discipline as the state store (src/core/store.ts). */
-export const ORCH_LOCK_TIMEOUT_MS = 5_000
-export const ORCH_LOCK_STALE_MS = 15_000
+export const ORCH_LOCK_TIMEOUT_MS = LOCK_TIMEOUT_MS
+export const ORCH_LOCK_STALE_MS = LOCK_STALE_MS
 
 export const MAX_ORCHESTRATOR_EVENTS = 500
 
 export const MAX_ORCHESTRATOR_AGENTS = 64
-
-function sleepAsync(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms))
-}
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value)
@@ -156,6 +140,9 @@ export interface AgentRecord {
   operation_id?: string
   operation_fingerprint?: string
   required_capabilities?: string[]
+  /** Routing identity for managed links. The provider's own ID is kept separately. */
+  member_id?: string
+  lifecycle_operation?: { id: string; kind: "stop" | "restart"; at: number }
 }
 
 export interface TrustState {
@@ -164,10 +151,18 @@ export interface TrustState {
   approved_node_ids: string[]
   pending_pairing_requests: Array<{ node_id: string; requested_at: number }>
   /** Out-of-band, one-time codes; expiry prevents certificate issuance. */
-  pairing_codes: Array<{ code_hash: string; node_name: string; expires_at: number; used_at: number | null }>
+  pairing_codes: Array<{
+    code_hash: string
+    node_name: string
+    expires_at: number
+    used_at: number | null
+    trust_tier?: "ephemeral" | "persistent"
+  }>
 }
 
 export interface OrchestratorState {
+  project_binding?: string
+  recovery_required?: boolean
   orchestrator_schema_version: number
   local_node_id: string
   nodes: NodeRecord[]
@@ -183,7 +178,7 @@ export interface OrchestratorState {
   team_template_schema_version: number
   team_templates: TeamTemplate[]
   /** Durable operator emergency state, scoped to this project. */
-  coordination?: { stopped: boolean; emergency_paused_channels: string[] }
+  coordination?: { stopped: boolean; emergency_paused_channels: string[]; paused_ids?: string[] }
 }
 
 export function emptyOrchestratorState(worktree: string): OrchestratorState {
@@ -276,6 +271,15 @@ function isValidAgent(a: unknown): boolean {
     typeof a["spawn_cmd_redacted"] === "string" &&
     (designated === "lead" || designated === null) &&
     Array.isArray(a["channel_ids"]) &&
+    a["channel_ids"].every((id: unknown) => typeof id === "string" && id.length <= 200) &&
+    (a["member_id"] === undefined ||
+      (typeof a["member_id"] === "string" && /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/.test(a["member_id"]))) &&
+    (a["lifecycle_operation"] === undefined ||
+      (isRecord(a["lifecycle_operation"]) &&
+        typeof a["lifecycle_operation"].id === "string" &&
+        /^[A-Za-z0-9_-]{1,128}$/.test(a["lifecycle_operation"].id) &&
+        (a["lifecycle_operation"].kind === "stop" || a["lifecycle_operation"].kind === "restart") &&
+        Number.isFinite(a["lifecycle_operation"].at))) &&
     (a["operation_id"] === undefined ||
       (typeof a["operation_id"] === "string" && /^[A-Za-z0-9_-]{1,128}$/.test(a["operation_id"]))) &&
     (a["operation_fingerprint"] === undefined ||
@@ -315,6 +319,7 @@ export function validateOrchestratorState(
       reason: `orchestrator_schema_version mismatch: expected ${ORCHESTRATOR_SCHEMA_VERSION}, got ${String(parsed["orchestrator_schema_version"])}`,
     }
   }
+  if (parsed.recovery_required !== undefined) return { ok: false, reason: "invalid recovery state" }
   const nodes = parsed["nodes"]
   const agents = parsed["agents"]
   const events = parsed["events"]
@@ -325,6 +330,13 @@ export function validateOrchestratorState(
   if (!Array.isArray(agents) || agents.length > MAX_ORCHESTRATOR_AGENTS || !agents.every((a) => isValidAgent(a))) {
     return { ok: false, reason: "agents has invalid shape" }
   }
+  if (
+    new Set(nodes.map((n) => n.id)).size !== nodes.length ||
+    nodes.filter((n) => n.kind === "local").length !== 1 ||
+    !nodes.some((n) => n.kind === "local" && n.id === parsed.local_node_id)
+  )
+    return { ok: false, reason: "invalid or duplicate node identity" }
+  if (new Set(agents.map((a) => a.id)).size !== agents.length) return { ok: false, reason: "duplicate agent identity" }
   // At most one agent may be designated lead.
   const designatedLeads = (agents as unknown[]).filter(
     (a) => isRecord(a) && (a as unknown as AgentRecord).designated === "lead",
@@ -336,6 +348,29 @@ export function validateOrchestratorState(
   if (!isRecord(trust) || typeof trust["owner_confirm_token"] !== "string") {
     return { ok: false, reason: "trust has invalid shape" }
   }
+  if (
+    !trust.owner_confirm_token ||
+    (trust.approved_node_ids !== undefined &&
+      (!Array.isArray(trust.approved_node_ids) ||
+        !trust.approved_node_ids.every((v) => typeof v === "string" && NODE_ID_PATTERN.test(v)))) ||
+    (trust.pairing_codes !== undefined &&
+      (!Array.isArray(trust.pairing_codes) ||
+        trust.pairing_codes.some(
+          (code) =>
+            !isRecord(code) ||
+            typeof code.code_hash !== "string" ||
+            typeof code.node_name !== "string" ||
+            !Number.isFinite(code.expires_at) ||
+            (code.used_at !== null && !Number.isFinite(code.used_at)) ||
+            (code.trust_tier !== undefined && code.trust_tier !== "ephemeral" && code.trust_tier !== "persistent"),
+        ))) ||
+    (trust.pending_pairing_requests !== undefined &&
+      (!Array.isArray(trust.pending_pairing_requests) ||
+        trust.pending_pairing_requests.some(
+          (r) => !isRecord(r) || typeof r.node_id !== "string" || !Number.isFinite(r.requested_at),
+        )))
+  )
+    return { ok: false, reason: "invalid trust or pairing records" }
   if (!isRecord(parsed["serve"])) return { ok: false, reason: "serve is not an object" }
   const taskVersion = parsed["task_schema_version"]
   const coordination = parsed["coordination"]
@@ -344,7 +379,11 @@ export function validateOrchestratorState(
     (!isRecord(coordination) ||
       typeof coordination["stopped"] !== "boolean" ||
       !Array.isArray(coordination["emergency_paused_channels"]) ||
-      coordination["emergency_paused_channels"].length > 256 ||
+      (coordination.paused_ids !== undefined &&
+        (!Array.isArray(coordination.paused_ids) ||
+          !coordination.paused_ids.every(
+            (id: unknown) => typeof id === "string" && /^chn_[A-Za-z0-9_-]{1,64}$/.test(id),
+          ))) ||
       !coordination["emergency_paused_channels"].every(
         (name: unknown) => typeof name === "string" && /^[a-z0-9][a-z0-9-_]{0,63}$/.test(name),
       ))
@@ -425,167 +464,130 @@ export interface OrchestratorStoreDeps {
   withLock<T>(fn: () => T): Promise<T>
 }
 
-/**
- * Use the shared StateStore lock when provided, otherwise .orchestrator.lock.
- * Reads stay lock-free because saves atomically replace the file.
- */
+/** Both stores use one project lease, including standalone readers that initialise state. */
 export class OrchestratorStore {
   readonly dir: string
   readonly file: string
   readonly projectDir: string
-  private lockPath: string
-  private sharedLock: ((fn: () => unknown) => Promise<unknown>) | null
-
-  constructor(projectDir: string, sharedLock: { withLock<T>(fn: () => T): Promise<T> } | null = null) {
-    this.projectDir = projectDir
-    this.dir = join(projectDir, ".opencomms")
+  private readonly binding: string
+  constructor(
+    projectDir: string,
+    private readonly sharedLock: OrchestratorStoreDeps | null = null,
+  ) {
+    this.projectDir = resolve(projectDir)
+    this.binding = projectBinding(this.projectDir)
+    this.dir = join(this.projectDir, ".opencomms")
     this.file = join(this.dir, ORCHESTRATOR_FILE)
-    this.lockPath = join(this.dir, ORCHESTRATOR_LOCK)
-    this.sharedLock = sharedLock ? (fn) => sharedLock.withLock(fn) : null
   }
 
-  /** Exclusive cross-process lock; delegates to StateStore.withLock when wired. */
-  async withLock<T>(fn: () => T): Promise<T> {
-    if (this.sharedLock) {
-      // StateStore locks are not reentrant; both stores must share one lock scope.
-      return this.sharedLock(fn) as Promise<T>
-    }
-    return this.ownLock(fn)
+  async withLock<T>(fn: () => T | Promise<T>): Promise<T> {
+    if (this.sharedLock) return await this.sharedLock.withLock(fn)
+    return withProjectLock(this.dir, fn)
   }
 
-  private async ownLock<T>(fn: () => T): Promise<T> {
-    mkdirSync(this.dir, { recursive: true })
-    const deadline = Date.now() + ORCH_LOCK_TIMEOUT_MS
-    let fd: number
-    for (;;) {
-      try {
-        fd = openSync(this.lockPath, "wx")
-        break
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error
-        try {
-          if (Date.now() - statSync(this.lockPath).mtimeMs > ORCH_LOCK_STALE_MS) {
-            try {
-              unlinkSync(this.lockPath)
-            } catch {
-              /* raced break; retry loop re-checks */
-            }
-          }
-        } catch {
-          /* vanished; retry */
-        }
-        if (Date.now() >= deadline) {
-          throw new Error("OpenComms: timed out waiting for the orchestrator lock (.orchestrator.lock).")
-        }
-        await sleepAsync(10)
-      }
-    }
-    try {
-      writeFileSync(fd, `${process.pid}@${Date.now()}`, "utf8")
-      return fn()
-    } finally {
-      closeSync(fd)
-      try {
-        unlinkSync(this.lockPath)
-      } catch {
-        /* best effort */
-      }
-    }
+  private readonly validate = (value: unknown): ReturnType<typeof validateOrchestratorState> => {
+    const result = validateOrchestratorState(value)
+    if (
+      result.ok &&
+      (result.state.project_binding !== undefined
+        ? result.state.project_binding !== this.binding
+        : result.state.local_node_id !== localNodeIdFor(this.projectDir))
+    )
+      return { ok: false, reason: "orchestration belongs to another project" }
+    return result
   }
 
   load(): OrchestratorState {
-    const state = this.readStateFile()
-    if (state) return state
-    const fresh = emptyOrchestratorState(this.projectDir)
-    this.save(fresh)
-    return fresh
+    const read = () =>
+      loadDocument(
+        this.file,
+        this.validate,
+        (reason, kind) => {
+          const base = emptyOrchestratorState(this.projectDir)
+          base.recovery_required = true
+          base.coordination = { stopped: true, emergency_paused_channels: [] }
+          pushEvent(base, {
+            kind: "orchestration",
+            type: "state_" + kind,
+            message:
+              "Orchestrator document " +
+              kind +
+              " (" +
+              reason +
+              "). Original preserved. Restore a verified backup to resume.",
+            agent_id: null,
+            node_id: null,
+            task_id: null,
+          })
+          return base
+        },
+        (state) => state.task_schema_version === undefined,
+      )
+    let state = read()
+    if (!state) {
+      ensurePrivateDirectory(this.dir)
+      const fresh = emptyOrchestratorState(this.projectDir)
+      fresh.project_binding = this.binding
+      // Never replace another process's newly issued owner token.
+      createPrivateFile(this.file, JSON.stringify(fresh))
+      state = read()
+      if (!state) throw new Error("Could not initialise orchestration state. Check project permissions.")
+    }
+    backfillOrchestratorState(state)
+    return state
   }
 
-  private readStateFile(): OrchestratorState | null {
-    if (!existsSync(this.file)) return null
-    try {
-      const parsed: unknown = JSON.parse(readFileSync(this.file, "utf8"))
-      const result = validateOrchestratorState(parsed)
-      if (!result.ok) {
-        // Preserve rejected/forward-version data before fail-closed recovery.
-        copyFileSync(
-          this.file,
-          join(this.dir, `orchestrator.rejected.${Date.now()}.${randomBytes(4).toString("hex")}.json`),
-          constants.COPYFILE_EXCL,
-        )
-        const base = emptyOrchestratorState(this.projectDir)
-        base.events.push({
-          seq: 1,
-          at: Date.now(),
+  save(state: OrchestratorState): void {
+    if (state.project_binding === undefined && state.local_node_id !== localNodeIdFor(this.projectDir))
+      throw new Error("Invalid cross-project orchestration state.")
+    state.project_binding ??= this.binding
+    saveDocument(this.file, state, this.validate, "orchestrator.pre-tasks-v1.json")
+  }
+
+  async restore(backup: string): Promise<void> {
+    return this.withLock(() =>
+      restoreDocument(this.file, backup, this.validate, (state) => {
+        backfillOrchestratorState(state)
+        state.project_binding = this.binding
+        state.coordination = { stopped: true, emergency_paused_channels: [] }
+        // A backup may predate revocation. Do not resurrect credentials, grants or sessions.
+        state.trust = {
+          owner_confirm_token: newConfirmToken(),
+          approved_node_ids: [],
+          pending_pairing_requests: [],
+          pairing_codes: [],
+        }
+        for (const node of state.nodes)
+          if (node.kind === "remote") {
+            node.status = "offline"
+            node.approved_at = null
+            node.approved_by = null
+            node.credential_expires_at = null
+            node.grants = []
+          }
+        for (const agent of state.agents)
+          if (agent.status !== "stopped") {
+            agent.status = "stopped"
+            delete agent.lifecycle_operation
+            agent.status_detail = "Restored backup. Verify the host before explicitly resuming."
+          }
+        pushEvent(state, {
           kind: "orchestration",
-          type: "state_rejected",
-          message: `Orchestrator state rejected (${result.reason}); rebuilt with fresh state.`,
+          type: "recovered",
+          message: "Backup restored. Review host identities, work and trust before resuming.",
           agent_id: null,
           node_id: null,
           task_id: null,
         })
-        this.save(base)
-        return base
-      }
-      backfillOrchestratorState(result.state)
-      return result.state
-    } catch (error) {
-      const base = emptyOrchestratorState(this.projectDir)
-      base.events.push({
-        seq: 1,
-        at: Date.now(),
-        kind: "orchestration",
-        type: "state_unreadable",
-        message: `Orchestrator state unreadable; rebuilt: ${(error as Error).message}`,
-        agent_id: null,
-        node_id: null,
-        task_id: null,
-      })
-      this.save(base)
-      return base
-    }
+      }),
+    )
   }
 
-  save(state: OrchestratorState): void {
-    mkdirSync(this.dir, { recursive: true })
-    // First write of the additive task extension preserves the exact legacy
-    // orchestration document. Channel messages remain untouched and legacy
-    // acknowledgements migrate only as delivery, never execution evidence.
-    // Malformed bytes must be preserved before ANY overwrite, including
-    // later recoveries after the one-time legacy migration backup exists.
-    if (existsSync(this.file)) {
-      let old: unknown
-      try {
-        old = JSON.parse(readFileSync(this.file, "utf8"))
-      } catch {
-        copyFileSync(
-          this.file,
-          join(this.dir, `orchestrator.unreadable.${Date.now()}.${randomBytes(4).toString("hex")}.json`),
-          constants.COPYFILE_EXCL,
-        )
-      }
-      if (
-        isRecord(old) &&
-        !existsSync(join(this.dir, "orchestrator.pre-tasks-v1.json")) &&
-        old["orchestrator_schema_version"] === ORCHESTRATOR_SCHEMA_VERSION &&
-        old["task_schema_version"] === undefined
-      ) {
-        try {
-          copyFileSync(this.file, join(this.dir, "orchestrator.pre-tasks-v1.json"), constants.COPYFILE_EXCL)
-        } catch (error) {
-          if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error
-        }
-      }
-    }
-    const tmp = join(this.dir, `.orchestrator.${process.pid}.${randomBytes(4).toString("hex")}.tmp`)
-    replaceStateFile(this.file, tmp, JSON.stringify(state, null, 2))
-  }
-
-  /** Load, mutate, save under the lock. The mutation runs synchronously. */
-  async update(mutate: (state: OrchestratorState) => void): Promise<OrchestratorState> {
-    return this.withLock(() => {
+  /** Hold the project lease until the mutation settles. Keep provider calls outside this section. */
+  async update(mutate: (state: OrchestratorState) => unknown): Promise<OrchestratorState> {
+    return this.withLock(async () => {
       const state = this.load()
-      mutate(state)
+      await mutate(state)
       this.save(state)
       return state
     })

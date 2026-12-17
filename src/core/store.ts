@@ -4,21 +4,19 @@
  * lock to prevent lost updates; stale locks allow recovery after crashes.
  */
 
+import { readFileSync, existsSync } from "node:fs"
+import { dirname, join, resolve } from "node:path"
 import {
-  mkdirSync,
-  readFileSync,
-  writeFileSync,
-  existsSync,
-  copyFileSync,
-  openSync,
-  closeSync,
-  unlinkSync,
-  statSync,
-  type PathOrFileDescriptor,
-} from "node:fs"
-import { dirname, join } from "node:path"
-import { replaceStateFile } from "./atomic-file.js"
-import { randomBytes } from "node:crypto"
+  checkPrivateDirectory,
+  createPrivateFile,
+  documentRevision,
+  ensurePrivateDirectory,
+  writePrivateFile,
+} from "./atomic-file.js"
+import { loadDocument, saveDocument, restoreDocument, rememberRevision, projectBinding } from "./document.js"
+import { safeKey } from "./identity.js"
+import { migrateUnderLock, withProjectLock } from "./project-lock.js"
+export { LOCK_TIMEOUT_MS, LOCK_STALE_MS } from "./project-lock.js"
 import {
   DEFAULT_MAX_MEMBERS,
   MAX_MEMBERS_CEILING,
@@ -33,12 +31,6 @@ import {
   type StalePolicy,
 } from "./types.js"
 import { defaultTimer, effectiveEndpointCapabilities, makeMember } from "./engine.js"
-
-const LOCK_FILE = ".state.lock"
-/** How long to keep retrying lock acquisition before giving up. */
-export const LOCK_TIMEOUT_MS = 5_000
-/** Locks older than this are presumed abandoned by a dead process and broken. */
-export const LOCK_STALE_MS = 15_000
 
 /** Classic PUSH-distribution stale window (v1 behavior). */
 export const DEFAULT_STALE_POLICY: StalePolicy = { mode: "window", window_ms: 5 * 60_000 }
@@ -62,25 +54,46 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value)
 }
 
-function isValidMember(m: unknown, legacy = false): boolean {
+export function isValidMember(m: unknown, legacy = false): boolean {
   if (!isRecord(m)) return false
   return (
-    typeof m["session_id"] === "string" &&
-    typeof m["session_id"].length === "number" &&
-    m["session_id"].length > 0 &&
+    safeKey(m["session_id"]) &&
     typeof m["role"] === "string" &&
     ROLE_PATTERN.test(m["role"]) &&
     typeof m["role_prompt"] === "string" &&
-    typeof m["joined_at"] === "number" &&
+    Number.isFinite(m["joined_at"]) &&
+    (m["stale"] === undefined || typeof m["stale"] === "boolean") &&
+    (m["host_session_id"] == null || safeKey(m["host_session_id"])) &&
+    (m["stale_policy"] === undefined ||
+      (isRecord(m["stale_policy"]) &&
+        (m["stale_policy"].mode === "none" ||
+          (m["stale_policy"].mode === "window" &&
+            (m["stale_policy"].window_ms === null || Number.isFinite(m["stale_policy"].window_ms)))))) &&
     // v2 rows must carry the full member model; v1 rows are migrated instead.
     (legacy ||
-      (typeof m["host"] === "string" && typeof m["surface"] === "string" && typeof m["delivery_mode"] === "string"))
+      (safeKey(m["host"]) &&
+        typeof m["surface"] === "string" &&
+        ["cli", "desktop", "web", "api", "app-server", "mcp"].includes(m["surface"]) &&
+        typeof m["delivery_mode"] === "string" &&
+        ["push", "spawn_push", "pull", "poll", "managed_thread", "unsupported"].includes(m["delivery_mode"])))
   )
 }
 
 function isValidChannel(ch: unknown, legacy = false): boolean {
   if (!isRecord(ch)) return false
-  if (typeof ch["id"] !== "string" || typeof ch["name"] !== "string") return false
+  if (!safeKey(ch["id"]) || !safeKey(ch["name"]) || !/^[a-z0-9][a-z0-9_-]{0,63}$/.test(ch["name"])) return false
+  if (!Number.isFinite(ch["created_at"]) || (ch["paused"] !== undefined && typeof ch["paused"] !== "boolean"))
+    return false
+  for (const key of ["cooldown_until", "seen_content", "rate", "budgets", "timer"]) {
+    if (ch[key] !== undefined && !isRecord(ch[key])) return false
+  }
+  for (const key of ["cooldown_until", "seen_content"]) {
+    if (isRecord(ch[key]) && Object.values(ch[key]).some((v) => !Number.isFinite(v))) return false
+  }
+  if (isRecord(ch["rate"]) && !Number.isFinite(ch["rate"].count)) return false
+  for (const key of ["max_hops", "rate_limit", "delivery_cooldown_ms", "stale_event_ms", "delivered_total"]) {
+    if (ch[key] !== undefined && (!Number.isSafeInteger(ch[key]) || Number(ch[key]) < 0)) return false
+  }
   if (typeof ch["project_id"] !== "string" || typeof ch["worktree"] !== "string") return false
   if (!Array.isArray(ch["members"])) return false
   const members = ch["members"] as unknown[]
@@ -90,7 +103,12 @@ function isValidChannel(ch: unknown, legacy = false): boolean {
   // this is corruption-tolerant, not a spoofing surface.
   if (members.length === 0 && ch["lifecycle"] !== "active") return false
   if (members.length > MAX_MEMBERS_CEILING) return false
-  return members.every((m) => isValidMember(m, legacy))
+  if (!members.every((m) => isValidMember(m, legacy))) return false
+  const roster = members as Channel["members"]
+  return (
+    new Set(roster.map((m) => m.role.trim().replace(/\s+/g, " ").toLowerCase())).size === members.length &&
+    new Set(roster.map((m) => m.session_id)).size === members.length
+  )
 }
 
 /**
@@ -103,7 +121,41 @@ function isValidChannel(ch: unknown, legacy = false): boolean {
  * `legacy` true relaxes member validation for v1 rows (which lack the v2
  * member fields; migration backfills them).
  */
-function validateState(
+const messageStatuses = new Set(["pending", "in_flight", "uncertain", "delivered", "failed", "rejected", "stale"])
+export function isValidEnvelope(msg: unknown, id: string): boolean {
+  if (!isRecord(msg)) return false
+  return (
+    safeKey(id) &&
+    msg.message_id === id &&
+    safeKey(msg.channel_id) &&
+    safeKey(msg.sender_session_id) &&
+    safeKey(msg.recipient_session_id) &&
+    typeof msg.sender_role === "string" &&
+    ROLE_PATTERN.test(msg.sender_role) &&
+    typeof msg.recipient_role === "string" &&
+    ROLE_PATTERN.test(msg.recipient_role) &&
+    Number.isFinite(msg.timestamp) &&
+    typeof msg.content === "string" &&
+    msg.content.length <= 100_000 &&
+    typeof msg.message_type === "string" &&
+    ["manual", "review_request", "review_response", "system"].includes(msg.message_type) &&
+    safeKey(msg.correlation_id) &&
+    (msg.reply_to == null || safeKey(msg.reply_to)) &&
+    Number.isSafeInteger(msg.hop_count) &&
+    Number(msg.hop_count) >= 0 &&
+    Number.isSafeInteger(msg.attempts) &&
+    Number(msg.attempts) >= 0 &&
+    typeof msg.delivery_status === "string" &&
+    messageStatuses.has(msg.delivery_status) &&
+    (msg.delivery_owner_pid === undefined ||
+      (Number.isSafeInteger(msg.delivery_owner_pid) && Number(msg.delivery_owner_pid) > 0)) &&
+    (msg.delivery_started_at === undefined || Number.isFinite(msg.delivery_started_at)) &&
+    (msg.operator_origin === undefined ||
+      (msg.operator_origin === true && msg.sender_session_id === "operator" && msg.sender_role === "Operator"))
+  )
+}
+
+export function validateState(
   parsed: unknown,
   opts: { legacy?: boolean } = {},
 ): { ok: true; state: State } | { ok: false; reason: string } {
@@ -114,42 +166,61 @@ function validateState(
       reason: `schema_version mismatch: expected ${opts.legacy ? 1 : SCHEMA_VERSION}, got ${String(parsed["schema_version"])}`,
     }
   }
+  if (
+    parsed.recovery_required !== undefined ||
+    (parsed.migrated_from_v1 !== undefined && parsed.migrated_from_v1 !== true) ||
+    (parsed.coordination_stopped !== undefined && typeof parsed.coordination_stopped !== "boolean")
+  )
+    return { ok: false, reason: "invalid recovery or stop state" }
   const channels = parsed["channels"]
   const messages = parsed["messages"]
   const queues = parsed["queues"]
   const deliveredTo = parsed["delivered_to"]
   const errors = parsed["errors"]
   if (!isRecord(channels)) return { ok: false, reason: "channels is not an object" }
+  const ids = new Set<string>()
   for (const key of Object.keys(channels)) {
     if (!isValidChannel((channels as Record<string, unknown>)[key], opts.legacy)) {
       return { ok: false, reason: `channel "${key}" has invalid shape or members` }
     }
     // Keys must equal the normalized channel name inside.
     const ch = (channels as Record<string, Channel>)[key]!
+    if (ids.has(ch.id)) return { ok: false, reason: "duplicate channel id" }
+    ids.add(ch.id)
     if (ch.name !== key) return { ok: false, reason: `channel key "${key}" does not match channel name "${ch.name}"` }
   }
   if (!isRecord(messages)) return { ok: false, reason: "messages is not an object" }
   for (const id of Object.keys(messages)) {
     const msg = (messages as Record<string, unknown>)[id]!
-    if (!isRecord(msg) || typeof msg["channel_id"] !== "string" || typeof msg["timestamp"] !== "number") {
+    if (!isValidEnvelope(msg, id)) {
       return { ok: false, reason: `message "${id}" has invalid shape` }
     }
   }
   if (!isRecord(queues)) return { ok: false, reason: "queues is not an object" }
   for (const key of Object.keys(queues)) {
     const q = (queues as Record<string, unknown>)[key]!
-    if (!Array.isArray(q) || !q.every((v) => typeof v === "string")) {
+    if (
+      !safeKey(key) ||
+      !Array.isArray(q) ||
+      !q.every(safeKey) ||
+      new Set(q).size !== q.length ||
+      q.some((id) => isRecord(messages[id]) && messages[id].recipient_session_id !== key)
+    ) {
       return { ok: false, reason: `queue "${key}" is not a string array` }
     }
   }
   if (!isRecord(deliveredTo)) return { ok: false, reason: "delivered_to is not an object" }
   for (const key of Object.keys(deliveredTo)) {
     const d = (deliveredTo as Record<string, unknown>)[key]!
-    if (!Array.isArray(d) || !d.every((v) => typeof v === "string")) {
+    if (!safeKey(key) || !Array.isArray(d) || !d.every(safeKey)) {
       return { ok: false, reason: `delivered_to["${key}"] is not a string array` }
     }
   }
-  if (!Array.isArray(errors)) return { ok: false, reason: "errors is not an array" }
+  if (
+    !Array.isArray(errors) ||
+    errors.some((e) => !isRecord(e) || !Number.isFinite(e.at) || typeof e.message !== "string")
+  )
+    return { ok: false, reason: "errors is not an array" }
 
   const state = parsed as unknown as State
   return { ok: true, state }
@@ -185,6 +256,10 @@ function backfillState(state: State): void {
       // Clamp out-of-range (possibly tampered) caps into sane bounds.
       channel.max_members = Math.max(2, Math.min(MAX_MEMBERS_CEILING, Math.floor(channel.max_members)))
     }
+    channel.rate_limit ??= 20
+    channel.max_hops ??= 4
+    channel.delivery_cooldown_ms ??= 1000
+    channel.stale_event_ms ??= 300_000
     if (channel.paused === undefined) channel.paused = false
     if (channel.rate === undefined || typeof channel.rate.window_start !== "number") {
       channel.rate = { window_start: Date.now(), count: 0 }
@@ -264,88 +339,20 @@ function backfillState(state: State): void {
   if (!Array.isArray(state.errors)) state.errors = []
 }
 
-/**
- * Yield to the event loop instead of blocking it. Lock acquisition can wait
- * up to LOCK_TIMEOUT_MS; freezing every session sharing this process for
- * that long (Atomics.wait) would turn one wedged lock-holder into a
- * whole-process stall. Callers must therefore treat withLock as async.
- */
-function sleepAsync(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms))
-}
-
 export class StateStore {
   readonly dir: string
   readonly file: string
   readonly projectDir: string
-  private lockPath: string
-
+  private readonly binding: string
   constructor(projectDir: string) {
-    this.projectDir = projectDir
-    this.dir = join(projectDir, STATE_DIR)
+    this.projectDir = resolve(projectDir)
+    this.binding = projectBinding(this.projectDir)
+    this.dir = join(this.projectDir, STATE_DIR)
     this.file = join(this.dir, STATE_FILE)
-    this.lockPath = join(this.dir, LOCK_FILE)
   }
 
-  /**
-   * Run `fn` while holding an exclusive cross-process state lock. The lock is
-   * an exclusive-create file carrying PID + acquired-at; locks older than
-   * LOCK_STALE_MS are treated as abandoned and broken. Throws when no lock
-   * could be acquired within LOCK_TIMEOUT_MS (callers should surface that;
-   * refusing to proceed is what prevents lost updates).
-   *
-   * Async on purpose: waiting for the lock yields to the event loop
-   * (setTimeout polling) rather than blocking the whole process, so one
-   * contended lock can never freeze unrelated sessions.
-   */
-  async withLock<T>(fn: () => T): Promise<T> {
-    mkdirSync(this.dir, { recursive: true })
-    const deadline = Date.now() + LOCK_TIMEOUT_MS
-    let fd: number | null = null
-    for (;;) {
-      try {
-        fd = openSync(this.lockPath, "wx")
-        break
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error
-        // Someone else holds it, or another creator won the race. Inspect age.
-        try {
-          const st = statSync(this.lockPath)
-          if (Date.now() - st.mtimeMs > LOCK_STALE_MS) {
-            // Presumed dead owner: break the lock. openSync wx re-checks
-            // exclusivity after removal, so concurrent stealers serialize.
-            try {
-              unlinkSync(this.lockPath)
-            } catch {
-              /* another process broke/removed it first; fine */
-            }
-          }
-        } catch {
-          /* stat failed â†’ lock vanished between open and stat; just retry */
-        }
-        if (Date.now() >= deadline) {
-          throw new Error(
-            "OpenComms: timed out waiting for the state lock (.state.lock). Another session may be stuck holding it.",
-          )
-        }
-        await sleepAsync(10)
-      }
-    }
-    try {
-      try {
-        writeFileSync(fd as unknown as PathOrFileDescriptor, `${process.pid}@${Date.now()}`, "utf8")
-      } catch {
-        /* content is advisory only; holding the exclusive create is what matters */
-      }
-      return fn()
-    } finally {
-      closeSync(fd)
-      try {
-        unlinkSync(this.lockPath)
-      } catch {
-        /* best effort */
-      }
-    }
+  async withLock<T>(fn: () => T | Promise<T>): Promise<T> {
+    return withProjectLock(this.dir, fn)
   }
 
   /**
@@ -367,6 +374,14 @@ export class StateStore {
    * Returns a migration notice for the errors/audit trail (or null).
    */
   migrateFromLegacyIfPresent(): string | null {
+    checkPrivateDirectory(this.dir)
+    if (documentRevision(join(this.dir, MIGRATION_MARKER), 4096) !== null) return null
+    const legacyDir = join(this.projectDir, LEGACY_STATE_DIR)
+    checkPrivateDirectory(legacyDir)
+    if (documentRevision(join(legacyDir, STATE_FILE)) === null) return null
+    return migrateUnderLock(this.dir, () => this.migrateLocked())
+  }
+  private migrateLocked(): string | null {
     const markerPath = join(this.dir, MIGRATION_MARKER)
     if (existsSync(markerPath)) return null
     const legacyFile = join(this.projectDir, LEGACY_STATE_DIR, STATE_FILE)
@@ -375,10 +390,15 @@ export class StateStore {
     // A real v2 conversation always wins. The sole recoverable collision is
     // a pre-upgrade GUI placeholder: it has no members, messages, or queues.
     let placeholderState: State | null = null
-    if (existsSync(this.file)) {
+    if (documentRevision(this.file) !== null) {
       try {
-        const current = validateState(JSON.parse(readFileSync(this.file, "utf8")))
-        if (!current.ok || !isEmptyOperatorState(current.state)) return null
+        const current = this.validate(JSON.parse(readFileSync(this.file, "utf8")))
+        if (!current.ok) return null
+        if (current.state.migrated_from_v1) {
+          createPrivateFile(markerPath, JSON.stringify({ recovered_at: Date.now(), from: LEGACY_STATE_DIR, schema: 1 }))
+          return null
+        }
+        if (!isEmptyOperatorState(current.state)) return null
         placeholderState = current.state
       } catch {
         return null
@@ -395,7 +415,7 @@ export class StateStore {
     try {
       parsed = JSON.parse(legacyRaw)
     } catch (error) {
-      return `Legacy state unreadable (not JSON: ${(error as Error).message}); starting fresh in ${STATE_DIR}/.`
+      return `Legacy state unreadable (not JSON); starting fresh in ${STATE_DIR}/.`
     }
     const result = validateState(parsed, { legacy: true })
     if (!result.ok) {
@@ -406,6 +426,7 @@ export class StateStore {
     // else verbatim; backfill handles timer/max_members normalization.
     const migrated = result.state
     migrated.schema_version = SCHEMA_VERSION
+    migrated.migrated_from_v1 = true
     backfillState(migrated)
     for (const channel of Object.values(migrated.channels)) {
       channel.members = channel.members.map((m) =>
@@ -438,90 +459,75 @@ export class StateStore {
       message: `Migrated OpenComms state from ${LEGACY_STATE_DIR}/state.json (schema v1) to ${STATE_DIR}/state.json (schema v2)${placeholderState ? "; recovered over empty GUI placeholders" : ""}; legacy file backed up as state.v1.bak.json and left in place.`,
     })
 
-    mkdirSync(this.dir, { recursive: true })
-    try {
-      copyFileSync(legacyFile, join(this.dir, "state.v1.bak.json"))
-    } catch {
-      /* backup is best-effort; migration itself is still safe */
+    ensurePrivateDirectory(this.dir)
+    const backup = (name: string, bytes: Buffer) => {
+      const file = join(this.dir, name)
+      if (!createPrivateFile(file, bytes) && !readFileSync(file).equals(bytes))
+        throw new Error("An earlier migration backup differs. Inspect the preserved files before migrating.")
     }
-    if (placeholderState) {
-      try {
-        copyFileSync(this.file, join(this.dir, "state.v2.empty.bak.json"))
-      } catch {
-        /* backup is best-effort; migration itself is still safe */
-      }
-    }
+    backup("state.v1.bak.json", Buffer.from(legacyRaw, "utf8"))
+    if (placeholderState) backup("state.v2.empty.bak.json", readFileSync(this.file))
     this.save(migrated)
-    writeFileSync(
-      markerPath,
-      JSON.stringify({ migrated_at: Date.now(), from: LEGACY_STATE_DIR, schema: 1 }, null, 2),
-      "utf8",
-    )
+    writePrivateFile(markerPath, JSON.stringify({ migrated_at: Date.now(), from: LEGACY_STATE_DIR, schema: 1 }))
     return `Migrated OpenComms state from ${LEGACY_STATE_DIR}/state.json (schema v1) to ${STATE_DIR}/state.json (schema v2)${placeholderState ? ", recovering over empty GUI placeholders" : ""}. Channels, members, queues, and timers preserved.`
   }
 
-  load(): State {
-    // Cutover: migrate legacy v1 state before any read path can miss it.
-    if (!existsSync(join(this.dir, MIGRATION_MARKER))) {
-      const notice = this.migrateFromLegacyIfPresent()
-      if (notice) {
-        // Return the MIGRATED state (not just a notice): the migration already
-        // persisted it, and the caller expects the channels to be live.
-        const migrated = this.readStateFile()
-        if (migrated) return migrated
-        const base = emptyState()
-        base.errors.push({ at: Date.now(), message: notice })
-        return base
-      }
-    }
-    const state = this.readStateFile()
-    if (state) return state
-    return emptyState()
+  private readonly validate = (value: unknown): ReturnType<typeof validateState> => {
+    const result = validateState(value)
+    if (result.ok && result.state.project_binding !== undefined && result.state.project_binding !== this.binding)
+      return { ok: false, reason: "document belongs to a different project" }
+    return result
   }
-
-  /** Read + validate + backfill <new-dir>/state.json; null when absent/broken. */
-  private readStateFile(): State | null {
-    if (!existsSync(this.file)) return null
-    try {
-      const raw = readFileSync(this.file, "utf8")
-      const parsed: unknown = JSON.parse(raw)
-      const result = validateState(parsed)
-      if (!result.ok) {
-        // Invalid/tampered/stale-schema state must never be trusted: start
-        // fresh and record why, visible via opencomms_status.
-        const base = emptyState()
-        base.errors.push({
-          at: Date.now(),
-          message: `State file rejected (${result.reason}); started with empty state.`,
-        })
-        return base
-      }
-      backfillState(result.state)
-      return result.state
-    } catch (error) {
-      // Corrupt state must never brick the plugin: start fresh and record the
-      // recovery so the user can see what happened via opencomms_status.
+  load(): State {
+    const notice = this.migrateFromLegacyIfPresent()
+    const state = loadDocument(this.file, this.validate, (reason, kind) => {
       const base = emptyState()
+      base.recovery_required = true
+      base.coordination_stopped = true
       base.errors.push({
         at: Date.now(),
-        message: `State file unreadable; started with empty state: ${(error as Error).message}`,
+        message: "State file " + kind + " (" + reason + "). Original preserved. Inspect backups before recovery.",
       })
       return base
+    })
+    if (state) {
+      backfillState(state)
+      return state
     }
+    const fresh = rememberRevision(emptyState(), this.file, null)
+    if (notice) fresh.errors.push({ at: Date.now(), message: notice })
+    return fresh
   }
 
   save(state: State): void {
-    mkdirSync(this.dir, { recursive: true })
-    const tmp = join(this.dir, `.state.${process.pid}.${randomBytes(4).toString("hex")}.tmp`)
-    const payload = JSON.stringify(state, null, 2)
-    replaceStateFile(this.file, tmp, payload)
+    state.project_binding ??= this.binding
+    saveDocument(this.file, state, this.validate)
   }
 
-  /** Convenience: load, mutate, save â€” all under the cross-process lock. */
-  async update(mutate: (state: State) => void): Promise<State> {
-    return this.withLock(() => {
+  async restore(backup: string): Promise<void> {
+    return this.withLock(() =>
+      restoreDocument(this.file, backup, this.validate, (state) => {
+        backfillState(state)
+        state.project_binding = this.binding
+        state.coordination_stopped = true
+        for (const msg of Object.values(state.messages)) {
+          if (msg.delivery_status === "pending" || msg.delivery_status === "in_flight") {
+            msg.delivery_status = "uncertain"
+            delete msg.delivery_owner_pid
+            delete state.delivered_to[msg.message_id]
+            msg.delivery_error = "Restored from backup. Check the recipient before replay."
+          }
+        }
+        state.queues = {}
+      }),
+    )
+  }
+
+  /** Convenience: load, mutate, save, all under the cross-process lock. */
+  async update(mutate: (state: State) => void | Promise<void>): Promise<State> {
+    return this.withLock(async () => {
       const state = this.load()
-      mutate(state)
+      await mutate(state)
       this.save(state)
       return state
     })

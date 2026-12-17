@@ -25,7 +25,7 @@ export const MAX_MEMBERS_CEILING = 32
 export const ROLE_BUILDER = "Builder"
 export const ROLE_REVIEWER = "Reviewer"
 
-export type DeliveryStatus = "pending" | "in_flight" | "delivered" | "failed" | "rejected" | "stale"
+export type DeliveryStatus = "pending" | "in_flight" | "uncertain" | "delivered" | "failed" | "rejected" | "stale"
 
 /**
  * Message types a sender may choose freely. The "system" type is RESERVED:
@@ -39,6 +39,12 @@ export type MessageType = SenderMessageType | "system"
 export const VALID_SENDER_MESSAGE_TYPES: readonly SenderMessageType[] = ["review_request", "review_response", "manual"]
 
 export interface MessageEnvelope {
+  /** Only set by the trusted operator send path. Never copied from tool arguments. */
+  operator_origin?: true
+  /** Local delivery lease metadata. No PID or native session ID is a member ID. */
+  delivery_owner_pid?: number
+  delivery_started_at?: number
+  delivery_error?: string
   message_id: string
   channel_id: string
   sender_session_id: string
@@ -244,6 +250,12 @@ export interface ChannelTimer {
 
 export interface State {
   schema_version: number
+  project_binding?: string
+  coordination_stopped?: boolean
+  /** Written with the imported state, even if the separate migration marker was interrupted. */
+  migrated_from_v1?: true
+  /** Read-only diagnostic view returned when a document cannot safely be loaded. */
+  recovery_required?: boolean
   channels: Record<string, Channel>
   messages: Record<string, MessageEnvelope>
   /** Per-recipient FIFO queues of message ids. */

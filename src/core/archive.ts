@@ -4,9 +4,11 @@
  * context; full messages remain available through explicit archive reads.
  */
 
-import { existsSync, mkdirSync, readFileSync, readdirSync, unlinkSync, writeFileSync, renameSync } from "node:fs"
-import { join } from "node:path"
-import { randomBytes } from "node:crypto"
+import { existsSync, readFileSync, readdirSync, unlinkSync } from "node:fs"
+import { dirname, join } from "node:path"
+import { checkPrivateDirectory, documentRevision, ensurePrivateDirectory, writePrivateFile } from "./atomic-file.js"
+import { projectBinding } from "./document.js"
+import { isValidMember, isValidEnvelope } from "./store.js"
 import { MAX_PERSISTED_MESSAGES } from "./engine.js"
 import type { Member, MessageEnvelope, SessionLifecycle } from "./types.js"
 
@@ -15,6 +17,7 @@ export const ARCHIVE_SCHEMA = 1
 
 export interface SessionArchive {
   schema: number
+  project_binding?: string
   channel_id: string
   name: string
   parent_channel_id: string | null
@@ -45,12 +48,16 @@ export interface ArchiveSummary {
 
 export class ArchiveStore {
   readonly dir: string
+  private readonly binding: string
 
   constructor(projectDir: string) {
     this.dir = join(projectDir, ".opencomms", ARCHIVES_DIR)
+    this.binding = projectBinding(projectDir)
   }
 
   private fileFor(channelId: string): string {
+    checkPrivateDirectory(dirname(this.dir))
+    checkPrivateDirectory(this.dir)
     // channel ids are engine-minted (chn_<hex>) — validated before use.
     if (!/^chn_[A-Za-z0-9_-]{1,64}$/.test(channelId)) throw new Error(`invalid archive id: ${channelId.slice(0, 12)}`)
     return join(this.dir, `${channelId}.json`)
@@ -84,6 +91,7 @@ export class ArchiveStore {
     const lastContent = newest.at(-1)?.content ?? ""
     return {
       schema: ARCHIVE_SCHEMA,
+      project_binding: this.binding,
       channel_id: channelId,
       name: channel.name,
       parent_channel_id: channel.parent_channel_id ?? null,
@@ -103,33 +111,42 @@ export class ArchiveStore {
 
   /** Atomic write (temp + rename, same discipline as state.json). */
   save(archive: SessionArchive): void {
-    mkdirSync(this.dir, { recursive: true })
     const file = this.fileFor(archive.channel_id)
-    const tmp = join(this.dir, `.arch.${process.pid}.${randomBytes(4).toString("hex")}.tmp`)
-    writeFileSync(tmp, JSON.stringify(archive, null, 2), "utf8")
-    try {
-      renameSync(tmp, file)
-    } catch {
-      // Windows AV/OneDrive race: one blocking retry, then direct write.
-      try {
-        renameSync(tmp, file)
-      } catch {
-        writeFileSync(file, JSON.stringify(archive, null, 2), "utf8")
-      }
-    }
+    if (!this.valid(archive, file)) throw new Error("Archive rejected. Existing state is unchanged.")
+    ensurePrivateDirectory(dirname(this.dir))
+    ensurePrivateDirectory(this.dir)
+    if (documentRevision(file) !== null && !this.read(file))
+      throw new Error("Existing archive is invalid. Back it up before recovery.")
+    writePrivateFile(file, JSON.stringify(archive))
+  }
+
+  private valid(archive: SessionArchive, file: string): boolean {
+    return (
+      archive?.schema === ARCHIVE_SCHEMA &&
+      (archive.project_binding === undefined || archive.project_binding === this.binding) &&
+      typeof archive.channel_id === "string" &&
+      this.fileFor(archive.channel_id) === file &&
+      typeof archive.name === "string" &&
+      /^[a-z0-9][a-z0-9_-]{0,63}$/.test(archive.name) &&
+      typeof archive.summary === "string" &&
+      archive.summary.length <= 2000 &&
+      Number.isFinite(archive.saved_at) &&
+      Math.abs(archive.saved_at) <= 8.64e15 &&
+      Array.isArray(archive.members) &&
+      archive.members.every((m) => isValidMember(m)) &&
+      Array.isArray(archive.messages) &&
+      archive.message_count === archive.messages.length &&
+      archive.messages.length <= MAX_PERSISTED_MESSAGES &&
+      archive.messages.every((m) => m && m.channel_id === archive.channel_id && isValidEnvelope(m, m.message_id))
+    )
   }
 
   /** Parse + structurally validate one archive file; null when absent/broken. */
   private read(file: string): SessionArchive | null {
-    if (!existsSync(file)) return null
     try {
-      const parsed = JSON.parse(readFileSync(file, "utf8")) as unknown
-      const rec = parsed as Record<string, unknown>
-      if (rec["schema"] !== ARCHIVE_SCHEMA) return null
-      if (typeof rec["channel_id"] !== "string" || typeof rec["name"] !== "string") return null
-      if (!Array.isArray(rec["members"]) || !Array.isArray(rec["messages"])) return null
-      if (typeof rec["saved_at"] !== "number") return null
-      return parsed as SessionArchive
+      if (documentRevision(file) === null) return null
+      const parsed = JSON.parse(readFileSync(file, "utf8")) as SessionArchive
+      return this.valid(parsed, file) ? parsed : null
     } catch {
       return null
     }
@@ -151,7 +168,9 @@ export class ArchiveStore {
     return all.length > 0 ? this.get(all[0]!.channel_id) : null
   }
 
-  list(): ArchiveSummary[] {
+  list(memberId?: string): ArchiveSummary[] {
+    checkPrivateDirectory(dirname(this.dir))
+    checkPrivateDirectory(this.dir)
     if (!existsSync(this.dir)) return []
     let entries: string[] = []
     try {
@@ -162,7 +181,7 @@ export class ArchiveStore {
     const out: ArchiveSummary[] = []
     for (const entry of entries) {
       const archive = this.read(join(this.dir, entry))
-      if (!archive) continue
+      if (!archive || (memberId !== undefined && !archive.members.some((m) => m.session_id === memberId))) continue
       out.push({
         channel_id: archive.channel_id,
         name: archive.name,
@@ -181,7 +200,7 @@ export class ArchiveStore {
   delete(channelId: string): boolean {
     try {
       const file = this.fileFor(channelId)
-      if (!existsSync(file)) return false
+      if (!this.read(file)) return false
       unlinkSync(file)
       return true
     } catch {

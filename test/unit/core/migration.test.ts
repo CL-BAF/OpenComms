@@ -124,6 +124,27 @@ test("v1 state migrates to v2 on first load: members enriched, queues/messages p
   }
 })
 
+test("an interrupted marker write cannot resurrect an imported and later emptied project", () => {
+  const dir = tmpProject()
+  try {
+    mkdirSync(join(dir, ".opencode-comms"))
+    writeFileSync(join(dir, ".opencode-comms", "state.json"), JSON.stringify(v1Fixture()))
+    const store = new StateStore(dir)
+    const live = store.load()
+    assert.equal(live.migrated_from_v1, true)
+    const marker = join(dir, ".opencomms", MIGRATION_MARKER)
+    rmSync(marker)
+    Object.assign(live, emptyState())
+    store.save(live)
+    const reloaded = store.load()
+    assert.deepEqual(reloaded.channels, {})
+    assert.deepEqual(reloaded.messages, {})
+    assert.ok(existsSync(marker))
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
 test("second load does NOT re-migrate (marker discipline)", () => {
   const dir = tmpProject()
   try {

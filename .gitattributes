@@ -1,0 +1,8 @@
+# Prettier and executable scripts require reproducible line endings on Windows checkouts.
+*.ts text eol=lf
+*.mjs text eol=lf
+*.sh text eol=lf
+*.yml text eol=lf
+*.rs text eol=lf
+*.ico binary
+*.png binary
