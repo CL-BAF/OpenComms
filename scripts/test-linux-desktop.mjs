@@ -136,7 +136,8 @@ async function inspect(deb, hash, fixture, run, installed) {
     gui = join(payload, "usr/bin/opencomms-desktop"),
     coordinator = join(payload, "usr/bin/opencomms-coordinator")
   const desktop = join(payload, "usr/share/applications", config.productName + ".desktop")
-  const license = join(payload, "usr/lib/opencomms-desktop/LICENSE")
+  // The Debian bundler uses the product name, including spaces, for resources.
+  const license = join(payload, "usr/lib", config.productName, "LICENSE")
   const icons = ["32x32", "128x128", "256x256@2", "512x512"].map((name) =>
     join(payload, "usr/share/icons/hicolor", name, "apps/opencomms-desktop.png"),
   )
@@ -157,7 +158,7 @@ async function inspect(deb, hash, fixture, run, installed) {
     const path = join(entry.parentPath, entry.name)
     assert.ok(
       entry.isFile() && allowed.delete(path) && lstatSync(path).nlink === 1,
-      "Unexpected desktop payload entry.",
+      "Unexpected desktop payload entry " + JSON.stringify(path.slice(payload.length)),
     )
   }
   assert.equal(allowed.size, 0, "Incomplete desktop payload.")
