@@ -42,7 +42,11 @@ const invoke = (deps: BridgeDeps, cmd: string, args: Record<string, unknown> = {
 const http = async (handle: GuiServerHandle, path: string, method = "GET", body?: unknown) => {
   const response = await fetch(`http://127.0.0.1:${handle.port}${path}`, {
     method,
-    headers: { "Content-Type": "application/json" },
+    headers: {
+      "Content-Type": "application/json",
+      Authorization: "Bearer " + handle.token,
+      "X-OpenComms-Project": handle.bridgeDeps()!.projectEpoch!,
+    },
     body: body === undefined ? undefined : JSON.stringify(body),
   })
   return {
@@ -68,7 +72,8 @@ async function joinMembers(
         project_id: "gui-local-project",
         worktree: dir,
         host: "opencode",
-        surface: "cli",
+        surface: index === 1 ? "api" : "cli",
+        host_session_id: "host_" + session_id,
         delivery_mode: "pull",
         stale_policy: { mode: "none", window_ms: null },
       })
@@ -92,7 +97,8 @@ function addAgent(dir: string, session_id: string, designated: "lead" | null = n
     node_id: state.local_node_id,
     worktree: dir,
     status: "idle",
-    host_session_id: session_id,
+    member_id: session_id,
+    host_session_id: "host_" + session_id,
     spawn_cmd_redacted: "opencode serve",
     designated,
     channel_ids: ["work"],
@@ -131,7 +137,11 @@ test("GUI/native: creation budgets, existing identities, removal, pause, archive
     const browserJoin = await http(handle, "/api/sessions/work/join-command?host=codex")
     assert.equal(nativeJoin.ok, true, nativeJoin.message)
     assert.deepEqual(nativeJoin.data, browserJoin.payload.data)
-    const removed = await invoke(native, "member_remove", { name: "work", target_session_id: "existing-reviewer" })
+    const removed = await invoke(native, "member_remove", {
+      name: "work",
+      target_session_id: "existing-reviewer",
+      confirm: true,
+    })
     assert.equal(removed.ok, true, removed.message)
     assert.deepEqual(
       store.load().channels["work"]!.members.map((member) => member.session_id),
@@ -263,7 +273,15 @@ test("GUI/native: emergency coordination stop gates assignment even if a channel
     await joinMembers(dir, "work")
     const agent = addAgent(dir, "existing-worker")
     assert.equal((await invoke(native, "emergency_stop", { interrupt_managed: false })).ok, true)
-    assert.equal((await invoke(native, "session_unpause", { name: "work" })).ok, true)
+    assert.equal((await invoke(native, "session_unpause", { name: "work" })).ok, false)
+    // A stale client may still clear the per-channel bit. The durable stop
+    // must protect assignment even in the presence of such a client.
+    const storage = new StateStore(dir)
+    await storage.withLock(() => {
+      const state = storage.load()
+      state.channels.work!.paused = false
+      storage.save(state)
+    })
     const rejected = await invoke(native, "task_assign", {
       agent_id: agent.id,
       task: { title: "Do not start", body: "Coordination must resume explicitly.", channel: "work" },
@@ -327,6 +345,8 @@ test("GUI/native: a pending native mutation blocks concurrent HTTP project switc
     })
     const controlled: BridgeDeps = {
       ...current,
+      // Freeze this test dependency set so a refresh cannot undo the barrier.
+      getCoreDeps: undefined,
       guiWrites: {
         ...current.guiWrites,
         agentCreate: async () => {

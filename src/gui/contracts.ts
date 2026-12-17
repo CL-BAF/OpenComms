@@ -47,6 +47,19 @@ export const ACTION_ROUTES = [
   { method: "POST", path: "/api/integrations/:id/:action", command: "integration_action" },
   { method: "GET", path: "/api/diagnostics", command: "diagnostics" },
   { method: "POST", path: "/api/emergency-stop", command: "emergency_stop" },
+  { method: "GET", path: "/api/sessions/:channel/messages", command: "messages_list" },
+  { method: "POST", path: "/api/sessions/:channel/messages", command: "message_send" },
+  { method: "POST", path: "/api/sessions/:channel/limits", command: "session_limits" },
+  { method: "POST", path: "/api/sessions/:channel/members/:member_id/role", command: "member_role" },
+  { method: "POST", path: "/api/deliveries/:message_id/resolve", command: "delivery_resolve" },
+  { method: "GET", path: "/api/orchestrator/scheduler", command: "scheduler_status" },
+  { method: "POST", path: "/api/orchestrator/scheduler", command: "scheduler_configure" },
+  { method: "POST", path: "/api/orchestrator/tasks/plan", command: "task_plan" },
+  { method: "POST", path: "/api/orchestrator/tasks/schedule", command: "task_schedule" },
+  { method: "GET", path: "/api/orchestrator/workflows", command: "workflows_list" },
+  { method: "POST", path: "/api/orchestrator/workflows", command: "workflow_create" },
+  { method: "GET", path: "/api/workspace/changes", command: "workspace_changes" },
+  { method: "GET", path: "/api/diagnostics/export", command: "diagnostic_export" },
 ] as const
 
 export type ActionCommand = (typeof ACTION_ROUTES)[number]["command"]
@@ -103,10 +116,12 @@ export function resolveAction(
       }
     }
     if (!match) continue
-    for (const key of ["host", "role", "query"]) {
-      if (url.searchParams.has(key)) args[key] = url.searchParams.get(key)
+    for (const key of ["host", "role", "query", "search", "before_id", "channel_id", "agent_id", "managed_threads"]) {
+      if (method === "GET" && !(key in args) && url.searchParams.has(key)) args[key] = url.searchParams.get(key)
     }
-    if (url.searchParams.has("since")) args["since"] = Number(url.searchParams.get("since"))
+    if (method === "GET")
+      for (const key of ["since", "limit", "before"])
+        if (url.searchParams.has(key)) args[key] = Number(url.searchParams.get(key))
     return { command: route.command, args }
   }
   return null

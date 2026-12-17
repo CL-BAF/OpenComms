@@ -5,6 +5,8 @@
  */
 
 import { StringDecoder } from "node:string_decoder"
+import type { channelOperations } from "./channels.js"
+import { diagnosticExport, logDiagnostic } from "../core/diagnostics.js"
 import { VERSION } from "../version.js"
 import type { OrchestratorApi, ApiResult } from "./api.js"
 
@@ -37,6 +39,11 @@ export const BRIDGE_COMMANDS = [
   "permissions_list",
   "integration_bootstrap",
   "team_template_list",
+  "messages_list",
+  "scheduler_status",
+  "workflows_list",
+  "workspace_changes",
+  "diagnostic_export",
 
   "session_create",
   "session_save",
@@ -61,6 +68,14 @@ export const BRIDGE_COMMANDS = [
   "workspace_select",
   "integration_action",
   "permission_respond",
+  "message_send",
+  "delivery_resolve",
+  "scheduler_configure",
+  "task_plan",
+  "task_schedule",
+  "workflow_create",
+  "member_role",
+  "session_limits",
 ] as const
 
 export type BridgeCommand = (typeof BRIDGE_COMMANDS)[number]
@@ -76,6 +91,13 @@ export function handshakeAnnouncement(): string {
 }
 
 export interface BridgeDeps {
+  /** Selected by the trusted backend, never by request arguments. */
+  projectDir?: string
+  channels?: ReturnType<typeof channelOperations>
+  projectEpoch?: string
+  workspaceChanges?: () => Promise<ApiResult>
+  /** Empty project selection has no authority over bootstrap storage. */
+  projectSelected?: boolean
   /** The SAME OrchestratorApi the HTTP routes call (no logic duplication). */
   api: OrchestratorApi
   /** Refresh project-bound API and closures before each serialized command. */
@@ -95,6 +117,7 @@ export interface BridgeDeps {
     integrationsList: () => ApiResult
     integrationsOverview?: () => Promise<ApiResult>
     integrationBootstrap?: () => ApiResult | Promise<ApiResult>
+    diagnosticExport?: (limit?: number) => ApiResult
     diagnostics: () => ApiResult
   }
   /** The GUI-server session mutations (same lock + engine fns as routes). */
@@ -159,7 +182,11 @@ export function parseBridgeRequest(line: string): BridgeRequest | { error: strin
 }
 
 /** Route one allowlisted request; the delegated core enforces authorization. */
-export async function dispatchBridgeCommand(deps: BridgeDeps, req: BridgeRequest): Promise<ApiResult> {
+export async function dispatchBridgeCommand(
+  deps: BridgeCoreDeps,
+  req: BridgeRequest,
+  component: "desktop" | "tui" | "gui" = "desktop",
+): Promise<ApiResult> {
   if (!COMMAND_SET.has(req.cmd)) {
     return {
       ok: false,
@@ -173,19 +200,94 @@ export async function dispatchBridgeCommand(deps: BridgeDeps, req: BridgeRequest
       return { ok: false, message: "Select a project before this operation.", data: { code: "not_configured" } }
     deps = { ...deps, ...current }
   }
+  if (
+    deps.projectSelected === false &&
+    !["workspace_state", "workspace_select", "capabilities", "diagnostics", "sessions_list"].includes(req.cmd)
+  )
+    return { ok: false, code: "not_configured", message: "Select a project before this operation." }
+  const { __workspace_epoch: projectEpoch, ...input } = req.args
+  if (projectEpoch !== undefined && projectEpoch !== deps.projectEpoch)
+    return {
+      ok: false,
+      code: "temporarily_unavailable",
+      message: "Workspace changed. Reload and inspect the target before retrying.",
+    }
+  req = { ...req, args: input }
+  if (["task_plan", "workflow_create", "scheduler_configure", "task_schedule"].includes(req.cmd)) {
+    delete req.args.operation_id
+    if (["scheduler_configure", "task_schedule"].includes(req.cmd)) delete req.args.request_id
+  }
   // Stable caller identifiers are retained for durable task idempotency;
   // otherwise the originating transport request supplies the correlation.
-  req = { ...req, args: { request_id: req.id, operation_id: req.args["request_id"] ?? req.id, ...req.args } }
+  if (["task_plan", "workflow_create"].includes(req.cmd)) req = { ...req, args: { request_id: req.id, ...req.args } }
+  else if (!["scheduler_configure", "task_schedule"].includes(req.cmd))
+    req = { ...req, args: { request_id: req.id, operation_id: req.args["request_id"] ?? req.id, ...req.args } }
   const dispatch = async () => {
     const result = await dispatchResolvedCommand(deps, req)
     return deps.normalizeResult?.(result) ?? result
   }
-  return MUTATING_COMMANDS.has(req.cmd) && deps.withMutation ? deps.withMutation(dispatch) : dispatch()
+  if (!MUTATING_COMMANDS.has(req.cmd)) return dispatch()
+  const started = performance.now()
+  let ok = false
+  try {
+    const result = await (deps.withMutation ? deps.withMutation(dispatch) : dispatch())
+    ok = result.ok
+    return result
+  } finally {
+    if (deps.projectDir)
+      logDiagnostic(deps.projectDir, {
+        component,
+        code: ok ? "request_completed" : "request_failed",
+        level: ok ? "info" : "warn",
+        correlation_id: req.id,
+        task_id: typeof req.args.task_id === "string" ? req.args.task_id : undefined,
+        agent_id: typeof req.args.agent_id === "string" ? req.args.agent_id : undefined,
+        message_id: typeof req.args.message_id === "string" ? req.args.message_id : undefined,
+        duration_ms: Math.round(performance.now() - started),
+      })
+  }
 }
 
-async function dispatchResolvedCommand(deps: BridgeDeps, req: BridgeRequest): Promise<ApiResult> {
+async function dispatchResolvedCommand(deps: BridgeCoreDeps, req: BridgeRequest): Promise<ApiResult> {
   const api = deps.api
   switch (req.cmd) {
+    case "messages_list":
+      return deps.channels?.messagesList(req.args) ?? unavailable(req.cmd)
+    case "message_send":
+      return deps.channels?.messageSend(req.args) ?? unavailable(req.cmd)
+    case "delivery_resolve":
+      return deps.channels?.deliveryResolve(req.args) ?? unavailable(req.cmd)
+    case "member_role":
+      return deps.channels?.memberRole(req.args) ?? unavailable(req.cmd)
+    case "session_limits":
+      return deps.channels?.sessionLimits(req.args) ?? unavailable(req.cmd)
+    case "scheduler_status":
+      return api.scheduler.status()
+    case "workflows_list":
+      return api.scheduler.workflows()
+    case "scheduler_configure":
+      return api.scheduler.configure(req.args)
+    case "task_plan":
+      return api.scheduler.plan(req.args)
+    case "task_schedule":
+      return api.scheduler.schedule(req.args)
+    case "workflow_create":
+      return api.scheduler.createWorkflow(req.args)
+    case "workspace_changes":
+      return deps.workspaceChanges?.() ?? unavailable(req.cmd)
+    case "diagnostic_export": {
+      const limit = typeof req.args.limit === "number" ? req.args.limit : undefined
+      return (
+        deps.guiReads.diagnosticExport?.(limit) ??
+        (deps.projectDir
+          ? {
+              ok: true,
+              message: "Credential-free diagnostic snapshot.",
+              data: diagnosticExport(deps.projectDir, { limit }),
+            }
+          : unavailable(req.cmd))
+      )
+    }
     case "nodes_list":
       return api.listNodes()
     case "agents_list":
@@ -236,6 +338,8 @@ async function dispatchResolvedCommand(deps: BridgeDeps, req: BridgeRequest): Pr
     case "runtimes_list": {
       const nodeId = typeof req.args["node_id"] === "string" ? req.args["node_id"] : ""
       if (!nodeId) return { ok: false, message: "runtimes_list requires args.node_id" }
+      if (req.args.managed_threads === true || req.args.managed_threads === "true")
+        return api.inspectManagedThreads(stringArg(req.args, "agent_id") || undefined)
       return api.listRuntimes(nodeId)
     }
 

@@ -1,0 +1,884 @@
+/** Opt-in scheduling on the existing task journal and operator queue. No host launches or host I/O. */
+import { createHash, randomBytes } from "node:crypto"
+import { resolve } from "node:path"
+import type { ApiResult, OrchestratorApiDeps } from "./api.js"
+import {
+  defaultSchedulerSettings,
+  validSchedulerSettings,
+  pushEvent,
+  type AgentRecord,
+  type OrchestratorState,
+} from "./state.js"
+import { managedAgentIssue } from "./runtime.js"
+import { managedCapabilities, requiredCapabilityIssue } from "./managed-capabilities.js"
+import {
+  MAX_TASKS,
+  MAX_TASK_REASSIGNMENTS,
+  taskViews,
+  taskRecipient,
+  validTaskChannel,
+  stringList,
+  validTaskSchedule,
+  validTask,
+  indexTaskConstraints,
+  ownershipConflicts,
+  dependencyBlockers,
+  commitTaskDispatch,
+  commitTaskHandoff,
+  taskDispatchContent,
+  type TaskRecord,
+  type TaskSchedule,
+  type TaskEngineSnapshot,
+  type TaskReassignment,
+} from "./tasks.js"
+import {
+  WORKFLOW_TEMPLATES,
+  workflowStages,
+  workflowSummaries,
+  independentStage,
+  type WorkflowStage,
+} from "./workflows.js"
+
+export interface SchedulerDeps extends Pick<
+  OrchestratorApiDeps,
+  | "projectDir"
+  | "withLock"
+  | "loadOrchestrator"
+  | "saveOrchestrator"
+  | "loadChannelEngineState"
+  | "saveChannelEngineState"
+  | "engineSend"
+> {
+  servePassword?: () => string
+  feed?: OrchestratorApiDeps["feed"]
+  now?: () => number
+}
+
+type Args = Record<string, unknown>
+const fail = (message: string, code = "invalid_request", data?: unknown): ApiResult => ({
+  ok: false,
+  message,
+  code,
+  ...(data === undefined ? {} : { data }),
+})
+const pass = (message: string, data: unknown): ApiResult => ({ ok: true, message, data })
+const unique = (items: string[]) => [...new Set(items)]
+const taskId = () => "tsk_" + randomBytes(12).toString("hex")
+const fingerprint = (input: unknown) => createHash("sha256").update(JSON.stringify(input)).digest("hex")
+const policyFor = (state: OrchestratorState) => state.scheduler ?? defaultSchedulerSettings()
+const keysAllowed = (args: Args, allowed: string[]) =>
+  !!args && typeof args === "object" && !Array.isArray(args) && Object.keys(args).every((k) => allowed.includes(k))
+const text = (value: unknown, max: number) => typeof value === "string" && !!value.trim() && value.length <= max
+const intentKeys = [
+  "channel",
+  "description",
+  "request_id",
+  "priority",
+  "dependencies",
+  "ownership",
+  "acceptance_criteria",
+  "required_capabilities",
+  "required_role",
+  "required_model",
+  "preferred_agents",
+]
+const stopped = (state: OrchestratorState, engine: TaskEngineSnapshot) =>
+  !!(state.recovery_required || state.coordination?.stopped || engine.recovery_required || engine.coordination_stopped)
+const liveTask = (task: TaskRecord) =>
+  task.dispatch_state !== "planned" && !["failed", "verified_complete", "cancelled"].includes(task.execution_state)
+const unconfirmed = (task: TaskRecord) =>
+  task.dispatch_state === "dispatching" ||
+  !!task.reassignments?.some((r) => r.dispatch_state === "dispatching") ||
+  ["uncertain", "in_flight"].includes(task.delivery_state)
+const heartbeat = (a: AgentRecord, now: number) =>
+  typeof a.last_heartbeat === "number" &&
+  a.last_heartbeat <= now &&
+  a.last_heartbeat >= now - 90_000 &&
+  a.last_heartbeat >= a.created_at
+const channelFor = (engine: TaskEngineSnapshot, name: string) =>
+  engine.channels && Object.hasOwn(engine.channels, name) ? engine.channels[name] : undefined
+
+function note(state: OrchestratorState, type: string, message: string, task?: TaskRecord) {
+  pushEvent(state, {
+    kind: "orchestration",
+    type,
+    message,
+    task_id: task?.task_id ?? null,
+    agent_id: task?.owner ?? null,
+    node_id: state.local_node_id,
+  })
+}
+
+/** Kahn's algorithm leaves the cycle and anything downstream of it blocked. */
+export function cycleBlockedTasks(tasks: readonly TaskRecord[]): Set<string> {
+  const counts = new Map(tasks.map((t) => [t.task_id, 0]))
+  const children = new Map<string, string[]>()
+  for (const task of tasks) {
+    for (const dependency of task.dependencies) {
+      if (!counts.has(dependency)) continue
+      counts.set(task.task_id, counts.get(task.task_id)! + 1)
+      const list = children.get(dependency) ?? []
+      list.push(task.task_id)
+      children.set(dependency, list)
+    }
+  }
+  const ready = [...counts].filter(([, n]) => !n).map(([id]) => id)
+  for (let i = 0; i < ready.length; i++) {
+    const id = ready[i]!
+    counts.delete(id)
+    for (const child of children.get(id) ?? []) {
+      const remaining = counts.get(child)! - 1
+      counts.set(child, remaining)
+      if (!remaining) ready.push(child)
+    }
+  }
+  return new Set(counts.keys())
+}
+
+interface Intent {
+  description: string
+  channel: string
+  request_id: string | null
+  dependencies: string[]
+  ownership: string[]
+  acceptance_criteria: string[]
+  schedule: TaskSchedule
+  stages: WorkflowStage[] | null
+}
+
+function parseIntent(body: Args, workflow: boolean, now: number): Intent | string {
+  if (!keysAllowed(body, workflow ? [...intentKeys, "template", "stages"] : intentKeys))
+    return "Unsupported planning field."
+  if (typeof body.channel !== "string" || !validTaskChannel(body.channel.trim())) return "Select a valid channel name."
+  if (!text(body.description, 16_000)) return "Provide a description of 1–16,000 characters."
+  if (
+    body.request_id !== undefined &&
+    (typeof body.request_id !== "string" || !/^[A-Za-z0-9_-]{1,128}$/.test(body.request_id))
+  )
+    return "request_id must be an identifier of 1–128 characters."
+  for (const key of ["dependencies", "ownership", "acceptance_criteria"]) {
+    if (body[key] !== undefined && !stringList(body[key])) return key + " must be a bounded list of non-empty strings."
+  }
+  const dependencies = unique((body.dependencies as string[] | undefined) ?? [])
+  if (!dependencies.every((id) => /^tsk_[a-f0-9]{24}$/.test(id))) return "Each dependency must be an exact task ID."
+  const ownership = unique(
+    ((body.ownership as string[] | undefined) ?? []).map((p) => p.trim().replace(/\\/g, "/").replace(/\/$/, "")),
+  )
+  if (
+    ownership.some(
+      (path) => /[:\u0000-\u001f\u007f]/.test(path) || path.split("/").some((p) => !p || p === "." || p === ".."),
+    )
+  )
+    return "Ownership must use project-relative file or directory paths without traversal."
+  const acceptance_criteria = unique(((body.acceptance_criteria as string[] | undefined) ?? []).map((s) => s.trim()))
+  if (acceptance_criteria.join("\n").length > 60_000)
+    return "The combined acceptance criteria exceed 60,000 characters."
+  if (ownership.join("\n").length > 12_000) return "The combined file ownership paths exceed 12,000 characters."
+  const schedule = {
+    priority: body.priority === undefined ? 50 : body.priority,
+    created_at: now,
+    required_role: body.required_role === undefined ? null : body.required_role,
+    required_model: body.required_model === undefined ? null : body.required_model,
+    required_capabilities: body.required_capabilities === undefined ? [] : body.required_capabilities,
+    preferred_agents: body.preferred_agents === undefined ? [] : body.preferred_agents,
+    attempts: 0,
+    retry_at: null,
+    last_agent_id: null,
+    requires_confirmation: false,
+  }
+  if (!validTaskSchedule(schedule) || body.required_role === null || body.required_model === null)
+    return "Check priority (0–100), required role, model, canonical capabilities and preferred agent IDs."
+  schedule.preferred_agents = unique(schedule.preferred_agents)
+  schedule.required_capabilities = unique(schedule.required_capabilities)
+  const stages = workflow ? workflowStages(body.template, body.stages) : null
+  if (workflow && !stages) return "Choose implement, research, audit or plan and 1–16 short, single-line stages."
+  return {
+    description: (body.description as string).trim(),
+    channel: body.channel.trim().toLowerCase(),
+    request_id: (body.request_id as string | undefined) ?? null,
+    ownership,
+    acceptance_criteria,
+    dependencies,
+    schedule,
+    stages,
+  }
+}
+
+function intentFingerprint(intent: Intent) {
+  const { created_at, ...schedule } = intent.schedule
+  return fingerprint({
+    ...intent,
+    schedule,
+    stages: intent.stages?.map(({ name, template }) => ({ name, template })) ?? null,
+  })
+}
+
+function planTasks(intent: Intent, channel_id: string): TaskRecord[] {
+  const tasks: TaskRecord[] = []
+  const flat = intent.description.replace(/\s+/g, " ")
+  for (const stage of intent.stages ?? [undefined]) {
+    const title = (stage ? stage.name + " · " + flat : flat).slice(0, 200)
+    const criteria =
+      stage && !intent.acceptance_criteria.length
+        ? [`Provide evidence for the ${stage.name} stage and record any unresolved findings.`]
+        : intent.acceptance_criteria
+    tasks.push({
+      task_id: taskId(),
+      title,
+      body: intent.description,
+      scope: intent.description.slice(0, 4000),
+      channel: intent.channel,
+      channel_id,
+      owner: null,
+      agent_id: null,
+      recipient_session_id: "",
+      dependencies: tasks.length ? [tasks.at(-1)!.task_id] : intent.dependencies,
+      acceptance_criteria: [...criteria],
+      ownership: [...intent.ownership],
+      ownership_mode: "advisory",
+      execution_state: "ready",
+      dispatch_state: "planned",
+      delivery_state: "unknown",
+      acknowledged_at: null,
+      blocker: null,
+      message_id: null,
+      related_message_ids: [],
+      artifacts: [],
+      evidence: [],
+      review: null,
+      review_rounds: 0,
+      max_review_rounds: 3,
+      assigned_at: 0,
+      updated_at: intent.schedule.created_at,
+      revision: 1,
+      request_id: tasks.length ? null : intent.request_id,
+      request_fingerprint: !tasks.length && intent.request_id ? intentFingerprint(intent) : null,
+      legacy: false,
+      schedule: structuredClone(intent.schedule),
+      ...(stage ? { workflow: stage } : {}),
+    })
+  }
+  return tasks
+}
+
+function plannedResult(tasks: TaskRecord[], replayed: boolean): ApiResult {
+  const first = tasks[0]!
+  return first.workflow
+    ? pass(
+        replayed
+          ? "Workflow already recorded."
+          : "Workflow planned. Each stage requires verified completion of its dependencies.",
+        { workflow_id: first.workflow.workflow_id, task_ids: tasks.map((t) => t.task_id), tasks, replayed },
+      )
+    : pass(replayed ? "Task plan already recorded." : "Task planned for the scheduler.", {
+        task_id: first.task_id,
+        task: first,
+        replayed,
+      })
+}
+
+interface Override {
+  task_id: string
+  agent_id: string
+  expected_revision: number
+}
+interface QueueEntry {
+  task_id: string
+  title: string
+  channel: string
+  priority: number
+  revision: number
+  retry_at: number | null
+  eligible_agents: string[]
+  fallback: boolean
+  reason?: string
+}
+const queueEntry = (task: TaskRecord, fallback = false): QueueEntry => ({
+  task_id: task.task_id,
+  title: task.title,
+  channel: task.channel,
+  priority: task.schedule?.priority ?? 0,
+  revision: task.revision,
+  retry_at: task.schedule?.retry_at ?? null,
+  eligible_agents: [],
+  fallback,
+})
+
+function disconnected(agent: AgentRecord | undefined, now: number) {
+  return (
+    !agent ||
+    (!agent.lifecycle_operation &&
+      (["stale", "failed", "stopped"].includes(agent.status) || (agent.status === "idle" && !heartbeat(agent, now))))
+  )
+}
+
+/** Only a positively identified, never-drained operator envelope can move automatically. */
+function movable(task: TaskRecord, engine: TaskEngineSnapshot, owner: AgentRecord | undefined): boolean {
+  const message = task.message_id ? engine.messages[task.message_id] : undefined
+  if (
+    task.reassignments?.some(
+      (r) =>
+        r.from_message_id &&
+        r.from_message_id !== task.message_id &&
+        ["pending", "in_flight", "uncertain"].includes(engine.messages[r.from_message_id]?.delivery_status ?? ""),
+    )
+  )
+    return false
+  return (
+    !!task.schedule &&
+    !!owner &&
+    !owner.lifecycle_operation &&
+    task.agent_id === owner.id &&
+    (owner.member_id ?? owner.host_session_id) === task.recipient_session_id &&
+    task.dispatch_state === "sent" &&
+    task.execution_state === "assigned" &&
+    task.delivery_state === "queued" &&
+    task.acknowledged_at === null &&
+    !task.review &&
+    !task.evidence.length &&
+    !task.artifacts.length &&
+    task.review_rounds === 0 &&
+    !unconfirmed(task) &&
+    (task.reassignments?.length ?? 0) < MAX_TASK_REASSIGNMENTS &&
+    !!message &&
+    message.message_id === task.message_id &&
+    message.channel_id === task.channel_id &&
+    message.recipient_session_id === task.recipient_session_id &&
+    message.sender_session_id === "operator" &&
+    message.sender_role === "Operator" &&
+    message.operator_origin === true &&
+    message.message_type === "review_request" &&
+    message.hop_count === 0 &&
+    message.attempts === 0 &&
+    message.delivery_status === "pending" &&
+    message.content.endsWith("[task " + task.task_id + "]") &&
+    engine.queues?.[task.recipient_session_id]?.filter((id) => id === message.message_id).length === 1
+  )
+}
+
+/** Rank comparable, observed outcomes only when every candidate has a usable sample. */
+function rank(
+  candidates: AgentRecord[],
+  schedule: TaskSchedule,
+  history: Map<string, { passed: number; count: number; last: number }>,
+  fallback: boolean,
+) {
+  const comparable = candidates.every((a) => (history.get(a.id)?.count ?? 0) >= 5)
+  const preference = (id: string) => {
+    const position = schedule.preferred_agents.indexOf(id)
+    return position < 0 ? Number.POSITIVE_INFINITY : position
+  }
+  return candidates
+    .sort((a, b) => {
+      const left = history.get(a.id)
+      const right = history.get(b.id)
+      return (
+        (fallback ? Number(a.id === schedule.last_agent_id) - Number(b.id === schedule.last_agent_id) : 0) ||
+        preference(a.id) - preference(b.id) ||
+        (comparable ? right!.passed / right!.count - left!.passed / left!.count : 0) ||
+        (left?.last ?? 0) - (right?.last ?? 0) ||
+        a.id.localeCompare(b.id)
+      )
+    })
+    .map((agent) => agent.id)
+}
+
+/** Manual handoffs may override preferences, never execution or independent review requirements. */
+export function assignmentIssue(
+  task: TaskRecord,
+  agent: AgentRecord,
+  projectDir: string,
+  byId: ReadonlyMap<string, TaskRecord>,
+): string | null {
+  const plan = task.schedule
+  if (plan?.required_model && agent.model !== plan.required_model) return "This task requires a different model."
+  if (plan?.required_role && agent.role.toLowerCase() !== plan.required_role.toLowerCase())
+    return "This task requires a different role."
+  if (
+    independentStage(task) &&
+    task.dependencies.some((id) => {
+      const prior = byId.get(id)
+      return (
+        prior?.owner === agent.id ||
+        prior?.reassignments?.some(
+          (r) => r.dispatch_state === "sent" && r.from_owner === agent.id && r.handoff_confirmed,
+        )
+      )
+    })
+  )
+    return "This workflow stage requires an independent agent."
+  return requiredCapabilityIssue(
+    agent.host,
+    plan?.required_capabilities,
+    resolve(agent.worktree) !== resolve(projectDir),
+  )
+}
+
+function inspect(
+  state: OrchestratorState,
+  engine: TaskEngineSnapshot,
+  projectDir: string,
+  now: number,
+  manual?: Override,
+) {
+  const policy = policyFor(state)
+  const tasks = state.tasks
+  const byId = new Map(tasks.map((task) => [task.task_id, task]))
+  const agents = new Map(state.agents.map((a) => [a.id, a]))
+  const live = tasks.filter(liveTask)
+  const busy = new Set(live.map((t) => t.owner))
+  for (const task of live)
+    for (const handoff of task.reassignments ?? []) {
+      if (handoff.dispatch_state === "dispatching") {
+        busy.add(handoff.from_owner)
+        busy.add(handoff.to_owner)
+      }
+    }
+  const unavailable = new Set<string>()
+  for (const message of Object.values(engine.messages)) {
+    if (["pending", "in_flight", "uncertain"].includes(message.delivery_status))
+      unavailable.add(message.recipient_session_id)
+  }
+  const local = state.nodes.find((n) => n.kind === "local" && n.id === state.local_node_id)
+  const idle =
+    local?.status === "online"
+      ? state.agents.filter((agent) => {
+          const endpoint = agent.member_id ?? agent.host_session_id
+          if (
+            !endpoint ||
+            agent.lifecycle_operation ||
+            agent.status !== "idle" ||
+            !heartbeat(agent, now) ||
+            busy.has(agent.id) ||
+            unavailable.has(endpoint) ||
+            engine.queues?.[endpoint]?.length ||
+            managedAgentIssue(state, agent, projectDir)
+          )
+            return false
+          const caps = managedCapabilities(agent.host)
+          return (
+            caps.push === "supported" &&
+            caps.identity === "supported" &&
+            caps.status === "supported" &&
+            !requiredCapabilityIssue(
+              agent.host,
+              agent.required_capabilities,
+              resolve(agent.worktree) !== resolve(projectDir),
+            )
+          )
+        })
+      : []
+  const perChannel = new Map<string, AgentRecord[]>()
+  const constraints = indexTaskConstraints(tasks)
+  const cycles = cycleBlockedTasks(tasks)
+  const history = new Map<string, { passed: number; count: number; last: number }>()
+  for (const task of tasks) {
+    const agent = task.owner ? agents.get(task.owner) : undefined
+    if (!agent || task.legacy || task.recipient_session_id !== (agent.member_id ?? agent.host_session_id)) continue
+    const record = history.get(agent.id) ?? { passed: 0, count: 0, last: 0 }
+    record.last = Math.max(record.last, task.assigned_at)
+    if (
+      task.acknowledged_at !== null &&
+      task.dispatch_state === "sent" &&
+      !task.reassignments?.length &&
+      (task.execution_state === "failed" || constraints.verified.has(task.task_id))
+    ) {
+      record.count++
+      if (task.execution_state === "verified_complete") record.passed++
+    }
+    history.set(agent.id, record)
+  }
+
+  const ready: QueueEntry[] = []
+  const blocked: QueueEntry[] = []
+  const hold = (entry: QueueEntry, reason: string) => blocked.push({ ...entry, reason })
+  for (const task of tasks) {
+    const schedule = task.schedule
+    if (manual && manual.task_id !== task.task_id) continue
+    const owner = task.owner ? agents.get(task.owner) : undefined
+    const offline = disconnected(owner, now)
+    const pending = task.execution_state === "ready" && task.dispatch_state === "planned"
+    const fallback = !!(schedule && policy.fallback && offline && !manual && movable(task, engine, owner))
+    const entry = queueEntry(task, fallback)
+    if (!pending && !fallback) {
+      if (task.execution_state === "cancelled" || task.execution_state === "verified_complete") continue
+      if (unconfirmed(task)) hold(entry, "Confirm the current delivery before any handoff or retry.")
+      else if (task.execution_state === "failed")
+        hold(entry, "Execution failed. Inspect evidence and scope follow-up work.")
+      else if (task.execution_state === "blocked") hold(entry, "Resolve the task blocker or confirm a stopped handoff.")
+      else if (task.execution_state === "review" && task.review_rounds >= task.max_review_rounds)
+        hold(entry, "Review budget reached. Record the operator decision or scope follow-up work.")
+      else if (["failed", "stale"].includes(task.delivery_state) || offline)
+        hold(entry, "Owner or delivery unavailable. Check provider access and reconcile the prior work before handoff.")
+      continue
+    }
+    if (!schedule) continue
+    const channel = channelFor(engine, task.channel)
+    if (cycles.has(task.task_id)) hold(entry, "A dependency cycle blocks this task. Correct the graph before dispatch.")
+    else if (!channel || channel.id !== task.channel_id || channel.lifecycle !== "active")
+      hold(entry, "The original channel is unavailable. Verify its identity.")
+    else if (channel.paused !== false) hold(entry, "The channel is paused or its state is unknown.")
+    else if (!manual && (schedule.requires_confirmation || schedule.attempts >= policy.max_attempts))
+      hold(entry, "Review the previous attempts or restored plan and explicitly select an eligible agent.")
+    else if (!manual && schedule.retry_at !== null && now < schedule.retry_at)
+      hold(entry, "Retry backoff is active after a confirmed dispatch refusal.")
+    else {
+      const parents = dependencyBlockers(task, tasks, constraints)
+      if (parents.length) {
+        hold(entry, "Awaiting verified dependencies " + parents.join(", "))
+        continue
+      }
+      const conflicts = ownershipConflicts(task.ownership, tasks, task.task_id, constraints)
+      if (conflicts.length) {
+        hold(entry, "Active file ownership overlaps " + conflicts.slice(0, 8).join(", "))
+        continue
+      }
+      const linked = perChannel.get(task.channel) ?? idle.filter((a) => taskRecipient(engine, a, task.channel))
+      perChannel.set(task.channel, linked)
+      const candidates = linked.filter((a) => {
+        if (manual && a.id !== manual.agent_id) return false
+        if (
+          !manual &&
+          !policy.fallback &&
+          ((schedule.preferred_agents.length && !schedule.preferred_agents.includes(a.id)) ||
+            (schedule.last_agent_id && schedule.last_agent_id !== a.id))
+        )
+          return false
+        return !assignmentIssue(task, a, projectDir, byId)
+      })
+      entry.eligible_agents = rank(candidates, schedule, history, policy.fallback)
+      if (!entry.eligible_agents.length)
+        hold(
+          entry,
+          "No eligible idle agent. Check the channel link, heartbeat, workload, role, model and required capabilities.",
+        )
+      else ready.push(entry)
+    }
+  }
+  ready.sort(
+    (a, b) =>
+      b.priority - a.priority ||
+      byId.get(a.task_id)!.schedule!.created_at - byId.get(b.task_id)!.schedule!.created_at ||
+      a.task_id.localeCompare(b.task_id),
+  )
+  return {
+    ...policy,
+    emergency_stopped: stopped(state, engine),
+    active: live.length,
+    ready,
+    blocked,
+    cycle_blocked: [...cycles],
+    assignments: live.map((t) => ({
+      task_id: t.task_id,
+      agent_id: t.owner,
+      message_id: t.message_id,
+      execution_state: t.execution_state,
+      dispatch_state: t.dispatch_state,
+      delivery_state: t.delivery_state,
+      revision: t.revision,
+    })),
+  }
+}
+
+function performDispatch(
+  deps: SchedulerDeps,
+  state: OrchestratorState,
+  engine: TaskEngineSnapshot,
+  task: TaskRecord,
+  agent: AgentRecord,
+  now: number,
+  fallback: boolean,
+  manual: boolean,
+) {
+  const plan = task.schedule!
+  const policy = policyFor(state)
+  const previous = manual ? 0 : plan.attempts
+  plan.attempts = 0
+  plan.last_agent_id = agent.id
+  plan.requires_confirmation = false
+  plan.retry_at = null
+  const refused = (message: string) => {
+    plan.attempts = previous + 1
+    if (plan.attempts >= policy.max_attempts) plan.requires_confirmation = true
+    else plan.retry_at = now + Math.min(300_000, policy.retry_base_ms * 2 ** (plan.attempts - 1))
+    if (fallback) task.revision++
+    else {
+      task.agent_id = null
+      task.owner = null
+      task.recipient_session_id = ""
+      task.assigned_at = 0
+      task.dispatch_state = "planned"
+      task.blocker = message
+    }
+    task.updated_at = now
+    note(
+      state,
+      "task_schedule_refused",
+      plan.requires_confirmation
+        ? "Task dispatch refused. Operator review required."
+        : "Task dispatch refused. A bounded retry is pending.",
+      task,
+    )
+  }
+
+  const recipient = taskRecipient(engine, agent, task.channel)!
+  if (fallback) {
+    const request_id = "fallback_" + randomBytes(12).toString("hex")
+    const reason = "The previous owner was unavailable before any delivery attempt."
+    const handoff: TaskReassignment = {
+      request_id,
+      request_fingerprint: fingerprint([request_id, task.task_id, task.revision, agent.id]),
+      from_owner: task.owner,
+      from_recipient_session_id: task.recipient_session_id,
+      from_channel: task.channel,
+      from_message_id: task.message_id,
+      from_execution_state: task.execution_state,
+      from_review: task.review,
+      from_blocker: task.blocker,
+      to_owner: agent.id,
+      to_recipient_session_id: recipient,
+      to_channel: task.channel,
+      reason,
+      handoff_confirmed: false,
+      at: now,
+      dispatch_state: "dispatching",
+      message_id: null,
+      blocker: null,
+    }
+    const content = taskDispatchContent(
+      task,
+      "Scheduled handoff from " +
+        task.owner +
+        " to " +
+        agent.id +
+        ". " +
+        reason +
+        " Review task_get(" +
+        task.task_id +
+        ") before starting.",
+    )
+    return commitTaskHandoff(deps, state, engine, task, agent, handoff, content, refused)
+  }
+  task.agent_id = agent.id
+  task.owner = agent.id
+  task.recipient_session_id = recipient
+  task.assigned_at = now
+  task.updated_at = now
+  task.revision++
+  task.blocker = null
+  task.dispatch_state = "dispatching"
+  return commitTaskDispatch(deps, state, engine, task, agent, refused)
+}
+
+export function createScheduler(deps: SchedulerDeps) {
+  const clock = deps.now ?? Date.now
+  function snapshot(state = deps.loadOrchestrator()) {
+    const engine = deps.loadChannelEngineState()
+    state.tasks = taskViews(state.tasks, engine.messages, state.agents, state.local_node_id)
+    return { state, engine }
+  }
+  const write = async (fn: () => ApiResult): Promise<ApiResult> => {
+    try {
+      return await deps.withLock(fn)
+    } catch {
+      return fail(
+        "Scheduling could not commit safely. Inspect project storage and the task journal before retrying.",
+        "temporarily_unavailable",
+      )
+    }
+  }
+  const plan = (body: Args, workflow = false) =>
+    write(() => {
+      const intent = parseIntent(body, workflow, clock())
+      if (typeof intent === "string") return fail(intent)
+      const { state, engine } = snapshot()
+      if (state.recovery_required || engine.recovery_required)
+        return fail("Restore verified project state before planning.")
+      const content = JSON.stringify(intent)
+      if (
+        [state.trust.owner_confirm_token, deps.servePassword?.()].some((secret) => secret && content.includes(secret))
+      )
+        return fail("Remove coordinator credentials before planning.")
+      if (intent.request_id) {
+        if (state.tasks.some((t) => t.reassignments?.some((r) => r.request_id === intent.request_id)))
+          return fail("That request ID already belongs to a handoff.")
+        const existing = state.tasks.find((t) => t.request_id === intent.request_id)
+        if (existing) {
+          if (!existing.schedule || existing.request_fingerprint !== intentFingerprint(intent))
+            return fail("That request ID belongs to a different task or workflow.")
+          const group = existing.workflow
+            ? state.tasks
+                .filter((t) => t.workflow?.workflow_id === existing.workflow!.workflow_id)
+                .sort((a, b) => a.workflow!.index - b.workflow!.index)
+            : [existing]
+          return plannedResult(group, true)
+        }
+      }
+      const channel = channelFor(engine, intent.channel)
+      if (!channel || channel.name !== intent.channel || channel.lifecycle !== "active")
+        return fail("Choose an existing active channel in this project.")
+      if (intent.dependencies.some((id) => !state.tasks.some((t) => t.task_id === id)))
+        return fail("Every dependency must name an existing task.")
+      if (
+        intent.schedule.preferred_agents.some(
+          (id) => !state.agents.some((a) => a.id === id && a.node_id === state.local_node_id),
+        )
+      )
+        return fail("Every preferred agent must belong to this local project.")
+      const tasks = planTasks(intent, channel.id)
+      if (state.tasks.length + tasks.length > MAX_TASKS)
+        return fail("The task limit would be exceeded. Preserve existing history before creating further work.")
+      state.tasks.push(...tasks)
+      const cycles = cycleBlockedTasks(state.tasks)
+      if (tasks.some((task) => cycles.has(task.task_id))) return fail("A dependency cycle prevents this plan.")
+      if (!tasks.every(validTask)) return fail("Invalid task plan. Check the workspace, dependencies and requirements.")
+      note(
+        state,
+        workflow ? "workflow_created" : "task_planned",
+        workflow ? "Created a workflow with " + tasks.length + " planned stages." : "Created a task plan.",
+        tasks[0],
+      )
+      deps.saveOrchestrator(state)
+      return plannedResult(tasks, false)
+    })
+  return {
+    status(): ApiResult {
+      const { state, engine } = snapshot()
+      return pass("Scheduler status.", inspect(state, engine, deps.projectDir, clock()))
+    },
+    workflows(): ApiResult {
+      const { state } = snapshot()
+      return pass("Workflow templates and stages.", {
+        templates: structuredClone(WORKFLOW_TEMPLATES),
+        workflows: workflowSummaries(state.tasks),
+      })
+    },
+    configure(body: Args): Promise<ApiResult> {
+      return write(() => {
+        if (!keysAllowed(body, Object.keys(defaultSchedulerSettings())) || !Object.keys(body).length)
+          return fail("Provide supported scheduler settings.")
+        const state = deps.loadOrchestrator()
+        const next = { ...policyFor(state), ...body }
+        if (!validSchedulerSettings(next))
+          return fail("Use boolean controls, concurrency 1–64, retry_base_ms 5000–60000 and max_attempts 1–5.")
+        const engine = deps.loadChannelEngineState()
+        if (state.recovery_required || engine.recovery_required)
+          return fail("Resolve project recovery before changing scheduler settings.")
+        if (stopped(state, engine) && next.enabled && !next.paused)
+          return fail("Resume coordination before enabling automatic dispatch.")
+        state.scheduler = next
+        note(
+          state,
+          "scheduler_configured",
+          !next.enabled
+            ? "Scheduler disabled."
+            : next.paused
+              ? "Scheduler paused."
+              : "Scheduler enabled with concurrency " + next.concurrency + ".",
+        )
+        deps.saveOrchestrator(state)
+        return pass("Scheduler settings saved.", next)
+      })
+    },
+    plan(body: Args): Promise<ApiResult> {
+      return plan(body)
+    },
+    createWorkflow(body: Args): Promise<ApiResult> {
+      return plan(body, true)
+    },
+    schedule(body: Args = {}): Promise<ApiResult> {
+      return write(() => {
+        if (!keysAllowed(body, ["task_id", "agent_id", "expected_revision"]))
+          return fail("Unsupported scheduling option.")
+        const state = deps.loadOrchestrator()
+        const policy = policyFor(state)
+        if (!policy.enabled || policy.paused)
+          return fail(policy.enabled ? "Scheduling is paused." : "Scheduling is disabled.", "temporarily_unavailable")
+        const { engine } = snapshot(state)
+        if (stopped(state, engine)) return fail("Emergency stop or recovery is active.", "temporarily_unavailable")
+        let manual: Override | undefined
+        if (Object.keys(body).length) {
+          const task = state.tasks.find((t) => t.task_id === body.task_id)
+          if (
+            !task ||
+            task.dispatch_state !== "planned" ||
+            task.execution_state !== "ready" ||
+            typeof body.agent_id !== "string" ||
+            task.revision !== body.expected_revision
+          )
+            return fail("Select a pending plan, eligible agent and current expected_revision.")
+          manual = { task_id: task.task_id, agent_id: body.agent_id, expected_revision: task.revision }
+        }
+        const now = clock()
+        const view = inspect(state, engine, deps.projectDir, now, manual)
+        if (manual && !view.ready.length)
+          return fail(view.blocked[0]?.reason ?? "The selected task cannot be scheduled.")
+        let slots = policy.concurrency - view.active
+        if (manual && slots <= 0) return fail("The configured concurrency limit is in use.")
+        const assigned: TaskRecord[] = []
+        const selected = new Set<string>()
+        const rejected: Array<{
+          task_id: string
+          agent_id: string
+          retry_at: number | null
+          requires_confirmation: boolean
+        }> = []
+        const assignments: Array<{
+          task_id: string
+          agent_id: string
+          message_id: string
+          fallback: boolean
+          revision: number
+        }> = []
+        for (const entry of view.ready) {
+          // At most one attempt per agent per pass, including known refusals.
+          if (selected.size >= policy.concurrency) break
+          if (!entry.fallback && slots <= 0) continue
+          const id = entry.eligible_agents.find((a) => !selected.has(a))
+          if (!id) continue
+          const task = state.tasks.find((t) => t.task_id === entry.task_id)!
+          const agent = state.agents.find((a) => a.id === id)!
+          if (ownershipConflicts(task.ownership, assigned).length) continue
+          if (!taskRecipient(engine, agent, task.channel)) continue
+          selected.add(id)
+          const sent = performDispatch(deps, state, engine, task, agent, now, entry.fallback, !!manual)
+          if (!sent.ok) {
+            if (sent.uncertain) return fail(sent.message, "uncertain", { task_id: task.task_id, assignments, rejected })
+            rejected.push({
+              task_id: task.task_id,
+              agent_id: id,
+              retry_at: task.schedule!.retry_at,
+              requires_confirmation: task.schedule!.requires_confirmation,
+            })
+            continue
+          }
+          note(
+            state,
+            entry.fallback ? "task_schedule_fallback" : manual ? "task_schedule_override" : "task_scheduled",
+            entry.fallback
+              ? "Transferred an undrained assignment to an available agent."
+              : "Queued a scheduled task for its managed owner.",
+            task,
+          )
+          assignments.push({
+            task_id: task.task_id,
+            agent_id: id,
+            message_id: sent.message_id,
+            fallback: entry.fallback,
+            revision: task.revision,
+          })
+          assigned.push(task)
+          if (!entry.fallback) slots--
+        }
+        if (assignments.length) deps.saveOrchestrator(state)
+        if (rejected.length)
+          return fail(
+            "One or more assignments were refused before dispatch. Review retry status.",
+            "temporarily_unavailable",
+            { assignments, rejected },
+          )
+        return pass("Queued " + assignments.length + " assignment(s).", { assignments, rejected })
+      })
+    },
+  }
+}

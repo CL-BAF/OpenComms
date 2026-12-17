@@ -18,6 +18,9 @@ function request(worktree: string) {
 }
 function record(worktree: string, sessionId: string): AgentRecord {
   return {
+    id: "managed",
+    host: "acp",
+    runtime: "acp",
     worktree,
     host_session_id: sessionId,
     role: "Worker",
@@ -110,7 +113,8 @@ test("ACP permission waits for an operator, offers once authority and can cancel
     }
     assert.equal(pending?.length, 1)
     assert.match((await created.handle.status()).detail ?? "", /awaiting operator permission/)
-    assert.equal((await created.handle.permissionsRespond!("perm-one", "allow")).ok, true)
+    assert.notEqual(pending![0]!.permission_id, "perm-one")
+    assert.equal((await created.handle.permissionsRespond!(pending![0]!.permission_id, "allow")).ok, true)
     assert.equal(await turn, "delivered")
     const cancelled = created.handle.deliver("second turn")
     for (let i = 0; i < 100 && !(await created.handle.permissionsDrain!())?.length; i++) await pause()

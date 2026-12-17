@@ -1,6 +1,6 @@
 /** Shared safety checks for the two project documents. Business validation stays with each schema. */
 import { createHash } from "node:crypto"
-import { readFileSync, realpathSync } from "node:fs"
+import { closeSync, constants, fstatSync, lstatSync, openSync, readFileSync, realpathSync } from "node:fs"
 import { basename, dirname, join, resolve } from "node:path"
 import {
   checkPrivateDirectory,
@@ -10,7 +10,7 @@ import {
   preserveDocument,
   writePrivateFile,
 } from "./atomic-file.js"
-import { assertLease, withProjectLockSync } from "./project-lock.js"
+import { assertLease, sameFile, withProjectLockSync } from "./project-lock.js"
 
 export function projectBinding(dir: string): string {
   let path = resolve(dir)
@@ -102,6 +102,47 @@ export function saveDocument<T extends object & { recovery_required?: boolean }>
   })
 }
 
+function snapshotBytes(file: string): Buffer {
+  const revision = documentRevision(file)
+  if (revision === null) throw new Error("Backup or source document is missing.")
+  const fd = openSync(file, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0))
+  try {
+    const current = fstatSync(fd, { bigint: true })
+    if (current.nlink !== 1n || !sameFile(current, lstatSync(file, { bigint: true })))
+      throw new Error("Use the original local document without links.")
+    const bytes = readFileSync(fd)
+    if (revision !== documentRevision(file)) throw new Error("Document changed during verification.")
+    return bytes
+  } finally {
+    closeSync(fd)
+  }
+}
+
+const snapshotScope = (file: string) => projectBinding(dirname(dirname(file))).slice(0, 16)
+const digest = (raw: Buffer) => createHash("sha256").update(raw).digest("hex")
+
+/** Store immutable, content-addressed copies of the exact on-disk bytes.
+ * The caller can hold one project lease across both stores. */
+export function backupDocument<T extends { project_binding?: string }>(
+  file: string,
+  validate: (value: unknown) => Validation<T>,
+) {
+  const dir = dirname(file)
+  return withProjectLockSync(dir, () => {
+    const bytes = snapshotBytes(file)
+    const checked = parse(bytes, validate)
+    if (
+      !checked.ok ||
+      (checked.state.project_binding !== undefined && checked.state.project_binding !== projectBinding(dirname(dir)))
+    )
+      throw new Error("Only verified project documents can be backed up.")
+    const prefix = basename(file, ".json") + ".backup." + snapshotScope(file)
+    const destination = preserveDocument(dir, prefix, bytes)
+    if (!snapshotBytes(destination).equals(bytes)) throw new Error("Backup verification failed.")
+    return { file: basename(destination), sha256: digest(bytes), size_bytes: bytes.length }
+  })
+}
+
 /** Recovery is deliberately separate from normal saves. Validate a local backup,
  * retain exact prior bytes and do not silently clear any live owner or stop gate. */
 export function restoreDocument<T extends object>(
@@ -121,12 +162,25 @@ export function restoreDocument<T extends object>(
   checkPrivateDirectory(dir)
   assertLease(dir)
   const source = join(dir, sourceName)
-  if (documentRevision(source) === null) throw new Error("Backup is missing.")
-  const result = parse(readFileSync(source), validate)
+  // Verify the exact bytes used for recovery under the store's existing lease.
+  // Legacy local backups continue through the same schema and project validator.
+  const raw = snapshotBytes(source)
+  const scoped = /\.(backup|pre-restore)\.[0-9a-f]{16}\.[0-9a-f]{64}\.json$/.exec(sourceName)
+  if (scoped && sourceName !== [base, scoped[1], snapshotScope(file), digest(raw), "json"].join("."))
+    throw new Error("Invalid backup digest or project scope. No changes made.")
+  if (
+    /\.pre-restore\.[0-9a-f]{64}\.json$/.test(sourceName) &&
+    sourceName !== base + ".pre-restore." + digest(raw) + ".json"
+  )
+    throw new Error("Invalid backup digest. No changes made.")
+  const result = parse(raw, validate)
   if (!result.ok) throw new Error("Invalid backup (" + result.reason + "). No changes made.")
   prepare(result.state)
   const checked = validate(result.state)
   if (!checked.ok) throw new Error("Recovery state rejected. No changes made.")
-  if (documentRevision(file) !== null) preserveDocument(dir, base + ".pre-restore", readFileSync(file))
+  if (documentRevision(file) !== null) {
+    const prior = snapshotBytes(file)
+    preserveDocument(dir, base + ".pre-restore." + snapshotScope(file), prior)
+  }
   writePrivateFile(file, JSON.stringify(result.state))
 }

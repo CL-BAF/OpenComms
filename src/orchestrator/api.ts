@@ -4,8 +4,9 @@
  * Persisted fields redact secret values. Processes use argv and env-only secrets.
  */
 
-import { join } from "node:path"
-import { randomBytes, createHash } from "node:crypto"
+import { randomBytes, createHash, createPublicKey } from "node:crypto"
+import { removeMember } from "../core/engine.js"
+import type { State } from "../core/types.js"
 import {
   newAgentId,
   newNodeId,
@@ -19,15 +20,33 @@ import {
   type OrchestrationEvent,
 } from "./state.js"
 import { listEvents, type OrchestratorFeed } from "./events.js"
-import type { AgentRuntime } from "./runtime.js"
-import { createOpencodeRuntime, resolveOpencodeBinary } from "./runtimes/opencode.js"
+import {
+  agentWorktreeDir,
+  managedAgentIssue,
+  sameManagedIdentity,
+  RuntimeUnavailable,
+  type AgentRuntime,
+  type SpawnResult,
+} from "./runtime.js"
+import { createOpencodeRuntime, parseModel, resolveOpencodeBinary } from "./runtimes/opencode.js"
+import { createCodexRuntime, type CodexRuntime } from "./runtimes/codex.js"
+import { identifier as codexIdentifier } from "./runtimes/codex-transport.js"
+import { assignmentIssue, createScheduler } from "./scheduling.js"
 import { createAcpRuntime } from "./runtimes/acp.js"
 import { createManagedWorktree } from "./worktrees.js"
 import { managedCapabilities, requiredCapabilityIssue } from "./managed-capabilities.js"
 import { NodeCertificateAuthority, fingerprintForPublicKeyPem } from "./node-ca.js"
 import {
   taskViews,
+  taskRecipient,
+  taskDispatchContent,
+  validTaskChannel,
+  commitTaskDispatch,
+  commitTaskHandoff,
+  type TaskEngineSend,
+  type TaskEngineSnapshot,
   transitionTaskRecord,
+  indexTaskConstraints,
   dependencyBlockers,
   ownershipConflicts,
   stringList,
@@ -49,9 +68,7 @@ export interface ApiResult {
   data?: unknown
 }
 
-export function agentWorktreeDir(projectDir: string, agentId: string): string {
-  return join(projectDir, ".opencomms", "agents", agentId, "worktree")
-}
+export { agentWorktreeDir }
 
 export interface OrchestratorApiDeps {
   projectDir: string
@@ -72,30 +89,11 @@ export interface OrchestratorApiDeps {
   pollMs?: number
   /** Runtime factory override for tests and configured hosts. */
   createRuntime?: () => AgentRuntime
+  /** Start only our own shared service, after reserving a validated local request. */
+  ensureOpenCode?: () => Promise<{ ok: boolean; message: string }>
   /** Task dispatch uses the operator send path and existing engine invariants. */
-  loadChannelEngineState: () => {
-    queues?: Record<string, string[]>
-    messages: Record<
-      string,
-      {
-        message_id: string
-        channel_id: string
-        sender_session_id: string
-        recipient_session_id: string
-        timestamp: number
-        message_type: string
-        content: string
-        hop_count: number
-        correlation_id: string
-        delivery_status: string
-      }
-    >
-  }
-  engineSend: (
-    state: unknown,
-    input: { channel: string; content: string; message_type: "review_request"; to?: string },
-    senderSessionId: string,
-  ) => { ok: boolean; message: string }
+  loadChannelEngineState: () => TaskEngineSnapshot
+  engineSend: TaskEngineSend
   saveChannelEngineState: (state: unknown) => void
   /** CA override; production derives it from projectDir. */
   ca?: () => NodeCertificateAuthority
@@ -103,6 +101,102 @@ export interface OrchestratorApiDeps {
 
 const fail = (message: string): ApiResult => ({ ok: false, message })
 const pass = <T>(message: string, data?: T): ApiResult => ({ ok: true, message, data })
+const stopped = (): ApiResult => ({
+  ...fail("Emergency stop is active. A local operator must resume coordination before dispatching work."),
+  code: "temporarily_unavailable",
+})
+const unsupported = (message: string): ApiResult => ({ ...fail(message), code: "unsupported" })
+
+function revokePending(engine: TaskEngineSnapshot, recipient: string, messageId: string | null): boolean {
+  if (!messageId) return false
+  const message = engine.messages[messageId]
+  if (!message || message.recipient_session_id !== recipient || message.delivery_status !== "pending") return false
+  message.delivery_status = "rejected"
+  if (engine.queues) engine.queues[recipient] = (engine.queues[recipient] ?? []).filter((id) => id !== messageId)
+  return true
+}
+
+function uncertainDelivery(task: TaskRecord, engine: TaskEngineSnapshot): boolean {
+  const unresolved = (status?: string) => status === "in_flight" || status === "uncertain"
+  return (
+    task.dispatch_state === "dispatching" ||
+    unresolved(task.delivery_state) ||
+    (task.message_id !== null && unresolved(engine.messages[task.message_id]?.delivery_status)) ||
+    (task.reassignments ?? []).some(
+      (r) => r.from_message_id && unresolved(engine.messages[r.from_message_id]?.delivery_status),
+    )
+  )
+}
+
+/**
+ * Temporarily close exact managed routes before the host call. A crash leaves
+ * the old identity and lifecycle operation available for explicit recovery.
+ * Cancel the reservation on failure, or retire only those API memberships on
+ * confirmed replacement. Never disconnect a linked session or prune history.
+ */
+function replacementRoutes(
+  deps: OrchestratorApiDeps,
+  state: OrchestratorState,
+  agent: AgentRecord,
+  action: "reserve" | "retire" | "restore",
+  reservations: Map<string, number>,
+): string | null {
+  const id = agent.member_id ?? agent.host_session_id
+  if (!id) return null
+  const engine = deps.loadChannelEngineState()
+  if (engine.recovery_required) return "Recover the channel state before changing managed membership."
+  if (action !== "restore") {
+    const views = taskViews(state.tasks ?? [], engine.messages, state.agents, state.local_node_id)
+    if (
+      engine.queues?.[id]?.length ||
+      Object.values(engine.messages).some(
+        (m) => m.recipient_session_id === id && ["pending", "in_flight", "uncertain"].includes(m.delivery_status),
+      ) ||
+      views.some(
+        (t) =>
+          t.recipient_session_id === id &&
+          (uncertainDelivery(t, engine) ||
+            t.reassignments?.some((r) => r.dispatch_state === "dispatching") ||
+            (t.delivery_state === "queued" && t.execution_state !== "cancelled")),
+      )
+    )
+      return "The previous session has unresolved delivery. Inspect or cancel its pending work before replacing it."
+    if (action === "retire") state.tasks = views
+  }
+  let changed = false
+  for (const channel of Object.values((engine as State).channels ?? {})) {
+    const member = channel.members.find((m) => m.session_id === id)
+    if (!member) continue
+    const linked = agent.channel_ids.includes(channel.name)
+    const matches =
+      agent.host_session_id &&
+      member.host_session_id === agent.host_session_id &&
+      channel.worktree === agent.worktree &&
+      member.host === agent.host &&
+      member.delivery_mode === "pull" &&
+      member.surface === "api"
+    if (!matches || !linked) {
+      if (action !== "restore" && (linked || matches))
+        return "Conflicting managed membership. Verify the old channel and runtime identity before replacing it."
+      continue
+    }
+    if (action === "reserve" && !member.stale) {
+      member.stale = true
+      member.stale_at = Date.now()
+      reservations.set(channel.id, member.stale_at)
+      changed = true
+    } else if (action === "restore" && member.stale && member.stale_at === reservations.get(channel.id)) {
+      member.stale = false
+      member.stale_at = null
+      changed = true
+    } else if (action === "retire") {
+      removeMember(engine as State, channel, id)
+      changed = true
+    }
+  }
+  if (changed) deps.saveChannelEngineState(engine)
+  return null
+}
 
 export function permissionCapability(
   agent: AgentRecord,
@@ -114,12 +208,12 @@ export function permissionCapability(
       reason:
         "Remote permission control is unsupported: this coordinator has no authenticated remote runtime dispatch. Review the request on its actual host.",
     }
-  if (!["opencode", "acp"].includes(agent.runtime))
+  if (agent.runtime !== agent.host || !["opencode", "acp", "codex"].includes(agent.runtime))
     return {
       state: "unsupported",
       reason: `Runtime "${agent.runtime}" exposes no supported managed permission transport.`,
     }
-  if (!["running", "idle"].includes(agent.status) || !agent.host_session_id)
+  if (agent.lifecycle_operation || !["running", "idle"].includes(agent.status) || !agent.host_session_id)
     return {
       state: "temporarily_unavailable",
       reason: `Agent ${agent.name} is ${agent.status} or has no live session; reconnect or explicitly resume it before reviewing permissions.`,
@@ -137,7 +231,7 @@ function containsCredential(value: unknown, secret: string): boolean {
     if (typeof item === "string" && item.includes(secret)) return true
     if (item && typeof item === "object" && !seen.has(item)) {
       seen.add(item)
-      pending.push(...Object.values(item))
+      for (const child of Object.values(item)) pending.push(child)
     }
   }
   return false
@@ -190,14 +284,6 @@ function redactValue(text: string, secrets: string[]): string {
   return out
 }
 
-/** Parse "provider/model"; invalid pins are a VALIDATION error, not a default. */
-function parseModelPin(value: unknown): { providerID: string; modelID: string } | null {
-  if (typeof value !== "string") return null
-  const [providerID, ...rest] = value.trim().split("/")
-  if (!providerID || rest.length === 0) return null
-  return { providerID, modelID: rest.join("/") }
-}
-
 /** Find the FIRST existing designated lead (one-per-project rule). */
 function designatedLead(state: OrchestratorState): AgentRecord | null {
   return state.agents.find((a) => a.designated === "lead") ?? null
@@ -228,15 +314,72 @@ export interface ApproveInput {
 }
 
 export class OrchestratorApi {
-  constructor(private readonly deps: OrchestratorApiDeps) {}
+  readonly scheduler: ReturnType<typeof createScheduler>
+  constructor(private readonly deps: OrchestratorApiDeps) {
+    this.scheduler = createScheduler(deps)
+  }
+  private codexRuntime: CodexRuntime | undefined
+  private codex(): CodexRuntime {
+    return (this.codexRuntime ??= createCodexRuntime({
+      projectDir: this.deps.projectDir,
+      loadOrchestrator: () => this.deps.loadOrchestrator(),
+      canSubmit: () => !this.halted(this.deps.loadOrchestrator()),
+      turnTimeoutMs: this.deps.turnTimeoutMs,
+      onEvent: (event) =>
+        this.deps.feed.emit({ type: "codex_" + event.kind, message: event.message, agent_id: event.agent_id }),
+    }))
+  }
+
+  private halted(state: OrchestratorState) {
+    const engine = this.deps.loadChannelEngineState?.()
+    return !!(
+      state.recovery_required ||
+      state.coordination?.stopped ||
+      engine?.coordination_stopped ||
+      engine?.recovery_required
+    )
+  }
+
+  /** Resident threads only. Never accept a provider thread ID from a caller. */
+  async inspectManagedThreads(agentId?: string): Promise<ApiResult> {
+    if (!this.codexRuntime)
+      return {
+        ...fail("No resident managed Codex process. Explicitly start or resume a managed agent."),
+        code: "temporarily_unavailable",
+      }
+    try {
+      const threads = agentId
+        ? [await this.codexRuntime.readManagedThread(agentId)]
+        : await this.codexRuntime.listManagedThreads()
+      return pass("Managed Codex threads.", { threads })
+    } catch (error) {
+      return error instanceof RuntimeUnavailable
+        ? { ...fail(error.message), code: error.code }
+        : fail("Could not inspect the managed threads.")
+    }
+  }
   private acpRuntime: AgentRuntime | undefined
 
   private runtimeForHost(host: string, model?: string | null, worktree = this.deps.projectDir): AgentRuntime {
-    if (this.deps.createRuntime) return this.deps.createRuntime()
+    if (host !== "opencode" && host !== "acp" && host !== "codex")
+      throw new RuntimeUnavailable("Unsupported managed runtime.", "unsupported")
+    if (this.deps.createRuntime) {
+      const runtime = this.deps.createRuntime()
+      if (runtime.runtime !== host || runtime.host !== host)
+        throw new RuntimeUnavailable("The configured runtime does not match this host.", "unsupported")
+      return runtime
+    }
+    if (host === "codex") return this.codex()
     if (host === "acp")
-      return (this.acpRuntime ??= createAcpRuntime({ projectDir: this.deps.projectDir, env: process.env }))
+      return (this.acpRuntime ??= createAcpRuntime({
+        projectDir: this.deps.projectDir,
+        env: process.env,
+        currentAgent: (id) => this.deps.loadOrchestrator().agents.find((a) => a.id === id),
+        canSubmit: () => !this.halted(this.deps.loadOrchestrator()),
+      }))
     return createOpencodeRuntime({
       projectDir: worktree,
+      coordinatorDir: this.deps.projectDir,
       port: this.deps.servePort(),
       env: {
         ...process.env,
@@ -248,25 +391,27 @@ export class OrchestratorApi {
 
   /** Shared owned runtime handles for delivery, stop, restart and approvals. */
   runtimeForAgent(agent: AgentRecord): AgentRuntime {
+    const state = this.deps.loadOrchestrator()
+    const current = state.agents.find((a) => a.id === agent.id)
+    if (!current || !sameManagedIdentity(current, agent))
+      throw new RuntimeUnavailable("Managed session changed. Reload the current agent record.")
+    const issue = managedAgentIssue(state, agent, this.deps.projectDir)
+    if (issue) throw new RuntimeUnavailable(issue, "unsupported")
     return this.runtimeForHost(agent.runtime, agent.model, agent.worktree)
   }
   async shutdownRuntimes(): Promise<void> {
-    await this.acpRuntime?.shutdownNode()
-    this.acpRuntime = undefined
+    const settled = await Promise.allSettled([this.acpRuntime?.shutdownNode(), this.codexRuntime?.shutdownNode()])
+    if (settled[0].status === "fulfilled") this.acpRuntime = undefined
+    if (settled[1].status === "fulfilled") this.codexRuntime = undefined
+    if (settled.some((r) => r.status === "rejected"))
+      throw new RuntimeUnavailable("Shutdown could not be confirmed for every managed host. Verify the owned sessions.")
   }
 
   private ca(): NodeCertificateAuthority {
     return this.deps.ca ? this.deps.ca() : new NodeCertificateAuthority(this.deps.projectDir)
   }
 
-  /** Pairing must supply the public key; missing keys fail certificate issuance. */
-  private nodePublicPem(target: { id: string; name: string }): string {
-    const state = this.deps.loadOrchestrator()
-    void state
-
-    const stored = (this.nodeClaimedKeys as Map<string, string>).get(target.id)
-    return stored ?? ""
-  }
+  /** A coordinator restart invalidates unapproved claims. Never approve by label alone. */
   private nodeClaimedKeys = new Map<string, string>()
 
   /** GET /api/orchestrator/nodes */
@@ -296,22 +441,13 @@ export class OrchestratorApi {
         code: "unsupported",
       }
     }
-    // Detection caches the catalogue; expose the verified configured pin first.
-    const runtime = this.deps.createRuntime
-      ? this.deps.createRuntime()
-      : createOpencodeRuntime({
-          projectDir: this.deps.projectDir,
-          port: this.deps.servePort(),
-          env: {
-            ...process.env,
-            OPENCOMMS_ORCH_SERVE_PASSWORD: this.deps.servePassword(),
-            OPENCOMMS_ORCH_SERVE_MODEL: this.deps.serveModel() ?? "",
-          },
-        })
+    if (this.halted(state)) return stopped()
+    // A configured pin is operator intent, not evidence of model connectivity.
+    const runtime = this.deps.createRuntime ? this.deps.createRuntime() : this.runtimeForHost("opencode")
     const detection = await runtime.detect()
     const providers: Array<{ provider: string; models: string[] }> = []
-    const model = this.deps.serveModel()
-    const pinnedProvider = parseModelPin(model)
+    const model = runtime.runtime === "opencode" ? this.deps.serveModel() : undefined
+    const pinnedProvider = parseModel(model)
     if (pinnedProvider) {
       providers.push({
         provider: pinnedProvider.providerID,
@@ -319,8 +455,10 @@ export class OrchestratorApi {
       })
     }
     for (const entry of detection.providers ?? []) {
-      if (providers.some((p) => p.provider === entry.provider)) continue
-      providers.push({ provider: entry.provider, models: entry.models.map((m) => `${entry.provider}/${m}`) })
+      const known = providers.find((p) => p.provider === entry.provider)
+      const models = entry.models.map((m) => (m.startsWith(`${entry.provider}/`) ? m : `${entry.provider}/${m}`))
+      if (known) known.models = [...new Set([...known.models, ...models])]
+      else providers.push({ provider: entry.provider, models })
     }
     const runtimes = [
       {
@@ -328,7 +466,7 @@ export class OrchestratorApi {
         available: detection.available,
         version: detection.version ?? null,
         providers: detection.available ? providers : [],
-        requires_model: true,
+        requires_model: runtime.runtime === "opencode",
         capabilities: managedCapabilities(runtime.runtime),
         detail: detection.detail ?? null,
       },
@@ -345,12 +483,35 @@ export class OrchestratorApi {
         detail: acp.detail ?? null,
       })
     }
-    if (!runtimes.some((entry) => entry.available))
-      return { ...fail(detection.detail ?? "No configured managed runtime is available."), code: "not_configured" }
-    return pass("ok", runtimes)
+    const entries = runtimes.map((r) => ({
+      ...r,
+      configuration_detected: r.available,
+      configuration_validated: r.available,
+      runtime_reachable: false,
+      authentication_verified: false,
+      model_communication_verified: false,
+    }))
+    if (!this.deps.createRuntime) {
+      const codex = this.codex().detect()
+      entries.push({
+        ...codex,
+        runtime: "codex",
+        version: null,
+        providers: [],
+        requires_model: false,
+        capabilities: managedCapabilities("codex"),
+        detail: codex.detail,
+      })
+    }
+    if (!entries.some((entry) => entry.available))
+      return {
+        ...fail("No configured managed executable was found. See runtime setup details."),
+        data: entries,
+        code: "not_configured",
+      }
+    return pass("Local runtime configuration. Availability alone does not verify a session.", entries)
   }
 
-  /** GET /api/orchestrator/agents — every item carries `designated` (v0.3 §9). */
   listAgents(): ApiResult {
     const state = this.deps.loadOrchestrator()
     const secrets = [this.deps.servePassword()]
@@ -361,6 +522,9 @@ export class OrchestratorApi {
         host: a.host,
         role: a.role,
         runtime: a.runtime,
+        mode: "managed",
+        capabilities: managedCapabilities(a.runtime),
+        health: a.runtime === "codex" && !this.deps.createRuntime ? this.codex().health(a.id) : null,
         status: a.status,
         status_detail: a.status_detail ? redactValue(a.status_detail, secrets) : null,
         permission_capability: permissionCapability(a, state.local_node_id),
@@ -373,6 +537,8 @@ export class OrchestratorApi {
         model: a.model,
         required_capabilities: a.required_capabilities ?? [],
         host_session_id: a.host_session_id,
+        member_id: a.member_id ?? null,
+        lifecycle_operation: a.lifecycle_operation ?? null,
         created_at: a.created_at,
         restart_count: a.restart_count,
       })),
@@ -382,6 +548,7 @@ export class OrchestratorApi {
   /** POST /api/orchestrator/agents/create */
   async createAgent(body: Record<string, unknown>): Promise<ApiResult> {
     const state0 = this.deps.loadOrchestrator()
+    if (this.halted(state0)) return stopped()
     const name = typeof body["name"] === "string" ? body["name"].trim() : ""
     if (body["isolated_worktree"] !== undefined && typeof body["isolated_worktree"] !== "boolean")
       return fail("isolated_worktree must be true or false.")
@@ -398,16 +565,20 @@ export class OrchestratorApi {
       return fail("operation_id must be 1-128 letters, digits, underscores or hyphens.")
     const role = typeof body["role"] === "string" ? body["role"].trim() : ""
     const rolePrompt = typeof body["role_prompt"] === "string" ? body["role_prompt"].trim() : ""
-    if (!name) return fail("Agent name is required.")
+    if (!name || name.length > 200 || /[\u0000-\u001f\u007f]/.test(name))
+      return fail("Agent name must contain 1–200 printable characters.")
     if (!role) return fail("Role is required.")
     if (!/^[A-Za-z][A-Za-z0-9 _-]{0,31}$/.test(role)) {
       return fail('Role must be 1-32 characters: letters first, then letters, digits, spaces, "-" or "_".')
     }
-    if (!rolePrompt) return fail("A role prompt is required.")
+    if (!rolePrompt || rolePrompt.length > 16_000) return fail("A role prompt of 1–16,000 characters is required.")
+    if (body["host"] !== undefined && typeof body["host"] !== "string")
+      return unsupported("Select a supported managed host.")
+    if (body["node_id"] !== undefined && typeof body["node_id"] !== "string") return fail("node_id must be a string.")
     const runtimeId = typeof body["host"] === "string" ? body["host"].toLowerCase() : "opencode"
-    if (runtimeId !== "opencode" && runtimeId !== "acp") {
-      return fail(
-        `Managed runtime "${runtimeId}" is unsupported in this build. Supported: opencode and explicitly configured acp.`,
+    if (runtimeId !== "opencode" && runtimeId !== "acp" && runtimeId !== "codex") {
+      return unsupported(
+        `Managed runtime "${runtimeId}" is unsupported in this build. Choose opencode, configured acp or a managed codex App Server.`,
       )
     }
     if (
@@ -422,6 +593,15 @@ export class OrchestratorApi {
       return fail(
         "ACP is not configured; set OPENCOMMS_ACP_COMMAND to an explicit supported agent executable/argv template.",
       )
+    if (runtimeId === "codex") {
+      if (body.provider_config !== undefined)
+        return unsupported("Codex uses operator configuration. Do not pass provider credentials or policy overrides.")
+      if (isolatedWorktree && body.worktree !== undefined) return fail("Use the assigned managed worktree.")
+      if (!this.deps.createRuntime) {
+        const detection = this.codex().detect()
+        if (!detection.available) return { ...fail(detection.detail), code: "not_configured" }
+      }
+    }
     const designated = body["designated"] === "lead" ? ("lead" as const) : null
     const node = state0.nodes.find(
       (n) => n.id === (typeof body["node_id"] === "string" ? body["node_id"] : state0.local_node_id),
@@ -450,18 +630,19 @@ export class OrchestratorApi {
         })
         return { ok: false, message: `Remote spawn denied (${grantCheck.reason}).` }
       }
-      return fail(
+      return unsupported(
         "Remote managed creation is unavailable: this build has no authenticated remote runtime dispatch. No local agent was created.",
       )
     }
     // One immutable lead per project. Model pins must be explicit or verified in configuration.
     const requestedModel = typeof body["model"] === "string" ? body["model"].trim() : undefined
+    if (body["model"] != null && !requestedModel) return fail('Model must be "provider/model".')
     const configuredModel = this.deps.serveModel()
     if (runtimeId === "acp" && requestedModel)
       return fail(
         "ACP model selection is controlled by the configured host; switching it is unsupported by this adapter.",
       )
-    if (runtimeId === "opencode" && requestedModel && !parseModelPin(requestedModel)) {
+    if (runtimeId === "opencode" && requestedModel && !parseModel(requestedModel)) {
       return fail('Model must be "provider/model".')
     }
     if (runtimeId === "opencode" && !requestedModel && !configuredModel) {
@@ -469,9 +650,12 @@ export class OrchestratorApi {
         'A verified model pin is required (spike rule: server defaults fail or hang). Configure the orchestrator serve model or pass model="provider/model".',
       )
     }
-    const resolvedModel = runtimeId === "acp" ? null : (requestedModel ?? configuredModel ?? null)
-    if (resolvedModel) {
-      const pin = parseModelPin(resolvedModel)
+    if (runtimeId === "codex" && requestedModel && !codexIdentifier(requestedModel))
+      return fail("Use a native Codex model ID without a provider prefix.")
+    const resolvedModel =
+      runtimeId === "acp" ? null : (requestedModel ?? (runtimeId === "opencode" ? configuredModel : undefined) ?? null)
+    if (runtimeId === "opencode" && resolvedModel) {
+      const pin = parseModel(resolvedModel)
       if (!pin) return fail('Configured model must be "provider/model".')
     }
 
@@ -481,6 +665,11 @@ export class OrchestratorApi {
         ? (body["provider_config"] as Record<string, unknown>)
         : undefined
     const secrets = [this.deps.servePassword()]
+    if (
+      containsCredential([name, role, rolePrompt, operationId, resolvedModel], secrets[0]!) ||
+      containsCredential(body, state0.trust.owner_confirm_token)
+    )
+      return fail("Remove coordinator credentials from the agent configuration.")
     if (providerConfig) {
       const serialized = JSON.stringify(providerConfig)
       if (secrets.some((s) => s && serialized.includes(s))) {
@@ -505,12 +694,19 @@ export class OrchestratorApi {
       .digest("hex")
     const spawnedId = await this.deps.withLock(() => {
       const state = this.deps.loadOrchestrator()
+      if (this.halted(state)) return { ok: false as const, message: stopped().message }
+      if (node.id !== state.local_node_id || !state.nodes.some((n) => n.id === node.id && n.kind === "local"))
+        return { ok: false as const, message: "Selected local node changed. Reload the coordinator." }
       if (operationId) {
         const prior = state.agents.find((agent) => agent.operation_id === operationId)
         if (prior) {
           if (prior.operation_fingerprint !== fingerprint)
             return { ok: false as const, message: "operation_id was already used with different creation inputs." }
-          if (prior.host_session_id)
+          if (
+            prior.host_session_id &&
+            !prior.lifecycle_operation &&
+            ["running", "idle", "stopped"].includes(prior.status)
+          )
             return { ok: true as const, reused: true as const, id: prior.id, host_session_id: prior.host_session_id }
           return {
             ok: false as const,
@@ -529,7 +725,12 @@ export class OrchestratorApi {
       }
       const id = newAgentId()
       const worktree = isolatedWorktree ? agentWorktreeDir(this.deps.projectDir, id) : this.deps.projectDir
-      const spawnRedacted = `${resolveOpencodeBinary()} serve --port <orchestrator> --hostname 127.0.0.1 (password via env only)`
+      const spawnRedacted =
+        runtimeId === "codex"
+          ? "Codex App Server (local stdio)"
+          : runtimeId === "acp"
+            ? "ACP (configured argv)"
+            : `${resolveOpencodeBinary()} serve --port <orchestrator> --hostname 127.0.0.1 (password via env only)`
       const record: AgentRecord = {
         id,
         name,
@@ -541,6 +742,7 @@ export class OrchestratorApi {
         worktree,
         status: "starting",
         host_session_id: null,
+        member_id: `managed_${id}`,
         spawn_cmd_redacted: redactValue(spawnRedacted, secrets),
         designated,
         channel_ids: [],
@@ -579,55 +781,148 @@ export class OrchestratorApi {
         return fail(`Isolated managed creation failed: ${(error as Error).message}`)
       }
     }
-    const runtime = this.runtimeForHost(runtimeId, resolvedModel, spawnedId.worktree)
-    const spawned = await runtime.create({
-      agent_id: spawnedId.id,
-      name,
-      role,
-      role_prompt: rolePrompt,
-      worktree: spawnedId.worktree,
-      model: resolvedModel ?? undefined,
-    })
-    if (!spawned.ok) {
-      await this.deps.withLock(() => {
-        const state = this.deps.loadOrchestrator()
-        const rec = state.agents.find((a) => a.id === spawnedId.id)
-        if (rec) rec.status = "failed"
-        this.deps.saveOrchestrator(state)
-        return 0
-      })
-      this.deps.feed.emit({
-        type: "agent_failed",
-        message: `Spawn failed for ${name}: ${spawned.message}`,
-        agent_id: spawnedId.id,
-      })
-      return fail(spawned.message)
-    }
-    await this.deps.withLock(() => {
-      const state = this.deps.loadOrchestrator()
-      const rec = state.agents.find((a) => a.id === spawnedId.id)
-      if (rec) {
-        rec.host_session_id = spawned.result.host_session_id
-        rec.status = "running"
-        rec.spawn_cmd_redacted = redactValue(spawned.result.spawn_cmd_redacted, secrets)
-      }
-      this.deps.saveOrchestrator(state)
-      return 0
-    })
-    this.deps.feed.emit({
-      type: "agent_created",
-      message: `Agent ${name} spawned (${role}) on local node.`,
-      agent_id: spawnedId.id,
-    })
-    return pass(`Agent ${name} spawned.`, {
-      id: spawnedId.id,
-      host_session_id: spawned.result.host_session_id,
-      worktree: spawnedId.worktree,
-      designated,
-      spawn_cmd_redacted: redactValue(spawned.result.spawn_cmd_redacted, secrets),
-    })
+    const agent = this.deps.loadOrchestrator().agents.find((a) => a.id === spawnedId.id)
+    if (!agent) return fail("Agent record disappeared before creation. Inspect coordinator state.")
+    return this.launchManaged(agent)
   }
 
+  /**
+   * Persist native identity before any initial prompt. A coordinator crash,
+   * transport timeout or emergency stop must leave enough evidence for an
+   * operator to inspect the exact session without automatically creating one.
+   */
+  private async launchManaged(
+    agent: AgentRecord,
+    restartId?: string,
+    reservations = new Map<string, number>(),
+  ): Promise<ApiResult> {
+    const expected = structuredClone(agent)
+    const current = (state: OrchestratorState) =>
+      state.agents.find(
+        (a) =>
+          sameManagedIdentity(a, expected) &&
+          (restartId ? a.lifecycle_operation?.id === restartId : a.status === "starting" && !a.lifecycle_operation),
+      )
+    const secrets = [this.deps.servePassword(), this.deps.loadOrchestrator().trust.owner_confirm_token]
+    const preserve = (state: OrchestratorState, rec: AgentRecord, result: SpawnResult): string | null => {
+      const hostId = result.host_session_id
+      if (
+        typeof hostId !== "string" ||
+        !hostId.trim() ||
+        hostId.length > 512 ||
+        /[\u0000-\u001f\u007f]/.test(hostId) ||
+        secrets.some((secret) => secret && hostId.includes(secret))
+      )
+        return "Host returned an invalid session ID."
+      if (restartId && hostId === agent.host_session_id)
+        return "Replacement returned the prior session ID. Inspect the recorded session."
+      if (rec.host_session_id !== agent.host_session_id && rec.host_session_id !== hostId)
+        return "Host identity changed while creating the managed session. Inspect both records."
+      const next = { ...rec, host_session_id: hostId }
+      if (restartId && rec.host_session_id !== hostId) {
+        next.member_id = `managed_${rec.id}_${randomBytes(6).toString("hex")}`
+        next.channel_ids = []
+      }
+      const issue = managedAgentIssue(state, next, this.deps.projectDir)
+      if (issue) return issue
+      if (restartId && rec.host_session_id !== hostId) {
+        const conflict = replacementRoutes(this.deps, state, agent, "retire", reservations)
+        if (conflict) return conflict
+      }
+      rec.member_id = next.member_id
+      rec.host_session_id = hostId
+      expected.member_id = next.member_id
+      expected.host_session_id = hostId
+      rec.channel_ids = next.channel_ids
+      rec.spawn_cmd_redacted = redactValue(result.spawn_cmd_redacted, secrets).slice(0, 2000)
+      return null
+    }
+    const onSessionCreated = async (result: SpawnResult): Promise<void> => {
+      await this.deps.withLock(() => {
+        const state = this.deps.loadOrchestrator()
+        const rec = current(state)
+        if (!rec) throw new Error("Lifecycle ownership changed before the initial prompt. Inspect host sessions.")
+        const issue = preserve(state, rec, result)
+        if (issue) throw new Error(issue)
+        this.deps.saveOrchestrator(state)
+        if (this.halted(state)) throw new Error(stopped().message)
+      })
+    }
+    let spawned: Awaited<ReturnType<AgentRuntime["create"]>>
+    try {
+      const state = this.deps.loadOrchestrator()
+      if (!current(state)) return fail("Agent changed while waiting for creation. Inspect coordinator state.")
+      if (this.halted(state)) throw new Error(stopped().message)
+      if (agent.runtime === "opencode" && this.deps.ensureOpenCode) {
+        const started = await this.deps.ensureOpenCode()
+        if (!started.ok) throw new RuntimeUnavailable(started.message)
+        const latest = this.deps.loadOrchestrator()
+        if (!current(latest) || this.halted(latest))
+          throw new RuntimeUnavailable(
+            "Agent or coordination state changed while starting OpenCode. No session requested.",
+          )
+      }
+      const runtime = this.runtimeForAgent(agent)
+      spawned = await runtime.create({
+        agent_id: agent.id,
+        name: agent.name,
+        role: agent.role,
+        role_prompt: agent.role_prompt,
+        worktree: agent.worktree,
+        model: agent.model ?? undefined,
+        onSessionCreated,
+      })
+    } catch (error) {
+      spawned = {
+        ok: false,
+        message: error instanceof Error ? error.message : "Managed creation failed. Inspect host sessions.",
+      }
+    }
+    const outcome = await this.deps.withLock(() => {
+      const state = this.deps.loadOrchestrator()
+      const rec = current(state)
+      if (!rec) return fail("Lifecycle ownership changed during creation. Inspect host sessions before retrying.")
+      const issue = spawned.result ? preserve(state, rec, spawned.result) : null
+      const failure =
+        issue ||
+        (this.halted(state)
+          ? stopped().message
+          : !spawned.ok
+            ? spawned.message || "Managed creation failed. Inspect the host."
+            : null)
+      if (restartId && rec.host_session_id && rec.host_session_id !== agent.host_session_id) rec.restart_count += 1
+      rec.status = failure ? "failed" : "running"
+      rec.status_detail = failure ? redactValue(failure, secrets).slice(0, 2000) : null
+      this.deps.saveOrchestrator(state)
+      if (failure) return { ...fail(rec.status_detail!), code: "temporarily_unavailable" }
+      return pass(
+        restartId
+          ? `Agent ${agent.name} restarted with a new session. Link it to a channel before dispatching work.`
+          : `Agent ${agent.name} spawned.`,
+        {
+          id: rec.id,
+          host_session_id: rec.host_session_id,
+          member_id: rec.member_id,
+          worktree: rec.worktree,
+          designated: rec.designated,
+          spawn_cmd_redacted: rec.spawn_cmd_redacted,
+          ...(restartId
+            ? { mode: "recreated", old_host_session_id: agent.host_session_id, restart_count: rec.restart_count }
+            : {}),
+        },
+      )
+    })
+    this.deps.feed.emit({
+      type: !outcome.ok ? "agent_failed" : restartId ? "agent_restarted" : "agent_created",
+      message: !outcome.ok
+        ? `Managed creation failed for ${agent.name}: ${outcome.message}`
+        : restartId
+          ? `Agent ${agent.name} restarted with a new managed session. Re-link before dispatch.`
+          : `Agent ${agent.name} spawned (${agent.role}) on local node.`,
+      agent_id: agent.id,
+    })
+    return outcome
+  }
   /** GET /api/orchestrator/agents/{id} */
   getAgent(agentId: string): ApiResult {
     const state = this.deps.loadOrchestrator()
@@ -640,147 +935,151 @@ export class OrchestratorApi {
     })
   }
 
-  /** POST /api/orchestrator/agents/stop */
-  async stopAgent(body: Record<string, unknown>): Promise<ApiResult> {
+  /**
+   * Serialize lifecycle changes across coordinators without holding the
+   * project lock over host I/O. A crash leaves a visible operation marker
+   * which blocks automatic replacement of an unverified session.
+   */
+  private async lifecycle(body: Record<string, unknown>, kind: "stop" | "restart"): Promise<ApiResult> {
     const agentId = typeof body["agent_id"] === "string" ? body["agent_id"].trim() : ""
     if (!agentId) return fail("agent_id is required.")
-    const force = body["force"] === true
-    const state = this.deps.loadOrchestrator()
-    const agent = state.agents.find((a) => a.id === agentId)
-    if (!agent) return fail(`Unknown agent "${agentId}".`)
-    if (agent.designated === "lead") {
-      return fail("The designated Lead cannot be stopped; the owner stops the built-in Lead manually.")
-    }
-    if (agent.status === "stopped") return pass(`Agent ${agent.name} is already stopped.`)
-    const runtime = this.runtimeForAgent(agent)
-    // Abort only this session; killing the shared serve would stop every agent.
-    let stopDetail = "no live session (row was not running)"
-    if (
-      agent.host_session_id &&
-      (agent.status === "running" || agent.status === "idle" || agent.status === "starting" || agent.status === "stale")
-    ) {
-      const resumed = await runtime.resume(agent)
-      if (resumed.ok) {
-        try {
-          if (force) {
-            await resumed.handle.abort()
-            stopDetail = "host accepted interruption; coordination stopped"
-          } else {
-            await resumed.handle.stop()
-            stopDetail = "host accepted stop; session identity preserved"
-          }
-        } catch (error) {
-          return fail(`Host did not confirm stopping ${agent.name}: ${(error as Error).message}`)
-        }
-      } else {
-        return fail(`Host did not confirm stopping ${agent.name}: ${resumed.message}`)
+    const before = this.deps.loadOrchestrator().agents.find((a) => a.id === agentId)
+    if (!before) return fail(`Unknown agent "${agentId}".`)
+    const operation = { id: randomBytes(12).toString("hex"), kind, at: Date.now() }
+    const reserved = await this.deps.withLock(() => {
+      const state = this.deps.loadOrchestrator()
+      const rec = state.agents.find((a) => a.id === agentId)
+      if (!rec || !sameManagedIdentity(rec, before) || rec.status !== before.status)
+        return fail("Agent changed while waiting for the lifecycle lock. Reload its identity.")
+      if (rec.designated === "lead")
+        return fail(
+          `The designated Lead cannot be ${kind === "stop" ? "stopped" : "restarted"}; the owner controls the built-in Lead.`,
+        )
+      const issue = managedAgentIssue(state, rec, this.deps.projectDir)
+      if (issue) return unsupported(issue)
+      if (kind === "restart" && this.halted(state)) return stopped()
+      if (rec.lifecycle_operation || rec.status === "starting")
+        return fail(
+          "A managed lifecycle operation is unresolved. Inspect the host and recorded operation before retrying.",
+        )
+      if (kind === "stop" && rec.status === "stopped") return pass(`Agent ${rec.name} is already stopped.`)
+      try {
+        const owner = this.runtimeForHost(rec.runtime, rec.model, rec.worktree).ownership?.(rec)
+        if (owner === "other" || owner === "unknown")
+          return fail(
+            "Another coordinator owns this session or ownership cannot be verified. Inspect the original coordinator.",
+          )
+      } catch {
+        return fail("Cannot verify managed runtime ownership. Inspect the host configuration.")
       }
-    }
-    await this.deps.withLock(() => {
+      rec.lifecycle_operation = operation
+      this.deps.saveOrchestrator(state)
+      return { agent: structuredClone(rec) }
+    })
+    if (!("agent" in reserved)) return reserved
+    const agent = reserved.agent
+    const reservations = new Map<string, number>()
+    const owned = (state: OrchestratorState) =>
+      state.agents.find((a) => a.id === agent.id && a.lifecycle_operation?.id === operation.id)
+    const safeError = (error: unknown) =>
+      redactValue(error instanceof Error ? error.message : "Host response unavailable. Inspect the managed session.", [
+        this.deps.servePassword(),
+        this.deps.loadOrchestrator().trust.owner_confirm_token,
+      ]).slice(0, 2000)
+    try {
+      if (kind === "restart" && this.halted(this.deps.loadOrchestrator())) return stopped()
+      if (kind === "restart" && agent.runtime === "opencode" && this.deps.ensureOpenCode) {
+        const started = await this.deps.ensureOpenCode()
+        if (!started.ok) throw new RuntimeUnavailable(started.message)
+        if (this.halted(this.deps.loadOrchestrator())) return stopped()
+      }
+      const runtime = this.runtimeForAgent(agent)
+      const owner = runtime.ownership?.(agent)
+      if (owner === "other" || owner === "unknown")
+        return fail("Managed runtime ownership changed. Inspect the original coordinator.")
+      const resumed = agent.host_session_id ? await runtime.resume(agent, { allowReconnect: kind === "restart" }) : null
       const fresh = this.deps.loadOrchestrator()
-      const rec = fresh.agents.find((a) => a.id === agentId)
-      if (rec) rec.status = "stopped"
-      this.deps.saveOrchestrator(fresh)
-      return 0
-    })
-    this.deps.feed.emit({
-      type: "agent_stopped",
-      message: `Agent ${agent.name} stopped (${stopDetail}).`,
-      agent_id: agent.id,
-    })
-    return pass(`Agent ${agent.name} stopped.`, { detail: stopDetail })
-  }
-
-  /** POST /api/orchestrator/agents/restart */
-  async restartAgent(body: Record<string, unknown>): Promise<ApiResult> {
-    const agentId = typeof body["agent_id"] === "string" ? body["agent_id"].trim() : ""
-    if (!agentId) return fail("agent_id is required.")
-    const state = this.deps.loadOrchestrator()
-    const agent = state.agents.find((a) => a.id === agentId)
-    if (!agent) return fail(`Unknown agent "${agentId}".`)
-    if (agent.designated === "lead") {
-      return fail("The designated Lead cannot be restarted; the owner runs the built-in Lead.")
-    }
-    const runtime = this.runtimeForAgent(agent)
-    // Resume the recorded identity before an explicitly authorized replacement.
-    const adopted = agent.host_session_id ? await runtime.resume(agent) : null
-    if (adopted?.ok) {
+      const current = owned(fresh)
+      if (!current || !sameManagedIdentity(current, agent) || managedAgentIssue(fresh, current, this.deps.projectDir))
+        return fail("Managed session changed during the host operation. Inspect the host before retrying.")
+      if (kind === "restart" && this.halted(fresh)) return stopped()
+      let detail = "No host session was recorded."
+      if (kind === "stop") {
+        // Stop must remain available during an emergency, without starting a host.
+        if (resumed && !resumed.ok)
+          return fail(`Host did not confirm stopping ${agent.name}: ${safeError(new Error(resumed.message))}`)
+        if (resumed?.ok) {
+          if (body["force"] === true && agent.runtime === "opencode") await resumed.handle.abort()
+          else await resumed.handle.stop()
+          detail = "Host accepted interruption. Session identity preserved."
+        }
+      } else if (!resumed?.ok) {
+        if (body["allow_replacement"] !== true)
+          return fail(
+            `Cannot resume the recorded session for ${agent.name}: ${resumed ? safeError(new Error(resumed.message)) : "no recorded session"}. Its identity was preserved. Explicitly pass allow_replacement=true to create a replacement managed session.`,
+          )
+        const conflict = await this.deps.withLock(() => {
+          const state = this.deps.loadOrchestrator()
+          const rec = owned(state)
+          if (!rec || !sameManagedIdentity(rec, agent) || this.halted(state))
+            return "Managed session changed or coordination is paused."
+          if (runtime.ownership && runtime.ownership(rec) !== "vacant")
+            return "A managed owner is still active or unverified. Stop the original process before replacement."
+          return replacementRoutes(this.deps, state, rec, "reserve", reservations)
+        })
+        if (conflict) return fail(conflict)
+        return await this.launchManaged(agent, operation.id, reservations)
+      }
+      const result = await this.deps.withLock(() => {
+        const state = this.deps.loadOrchestrator()
+        const rec = owned(state)
+        if (!rec || !sameManagedIdentity(rec, agent))
+          return fail("Lifecycle ownership changed before commit. Inspect the host before retrying.")
+        if (kind === "restart" && this.halted(state)) return stopped()
+        if (kind === "restart") rec.restart_count++
+        rec.status = kind === "stop" ? "stopped" : "running"
+        rec.status_detail = null
+        this.deps.saveOrchestrator(state)
+        return kind === "stop"
+          ? pass(`Agent ${agent.name} stopped.`, { detail })
+          : pass(`Agent ${agent.name} restarted (existing session adopted).`, {
+              mode: "adopted",
+              host_session_id: agent.host_session_id,
+              restart_count: rec.restart_count,
+            })
+      })
+      if (result.ok)
+        this.deps.feed.emit({
+          type: kind === "stop" ? "agent_stopped" : "agent_restarted",
+          message: result.message,
+          agent_id: agent.id,
+        })
+      return result
+    } catch (error) {
+      const message = `Host did not confirm ${kind} for ${agent.name}: ${safeError(error)}`
+      this.deps.feed.emit({ type: "agent_failed", message, agent_id: agent.id })
+      return { ...fail(message), code: error instanceof RuntimeUnavailable ? error.code : "temporarily_unavailable" }
+    } finally {
       await this.deps.withLock(() => {
-        const fresh = this.deps.loadOrchestrator()
-        const rec = fresh.agents.find((a) => a.id === agentId)
+        const state = this.deps.loadOrchestrator()
+        const rec = owned(state)
         if (rec) {
-          rec.status = "running"
-          rec.restart_count += 1
-          // host_session_id intentionally UNCHANGED (identity adopted).
+          if (reservations.size && sameManagedIdentity(rec, agent))
+            replacementRoutes(this.deps, state, agent, "restore", reservations)
+          delete rec.lifecycle_operation
+          this.deps.saveOrchestrator(state)
         }
-        this.deps.saveOrchestrator(fresh)
-        return 0
-      })
-      this.deps.feed.emit({
-        type: "agent_restarted",
-        message: `Agent ${agent.name} restarted (session adopted: ${agent.host_session_id}).`,
-        agent_id: agent.id,
-      })
-      return pass(`Agent ${agent.name} restarted (existing session adopted).`, {
-        mode: "adopted",
-        host_session_id: agent.host_session_id,
-        restart_count: this.deps.loadOrchestrator().agents.find((a) => a.id === agentId)?.restart_count ?? 0,
       })
     }
-    if (body["allow_replacement"] !== true) {
-      return fail(
-        `Cannot resume the recorded session for ${agent.name}: ${adopted && !adopted.ok ? adopted.message : "no recorded session"}. Its identity was preserved. Explicitly pass allow_replacement=true to create a replacement managed session.`,
-      )
-    }
-    // Explicitly authorized replacement after resume failure preserves
-    // the NEW host_session_id, eventing the identity change honestly.
-    const respawn = await runtime.create({
-      agent_id: agent.id,
-      name: agent.name,
-      role: agent.role,
-      role_prompt: agent.role_prompt,
-      worktree: agent.worktree,
-      model: agent.model ?? undefined,
-    })
-    if (!respawn.ok) {
-      await this.deps.withLock(() => {
-        const fresh = this.deps.loadOrchestrator()
-        const rec = fresh.agents.find((a) => a.id === agentId)
-        if (rec) rec.status = "failed"
-        this.deps.saveOrchestrator(fresh)
-        return 0
-      })
-      this.deps.feed.emit({
-        type: "agent_failed",
-        message: `Restart failed for ${agent.name}: ${respawn.message}`,
-        agent_id: agent.id,
-      })
-      return fail(respawn.message)
-    }
-    await this.deps.withLock(() => {
-      const fresh = this.deps.loadOrchestrator()
-      const rec = fresh.agents.find((a) => a.id === agentId)
-      if (rec) {
-        rec.host_session_id = respawn.result.host_session_id
-        rec.status = "running"
-        rec.restart_count += 1
-        rec.spawn_cmd_redacted = redactValue(respawn.result.spawn_cmd_redacted, [this.deps.servePassword()])
-      }
-      this.deps.saveOrchestrator(fresh)
-      return 0
-    })
-    this.deps.feed.emit({
-      type: "agent_restarted",
-      message: `Agent ${agent.name} restarted with a NEW session (old ${agent.host_session_id ?? "n/a"} → new ${respawn.result.host_session_id}).`,
-      agent_id: agent.id,
-    })
-    return pass(`Agent ${agent.name} restarted (new session created).`, {
-      mode: "recreated",
-      host_session_id: respawn.result.host_session_id,
-      old_host_session_id: agent.host_session_id,
-    })
   }
 
+  async stopAgent(body: Record<string, unknown>): Promise<ApiResult> {
+    return this.lifecycle(body, "stop")
+  }
+
+  async restartAgent(body: Record<string, unknown>): Promise<ApiResult> {
+    return this.lifecycle(body, "restart")
+  }
   /** GET /api/orchestrator/events?since= */
   listEvents(since: number): ApiResult {
     const state = this.deps.loadOrchestrator()
@@ -830,7 +1129,22 @@ export class OrchestratorApi {
       const state = this.deps.loadOrchestrator()
       const target = state.nodes.find((n) => n.id === nodeId)
       if (!target) return fail(`Unknown node "${nodeId}".`)
+      if (target.kind !== "remote" || token !== state.trust.owner_confirm_token)
+        return fail("Owner approval required. Refresh the local trust state.")
       if (action === "approve") {
+        const key = this.nodeClaimedKeys.get(target.id)
+        const claim = state.trust.pending_pairing_requests.find((request) => request.node_id === nodeId)
+        if (
+          target.status !== "pending_approval" ||
+          target.approved_at !== null ||
+          !claim ||
+          Date.now() - claim.requested_at > PAIRING_CODE_TTL_MS ||
+          !key ||
+          !target.fingerprint ||
+          fingerprintForPublicKeyPem(key) !== target.fingerprint ||
+          this.ca().isRevoked(nodeId)
+        )
+          return fail("No current pairing claim matches this node. Revoke the pending claim and issue a fresh code.")
         target.status = "online"
         target.approved_at = Date.now()
         target.approved_by = "owner"
@@ -839,12 +1153,17 @@ export class OrchestratorApi {
         state.trust.pending_pairing_requests = state.trust.pending_pairing_requests.filter((r) => r.node_id !== nodeId)
         // Approval binds certificate issuance and records its fingerprint and expiry.
         if (target.fingerprint) {
-          const cert = this.ca().issue({
-            node_id: target.id,
-            node_name: target.name,
-            nodePublicKeyPem: this.nodePublicPem(target),
-            trust_tier: target.trust_tier,
-          })
+          let cert
+          try {
+            cert = this.ca().issue({
+              node_id: target.id,
+              node_name: target.name,
+              nodePublicKeyPem: key,
+              trust_tier: target.trust_tier,
+            })
+          } catch {
+            return fail("Certificate issuance failed. Inspect the project CA and revocation ledger before approving.")
+          }
           target.credential_expires_at = cert.expires_at
           pushEvent(state, {
             kind: "orchestration",
@@ -866,8 +1185,15 @@ export class OrchestratorApi {
         target.approved_by = null
         target.credential_expires_at = null
         state.trust.approved_node_ids = state.trust.approved_node_ids.filter((id) => id !== nodeId)
+        state.trust.pending_pairing_requests = state.trust.pending_pairing_requests.filter((r) => r.node_id !== nodeId)
         // Revoke immediately so the certificate cannot reconnect before expiry.
-        this.ca().revoke(nodeId)
+        try {
+          this.ca().revoke(nodeId)
+        } catch {
+          return fail(
+            "Revocation could not be recorded. Inspect CA permissions and restore the original revocation ledger before retrying.",
+          )
+        }
         target.fingerprint = null
         target.grants = []
         // Retain agent states at revocation in the audit trail.
@@ -883,6 +1209,7 @@ export class OrchestratorApi {
         })
       }
       this.deps.saveOrchestrator(state)
+      this.nodeClaimedKeys.delete(nodeId)
       return { ok: true as const }
     })
     if (!updated.ok) return fail(updated.message)
@@ -940,20 +1267,35 @@ export class OrchestratorApi {
       return { ok: false, message: "Owner approval required (confirm token missing or wrong)." }
     }
     if (!nodeName) return fail("node_name is required (operator-facing label for the pairing).")
+    if (
+      nodeName.length > 200 ||
+      /[\u0000-\u001f\u007f]/.test(nodeName) ||
+      containsCredential(nodeName, token) ||
+      containsCredential(nodeName, this.deps.servePassword())
+    )
+      return fail("Choose a short printable node name without credentials.")
+    if (body["trust_tier"] !== undefined && body["trust_tier"] !== "ephemeral" && body["trust_tier"] !== "persistent")
+      return fail("trust_tier must be ephemeral or persistent.")
     const { raw, hash } = newPairingCode()
     const expiresAt = Date.now() + PAIRING_CODE_TTL_MS
-    await this.deps.withLock(() => {
+    const issue = await this.deps.withLock(() => {
       const state = this.deps.loadOrchestrator()
-      // Cap the live code set (operator hygiene).
-      const codes = (state.trust as unknown as Record<string, unknown>)["pairing_codes"] as Array<{
-        code_hash: string
-        node_name: string
-        expires_at: number
-        used_at: number | null
-      }>
-      codes.push({ code_hash: hash, node_name: nodeName, expires_at: expiresAt, used_at: null })
-      const kept = codes.filter((c) => c.used_at === null && c.expires_at > Date.now())
-      ;(state.trust as unknown as Record<string, unknown>)["pairing_codes"] = kept.slice(-8)
+      if (token !== state.trust.owner_confirm_token)
+        return fail("Owner approval required. Refresh the local trust state.")
+      if (
+        state.nodes.some(
+          (n) =>
+            n.name.toLowerCase() === nodeName.toLowerCase() &&
+            (n.kind === "local" || n.status === "pending_approval" || n.approved_at !== null || n.fingerprint),
+        )
+      )
+        return fail("This node name is already registered. Revoke the existing pairing before issuing a new code.")
+      // One current code per name. Reissuing also invalidates any prior tier selection.
+      const kept = state.trust.pairing_codes.filter(
+        (c) => c.used_at === null && c.expires_at > Date.now() && c.node_name.toLowerCase() !== nodeName.toLowerCase(),
+      )
+      kept.push({ code_hash: hash, node_name: nodeName, expires_at: expiresAt, used_at: null, trust_tier: tier })
+      state.trust.pairing_codes = kept.slice(-8)
       pushEvent(state, {
         kind: "orchestration",
         type: "pairing_code_created",
@@ -963,8 +1305,9 @@ export class OrchestratorApi {
         task_id: null,
       })
       this.deps.saveOrchestrator(state)
-      return 0
+      return null
     })
+    if (issue) return issue
     return pass(`Pairing code issued for "${nodeName}". Enter it on the node within 10 minutes.`, {
       code: raw,
       node_name: nodeName,
@@ -983,6 +1326,8 @@ export class OrchestratorApi {
     // Nodes send only their public key; the private key stays on the node.
     const nodePublicKeyPem = typeof body["node_public_key_pem"] === "string" ? body["node_public_key_pem"].trim() : ""
     if (!code) return fail("pairing_code is required.")
+    if (code.length > 64 || !/^[a-zA-Z0-9_-]{1,64}$/.test(platform))
+      return fail("Invalid pairing code or platform label.")
     if (!nodePublicKeyPem)
       return fail(
         "node_public_key_pem is required (the node's generated public key; the private key never leaves the node).",
@@ -990,13 +1335,7 @@ export class OrchestratorApi {
     const claimed = await this.deps.withLock(() => {
       const state = this.deps.loadOrchestrator()
       const hash = createHash("sha256").update(code).digest("hex")
-      const codes = (state.trust as unknown as Record<string, unknown>)["pairing_codes"] as Array<{
-        code_hash: string
-        node_name: string
-        expires_at: number
-        used_at: number | null
-      }>
-      const match = codes.find((c) => c.code_hash === hash)
+      const match = state.trust.pairing_codes.find((c) => c.code_hash === hash)
       if (!match || match.used_at !== null || match.expires_at <= Date.now()) {
         pushEvent(state, {
           kind: "orchestration",
@@ -1009,10 +1348,35 @@ export class OrchestratorApi {
         this.deps.saveOrchestrator(state)
         return { ok: false as const, message: "Pairing code unknown, already used, or expired." }
       }
-      match.used_at = Date.now()
+      if (match.trust_tier !== "ephemeral" && match.trust_tier !== "persistent")
+        return { ok: false as const, message: "Legacy pairing code lacks a recorded trust tier. Request a fresh code." }
+      if (
+        nodePublicKeyPem.length > 4096 ||
+        !/^-----BEGIN PUBLIC KEY-----\s+[A-Za-z0-9+/=\s]+-----END PUBLIC KEY-----$/.test(nodePublicKeyPem)
+      )
+        return { ok: false as const, message: "Supply only a PEM-encoded public key." }
+      let fingerprint: string
+      try {
+        const key = createPublicKey(nodePublicKeyPem)
+        if (key.asymmetricKeyType !== "ed25519")
+          return { ok: false as const, message: "Pairing requires an Ed25519 public key." }
+        fingerprint = fingerprintForPublicKeyPem(nodePublicKeyPem)
+      } catch {
+        return { ok: false as const, message: "node_public_key_pem is not a valid public key." }
+      }
       const nodeName = match.node_name
-      const existing = state.nodes.find((n) => n.name === nodeName && n.kind === "remote")
-      const node = existing ?? {
+      if (
+        state.nodes.some(
+          (n) =>
+            n.fingerprint === fingerprint ||
+            (n.name.toLowerCase() === nodeName.toLowerCase() &&
+              (n.kind === "local" || n.status === "pending_approval" || n.approved_at !== null || n.fingerprint)),
+        )
+      )
+        return { ok: false as const, message: "This name or key is already registered. Review the existing pairing." }
+      match.used_at = Date.now()
+      // Revocation remains bound to the old ID. A fresh claim never inherits grants.
+      const node: NodeRecord = {
         id: newNodeId(),
         name: nodeName,
         kind: "remote" as const,
@@ -1022,32 +1386,25 @@ export class OrchestratorApi {
         approved_at: null,
         approved_by: null,
         restart_policy: "manual" as const,
-        fingerprint: null,
+        fingerprint,
         enrolled_at: null,
         last_seen: null,
-        trust_tier: "persistent" as const,
+        trust_tier: match.trust_tier,
         grants: [] as string[],
         credential_expires_at: null,
       }
-      if (!existing) state.nodes.push(node)
-      state.trust.pending_pairing_requests = state.trust.pending_pairing_requests.filter((r) => r.node_id !== node.id)
+      state.nodes.push(node)
       state.trust.pending_pairing_requests.push({ node_id: node.id, requested_at: Date.now() })
-      // Pin the node's public key fingerprint NOW (identity anchor, §9c-1).
-      try {
-        node.fingerprint = fingerprintForPublicKeyPem(nodePublicKeyPem)
-      } catch {
-        return { ok: false as const, message: "node_public_key_pem is not a valid public key." }
-      }
-      this.nodeClaimedKeys.set(node.id, nodePublicKeyPem)
       pushEvent(state, {
         kind: "orchestration",
         type: "node_added",
-        message: `Node "${nodeName}" claimed a pairing code (fingerprint ${(node.fingerprint as string).slice(0, 16)}…) and is pending owner approval (${node.id}).`,
+        message: `Node "${nodeName}" claimed a pairing code (fingerprint ${fingerprint.slice(0, 16)}…) and is pending owner approval (${node.id}).`,
         agent_id: null,
         node_id: node.id,
         task_id: null,
       })
       this.deps.saveOrchestrator(state)
+      this.nodeClaimedKeys.set(node.id, nodePublicKeyPem)
       return { ok: true as const, node_id: node.id, name: nodeName }
     })
     if (!claimed.ok) return fail(claimed.message)
@@ -1055,6 +1412,37 @@ export class OrchestratorApi {
       node_id: claimed.node_id,
       status: "pending_approval",
     })
+  }
+
+  private permissionIssue(agent: AgentRecord): ApiResult | null {
+    const fresh = this.deps.loadOrchestrator()
+    const current = fresh.agents.find((a) => a.id === agent.id)
+    if (this.halted(fresh)) return stopped()
+    if (
+      !current ||
+      !sameManagedIdentity(current, agent) ||
+      permissionCapability(current, fresh.local_node_id).state !== "supported" ||
+      managedAgentIssue(fresh, current, this.deps.projectDir)
+    )
+      return fail("Agent changed during permission lookup. Refresh the host request before answering.")
+    return null
+  }
+
+  private async permissionHandle(state: OrchestratorState, agent: AgentRecord) {
+    if (this.halted(state)) return stopped()
+    const issue = managedAgentIssue(state, agent, this.deps.projectDir)
+    if (issue) return unsupported(issue)
+    try {
+      const resumed = await this.runtimeForAgent(agent).resume(agent, { allowReconnect: false })
+      if (!resumed.ok)
+        return fail(redactValue(resumed.message, [this.deps.servePassword(), state.trust.owner_confirm_token]))
+      return { handle: resumed.handle }
+    } catch (error) {
+      return {
+        ...fail("Host permission lookup failed. Check the managed session and retry."),
+        code: error instanceof RuntimeUnavailable ? error.code : "temporarily_unavailable",
+      }
+    }
   }
 
   /**
@@ -1070,15 +1458,20 @@ export class OrchestratorApi {
       return pass("Permission visibility unsupported.", { supported: false, pending: [], detail: capability.reason })
     if (capability.state !== "supported") return { ...fail(capability.reason!), code: capability.state }
     if (!agent.host_session_id) return fail(`Agent ${agent.name} has no live session.`)
-    const runtime = this.runtimeForAgent(agent)
-    const resumed = await runtime.resume(agent)
-    if (!resumed.ok) return fail(resumed.message)
+    const resumed = await this.permissionHandle(state, agent)
+    if (!("handle" in resumed)) return resumed
     if (!resumed.handle.permissionsDrain) return fail(`Runtime "${agent.runtime}" exposes no permission API.`)
     let pending
     try {
+      const issue = this.permissionIssue(agent)
+      if (issue) return issue
       pending = await resumed.handle.permissionsDrain()
+      const changed = this.permissionIssue(agent)
+      if (changed) return changed
     } catch (error) {
-      return fail(`Cannot inspect permissions: ${(error as Error).message}`)
+      return fail(
+        `Cannot inspect permissions: ${redactValue((error as Error).message, [this.deps.servePassword(), state.trust.owner_confirm_token])}`,
+      )
     }
     if (pending === null) {
       return pass("ok", {
@@ -1095,6 +1488,8 @@ export class OrchestratorApi {
    * The host retains its permission policy.
    */
   async respondPermission(agentId: string, permissionId: string, body: Record<string, unknown>): Promise<ApiResult> {
+    if (!permissionId?.trim() || permissionId.length > 512 || /[\u0000-\u001f\u007f]/.test(permissionId))
+      return fail("Permission ID must contain 1–512 printable characters.")
     const response = body["response"]
     if (response !== "allow" && response !== "deny") {
       return fail('response must be "allow" or "deny".')
@@ -1105,19 +1500,26 @@ export class OrchestratorApi {
     const capability = permissionCapability(agent, state.local_node_id)
     if (capability.state !== "supported") return { ...fail(capability.reason!), code: capability.state }
     if (!agent.host_session_id) return fail(`Agent ${agent.name} has no live session.`)
-    const runtime = this.runtimeForAgent(agent)
-    const resumed = await runtime.resume(agent)
-    if (!resumed.ok) return fail(resumed.message)
+    const resumed = await this.permissionHandle(state, agent)
+    if (!("handle" in resumed)) return resumed
     if (!resumed.handle.permissionsRespond) return fail(`Runtime "${agent.runtime}" exposes no permission API.`)
-    const result = await resumed.handle.permissionsRespond(permissionId, response)
+    const issue = this.permissionIssue(agent)
+    if (issue) return issue
+    const result = await resumed.handle
+      .permissionsRespond(permissionId, response, () => !this.permissionIssue(agent))
+      .catch(() => ({
+        ok: false,
+        message: "Permission answer outcome is uncertain. Inspect the pending host request before retrying.",
+      }))
     if (result.ok) {
       this.deps.feed.emit({
         type: "agent_status",
-        message: `Permission ${permissionId} ${response}ed for ${agent.name} (operator).`,
+        message: `Permission ${redactValue(permissionId, [this.deps.servePassword(), state.trust.owner_confirm_token])} ${response === "allow" ? "allowed" : "denied"} for ${agent.name} (operator).`,
         agent_id: agent.id,
       })
     }
-    return result.ok ? pass(result.message) : fail(result.message)
+    const message = redactValue(result.message, [this.deps.servePassword(), state.trust.owner_confirm_token])
+    return result.ok ? pass(message) : fail(message)
   }
 
   /** Use the host project id when available, otherwise the GUI sentinel. */
@@ -1136,10 +1538,12 @@ export class OrchestratorApi {
     if (!task) return fail("task object is required ({ title, body, channel }).")
     const title = typeof task["title"] === "string" ? task["title"].trim() : ""
     const taskBody = typeof task["body"] === "string" ? task["body"].trim() : ""
-    const channel = typeof task["channel"] === "string" ? task["channel"].trim() : ""
+    const channel = typeof task["channel"] === "string" ? task["channel"].trim().toLowerCase() : ""
     if (!title) return fail("task.title is required.")
     if (!taskBody) return fail("task.body is required.")
     if (!channel) return fail("task.channel is required (the agent's channel).")
+    if (!validTaskChannel(channel))
+      return fail("task.channel must be a valid OpenComms channel name (1–64 characters).")
     if (title.length > 200) return fail("task.title must be 200 characters or fewer.")
     if (taskBody.length > 90_000)
       return fail("task.body must be 90,000 characters or fewer (engine 100k cap minus framing).")
@@ -1167,20 +1571,23 @@ export class OrchestratorApi {
       max_review_rounds: Number(maxReviewRounds),
     }
     const requestFingerprint = createHash("sha256").update(JSON.stringify(metadata)).digest("hex")
-    if (containsCredential(metadata, this.deps.servePassword()))
+    if (containsCredential(body, this.deps.servePassword()))
       return fail("Task content must not contain the coordinator credential; remove it before assigning work.")
 
     const state = this.deps.loadOrchestrator()
     if (requestId !== null) {
       if (state.tasks?.some((t) => t.reassignments?.some((r) => r.request_id === requestId)))
         return fail("request_id was already used for a task handoff; use a distinct assignment operation id.")
-      const previous = taskViews(state.tasks ?? [], this.deps.loadChannelEngineState().messages, state.agents).find(
-        (t) => t.request_id === requestId,
-      )
+      const previous = taskViews(
+        state.tasks ?? [],
+        this.deps.loadChannelEngineState().messages,
+        state.agents,
+        state.local_node_id,
+      ).find((t) => t.request_id === requestId)
       if (previous) {
         if (previous.request_fingerprint !== requestFingerprint)
           return fail("request_id was already used for a different assignment.")
-        if (previous.dispatch_state === "dispatching" && previous.message_id === null)
+        if (previous.dispatch_state === "dispatching")
           return fail(
             `Task ${previous.task_id} has an uncertain dispatch outcome; inspect its messages before creating another assignment.`,
           )
@@ -1219,6 +1626,9 @@ export class OrchestratorApi {
         })
         return { ok: false, message: `Remote task assignment denied (${grantCheck.reason}).` }
       }
+      return unsupported(
+        "Remote task dispatch is unavailable. The coordinator has no authenticated remote runtime transport.",
+      )
     }
     if (agent.status !== "running" && agent.status !== "idle") {
       return fail(`Agent ${agent.name} is ${agent.status}; only running/idle agents can be assigned tasks.`)
@@ -1232,14 +1642,16 @@ export class OrchestratorApi {
     const assigned = await this.deps.withLock(() => {
       const fresh = this.deps.loadOrchestrator()
       const channelState = this.deps.loadChannelEngineState()
-      fresh.tasks = taskViews(fresh.tasks ?? [], channelState.messages, fresh.agents)
+      if (containsCredential(body, fresh.trust.owner_confirm_token))
+        return fail("Remove the owner credential from this assignment.")
+      fresh.tasks = taskViews(fresh.tasks ?? [], channelState.messages, fresh.agents, fresh.local_node_id)
       if (requestId !== null && fresh.tasks.some((t) => t.reassignments?.some((r) => r.request_id === requestId)))
         return fail("request_id was already used for a task handoff; use a distinct assignment operation id.")
       const previous = requestId === null ? undefined : fresh.tasks.find((t) => t.request_id === requestId)
       if (previous) {
         if (previous.request_fingerprint !== requestFingerprint)
           return fail("request_id was already used for a different assignment.")
-        if (previous.dispatch_state === "dispatching" && previous.message_id === null)
+        if (previous.dispatch_state === "dispatching")
           return fail(
             `Task ${previous.task_id} has an uncertain dispatch outcome; inspect its messages before creating another assignment.`,
           )
@@ -1251,27 +1663,31 @@ export class OrchestratorApi {
           replayed: true,
         })
       }
+      if (this.halted(fresh)) return stopped()
       if (fresh.tasks.length >= MAX_TASKS)
         return fail(`Task limit reached (${MAX_TASKS}); retain existing task evidence before creating further work.`)
       const currentAgent = fresh.agents.find((a) => a.id === agentId)
-      if (!currentAgent || !["running", "idle"].includes(currentAgent.status) || currentAgent.host_session_id === null)
+      if (
+        !currentAgent ||
+        currentAgent.lifecycle_operation ||
+        !["running", "idle"].includes(currentAgent.status) ||
+        currentAgent.host_session_id === null
+      )
         return fail("Agent changed or disconnected; reload and reconnect before assigning work.")
       const currentNode = fresh.nodes.find((n) => n.id === currentAgent.node_id)
       if (!currentNode) return fail("Agent node is unavailable; reconnect before assigning work.")
-      if (currentNode.kind === "remote") {
-        const allowed = assertRemoteActionAllowed(
-          fresh,
-          { node_id: currentNode.id, action: "tasks" },
-          { ca: this.ca(), projectDir: this.deps.projectDir },
-        )
-        if (!allowed.ok) return fail(`Remote task assignment denied (${allowed.reason}).`)
-      }
+      if (currentNode.kind !== "local" || currentAgent.node_id !== fresh.local_node_id)
+        return unsupported("Remote task dispatch is unavailable. Choose a local managed agent.")
+      const issue = managedAgentIssue(fresh, currentAgent, this.deps.projectDir)
+      if (issue) return unsupported(issue)
+      const recipient = taskRecipient(channelState, currentAgent, channel)
+      if (!recipient) return fail("Link the selected agent to this channel in its own worktree before assigning work.")
       const now = Date.now()
       const taskRecord: TaskRecord = {
         ...metadata,
         task_id: newTaskId(),
         owner: agentId,
-        recipient_session_id: currentAgent.host_session_id,
+        recipient_session_id: recipient,
         ownership_mode: "advisory",
         execution_state: "ready",
         delivery_state: "unknown",
@@ -1300,48 +1716,15 @@ export class OrchestratorApi {
           `Advisory ownership overlaps active tasks ${conflicts.join(", ")}; review the overlap and explicitly set allow_ownership_conflict to continue.`,
         )
       fresh.tasks.push(taskRecord)
-      this.deps.saveOrchestrator(fresh)
-      try {
-        const criteria = taskRecord.acceptance_criteria.length
-          ? `\n\nAcceptance criteria:\n${taskRecord.acceptance_criteria.map((c) => `- ${c}`).join("\n")}`
-          : ""
-        const composed = `${title}\n\n${taskBody}${criteria}\n\n[task ${taskRecord.task_id}]`
-        const result = this.deps.engineSend(
-          channelState,
-          {
-            channel,
-            content: composed,
-            message_type: "review_request",
-            to: currentAgent.host_session_id,
-          },
-          `operator-${currentAgent.node_id}`,
-        )
-        if (!result.ok) {
-          taskRecord.dispatch_state = "failed"
-          taskRecord.delivery_state = "failed"
-          taskRecord.execution_state = "failed"
-          taskRecord.blocker = redactValue(result.message, [this.deps.servePassword()])
-          this.deps.saveOrchestrator(fresh)
-          return fail(`${result.message} (task ${taskRecord.task_id})`)
-        }
-        this.deps.saveChannelEngineState(channelState)
-        taskRecord.dispatch_state = "sent"
-        taskRecord.execution_state = "assigned"
-        taskRecord.delivery_state = "queued"
-        fresh.tasks = taskViews(fresh.tasks, this.deps.loadChannelEngineState().messages, fresh.agents)
-        this.deps.saveOrchestrator(fresh)
-        return pass(`Task ${taskRecord.task_id} assigned to ${currentAgent.name}.`, {
-          task_id: taskRecord.task_id,
-          agent_id: currentAgent.id,
-          channel,
-          task: fresh.tasks.find((t) => t.task_id === taskRecord.task_id),
-          ownership_conflicts: conflicts,
-        })
-      } catch {
-        return fail(
-          `Task ${taskRecord.task_id} dispatch outcome is uncertain; inspect queued messages before retrying. Use the same request_id to avoid duplicate work.`,
-        )
-      }
+      const sent = commitTaskDispatch(this.deps, fresh, channelState, taskRecord, currentAgent)
+      if (!sent.ok) return fail(`${sent.message} (task ${taskRecord.task_id})`)
+      return pass(`Task ${taskRecord.task_id} assigned to ${currentAgent.name}.`, {
+        task_id: taskRecord.task_id,
+        agent_id: currentAgent.id,
+        channel,
+        task: fresh.tasks.find((t) => t.task_id === taskRecord.task_id),
+        ownership_conflicts: conflicts,
+      })
     })
     if (!assigned.ok || (assigned.data as { replayed?: boolean } | undefined)?.replayed) return assigned
     const taskId = (assigned.data as { task_id: string }).task_id
@@ -1362,12 +1745,13 @@ export class OrchestratorApi {
   listTasks(): ApiResult {
     const state = this.deps.loadOrchestrator()
     const engineState = this.deps.loadChannelEngineState()
-    const tasks = taskViews(state.tasks ?? [], engineState.messages, state.agents).map((t) => ({
+    const constraints = indexTaskConstraints(state.tasks ?? [])
+    const tasks = taskViews(state.tasks ?? [], engineState.messages, state.agents, state.local_node_id).map((t) => ({
       ...t,
       // Backward compatible delivery alias; clients must label it Delivery.
       status: t.delivery_state === "acknowledged" ? "acked" : t.delivery_state,
-      dependency_blockers: dependencyBlockers(t, state.tasks ?? []),
-      ownership_conflicts: ownershipConflicts(t.ownership, state.tasks ?? [], t.task_id),
+      dependency_blockers: dependencyBlockers(t, state.tasks ?? [], constraints),
+      ownership_conflicts: ownershipConflicts(t.ownership, state.tasks ?? [], t.task_id, constraints),
     }))
     return pass("ok", { tasks })
   }
@@ -1385,7 +1769,10 @@ export class OrchestratorApi {
       return fail("Task reports must not contain the coordinator credential; remove it before recording evidence.")
     const result = await this.deps.withLock(() => {
       const state = this.deps.loadOrchestrator()
-      state.tasks = taskViews(state.tasks ?? [], this.deps.loadChannelEngineState().messages, state.agents)
+      const engine = this.deps.loadChannelEngineState()
+      if (containsCredential(body, state.trust.owner_confirm_token))
+        return fail("Remove the owner credential from this task report.")
+      state.tasks = taskViews(state.tasks ?? [], engine.messages, state.agents, state.local_node_id)
       if (state.tasks.length > MAX_TASKS)
         return fail(
           `Task limit reached (${MAX_TASKS}); existing task evidence is retained, but additional legacy records cannot be persisted.`,
@@ -1394,8 +1781,18 @@ export class OrchestratorApi {
       if (!task) return fail(`Unknown task "${taskId}".`)
       if (task.reassignments?.some((r) => r.dispatch_state === "dispatching"))
         return fail("Task handoff outcome is uncertain; inspect its delivery before updating execution.")
+      if (this.halted(state) && ["assigned", "running"].includes(String(body["state"]))) return stopped()
+      const terminal = ["cancelled", "failed", "verified_complete"].includes(String(body["state"]))
+      if (terminal && uncertainDelivery(task, engine))
+        return fail("An assignment is in-flight or uncertain. Reconcile host delivery before closing this task.")
       const error = transitionTaskRecord(task, body, state.tasks)
       if (error) return fail(`${error} (task ${taskId})`)
+      // Commit queue revocation first. An interruption cannot leave a task
+      // marked terminal while its pending envelope can still execute.
+      if (terminal && revokePending(engine, task.recipient_session_id, task.message_id)) {
+        this.deps.saveChannelEngineState(engine)
+        if (task.acknowledged_at === null) task.delivery_state = "failed"
+      }
       this.deps.saveOrchestrator(state)
       return pass(`Task ${taskId} is ${task.execution_state}.`, { task })
     })
@@ -1415,7 +1812,7 @@ export class OrchestratorApi {
       )
     if (
       body["channel"] !== undefined &&
-      (typeof body["channel"] !== "string" || !body["channel"].trim() || body["channel"].length > 200)
+      (typeof body["channel"] !== "string" || !validTaskChannel(body["channel"].trim()))
     )
       return fail("channel must name an existing linked channel.")
     if (containsCredential(body, this.deps.servePassword()))
@@ -1436,7 +1833,9 @@ export class OrchestratorApi {
     const result = await this.deps.withLock(() => {
       const state = this.deps.loadOrchestrator()
       const engine = this.deps.loadChannelEngineState()
-      state.tasks = taskViews(state.tasks ?? [], engine.messages, state.agents)
+      if (containsCredential(body, state.trust.owner_confirm_token))
+        return fail("Remove the owner credential from this task handoff.")
+      state.tasks = taskViews(state.tasks ?? [], engine.messages, state.agents, state.local_node_id)
       if (state.tasks.length > MAX_TASKS)
         return fail(
           `Task limit reached (${MAX_TASKS}); retain existing history before persisting additional legacy tasks.`,
@@ -1460,6 +1859,7 @@ export class OrchestratorApi {
         if (existing.request_id === requestId)
           return fail("request_id was already used for a task assignment; use a distinct handoff operation id.")
       }
+      if (this.halted(state)) return stopped()
       if (body["expected_revision"] !== task.revision)
         return fail(`Task changed; reload revision ${task.revision} before reassigning.`)
       if (task.reassignments?.some((r) => r.dispatch_state === "dispatching"))
@@ -1473,31 +1873,36 @@ export class OrchestratorApi {
           `Task handoff limit reached (${MAX_TASK_REASSIGNMENTS}); preserve this history and scope follow-up work.`,
         )
       if (task.owner === agentId) return fail("Task is already owned by this agent.")
-      if (
-        task.delivery_state === "in_flight" ||
-        task.related_message_ids.some((id) => engine.messages[id]?.delivery_status === "in_flight")
-      )
+      if (uncertainDelivery(task, engine))
         return fail("Host acceptance is uncertain for in-flight work; reconcile that delivery before reassigning.")
       if (
-        (task.execution_state !== "assigned" || !["queued", "failed", "stale"].includes(task.delivery_state)) &&
+        (task.execution_state !== "assigned" ||
+          !["queued", "failed", "stale"].includes(task.delivery_state) ||
+          (task.delivery_state === "queued" &&
+            (!task.message_id || !engine.queues?.[task.recipient_session_id]?.includes(task.message_id)))) &&
         body["handoff_confirmed"] !== true
       )
         return fail(
           "Confirm the previous owner has stopped this work with handoff_confirmed before transferring a received assignment.",
         )
       const agent = state.agents.find((a) => a.id === agentId)
-      if (!agent || !["running", "idle"].includes(agent.status) || !agent.host_session_id)
+      if (!agent || agent.lifecycle_operation || !["running", "idle"].includes(agent.status) || !agent.host_session_id)
         return fail("Choose a running or idle agent with a live linked host session.")
       const node = state.nodes.find((n) => n.id === agent.node_id)
       if (!node) return fail("Destination agent node is unavailable.")
-      if (node.kind === "remote") {
-        const allowed = assertRemoteActionAllowed(
-          state,
-          { node_id: node.id, action: "tasks" },
-          { ca: this.ca(), projectDir: this.deps.projectDir },
-        )
-        if (!allowed.ok) return fail(`Remote task handoff denied (${allowed.reason}).`)
-      }
+      if (node.kind !== "local" || node.id !== state.local_node_id)
+        return unsupported("Remote task handoff is unavailable. Choose a local managed agent.")
+      const issue = managedAgentIssue(state, agent, this.deps.projectDir)
+      if (issue) return unsupported(issue)
+      if ((agent.member_id ?? agent.host_session_id).length > 200)
+        return fail("Destination member ID exceeds the handoff limit.")
+      const incompatible = assignmentIssue(
+        task,
+        agent,
+        this.deps.projectDir,
+        new Map(state.tasks.map((t) => [t.task_id, t])),
+      )
+      if (incompatible) return fail(incompatible)
       const blockers = dependencyBlockers(task, state.tasks)
       if (blockers.length) return fail(`Dependencies must be verified complete before handoff: ${blockers.join(", ")}.`)
       const conflicts = ownershipConflicts(task.ownership, state.tasks, taskId)
@@ -1505,7 +1910,8 @@ export class OrchestratorApi {
         return fail(
           `Advisory ownership overlaps ${conflicts.join(", ")}; review it and explicitly set allow_ownership_conflict to continue.`,
         )
-      const channel = typeof body["channel"] === "string" ? body["channel"].trim() : task.channel
+      const channel = typeof body["channel"] === "string" ? body["channel"].trim().toLowerCase() : task.channel
+      if (!validTaskChannel(channel)) return fail("Choose an explicit existing channel for the handoff.")
       const now = Date.now()
       const handoff: TaskReassignment = {
         request_id: requestId,
@@ -1518,7 +1924,7 @@ export class OrchestratorApi {
         from_review: structuredClone(task.review),
         from_blocker: task.blocker,
         to_owner: agentId,
-        to_recipient_session_id: agent.host_session_id,
+        to_recipient_session_id: agent.member_id ?? agent.host_session_id,
         to_channel: channel,
         reason,
         handoff_confirmed: body["handoff_confirmed"] === true,
@@ -1527,75 +1933,17 @@ export class OrchestratorApi {
         message_id: null,
         blocker: null,
       }
-      task.reassignments ??= []
-      task.reassignments.push(handoff)
-      this.deps.saveOrchestrator(state)
-      try {
-        const beforeIds = new Set(Object.keys(engine.messages))
-        const criteria = task.acceptance_criteria.length
-          ? `\n\nAcceptance criteria:\n${task.acceptance_criteria.map((c) => `- ${c}`).join("\n")}`
-          : ""
-        const content = `${task.title}\n\n${task.body}${criteria}\n\nOperator handoff from ${task.owner ?? "unknown"} to ${agent.id}: ${reason}\nOperation: ${requestId}\nRead prior evidence, ownership, and context using task_get(${taskId}) and project_context.\n\n[task ${taskId}]`
-        const sent = this.deps.engineSend(
-          engine,
-          { channel, content, message_type: "review_request", to: agent.host_session_id },
-          `operator-${agent.node_id}`,
-        )
-        if (!sent.ok) {
-          handoff.dispatch_state = "failed"
-          handoff.blocker = redactValue(sent.message, [this.deps.servePassword()])
-          this.deps.saveOrchestrator(state)
-          return fail(`Handoff refused: ${handoff.blocker}. Previous ownership retained.`)
-        }
-        const message = Object.values(engine.messages).find(
-          (m) => !beforeIds.has(m.message_id) && m.recipient_session_id === agent.host_session_id,
-        )
-        if (!message)
-          return fail(
-            `Task ${taskId} handoff outcome is uncertain; no envelope identity was returned. Inspect messages before retrying.`,
-          )
-        handoff.message_id = message.message_id
-        task.agent_id = agentId
-        task.owner = agentId
-        task.recipient_session_id = agent.host_session_id
-        task.channel = channel
-        task.message_id = message.message_id
-        task.related_message_ids = [...new Set([...task.related_message_ids, message.message_id])].slice(-256)
-        task.execution_state = "ready"
-        task.delivery_state = "unknown"
-        task.acknowledged_at = null
-        task.dispatch_state = "dispatching"
-        task.blocker = "Handoff dispatch pending; inspect delivery if this operation is interrupted."
-        task.review = null
-        task.revision += 1
-        task.updated_at = now
-        this.deps.saveOrchestrator(state)
-        // Queue cancellation and new dispatch commit atomically in the same
-        // engine save. Prior envelopes remain inspectable in task history.
-        if (handoff.from_message_id && engine.messages[handoff.from_message_id]?.delivery_status === "pending") {
-          engine.messages[handoff.from_message_id]!.delivery_status = "rejected"
-          if (engine.queues)
-            engine.queues[handoff.from_recipient_session_id] = (
-              engine.queues[handoff.from_recipient_session_id] ?? []
-            ).filter((id) => id !== handoff.from_message_id)
-        }
-        this.deps.saveChannelEngineState(engine)
-        handoff.dispatch_state = "sent"
-        task.dispatch_state = "sent"
-        task.execution_state = "assigned"
-        task.delivery_state = "queued"
-        task.blocker = null
-        this.deps.saveOrchestrator(state)
-        return pass(`Task ${taskId} handed to ${agent.name}; existing ownership and evidence retained.`, {
-          task,
-          reassignment: handoff,
-          ownership_conflicts: conflicts,
-        })
-      } catch {
-        return fail(
-          `Task ${taskId} handoff outcome is uncertain; inspect task messages before retrying with the same request_id.`,
-        )
-      }
+      const content = taskDispatchContent(
+        task,
+        `Operator handoff from ${task.owner ?? "unknown"} to ${agent.id}: ${reason}\nOperation: ${requestId}\nRead prior evidence, ownership, and context using task_get(${taskId}) and project_context.`,
+      )
+      const sent = commitTaskHandoff(this.deps, state, engine, task, agent, handoff, content)
+      if (!sent.ok) return fail(`${sent.message} (handoff ${requestId})`)
+      return pass(`Task ${taskId} handed to ${agent.name}; existing ownership and evidence retained.`, {
+        task,
+        reassignment: handoff,
+        ownership_conflicts: conflicts,
+      })
     })
     if (result.ok && !(result.data as { replayed?: boolean } | undefined)?.replayed)
       this.deps.feed.emit({ type: "task_reassigned", message: result.message, task_id: taskId, agent_id: agentId })
@@ -1636,6 +1984,8 @@ export class OrchestratorApi {
       )
     const result = await this.deps.withLock(() => {
       const state = this.deps.loadOrchestrator()
+      if (containsCredential(body, state.trust.owner_confirm_token))
+        return fail("Remove the owner credential from the team template.")
       state.team_templates ??= []
       const previous = state.team_templates.find((t) => t.id === id)
       if (body["id"] !== undefined && !previous)
@@ -1680,13 +2030,23 @@ export class OrchestratorApi {
   async addContext(body: Record<string, unknown>): Promise<ApiResult> {
     if (containsCredential(body, this.deps.servePassword()))
       return fail("Project context must not contain the coordinator credential.")
-    const entry: unknown = { ...body, id: newContextId(), created_at: Date.now(), references: body["references"] ?? [] }
+    const entry: unknown = {
+      id: newContextId(),
+      kind: body["kind"],
+      status: body["status"],
+      title: body["title"],
+      body: body["body"],
+      created_at: Date.now(),
+      references: body["references"] ?? [],
+    }
     if (!validContext(entry))
       return fail(
         "Context requires a supported kind/status, title, body and bounded references; verified findings require evidence references.",
       )
     const result = await this.deps.withLock(() => {
       const state = this.deps.loadOrchestrator()
+      if (containsCredential(body, state.trust.owner_confirm_token))
+        return fail("Remove the owner credential from project context.")
       state.project_context ??= []
       if (state.project_context.length >= MAX_CONTEXT_RECORDS)
         return fail(`Project context limit reached (${MAX_CONTEXT_RECORDS}).`)
@@ -1700,7 +2060,12 @@ export class OrchestratorApi {
 
   contextHandoff(): ApiResult {
     const state = this.deps.loadOrchestrator()
-    const tasks = taskViews(state.tasks ?? [], this.deps.loadChannelEngineState().messages, state.agents)
+    const tasks = taskViews(
+      state.tasks ?? [],
+      this.deps.loadChannelEngineState().messages,
+      state.agents,
+      state.local_node_id,
+    )
     return pass("ok", {
       project: this.deps.projectDir,
       context: (state.project_context ?? []).slice(-12).map((r) => ({

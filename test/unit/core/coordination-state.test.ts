@@ -22,7 +22,11 @@ test("emergency coordination state stays project-local and survives restart with
   ): Promise<{ ok: boolean; message: string; data?: { coordination_stopped?: boolean } }> => {
     const response = await fetch(`http://127.0.0.1:${handle!.port}${path}`, {
       method: body === undefined ? "GET" : "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: "Bearer " + handle!.token,
+        "X-OpenComms-Project": handle!.bridgeDeps()!.projectEpoch!,
+      },
       body: body === undefined ? undefined : JSON.stringify(body),
     })
     const result = (await response.json()) as {
@@ -40,7 +44,11 @@ test("emergency coordination state stays project-local and survives restart with
     await call("/api/emergency-stop", {})
     assert.equal((await call("/api/capabilities")).data?.coordination_stopped, true)
     const aOrch = new OrchestratorStore(a)
-    assert.deepEqual(aOrch.load().coordination, { stopped: true, emergency_paused_channels: ["shared-name"] })
+    assert.deepEqual(aOrch.load().coordination, {
+      stopped: true,
+      emergency_paused_channels: ["shared-name"],
+      paused_ids: [new StateStore(a).load().channels["shared-name"]!.id],
+    })
     await call("/api/workspace", { path: b })
     assert.equal((await call("/api/capabilities")).data?.coordination_stopped, false)
     await call("/api/sessions", { name: "shared-name" })
@@ -61,7 +69,7 @@ test("emergency coordination state stays project-local and survives restart with
     const resumed = new StateStore(a).load()
     assert.equal(resumed.channels["shared-name"]!.paused, false)
     assert.equal(resumed.channels["manually-paused"]!.paused, true)
-    assert.deepEqual(aOrch.load().coordination, { stopped: false, emergency_paused_channels: [] })
+    assert.deepEqual(aOrch.load().coordination, { stopped: false, emergency_paused_channels: [], paused_ids: [] })
   } finally {
     await handle?.close()
     if (previous === undefined) delete process.env["OPENCOMMS_CONFIG_DIR"]

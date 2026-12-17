@@ -19,6 +19,20 @@ import { joinCommandFor } from "../../../src/cli/join-command.js"
 const PROJECT = "proj_gui"
 const WORKTREE = "C:\\repo"
 
+const testKeys = new Map<string, string>()
+const epochs = new Map<string, string>()
+const fetch: typeof globalThis.fetch = async (input, init) => {
+  const origin = new URL(input instanceof Request ? input.url : input).origin
+  const headers = new Headers(init?.headers)
+  const key = testKeys.get(origin)
+  if (key) headers.set("Authorization", "Bearer " + key)
+  const current = epochs.get(origin)
+  if (current) headers.set("X-OpenComms-Project", current)
+  const response = await globalThis.fetch(input, { ...init, headers })
+  const next = response.headers.get("x-opencomms-project")
+  if (next && response.ok) epochs.set(origin, next)
+  return response
+}
 const withServerDirs = new Map<string, string>()
 function dirOf(base: string): string {
   return withServerDirs.get(base) ?? base
@@ -28,6 +42,8 @@ async function withServer(name: string, fn: (base: string, dir: string) => Promi
   const dir = mkdtempSync(join(tmpdir(), "oc-gui-"))
   const handle = await startGuiServer({ projectDir: dir, port: 0, hostname: "127.0.0.1" })
   const base = `http://127.0.0.1:${handle.port}`
+  testKeys.set(base, handle.token)
+  epochs.delete(base)
   withServerDirs.set(base, dir)
   try {
     await fn(base, dir)
@@ -98,6 +114,8 @@ test("GUI: workspace registry switches projects and never writes state before se
   process.env["OPENCOMMS_CONFIG_DIR"] = join(root, "app-config")
   const handle = await startGuiServer({ projectDir: join(root, "not-a-project"), port: 0, hostname: "127.0.0.1" })
   const base = `http://127.0.0.1:${handle.port}`
+  testKeys.set(base, handle.token)
+  epochs.delete(base)
   try {
     const before = await api(base, "/api/workspace")
     assert.equal(before.status, 200)
@@ -139,6 +157,8 @@ test("GUI: native bridge bootstrap keeps runtime storage hidden until project se
     hostname: "127.0.0.1",
   })
   const base = `http://127.0.0.1:${handle.port}`
+  testKeys.set(base, handle.token)
+  epochs.delete(base)
   try {
     const workspace = await api(base, "/api/workspace")
     assert.equal(workspace.status, 200)
@@ -212,7 +232,7 @@ test("GUI: members endpoint returns live roster with honest states; remove sever
     const removed = (await (
       await fetch(`${base}/api/sessions/app/members/remove`, {
         method: "POST",
-        body: JSON.stringify({ target_role: "Reviewer" }),
+        body: JSON.stringify({ target_role: "Reviewer", confirm: true }),
       })
     ).json()) as { ok: boolean; message: string }
     assert.equal(removed.ok, true, removed.message)
@@ -227,7 +247,7 @@ test("GUI: members endpoint returns live roster with honest states; remove sever
   })
 })
 
-test("GUI: save â†’ archived card; resume-as-new; delete is destructive", async () => {
+test("GUI: save to archived card; resume-as-new; delete is destructive", async () => {
   await withServer("gui3", async (base) => {
     const nonexistent = (await (
       await fetch(`${base}/api/sessions/nonexistent/save`, { method: "POST", body: JSON.stringify({}) })
@@ -281,7 +301,9 @@ test("GUI: save â†’ archived card; resume-as-new; delete is destructive", a
     assert.equal(detail.data.lifecycle, "active")
     assert.match(detail.data.compact_context ?? "", /Design settled/)
 
-    const deleted = (await (await fetch(`${base}/api/sessions/design2`, { method: "DELETE" })).json()) as {
+    const deleted = (await (
+      await fetch(`${base}/api/sessions/design2`, { method: "DELETE", body: JSON.stringify({ confirm: true }) })
+    ).json()) as {
       ok: boolean
       message: string
     }
@@ -293,7 +315,9 @@ test("GUI: save â†’ archived card; resume-as-new; delete is destructive", a
     assert.equal(afterLive.ok, true, "the PARENT archive remains readable after deleting a resumed session")
     assert.equal(afterLive.data.lifecycle, "saved")
 
-    const deletedArchive = (await (await fetch(`${base}/api/sessions/design2`, { method: "DELETE" })).json()) as {
+    const deletedArchive = (await (
+      await fetch(`${base}/api/sessions/design2`, { method: "DELETE", body: JSON.stringify({ confirm: true }) })
+    ).json()) as {
       ok: boolean
       message: string
     }
@@ -456,7 +480,12 @@ test("P1: spoofed (rebound/non-loopback) Host header is rejected with 403", asyn
     assert.equal(evil.status, 403, "rebound Host must be 403")
     const good = await new Promise<{ status: number }>((resolve) => {
       const req = request(
-        { hostname: "127.0.0.1", port: url.port, path: "/api/sessions", headers: { Host: `127.0.0.1:${url.port}` } },
+        {
+          hostname: "127.0.0.1",
+          port: url.port,
+          path: "/api/sessions",
+          headers: { Host: `127.0.0.1:${url.port}`, Authorization: "Bearer " + testKeys.get(base) },
+        },
         (res) => {
           res.resume()
           resolve({ status: res.statusCode ?? 0 })

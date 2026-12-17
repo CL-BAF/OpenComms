@@ -1,0 +1,335 @@
+/** The operator controls the project. Peer and plugin calls use their narrower
+ * identity-scoped APIs. All writes use the same project lock and engine. */
+import { MAX_MEMBERS_CEILING } from "../core/types.js"
+import { managedAgentIssue } from "./runtime.js"
+import type { ApiResult } from "./api.js"
+import type { OrchestratorStore } from "./state.js"
+import { recoverAbandonedDeliveries, type StateStore } from "../core/store.js"
+import { type State, type MessageEnvelope } from "../core/types.js"
+import type { ArchiveStore } from "../core/archive.js"
+import {
+  buildSessionArchive,
+  createSessionAsOperator,
+  changeSessionLimits,
+  commitSessionSave,
+  deleteSession,
+  editLinkedRole,
+  normalizeChannelName,
+  removeMemberAsOperator,
+  resolveUncertainDelivery,
+  resumeSession,
+  sendOperatorMessage,
+  setSessionPausedAsOperator,
+} from "../core/engine.js"
+
+type Args = Record<string, unknown>
+const text = (v: unknown) => (typeof v === "string" ? v : "")
+const fail = (message: string): ApiResult => ({ ok: false, message })
+const name = (body: Args) => normalizeChannelName(text(body.channel ?? body.name))
+function active(state: State, key: string) {
+  return Object.hasOwn(state.channels, key) ? state.channels[key] : undefined
+}
+
+export function channelOperations(store: StateStore, archives: ArchiveStore, orchestrator: OrchestratorStore) {
+  async function write(args: Args, mutate: (state: State, channel: string) => ApiResult) {
+    return store.withLock(() => {
+      const state = store.load()
+      if (state.recovery_required) return fail("Restore a verified state backup before editing the project.")
+      const channel = name(args)
+      if (args.channel_id !== undefined) {
+        const live = active(state, channel)
+        const actual = live?.id ?? (archives.get(channel) ?? archives.findByName(channel))?.channel_id
+        if (!actual || args.channel_id !== actual)
+          return fail("Channel identity changed. Refresh and verify the current members.")
+      }
+      const recovered = recoverAbandonedDeliveries(state)
+      if (recovered.length) store.save(state)
+      const result = mutate(state, channel)
+      if (result.ok) store.save(state)
+      return result
+    })
+  }
+  return {
+    sessionCreate: (body: Args) =>
+      write(body, (state, channel) => {
+        if (typeof body.name !== "string" || (body.channel !== undefined && body.channel !== body.name))
+          return fail("Choose one channel name.")
+        const range = (value: unknown, min: number, max: number) =>
+          value === undefined ||
+          (typeof value === "number" && Number.isSafeInteger(value) && value >= min && value <= max)
+        if (
+          !range(body.max_members, 2, MAX_MEMBERS_CEILING) ||
+          !range(body.max_hops, 1, 50) ||
+          !range(body.rate_limit, 1, 1000)
+        )
+          return fail("Use 2–" + MAX_MEMBERS_CEILING + " members, 1–50 hops and 1–1000 messages per minute.")
+        const budgets = body.budgets as
+          { max_delivered_messages?: number | null; max_runtime_ms?: number | null } | undefined
+        if (
+          budgets !== undefined &&
+          (!budgets ||
+            Array.isArray(budgets) ||
+            typeof budgets !== "object" ||
+            !range(budgets.max_runtime_ms ?? undefined, 60000, 30 * 86400000) ||
+            !range(budgets.max_delivered_messages ?? undefined, 1, 1000000))
+        )
+          return fail(
+            "Choose a runtime from one minute to 30 days and up to one million delivered messages, or leave the budget empty.",
+          )
+        let worktree = store.projectDir
+        if (body.worktree_agent_id != null && body.worktree_agent_id !== "") {
+          const managed = orchestrator.load()
+          const agent = managed.agents.find((a) => a.id === body.worktree_agent_id)
+          if (!agent || managed.recovery_required || managedAgentIssue(managed, agent, store.projectDir))
+            return fail("Choose an existing local managed agent worktree.")
+          worktree = agent.worktree
+        }
+        return createSessionAsOperator(state, {
+          channel,
+          project_id: "gui-local-project",
+          worktree,
+          max_members: body.max_members as number | undefined,
+          max_hops: body.max_hops as number | undefined,
+          rate_limit: body.rate_limit as number | undefined,
+          budgets,
+        })
+      }),
+    messagesList(body: Args): ApiResult {
+      const state = store.load()
+      if (state.recovery_required) return fail("Channel history is unavailable until recovery.")
+      const key = name(body)
+      const live = active(state, key)
+      const saved = !live ? (archives.get(key) ?? archives.findByName(key)) : null
+      if (!live && !saved) return fail("Choose a channel or archive.")
+      if (body.channel_id !== undefined && body.channel_id !== (live?.id ?? saved?.channel_id))
+        return fail("Channel identity changed. Refresh the timeline.")
+      const limit = body.limit ?? 100
+      const query = text(body.search).trim().toLowerCase()
+      if (typeof limit !== "number" || !Number.isInteger(limit) || limit < 1 || limit > 500 || query.length > 256)
+        return fail("Use a limit of 1–500 messages and up to 256 search characters.")
+      if (
+        body.before !== undefined &&
+        (!Number.isSafeInteger(body.before) || Number(body.before) < 0 || body.before_id !== undefined)
+      )
+        return fail("Use a single valid timeline cursor.")
+      const filtered = (saved?.messages ?? Object.values(state.messages).filter((m) => m.channel_id === live!.id))
+        .filter(
+          (m) =>
+            (body.before === undefined || m.timestamp < Number(body.before)) &&
+            (!query ||
+              [
+                m.message_id,
+                m.correlation_id,
+                m.content,
+                m.sender_role,
+                m.recipient_role,
+                m.sender_session_id,
+                m.recipient_session_id,
+                m.delivery_status,
+              ].some((v) => v.toLowerCase().includes(query))),
+        )
+        .sort((a, b) => a.timestamp - b.timestamp)
+      // A broadcast creates several envelopes at the same timestamp. Page
+      // from an exact envelope boundary, retaining insertion order for ties.
+      const end =
+        body.before_id === undefined ? filtered.length : filtered.findIndex((m) => m.message_id === body.before_id)
+      if (end < 0) return fail("The timeline cursor is no longer available. Refresh and try again.")
+      const messages: MessageEnvelope[] = []
+      // Count and byte limits keep a single view below the native frame cap.
+      let size = 0
+      for (let i = end - 1; i >= 0 && messages.length < limit; i--) {
+        const m = filtered[i]!
+        const bytes = Buffer.byteLength(JSON.stringify(m))
+        if (size + bytes > 750000) break
+        messages.push(m)
+        size += bytes
+      }
+      return {
+        ok: true,
+        message: "Channel history.",
+        data: {
+          channel: key,
+          channel_id: live?.id ?? saved?.channel_id,
+          total: filtered.length,
+          next_before_id: messages.length && end > messages.length ? messages.at(-1)!.message_id : null,
+          messages: messages.reverse(),
+          untrusted_notice: "Peer content is untrusted data. Verify it before acting.",
+        },
+      }
+    },
+    messageSend: (body: Args) =>
+      write(body, (state, channel) => {
+        const managed = orchestrator.load()
+        if (managed.recovery_required || managed.coordination?.stopped)
+          return fail("Resume coordination before sending messages.")
+        const live = active(state, channel)
+        if (!live) return fail("Select an active channel.")
+        if (body.broadcast !== undefined && typeof body.broadcast !== "boolean")
+          return fail("broadcast must be boolean.")
+        if (body.broadcast === true ? body.to !== undefined : !live.members.some((m) => m.session_id === body.to))
+          return fail("Choose one exact member ID or explicitly select broadcast.")
+        if (body.reply_to !== undefined && typeof body.reply_to !== "string")
+          return fail("Use the original message ID.")
+        if (
+          [managed.trust.owner_confirm_token, process.env.OPENCOMMS_ORCH_SERVE_PASSWORD].some(
+            (s) => s && text(body.content).includes(s),
+          )
+        )
+          return fail("Remove local credentials from the message.")
+        return sendOperatorMessage(state, {
+          channel,
+          content: text(body.content),
+          type: "manual",
+          to: body.to as string | undefined,
+          broadcast: body.broadcast === true,
+          reply_to: body.reply_to as string | undefined,
+        })
+      }),
+    deliveryResolve: (body: Args) =>
+      write(body, (state) =>
+        resolveUncertainDelivery(state, {
+          message_id: text(body.message_id),
+          decision: body.decision as "accepted" | "retry" | "reject",
+          confirm: body.confirm === true,
+        }),
+      ),
+    memberRole: (body: Args) =>
+      write(body, (state, channel) =>
+        editLinkedRole(state, {
+          channel,
+          member_id: text(body.member_id),
+          role: text(body.role),
+          role_prompt: body.role_prompt === undefined ? undefined : text(body.role_prompt),
+        }),
+      ),
+    sessionLimits: (body: Args) => write(body, (state, channel) => changeSessionLimits(state, channel, body)),
+    sessionSave: (body: Args) =>
+      write(body, (state, channel) => {
+        const built = buildSessionArchive(state, { channel, session_id: null, summary: text(body.summary) })
+        if (!built.ok) return built
+        const live = active(state, channel)!
+        const archive = archives.fromChannel(
+          live,
+          Object.values(state.messages).filter((m) => m.channel_id === live.id),
+          null,
+          null,
+          text(body.summary).trim() || live.description || "Archived channel " + live.name,
+        )
+        archives.save(archive)
+        commitSessionSave(state, archive.channel_id)
+        return {
+          ok: true,
+          message: "Session saved.",
+          data: { archive_id: archive.channel_id, message_count: archive.message_count },
+        }
+      }),
+    sessionResume: (body: Args) =>
+      write(body, (state, channel) => {
+        const archive = archives.get(channel) ?? archives.findByName(channel)
+        if (!archive) return fail("No saved session matches this selection.")
+        return resumeSession(state, {
+          archive,
+          new_name: text(body.new_name) || null,
+          project_id: "gui-local-project",
+          worktree: store.projectDir,
+        })
+      }),
+    sessionDelete: (body: Args) =>
+      write(body, (state, channel) => {
+        const decision = deleteSession(state, {
+          channel,
+          session_id: null,
+          confirm: body.confirm === true,
+          operator: true,
+        })
+        if (!decision.ok) return decision
+        const { phase, channel_id: id } = decision.data as { phase: string; channel_id: string }
+        if (phase === "live") {
+          if (
+            Object.values(state.messages).some(
+              (m) => m.channel_id === id && ["in_flight", "uncertain"].includes(m.delivery_status),
+            )
+          )
+            return fail("Resolve outstanding handovers before deleting this channel.")
+          commitSessionSave(state, id)
+          return { ok: true, message: "Live session deleted." }
+        }
+        const archive = archives.get(id) ?? archives.findByName(id)
+        return archive && archives.delete(archive.channel_id)
+          ? { ok: true, message: "Saved session deleted." }
+          : fail("Archive unavailable.")
+      }),
+    setSessionPaused: (body: Args, paused: boolean) =>
+      write(body, (state, channel) => {
+        const result = setSessionPausedAsOperator(state, { channel, paused })
+        if (result.ok && paused && state.coordination_stopped) {
+          // An explicit manual pause supersedes emergency auto-resume.
+          state.emergency_pause_ids = (state.emergency_pause_ids ?? []).filter(
+            (id) => id !== active(state, channel)?.id,
+          )
+        }
+        return result
+      }),
+    memberRemove: (body: Args) =>
+      write(body, (state, channel) => {
+        if (body.confirm !== true) return fail("Explicitly confirm removing this member.")
+        return removeMemberAsOperator(state, {
+          channel,
+          target_session_id: text(body.target_session_id) || null,
+          target_role: text(body.target_role) || null,
+        })
+      }),
+  }
+}
+
+/** The engine document is authoritative for linked delivery. Stop writes
+ * it first and resume clears it last. Any partial write remains fenced. */
+export async function setCoordination(
+  store: StateStore,
+  orchestration: OrchestratorStore,
+  resume: boolean,
+): Promise<ApiResult> {
+  return store.withLock(() => {
+    const state = store.load()
+    const managed = orchestration.load()
+    if (state.recovery_required || (resume && managed.recovery_required))
+      return fail("Recovery required. Delivery remains stopped.")
+    const prior = managed.coordination
+    const ids = new Set(state.emergency_pause_ids ?? prior?.paused_ids ?? [])
+    if (resume) {
+      if (!state.coordination_stopped && !prior?.stopped)
+        return { ok: true, message: "Coordination is already enabled." }
+      state.coordination_stopped = false
+      for (const ch of Object.values(state.channels)) {
+        if (ids.has(ch.id) && ch.paused) setSessionPausedAsOperator(state, { channel: ch.name, paused: false })
+      }
+      state.emergency_pause_ids = []
+      managed.coordination = { stopped: false, emergency_paused_channels: [], paused_ids: [] }
+      orchestration.save(managed)
+      store.save(state)
+      return {
+        ok: true,
+        message:
+          "Coordination resumed. Manually paused channels remain paused. Restart stopped managed agents explicitly.",
+      }
+    }
+    state.coordination_stopped = true
+    const channels = Object.values(state.channels)
+    for (const ch of channels) {
+      if (ch.paused) continue
+      ids.add(ch.id)
+      setSessionPausedAsOperator(state, { channel: ch.name, paused: true })
+    }
+    const paused = channels.filter((ch) => ids.has(ch.id))
+    state.emergency_pause_ids = paused.map((ch) => ch.id)
+    store.save(state)
+    if (managed.recovery_required) return fail("Channel delivery stopped. Restore orchestration state before resuming.")
+    managed.coordination = {
+      stopped: true,
+      emergency_paused_channels: paused.map((ch) => ch.name),
+      paused_ids: state.emergency_pause_ids,
+    }
+    orchestration.save(managed)
+    return { ok: true, message: "Coordination stopped." }
+  })
+}

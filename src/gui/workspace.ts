@@ -61,6 +61,10 @@ export function saveWorkspacePreferences(preferences: WorkspacePreferences): voi
 }
 
 export function isExistingDirectory(value: string): boolean {
+  // Reject network shares and device paths before stat or realpath. Do not
+  // trigger remote authentication while inspecting an untrusted recent list.
+  if (process.platform === "win32" && (!/^[A-Za-z]:[\\/]/.test(resolve(value)) || /^[\\/]{2}/.test(value.trim())))
+    return false
   try {
     return existsSync(resolve(value)) && statSync(resolve(value)).isDirectory()
   } catch {
@@ -76,7 +80,8 @@ export function normalizeProjectPath(value: string): string | null {
   try {
     // Resolve junctions/symlinks before applying the install-directory
     // boundary, so a friendly alias cannot point the GUI back into the app.
-    return realpathSync(project)
+    const actual = realpathSync(project)
+    return isExistingDirectory(actual) ? actual : null
   } catch {
     return null
   }

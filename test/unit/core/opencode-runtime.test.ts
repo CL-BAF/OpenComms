@@ -150,12 +150,14 @@ test("managed OpenCode session creation and delivery carry the exact selected wo
     const url = new URL(req.url!, "http://fixture.invalid")
     directories.push(url.searchParams.get("directory"))
     res.setHeader("Content-Type", "application/json")
-    if (url.pathname === "/session" && req.method === "POST") return void res.end('{"id":"isolated"}')
+    if (url.pathname === "/session" && req.method === "POST")
+      return void res.end(JSON.stringify({ id: "isolated", directory: url.searchParams.get("directory") }))
     if (url.pathname === "/session/isolated/prompt_async") {
       res.statusCode = 204
       return void res.end()
     }
-    if (url.pathname === "/session/isolated") return void res.end('{"id":"isolated"}')
+    if (url.pathname === "/session/isolated")
+      return void res.end(JSON.stringify({ id: "isolated", directory: url.searchParams.get("directory") }))
     res.statusCode = 404
     res.end("{}")
   })

@@ -254,6 +254,8 @@ export interface State {
   schema_version: number
   project_binding?: string
   coordination_stopped?: boolean
+  /** Channel IDs paused by the stop. Names can be reused while stopped. */
+  emergency_pause_ids?: string[]
   /** Written with the imported state, even if the separate migration marker was interrupted. */
   migrated_from_v1?: true
   /** Read-only diagnostic view returned when a document cannot safely be loaded. */

@@ -34,6 +34,7 @@ async function withManaged(fn: (fixture: ManagedFixture) => Promise<void>): Prom
     joinChannel(state, {
       channel: "work",
       session_id: "managed-endpoint",
+      host_session_id: "managed-endpoint",
       project_id: "gui-local-project",
       worktree: dir,
       role: "Worker",
@@ -171,7 +172,7 @@ test("managed delivery: uncertain host acceptance stays visible and is not repla
     )
     const controller = createManagedDelivery({ store, orchestrator, runtime: () => runtime, changed: () => {} })
     await controller.tick()
-    assert.equal(store.load().messages[messageId]!.delivery_status, "in_flight")
+    assert.equal(store.load().messages[messageId]!.delivery_status, "uncertain")
     assert.match(store.load().errors.at(-1)!.message, /uncertain.*inspect host messages/i)
     await controller.tick()
     assert.equal(deliveries, 1)
@@ -186,7 +187,7 @@ test("managed delivery: uncertain host acceptance stays visible and is not repla
     })
     await restarted.tick()
     assert.equal(deliveries, 1, "restart cannot assume an uncertain host side effect did not occur")
-    assert.equal(freshStore.load().messages[messageId]!.delivery_status, "in_flight")
+    assert.equal(freshStore.load().messages[messageId]!.delivery_status, "uncertain")
     restarted.close()
   })
 })
@@ -201,6 +202,134 @@ test("managed delivery: known host rejection requeues instead of reporting deliv
     await controller.tick()
     assert.equal(store.load().messages[messageId]!.delivery_status, "pending")
     assert.deepEqual(store.load().queues["managed-endpoint"], [messageId])
+    await controller.tick()
+    assert.equal(
+      store.load().messages[messageId]!.attempts,
+      1,
+      "retries respect backoff instead of exhausting the budget immediately",
+    )
+    controller.close()
+  })
+})
+
+test("managed delivery: a thrown prompt persists uncertainty and blocks subsequent work on the same member", async () => {
+  await withManaged(async ({ store, orchestrator, messageId }) => {
+    let calls = 0
+    const runtime = runtimeWith(
+      async () => "idle",
+      async () => {
+        calls++
+        throw new Error("host acknowledgement lost")
+      },
+    )
+    const controller = createManagedDelivery({ store, orchestrator, runtime: () => runtime, changed() {} })
+    await controller.tick()
+    const state = store.load()
+    assert.equal(state.messages[messageId]!.delivery_status, "uncertain")
+    assert.ok(sendMessageAsOperator(state, { channel: "work", to: "managed-endpoint", content: "second task" }).ok)
+    store.save(state)
+    await controller.tick()
+    assert.equal(calls, 1)
+    assert.equal(store.load().queues["managed-endpoint"]?.length, 1)
+    controller.close()
+  })
+})
+
+test("managed delivery: status lookup cannot cross a durable emergency stop or a replacement generation", async () => {
+  for (const mode of ["stop", "restart", "operation"]) {
+    await withManaged(async ({ store, orchestrator, messageId }) => {
+      let deliveries = 0,
+        factories = 0
+      const runtime = runtimeWith(
+        async () => {
+          await orchestrator.update((state) => {
+            if (mode === "stop") state.coordination = { stopped: true, emergency_paused_channels: [] }
+            else if (mode === "restart") state.agents[0]!.restart_count++
+            else state.agents[0]!.lifecycle_operation = { id: "busy", kind: "stop", at: Date.now() }
+          })
+          return "idle"
+        },
+        async () => {
+          deliveries++
+          return "delivered"
+        },
+      )
+      const deps = {
+        store,
+        orchestrator,
+        runtime: () => {
+          factories++
+          return runtime
+        },
+        changed() {},
+      }
+      const controller = createManagedDelivery(deps)
+      await controller.tick()
+      controller.close()
+      if (mode !== "restart") {
+        const restarted = createManagedDelivery(deps)
+        await restarted.tick()
+        restarted.close()
+      }
+      assert.equal(factories, 1)
+      assert.equal(deliveries, 0)
+      assert.equal(store.load().messages[messageId]!.delivery_status, "pending")
+    })
+  }
+})
+
+test("managed delivery: native identity and member ID are independent and both must match", async () => {
+  await withManaged(async ({ store, orchestrator, messageId }) => {
+    await orchestrator.update((s) => {
+      s.agents[0]!.member_id = "managed-endpoint"
+      s.agents[0]!.host_session_id = "native-thread"
+    })
+    let deliveries = 0
+    const runtime = runtimeWith(
+      async () => "idle",
+      async () => {
+        deliveries++
+        return "delivered"
+      },
+    )
+    const controller = createManagedDelivery({ store, orchestrator, runtime: () => runtime, changed() {} })
+    await controller.tick()
+    assert.equal(deliveries, 0, "stale native identity must not receive new work")
+    const engine = store.load()
+    engine.channels.work!.members[0]!.host_session_id = "native-thread"
+    store.save(engine)
+    await controller.tick()
+    assert.equal(deliveries, 1)
+    assert.equal(store.load().messages[messageId]!.delivery_status, "delivered")
+    controller.close()
+  })
+})
+
+test("managed delivery: passive ACP polling does not start disconnected hosts or spin on failed resume", async () => {
+  await withManaged(async ({ store, orchestrator }) => {
+    await orchestrator.update((s) => {
+      s.agents[0]!.host = "acp"
+      s.agents[0]!.runtime = "acp"
+    })
+    let resumes = 0
+    const runtime: AgentRuntime = {
+      ...runtimeWith(
+        async () => "idle",
+        async () => "uncertain",
+      ),
+      host: "acp",
+      runtime: "acp",
+      async resume(_agent, options) {
+        assert.equal(options?.allowReconnect, false)
+        resumes++
+        return { ok: false, message: "Explicitly reconnect this managed session." }
+      },
+    }
+    const controller = createManagedDelivery({ store, orchestrator, runtime: () => runtime, changed() {} })
+    await controller.tick()
+    await controller.tick()
+    assert.equal(resumes, 1)
+    assert.equal(orchestrator.load().agents[0]!.status, "stale")
     controller.close()
   })
 })
@@ -317,6 +446,7 @@ test("managed delivery persists rejected queued envelopes even when no batch is 
 test("managed delivery publishes changed status and persists redacted actionable connection details", async () => {
   await withManaged(async ({ orchestrator, store, agent }) => {
     let changed = 0
+    let now = Date.now()
     const runtime = runtimeWith(
       async () => "idle",
       async () => "delivered",
@@ -332,6 +462,7 @@ test("managed delivery publishes changed status and persists redacted actionable
       changed: () => {
         changed++
       },
+      now: () => now,
       redact: (detail) => detail.replace(/secret-value/g, "[REDACTED]").replace(/Bearer abc123/g, "Bearer [REDACTED]"),
     })
     await controller.tick()
@@ -346,6 +477,9 @@ test("managed delivery publishes changed status and persists redacted actionable
       async () => "running",
       async () => "delivered",
     ).resume
+    await controller.tick()
+    assert.equal(orchestrator.load().agents[0]!.status, "stale", "the offline endpoint is still in backoff")
+    now += 1000
     await controller.tick()
     assert.equal(orchestrator.load().agents[0]!.status_detail, null)
     assert.equal(changed, 2)

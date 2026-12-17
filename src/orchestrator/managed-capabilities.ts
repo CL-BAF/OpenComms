@@ -11,6 +11,15 @@ export function managedCapabilities(host: string): Record<string, "supported" | 
     cost: "unsupported",
   } as const
   if (host === "opencode") return { ...common, model_selection: "supported", resume: "supported" }
+  if (host === "codex")
+    return {
+      ...common,
+      model_selection: "supported",
+      resume: "supported",
+      usage: "supported",
+      structured_events: "supported",
+      managed_threads: "supported",
+    }
   if (host === "acp") return { ...common, model_selection: "unsupported", resume: "unknown" }
   return {}
 }

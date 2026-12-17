@@ -1,30 +1,25 @@
 /** Loopback API with Host and same-origin write guards. Provider secrets stay in memory. */
 
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http"
-import { watchFile, unwatchFile, appendFileSync, mkdirSync, existsSync, type StatWatcher } from "node:fs"
+import { workspaceChanges } from "../orchestrator/changes.js"
+import { watchFile, unwatchFile, existsSync, type Stats, type StatWatcher } from "node:fs"
 import { execFile } from "node:child_process"
 import { randomUUID } from "node:crypto"
 import { join, resolve } from "node:path"
 import {
   normalizeChannelName,
-  createSessionAsOperator,
-  buildSessionArchive,
-  commitSessionSave,
-  deleteSession,
-  removeMemberAsOperator,
-  resumeSession,
   effectiveEndpointCapabilities,
-  setSessionPausedAsOperator,
   sendMessageAsOperator,
   joinChannel,
 } from "../core/engine.js"
-import { ArchiveStore, buildArchiveContext, type SessionArchive } from "../core/archive.js"
+import { ArchiveStore, buildArchiveContext } from "../core/archive.js"
 import { StateStore, emptyState } from "../core/store.js"
 import type { State } from "../core/types.js"
 import { GUI_HTML } from "./ui.js"
 import { joinCommandFor } from "../cli/join-command.js"
 import {
   initialWorkspaceProject,
+  normalizeProjectPath,
   isExistingDirectory,
   isInsideInstallDirectory,
   rememberWorkspaceProject,
@@ -36,28 +31,36 @@ import { VERSION } from "../version.js"
 import { OrchestratorStore } from "../orchestrator/state.js"
 import { createOrchestratorFeed } from "../orchestrator/events.js"
 import { OrchestratorApi, permissionCapability } from "../orchestrator/api.js"
-import { ensureServe, createOpencodeRuntime } from "../orchestrator/runtimes/opencode.js"
-import { ACTION_ROUTES, knownFailureState, redactDiagnostic, type ActionCapability } from "./contracts.js"
+import { ensureServe } from "../orchestrator/runtimes/opencode.js"
+import {
+  ACTION_ROUTES,
+  resolveAction,
+  knownFailureState,
+  redactDiagnostic,
+  type ActionCapability,
+} from "./contracts.js"
 import { createManagedDelivery } from "../orchestrator/managed-delivery.js"
 import type { ApiResult } from "../orchestrator/api.js"
-import type { BridgeCoreDeps } from "../orchestrator/bridge.js"
-
-type ProjectBridgeDeps = Omit<BridgeCoreDeps, "guiReads" | "guiWrites"> & {
-  guiReads: Omit<BridgeCoreDeps["guiReads"], "sessions" | "sessionMembers">
-  guiWrites: Omit<BridgeCoreDeps["guiWrites"], "sessionCreate">
-}
+import { dispatchBridgeCommand, type BridgeCoreDeps } from "../orchestrator/bridge.js"
+import { channelOperations, setCoordination } from "../orchestrator/channels.js"
+import { diagnosticExport, logDiagnostic } from "../core/diagnostics.js"
+import { consoleProof, newConsoleKey, validateClient, requestObject } from "./access.js"
+import { managedAgentIssue } from "../orchestrator/runtime.js"
 
 const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "::1"])
 
 function browseForDirectory(): Promise<string | null> {
   if (process.platform !== "win32") return Promise.resolve(null)
+  const root = process.env.SystemRoot
+  if (!root || !/^[A-Za-z]:[\\/]/.test(root)) return Promise.resolve(null)
+  const system = join(root, "System32")
   const script =
-    "Add-Type -AssemblyName System.Windows.Forms; [System.Windows.Forms.Application]::EnableVisualStyles(); $d=New-Object System.Windows.Forms.FolderBrowserDialog; $d.Description='Choose an OpenComms project folder'; if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { [Console]::Write($d.SelectedPath) }"
+    "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; Add-Type -AssemblyName System.Windows.Forms; [System.Windows.Forms.Application]::EnableVisualStyles(); $d=New-Object System.Windows.Forms.FolderBrowserDialog; $d.Description='Choose an OpenComms project folder'; if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { [Console]::Write($d.SelectedPath) }"
   return new Promise((resolveBrowse) => {
     execFile(
-      "powershell.exe",
-      ["-NoProfile", "-STA", "-ExecutionPolicy", "Bypass", "-Command", script],
-      { windowsHide: true, timeout: 120_000 },
+      join(system, "WindowsPowerShell", "v1.0", "powershell.exe"),
+      ["-NoProfile", "-NonInteractive", "-STA", "-Command", script],
+      { cwd: system, windowsHide: true, timeout: 120_000 },
       (error, stdout) => resolveBrowse(error ? null : stdout.trim() || null),
     )
   })
@@ -70,6 +73,8 @@ export function memberState(member: { stale: boolean }, queueLength: number): "Q
 }
 
 export interface GuiDeps {
+  /** The native shell and terminal use direct named calls without a loopback listener. */
+  listen?: boolean
   projectDir?: string
   /** Sidecar bootstrap storage; never exposed as the selected project. */
   bridgeStorageDir?: string
@@ -79,6 +84,10 @@ export interface GuiDeps {
 
 export interface GuiServerHandle {
   server: Server
+  /** Private loopback bearer capability. Never include in a URL query or logs. */
+  token: string
+  /** One-use launch ticket. The browser exchanges this fragment for a key. */
+  issueTicket(): string
   port: number
   close(): Promise<void>
   /** Current project dependencies shared by HTTP and the stdio bridge. */
@@ -92,7 +101,7 @@ export function startGuiServer(deps: GuiDeps): Promise<GuiServerHandle> {
     )
   }
   let projectDir = initialWorkspaceProject(deps.projectDir)
-  let storageProjectDir = projectDir ?? (deps.bridgeStorageDir ? resolve(deps.bridgeStorageDir) : null)
+  const storageProjectDir = projectDir ?? (deps.bridgeStorageDir ? resolve(deps.bridgeStorageDir) : null)
   let store = storageProjectDir ? new StateStore(storageProjectDir) : null
   let archives = storageProjectDir ? new ArchiveStore(storageProjectDir) : null
   let orchestratorStore: OrchestratorStore | null = null
@@ -115,14 +124,11 @@ export function startGuiServer(deps: GuiDeps): Promise<GuiServerHandle> {
   const instanceId = randomUUID()
   let activeMutations = 0
   let deliveryController: ReturnType<typeof createManagedDelivery> | null = null
-  let coordinationStopped = false
-  let emergencyPaused = new Set<string>()
-  const savedCoordination = orchestratorStore?.load().coordination
-  if (savedCoordination) {
-    coordinationStopped = savedCoordination.stopped
-    emergencyPaused = new Set(savedCoordination.emergency_paused_channels)
-  }
-  const coordinationByProject = new Map<string, { stopped: boolean; paused: Set<string> }>()
+  const isStopped = () => Boolean(orchestratorStore?.load().coordination?.stopped || store?.load().coordination_stopped)
+  let epoch = randomUUID()
+  let switched = false
+  const token = deps.listen === false ? "" : newConsoleKey()
+  let launchTicket: { value: string; until: number } | undefined
   let serveStartup: Promise<{ ok: boolean; message: string }> | null = null
   let closing = false
   const resolvedServePassword = (): string =>
@@ -142,7 +148,7 @@ export function startGuiServer(deps: GuiDeps): Promise<GuiServerHandle> {
         existingPort: servePort || undefined,
       })
       if (!result.ok) return { ok: false, message: result.detail }
-      if (closing) {
+      if (closing || projectDir !== startupProject || isStopped()) {
         result.child?.kill("SIGTERM")
         return { ok: false, message: "The coordinator closed during startup." }
       }
@@ -174,216 +180,58 @@ export function startGuiServer(deps: GuiDeps): Promise<GuiServerHandle> {
       serveStartup = null
     }
   }
-  let feed: ReturnType<typeof createOrchestratorFeed> | null = null
-  if (orchestratorStore) {
-    const initialOrchestratorStore = orchestratorStore
-    feed = createOrchestratorFeed((fn) =>
-      initialOrchestratorStore.withLock(() => {
-        const oState = initialOrchestratorStore.load()
-        const seq = fn(oState)
-        initialOrchestratorStore.save(oState)
+  const load = (): State => store?.load() ?? emptyState()
+
+  // Capture immutable project dependencies. Never let an old completion use
+  // the new workspace's stores, feed or runtime after a project switch.
+  function projectApi(local: StateStore, orch: OrchestratorStore): OrchestratorApi {
+    const feed = createOrchestratorFeed((fn) =>
+      orch.withLock(() => {
+        const state = orch.load()
+        const seq = fn(state)
+        orch.save(state)
+        if (store === local) onStatChange()
         return seq
       }),
     )
-  }
-  let orchestratorApi: OrchestratorApi | null = null
-  let bridgeDepsProvider: (() => ProjectBridgeDeps | null) | null = null
-  const handlePortRef = (): number => {
-    try {
-      return (server?.address() as { port: number } | null)?.port ?? 4919
-    } catch {
-      return 4919
-    }
-  }
-  if (storageProjectDir && orchestratorStore && feed && store) {
-    const initialStorageProjectDir = storageProjectDir
-    const apiOrchestratorStore = orchestratorStore
-    const apiStore = store
-    const apiFeed = feed
-    const orchestratorServePassword = (): string => resolvedServePassword()
-    orchestratorApi = new OrchestratorApi({
-      projectDir: initialStorageProjectDir,
-      servePassword: orchestratorServePassword,
-      serveModel: () => process.env["OPENCOMMS_ORCH_SERVE_MODEL"],
+    return new OrchestratorApi({
+      projectDir: local.projectDir,
+      servePassword: resolvedServePassword,
+      serveModel,
       servePort: () => servePort,
-      withLock: (fn) => apiStore.withLock(fn),
-      loadOrchestrator: () => apiOrchestratorStore.load(),
-      saveOrchestrator: (s) => apiOrchestratorStore.save(s),
-      feed: apiFeed,
+      ensureOpenCode: async () =>
+        store !== local || closing || isStopped()
+          ? { ok: false, message: "Confirm the active project and resume coordination before starting OpenCode." }
+          : ensureServeRunning(),
+      withLock: (fn) => local.withLock(fn),
+      loadOrchestrator: () => orch.load(),
+      saveOrchestrator: (s) => orch.save(s),
+      feed,
       projectId: () => null,
-      loadChannelEngineState: () => apiStore.load(),
-      engineSend: (state, input) =>
-        sendMessageAsOperator(state as never, {
+      loadChannelEngineState: () => local.load(),
+      engineSend: (s, input) =>
+        sendMessageAsOperator(s as State, {
           channel: input.channel,
           content: input.content,
           type: input.message_type,
           to: input.to,
         }),
-      saveChannelEngineState: (state) => apiStore.save(state as never),
+      saveChannelEngineState: (s) => local.save(s as State),
     })
-    const currentOrchestratorApi = orchestratorApi
-    if (currentOrchestratorApi) {
-      bridgeDepsProvider = (): ProjectBridgeDeps => ({
-        api: currentOrchestratorApi,
-        guiReads: {
-          workspaceState: () => ({ ok: true, message: "ok", data: workspaceSummary(projectDir) }),
-          integrationsList: () => ({ ok: true, message: "ok", data: integrationsListSync(projectDir) }),
-          diagnostics: () => {
-            const st = load()
-            return {
-              ok: true,
-              message: "ok",
-              data: {
-                version: VERSION,
-                project: projectDir,
-                state_exists: Boolean(store?.file && existsSync(store.file)),
-                state_schema: st.schema_version,
-                backend: "healthy",
-                port: handlePortRef(),
-                errors: st.errors.slice(-20).map((e) => ({ at: e.at, message: e.message })),
-              },
-            }
-          },
-        },
-        guiWrites: {
-          sessionSave: async (body) => {
-            const st = load()
-            const built = buildSessionArchive(st, {
-              channel: String(body["name"] ?? ""),
-              session_id: null,
-              summary: typeof body["summary"] === "string" ? body["summary"] : null,
-            })
-            if (!built.ok) return built
-            const inputs = (built.data as { archive_inputs: Record<string, unknown> }).archive_inputs
-            const archive = (archives ?? null)?.fromChannel(
-              inputs as never,
-              inputs["messages"] as never,
-              null,
-              null,
-              (inputs["summary"] as string | null) ?? null,
-            )
-            if (!archive) return { ok: false, message: "archive store unavailable" }
-            ;(archives ?? null)?.save(archive)
-            commitSessionSave(st, archive.channel_id)
-            apiStore.save(st)
-            return { ok: true, message: `Session "${archive.name}" SAVED.` }
-          },
-          sessionResume: async (body) => {
-            const st = load()
-            const archive =
-              (archives ?? null)?.findByName(String(body["name"] ?? "")) ??
-              (archives ?? null)?.get(String(body["name"] ?? ""))
-            if (!archive) return { ok: false, message: `No archived session matches "${String(body["name"] ?? "")}".` }
-            const resumed = resumeSession(st, {
-              archive,
-              new_name: typeof body["new_name"] === "string" ? body["new_name"] : null,
-              project_id: "gui-local-project",
-              worktree: projectDir ?? "",
-            })
-            if (resumed.ok) apiStore.save(st)
-            return resumed
-          },
-          sessionDelete: async (body) => {
-            const st = load()
-            const decided = deleteSession(st, {
-              channel: String(body["name"] ?? ""),
-              session_id: null,
-              confirm: true,
-              operator: true,
-            })
-            if (!decided.ok) return decided
-            const { channel_id: channelId } = decided.data as { phase: string; channel_id: string }
-            if (
-              decided.data &&
-              typeof decided.data === "object" &&
-              "phase" in (decided.data as Record<string, unknown>) &&
-              (decided.data as { phase: string }).phase === "live"
-            ) {
-              const doomed = new Set(
-                Object.values(st.messages)
-                  .filter((m) => m.channel_id === channelId)
-                  .map((m) => m.message_id),
-              )
-              for (const id of doomed) {
-                delete st.messages[id]
-                delete st.delivered_to[id]
-              }
-              for (const key of Object.keys(st.queues)) {
-                const ids: string[] = st.queues[key] ?? []
-                const filtered = ids.filter((id) => !doomed.has(id))
-                if (filtered.length !== ids.length) st.queues[key] = filtered
-              }
-              for (const key of Object.keys(st.channels)) {
-                const ch = st.channels[key]
-                if (ch && ch.id === channelId) delete st.channels[key]
-              }
-              apiStore.save(st)
-            } else {
-              const archiveId = channelId.startsWith("chn_")
-                ? channelId
-                : ((archives ?? null)?.findByName(channelId)?.channel_id ?? null)
-              const removed = archiveId ? (archives ?? null)?.delete(archiveId) : false
-              return {
-                ok: removed ?? false,
-                message: removed ? "Archived session DELETED." : `No archive found for ${channelId}.`,
-              }
-            }
-            return { ok: true, message: `Session ${channelId} DELETED.` }
-          },
-          setSessionPaused: async (body, paused) => {
-            const st = load()
-            const changed = setSessionPausedAsOperator(st, { channel: String(body["name"] ?? ""), paused })
-            if (changed.ok) apiStore.save(st)
-            return changed
-          },
-          memberRemove: async (body) => {
-            const st = load()
-            const removed = removeMemberAsOperator(st, {
-              channel: String(body["name"] ?? ""),
-              target_session_id: typeof body["target_session_id"] === "string" ? body["target_session_id"] : null,
-              target_role: typeof body["target_role"] === "string" ? body["target_role"] : null,
-            })
-            if (removed.ok) apiStore.save(st)
-            return removed
-          },
-          workspaceSelect: async (body) => {
-            const selected = selectProject(String(body["path"] ?? ""))
-            return { ok: true, message: `Project selected: ${selected}`, data: workspaceSummary(projectDir) }
-          },
-        },
-      })
-    }
   }
-  const load = (): State => store?.load() ?? emptyState()
-  const recordError = (message: string): void => {
-    message = redactDiagnostic(message, [servePassword(), resolvedServePassword(), serveAuthHeader ?? ""])
-    if (store) {
-      const activeStore = store
-      void activeStore
-        .withLock(() => {
-          const state = activeStore.load()
-          state.errors.push({ at: Date.now(), message })
-          if (state.errors.length > 200) state.errors = state.errors.slice(-200)
-          activeStore.save(state)
-        })
-        .catch(() => {})
-    } else {
-      try {
-        const file = join(workspaceConfigDir(), "logs", "gui.log")
-        mkdirSync(join(workspaceConfigDir(), "logs"), { recursive: true })
-        appendFileSync(file, `[${new Date().toISOString()}] ${message}\n`, "utf8")
-      } catch {
-        /* diagnostics logging is best effort */
-      }
-    }
+  let orchestratorApi = orchestratorStore && store ? projectApi(store, orchestratorStore) : null
+
+  const recordError = (_reason: string): void => {
+    if (projectDir) logDiagnostic(projectDir, { component: "gui", level: "error", code: "request_failed" })
   }
+
   const sseClients = new Set<ServerResponse>()
 
   const broadcast = (event: string, data: unknown): void => {
     const payload = `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`
     for (const res of sseClients) {
       try {
-        res.write(payload)
+        if (!res.write(payload)) res.destroy()
       } catch {
         sseClients.delete(res)
       }
@@ -400,12 +248,18 @@ export function startGuiServer(deps: GuiDeps): Promise<GuiServerHandle> {
     }, 200)
     refreshTimer.unref?.()
   }
+  const changed = (curr: Stats, prev: Stats) => {
+    if (curr.mtimeMs !== prev.mtimeMs || curr.size !== prev.size || curr.ino !== prev.ino) onStatChange()
+  }
+  let orchestrationFile: string | undefined
   const ensureStatWatcher = (): void => {
     if (statWatcher || !store) return
     statWatcherFile = store.file
-    statWatcher = watchFile(store.file, { interval: 750, persistent: false }, (curr, prev) => {
-      if (curr.mtimeMs !== prev.mtimeMs || curr.size !== prev.size) onStatChange()
-    })
+    statWatcher = watchFile(store.file, { interval: 750, persistent: false }, changed)
+    if (orchestratorStore) {
+      orchestrationFile = orchestratorStore.file
+      watchFile(orchestrationFile, { interval: 750, persistent: false }, changed)
+    }
   }
   ensureStatWatcher()
   // Other processes can change archives without touching state.json.
@@ -414,23 +268,23 @@ export function startGuiServer(deps: GuiDeps): Promise<GuiServerHandle> {
   const ensureArchivesWatcher = (): void => {
     if (statWatcherArchives || !archives) return
     statWatcherArchivesDir = archives.dir
-    statWatcherArchives = watchFile(archives.dir, { interval: 750, persistent: false }, (curr, prev) => {
-      if (curr.mtimeMs !== prev.mtimeMs || curr.size !== prev.size) onStatChange()
-    })
+    statWatcherArchives = watchFile(archives.dir, { interval: 750, persistent: false }, changed)
   }
   ensureArchivesWatcher()
 
   const stopWatchers = (): void => {
     if (statWatcherFile) {
       try {
-        unwatchFile(statWatcherFile)
+        unwatchFile(statWatcherFile, changed)
+        if (orchestrationFile) unwatchFile(orchestrationFile, changed)
+        orchestrationFile = undefined
       } catch {
         /* already gone */
       }
     }
     if (statWatcherArchivesDir) {
       try {
-        unwatchFile(statWatcherArchivesDir)
+        unwatchFile(statWatcherArchivesDir, changed)
       } catch {
         /* already gone */
       }
@@ -443,8 +297,9 @@ export function startGuiServer(deps: GuiDeps): Promise<GuiServerHandle> {
 
   const selectProject = (candidate: string): string => {
     if (!isExistingDirectory(candidate)) throw new Error("Project directory does not exist or is not a directory.")
-    const normalized = resolve(candidate)
-    if (activeMutations > 1)
+    const normalized = normalizeProjectPath(candidate)
+    if (!normalized) throw new Error("Choose a valid project directory.")
+    if (activeMutations > 1 || polling || serveStartup)
       throw new Error("A project operation is still pending. Wait for its outcome before switching projects.")
     if (serveChild && !serveChild.killed && serveChild.exitCode === null && normalized !== projectDir)
       throw new Error(
@@ -454,189 +309,35 @@ export function startGuiServer(deps: GuiDeps): Promise<GuiServerHandle> {
       normalized !== projectDir &&
       orchestratorStore
         ?.load()
-        .agents.some((a) => a.runtime === "acp" && ["running", "idle", "starting"].includes(a.status))
+        .agents.some((a) => ["acp", "codex"].includes(a.runtime) && ["running", "idle", "starting"].includes(a.status))
     )
       throw new Error(
-        "Stop the managed ACP agents before switching projects; their owned processes remain attached to this project's coordinator.",
+        "Stop managed ACP and Codex agents before switching projects. Their processes belong to this coordinator.",
       )
     if (isInsideInstallDirectory(normalized))
       throw new Error("Choose a coding project outside the OpenComms installation folder.")
     if (normalized === projectDir) return normalized
-    if (projectDir) coordinationByProject.set(projectDir, { stopped: coordinationStopped, paused: emergencyPaused })
-    const coordination = coordinationByProject.get(normalized)
-    coordinationStopped = coordination?.stopped ?? false
-    emergencyPaused = coordination?.paused ?? new Set<string>()
+    const nextStore = new StateStore(normalized)
+    const nextOrchestration = new OrchestratorStore(normalized, nextStore)
+    // Verify the next project's paths before releasing the active project.
+    nextStore.load()
+    nextOrchestration.load()
     rememberWorkspaceProject(normalized)
     deliveryController?.close()
     deliveryController = null
+    const previous = orchestratorApi
     stopWatchers()
     projectDir = normalized
-    storageProjectDir = normalized
-    store = new StateStore(normalized)
+    epoch = randomUUID()
+    switched = true
+    store = nextStore
     archives = new ArchiveStore(normalized)
-    orchestratorStore = new OrchestratorStore(normalized, store)
-    const persistedCoordination = orchestratorStore.load().coordination
-    if (persistedCoordination) {
-      coordinationStopped = persistedCoordination.stopped
-      emergencyPaused = new Set(persistedCoordination.emergency_paused_channels)
-    }
-    const activeOrchestratorStore = orchestratorStore
-    feed = createOrchestratorFeed((fn) =>
-      activeOrchestratorStore.withLock(() => {
-        const oState = activeOrchestratorStore.load()
-        const seq = fn(oState)
-        activeOrchestratorStore.save(oState)
-        return seq
-      }),
-    )
-    const activeStoreRef = store
-    const activeFeedRef = feed
-    const projectServePassword = (): string => resolvedServePassword()
-    orchestratorApi = new OrchestratorApi({
-      projectDir: normalized,
-      servePassword: projectServePassword,
-      serveModel: () => process.env["OPENCOMMS_ORCH_SERVE_MODEL"],
-      servePort: () => servePort,
-      withLock: (fn) => activeStoreRef.withLock(fn),
-      loadOrchestrator: () => activeOrchestratorStore.load(),
-      saveOrchestrator: (s) => activeOrchestratorStore.save(s),
-      feed: activeFeedRef,
-      projectId: () => null,
-      loadChannelEngineState: () => activeStoreRef.load(),
-      engineSend: (state, input) =>
-        sendMessageAsOperator(state as never, {
-          channel: input.channel,
-          content: input.content,
-          type: input.message_type,
-          to: input.to,
-        }),
-      saveChannelEngineState: (state) => activeStoreRef.save(state as never),
-    })
-    if (orchestratorApi) {
-      const apiRef = orchestratorApi
-      bridgeDepsProvider = (): ProjectBridgeDeps => ({
-        api: apiRef,
-        guiReads: {
-          workspaceState: () => ({ ok: true, message: "ok", data: workspaceSummary(projectDir) }),
-          integrationsList: () => ({ ok: true, message: "ok", data: integrationsListSync(projectDir) }),
-          diagnostics: () => {
-            const st = load()
-            return {
-              ok: true,
-              message: "ok",
-              data: {
-                version: VERSION,
-                project: projectDir,
-                state_exists: Boolean(store?.file && existsSync(store.file)),
-                state_schema: st.schema_version,
-                backend: "healthy",
-                port: handlePortRef(),
-                errors: st.errors.slice(-20).map((e) => ({ at: e.at, message: e.message })),
-              },
-            }
-          },
-        },
-        guiWrites: {
-          sessionSave: async (body) => {
-            const st = load()
-            const built = buildSessionArchive(st, {
-              channel: String(body["name"] ?? ""),
-              session_id: null,
-              summary: typeof body["summary"] === "string" ? body["summary"] : null,
-            })
-            if (!built.ok) return built
-            const inputs = (built.data as { archive_inputs: Record<string, unknown> }).archive_inputs
-            const archive = (archives ?? null)?.fromChannel(
-              inputs as never,
-              inputs["messages"] as never,
-              null,
-              null,
-              (inputs["summary"] as string | null) ?? null,
-            )
-            if (!archive) return { ok: false, message: "archive store unavailable" }
-            ;(archives ?? null)?.save(archive)
-            commitSessionSave(st, archive.channel_id)
-            activeStoreRef.save(st)
-            return { ok: true, message: `Session "${archive.name}" SAVED.` }
-          },
-          sessionResume: async (body) => {
-            const st = load()
-            const name = String(body["name"] ?? "")
-            const archive = (archives ?? null)?.findByName(name) ?? (archives ?? null)?.get(name)
-            if (!archive) return { ok: false, message: `No archived session matches "${name}".` }
-            const resumed = resumeSession(st, {
-              archive,
-              new_name: typeof body["new_name"] === "string" ? body["new_name"] : null,
-              project_id: "gui-local-project",
-              worktree: projectDir ?? "",
-            })
-            if (resumed.ok) activeStoreRef.save(st)
-            return resumed
-          },
-          sessionDelete: async (body) => {
-            const st = load()
-            const decided = deleteSession(st, {
-              channel: String(body["name"] ?? ""),
-              session_id: null,
-              confirm: true,
-              operator: true,
-            })
-            if (!decided.ok) return decided
-            const { channel_id: channelId, phase } = decided.data as { phase: string; channel_id: string }
-            if (phase === "live") {
-              const doomed = new Set(
-                Object.values(st.messages)
-                  .filter((m) => m.channel_id === channelId)
-                  .map((m) => m.message_id),
-              )
-              for (const id of doomed) {
-                delete st.messages[id]
-                delete st.delivered_to[id]
-              }
-              for (const key of Object.keys(st.queues)) {
-                const ids: string[] = st.queues[key] ?? []
-                const filtered = ids.filter((id) => !doomed.has(id))
-                if (filtered.length !== ids.length) st.queues[key] = filtered
-              }
-              for (const key of Object.keys(st.channels)) {
-                const ch = st.channels[key]
-                if (ch && ch.id === channelId) delete st.channels[key]
-              }
-              activeStoreRef.save(st)
-              return { ok: true, message: `Session ${channelId} DELETED.` }
-            }
-            const archiveId = channelId.startsWith("chn_")
-              ? channelId
-              : ((archives ?? null)?.findByName(channelId)?.channel_id ?? null)
-            const removed = archiveId ? (archives ?? null)?.delete(archiveId) : false
-            return {
-              ok: removed ?? false,
-              message: removed ? "Archived session DELETED." : `No archive found for ${channelId}.`,
-            }
-          },
-          setSessionPaused: async (body, paused) => {
-            const st = load()
-            const changed = setSessionPausedAsOperator(st, { channel: String(body["name"] ?? ""), paused })
-            if (changed.ok) activeStoreRef.save(st)
-            return changed
-          },
-          memberRemove: async (body) => {
-            const st = load()
-            const removed = removeMemberAsOperator(st, {
-              channel: String(body["name"] ?? ""),
-              target_session_id: typeof body["target_session_id"] === "string" ? body["target_session_id"] : null,
-              target_role: typeof body["target_role"] === "string" ? body["target_role"] : null,
-            })
-            if (removed.ok) activeStoreRef.save(st)
-            return removed
-          },
-          workspaceSelect: async (body) => {
-            const selected = selectProject(String(body["path"] ?? ""))
-            return { ok: true, message: `Project selected: ${selected}`, data: workspaceSummary(projectDir) }
-          },
-        },
-      })
-    }
+    orchestratorStore = nextOrchestration
+    servePort = 0
+    serveChild = null
+    serveAuthHeader = null
+    orchestratorApi = projectApi(nextStore, nextOrchestration)
+    void previous?.shutdownRuntimes().catch(() => recordError("Runtime shutdown failed."))
     ensureStatWatcher()
     ensureArchivesWatcher()
     onStatChange()
@@ -644,7 +345,12 @@ export function startGuiServer(deps: GuiDeps): Promise<GuiServerHandle> {
   }
 
   const json = (res: ServerResponse, code: number, payload: unknown): void => {
-    const secrets = [servePassword(), serveAuthHeader ?? "", orchestratorStore?.load().trust.owner_confirm_token ?? ""]
+    const secrets = [
+      token,
+      servePassword(),
+      serveAuthHeader ?? "",
+      orchestratorStore?.load().trust.owner_confirm_token ?? "",
+    ]
     if (serveAuthHeader?.startsWith("Basic "))
       secrets.push(Buffer.from(serveAuthHeader.slice(6), "base64").toString("utf8").split(":").slice(1).join(":"))
     let envelope = payload as Record<string, unknown>
@@ -676,6 +382,7 @@ export function startGuiServer(deps: GuiDeps): Promise<GuiServerHandle> {
       }
     }
     envelope = { ...envelope, request_id: res.getHeader("X-OpenComms-Request-Id") ?? randomUUID() }
+    res.setHeader("X-OpenComms-Project", epoch)
     res.writeHead(code, { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" })
     res.end(
       JSON.stringify(envelope, (_key, value: unknown) =>
@@ -686,57 +393,33 @@ export function startGuiServer(deps: GuiDeps): Promise<GuiServerHandle> {
 
   /** Host validation blocks DNS rebinding; browser writes require same-origin signals to prevent CSRF. */
   const MUTATING = new Set(["POST", "PUT", "DELETE", "PATCH"])
-  const guard = (req: IncomingMessage): string | null => {
-    const host = (req.headers["host"] ?? "").toLowerCase().trim()
-    // IPv6-safe: "[::1]:3000" ? "[::1]" (cut after ']'); plain "h:p" ? "h".
-    const bracketEnd = host.indexOf("]")
-    const hostName = bracketEnd >= 0 ? host.slice(0, bracketEnd + 1) : (host.split(":")[0] ?? "")
-    if (!(hostName === "127.0.0.1" || hostName === "localhost" || hostName === "[::1]")) {
-      return `Rejected Host "${host}" (opencomms gui accepts loopback only)`
-    }
-    if (MUTATING.has((req.method ?? "GET").toUpperCase())) {
-      const origin = req.headers["origin"]
-      const referer = req.headers["referer"]
-      const fetchSite = req.headers["sec-fetch-site"]
-      const sameOrigin =
-        (typeof origin === "string" && origin.toLowerCase() === `http://${host}`) ||
-        (typeof referer === "string" && referer.toLowerCase().startsWith(`http://${host}/`))
-      const fetchOk = fetchSite === "same-origin" || fetchSite === "none"
-      const hasBrowserSignals = origin !== undefined || referer !== undefined || fetchSite !== undefined
-      if (hasBrowserSignals && !sameOrigin && (!fetchOk || origin !== undefined || referer !== undefined)) {
-        return "Rejected cross-site request (write operations require a same-origin loopback client)"
-      }
-    }
-    return null
-  }
-
-  const readBody = async (req: IncomingMessage): Promise<Record<string, unknown>> => {
-    let body = ""
-    for await (const chunk of req) {
-      body += String(chunk)
-      if (Buffer.byteLength(body) > 1_000_000)
-        throw Object.assign(new Error("Request body too large (maximum 1 MB)."), { status: 413 })
-    }
-    try {
-      const parsed = JSON.parse(body || "{}") as unknown
-      if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed))
-        throw new Error("Expected a JSON object.")
-      const result = parsed as Record<string, unknown>
-      if (typeof result["request_id"] !== "string" && typeof req.headers["x-opencomms-operation-id"] === "string")
-        result["request_id"] = req.headers["x-opencomms-operation-id"]
-      return result
-    } catch {
-      throw Object.assign(new Error("Invalid request JSON. Submit a JSON object."), { status: 400 })
-    }
-  }
-
   const sessionsPayload = () => {
     const state = load()
     const currentArchives = archives
+    const recent = new Map<string, number>(),
+      queued = new Map<string, Map<string, number>>()
+    for (const m of Object.values(state.messages)) {
+      recent.set(m.channel_id, Math.max(recent.get(m.channel_id) ?? 0, m.timestamp))
+    }
+    for (const [id, q] of Object.entries(state.queues)) {
+      const counts = new Map<string, number>()
+      for (const key of q) {
+        const channel = state.messages[key]?.channel_id
+        if (channel) counts.set(channel, (counts.get(channel) ?? 0) + 1)
+      }
+      queued.set(id, counts)
+    }
     const live = Object.values(state.channels)
       .filter((c) => c.lifecycle !== "deleted")
       .map((c) => ({
+        id: c.id,
+        channel_id: c.id,
         name: c.name,
+        worktree: c.worktree,
+        rate_limit: c.rate_limit,
+        max_hops: c.max_hops,
+        budgets: c.budgets,
+        delivered_total: c.delivered_total,
         lifecycle: c.lifecycle,
         parent_channel_id: c.parent_channel_id,
         description: c.description ?? "No description yet",
@@ -747,12 +430,15 @@ export function startGuiServer(deps: GuiDeps): Promise<GuiServerHandle> {
           role: m.role,
           host: m.host,
           delivery_mode: m.delivery_mode,
-          state: memberState(m, (state.queues[m.session_id] ?? []).length),
+          surface: m.surface,
+          stale: m.stale,
+          host_session_id: m.host_session_id,
+          operating_mode: m.surface === "api" ? "managed" : "linked",
+          endpoint_capabilities: effectiveEndpointCapabilities(m),
+          queued_messages: queued.get(m.session_id)?.get(c.id) ?? 0,
+          state: memberState(m, queued.get(m.session_id)?.get(c.id) ?? 0),
         })),
-        last_activity:
-          Object.values(state.messages)
-            .filter((m) => m.channel_id === c.id)
-            .reduce((latest, m) => Math.max(latest, m.timestamp), 0) || null,
+        last_activity: recent.get(c.id) ?? null,
       }))
     return {
       ok: true,
@@ -767,11 +453,13 @@ export function startGuiServer(deps: GuiDeps): Promise<GuiServerHandle> {
 
   const findLive = (name: string) => {
     const key = normalizeChannelName(name)
-    return load().channels[key] ?? null
+    const state = load()
+    return Object.hasOwn(state.channels, key) ? state.channels[key] : null
   }
 
   const capabilityPayload = (): ApiResult => {
     const actions: Record<string, ActionCapability> = {}
+    const coordinationStopped = isStopped()
     for (const route of ACTION_ROUTES) {
       actions[route.command] =
         projectDir || ["workspace_state", "workspace_select", "diagnostics", "capabilities"].includes(route.command)
@@ -779,7 +467,15 @@ export function startGuiServer(deps: GuiDeps): Promise<GuiServerHandle> {
           : { state: "not_configured", reason: "No project selected.", recovery: "Choose an existing coding project." }
     }
     if (coordinationStopped) {
-      for (const command of ["agent_create", "task_assign", "task_reassign"])
+      for (const command of [
+        "agent_create",
+        "agent_restart",
+        "agent_link",
+        "message_send",
+        "task_assign",
+        "task_reassign",
+        "task_schedule",
+      ])
         actions[command] = {
           state: "temporarily_unavailable",
           reason: "Coordination delivery is stopped.",
@@ -835,9 +531,14 @@ export function startGuiServer(deps: GuiDeps): Promise<GuiServerHandle> {
         version: VERSION,
         contract_version: 1,
         instance_id: instanceId,
+        project_epoch: epoch,
         actions,
         agents: agentCapabilities,
-        managed_runtimes: ["opencode", ...(process.env["OPENCOMMS_ACP_COMMAND"] ? ["acp"] : [])],
+        managed_runtimes: [
+          "opencode",
+          ...(process.env["OPENCOMMS_ACP_COMMAND"] ? ["acp"] : []),
+          ...(process.env.OPENCOMMS_CODEX_APP_SERVER_BIN ? ["codex"] : []),
+        ],
         visibility: "Host model usage and cost remain unknown unless reported by the host.",
         coordination_stopped: coordinationStopped,
         folder_browse: process.platform === "win32" ? "supported" : "unsupported",
@@ -858,23 +559,27 @@ export function startGuiServer(deps: GuiDeps): Promise<GuiServerHandle> {
 
   const sessionDetailPayload = (name: string): ApiResult => {
     const state = load()
-    const live = state.channels[normalizeChannelName(name)]
+    const key = normalizeChannelName(name)
+    const live = Object.hasOwn(state.channels, key) ? state.channels[key] : undefined
+    const parent = live?.parent_channel_id ? archives?.get(live.parent_channel_id) : null
     if (live)
       return {
         ok: true,
         message: "ok",
         data: {
           ...live,
-          compact_context:
-            live.parent_channel_id && archives?.get(live.parent_channel_id)
-              ? buildArchiveContext(archives.get(live.parent_channel_id)!, live.name)
-              : undefined,
+          compact_context: parent ? buildArchiveContext(parent, live.name) : undefined,
           agents: live.members.map((member) => ({
             ...member,
             operating_mode: member.surface === "api" ? "managed" : "linked",
             endpoint_capabilities: effectiveEndpointCapabilities(member),
-            queued_messages: (state.queues[member.session_id] ?? []).length,
-            state: memberState(member, (state.queues[member.session_id] ?? []).length),
+            queued_messages: (state.queues[member.session_id] ?? []).filter(
+              (id) => state.messages[id]?.channel_id === live.id,
+            ).length,
+            state: memberState(
+              member,
+              (state.queues[member.session_id] ?? []).filter((id) => state.messages[id]?.channel_id === live.id).length,
+            ),
           })),
         },
       }
@@ -912,24 +617,65 @@ export function startGuiServer(deps: GuiDeps): Promise<GuiServerHandle> {
         managed = activeOrchestrator.load()
       const agent = managed.agents.find((a) => a.id === body["agent_id"])
       if (!agent?.host_session_id) return { ok: false, message: "Choose a managed agent with a verified host session." }
+      const issue = managedAgentIssue(managed, agent, activeStore.projectDir)
+      if (issue) return { ok: false, message: issue, code: "unsupported" }
       if (agent.node_id !== managed.local_node_id)
         return { ok: false, message: "Remote managed linking is unsupported on this coordinator." }
       const channelName = String(body["channel"] ?? "")
-      const channel = state.channels[normalizeChannelName(channelName)]
+      const normalized = normalizeChannelName(channelName)
+      const channel = Object.hasOwn(state.channels, normalized) ? state.channels[normalized] : undefined
       if (!channel) return { ok: false, message: "Create the OpenComms session before linking this managed agent." }
+      if (body.channel_id !== undefined && body.channel_id !== channel.id)
+        return { ok: false, message: "Channel identity changed. Refresh before linking." }
       if (agent.worktree !== channel.worktree)
         return {
           ok: false,
           message:
             "The agent and session must use the same worktree. Create a session scoped to this managed worktree before linking.",
         }
-      const existing = channel.members.find((m) => m.session_id === agent.host_session_id)
+      if (
+        state.coordination_stopped ||
+        managed.coordination?.stopped ||
+        agent.lifecycle_operation ||
+        !["idle", "running"].includes(agent.status)
+      )
+        return {
+          ok: false,
+          message: "Resume coordination and verify that the managed agent is running before linking.",
+        }
+      // Preserve exact links made before member IDs were separated from native IDs.
+      const legacy =
+        !agent.member_id &&
+        Object.values(state.channels).some(
+          (ch) =>
+            agent.channel_ids.includes(ch.name) &&
+            ch.worktree === agent.worktree &&
+            ch.members.some(
+              (m) =>
+                m.session_id === agent.host_session_id &&
+                m.host_session_id === agent.host_session_id &&
+                m.host === agent.host &&
+                m.surface === "api" &&
+                m.delivery_mode === "pull",
+            ),
+        )
+      const endpoint = agent.member_id ?? (legacy ? agent.host_session_id : `managed_${agent.id}`)
+      const existing = channel.members.find((m) => m.session_id === endpoint)
+      if (
+        existing &&
+        (existing.stale ||
+          existing.host !== agent.host ||
+          existing.surface !== "api" ||
+          existing.delivery_mode !== "pull" ||
+          existing.host_session_id !== agent.host_session_id)
+      )
+        return { ok: false, message: "Member identity conflict. Verify the existing link before proceeding." }
       if (!existing) {
         const result = joinChannel(state, {
           channel: channelName,
           role: agent.role,
           role_prompt: agent.role_prompt,
-          session_id: agent.host_session_id,
+          session_id: endpoint,
           project_id: channel.project_id,
           worktree: agent.worktree,
           host: agent.host,
@@ -939,15 +685,16 @@ export function startGuiServer(deps: GuiDeps): Promise<GuiServerHandle> {
           stale_policy: { mode: "none", window_ms: null },
         })
         if (!result.ok) return result
-        const member = channel.members.find((m) => m.session_id === agent.host_session_id)!
+        const member = channel.members.find((m) => m.session_id === endpoint)!
         member.endpoint_capabilities = {
           push: true,
           pull: false,
-          resume: true,
+          resume: agent.runtime !== "acp",
           queue_while_busy: false,
           interrupt: true,
         }
       }
+      if (!legacy) agent.member_id = endpoint
       if (!agent.channel_ids.includes(channel.name)) agent.channel_ids.push(channel.name)
       activeStore.save(state)
       activeOrchestrator.save(managed)
@@ -959,185 +706,152 @@ export function startGuiServer(deps: GuiDeps): Promise<GuiServerHandle> {
     })
   }
 
-  const createGuiSession = async (body: Record<string, unknown>): Promise<ApiResult> => {
-    if (!projectDir || !store) return { ok: false, message: "Select a project before creating a session." }
-    const activeStore = store,
-      activeProject = projectDir
-    const worktreeAgentId = body["worktree_agent_id"]
-    const agent = worktreeAgentId
-      ? orchestratorStore?.load().agents.find((item) => item.id === worktreeAgentId)
-      : undefined
-    if (
-      worktreeAgentId &&
-      (!agent || agent.node_id !== orchestratorStore?.load().local_node_id || !isExistingDirectory(agent.worktree))
-    )
-      return { ok: false, message: "Choose an existing local managed agent worktree." }
-    return activeStore.withLock(() => {
-      const state = activeStore.load()
-      const created = createSessionAsOperator(state, {
-        channel: String(body["name"] ?? ""),
-        project_id: "gui-local-project",
-        worktree: agent?.worktree ?? activeProject,
-        max_members: typeof body["max_members"] === "number" ? body["max_members"] : undefined,
-        rate_limit: typeof body["rate_limit"] === "number" ? body["rate_limit"] : undefined,
-        max_hops: typeof body["max_hops"] === "number" ? body["max_hops"] : undefined,
-        budgets: body["budgets"] as
-          { max_runtime_ms?: number | null; max_delivered_messages?: number | null } | undefined,
-      })
-      if (created.ok) {
-        activeStore.save(state)
-        broadcast("refresh", { reason: "session_created" })
-      }
-      return created
-    })
-  }
-
   const createManagedAgent = async (body: Record<string, unknown>): Promise<ApiResult> => {
-    if (!projectDir || !orchestratorApi || coordinationStopped)
+    if (!projectDir || !orchestratorApi || isStopped())
       return { ok: false, message: "Select a project and resume coordination before creating managed agents." }
-    // Validate essential inputs before starting a child; never start serve from malformed submissions.
-    if (
-      !body["name"] ||
-      !body["role"] ||
-      !body["role_prompt"] ||
-      (body["host"] !== "acp" && !body["model"] && !serveModel())
-    )
-      return { ok: false, message: "Name, role, role prompt and a provider/model pin are required." }
-    if (body["host"] && body["host"] !== "opencode" && body["host"] !== "acp")
-      return {
-        ok: false,
-        message: "Managed creation supports OpenCode and explicitly configured ACP; use Sessions to link other hosts.",
-      }
-    const api = orchestratorApi
-    if (body["host"] === "acp") return api.createAgent(body)
-    const ready = await ensureServeRunning()
-    if (!ready.ok) return { ok: false, message: ready.message }
-    return api.createAgent(body)
+    return orchestratorApi.createAgent(body)
   }
-
   const emergencyStop = async (body: Record<string, unknown>): Promise<ApiResult> => {
-    if (!store || !orchestratorStore) return { ok: false, message: "Select a project before changing coordination." }
-    const activeStore = store,
-      managedStore = orchestratorStore
-    if (body["resume"] === true) {
-      await activeStore.withLock(() => {
-        const state = activeStore.load()
-        for (const name of emergencyPaused)
-          if (state.channels[name]) setSessionPausedAsOperator(state, { channel: name, paused: false })
-        activeStore.save(state)
-        const managed = managedStore.load()
-        managed.coordination = { stopped: false, emergency_paused_channels: [] }
-        managedStore.save(managed)
-      })
-      emergencyPaused.clear()
-      coordinationStopped = false
-      return {
-        ok: true,
-        message: "Delivery resumed for sessions paused by this stop. Restart stopped managed agents explicitly.",
+    if (!store || !orchestratorStore || !orchestratorApi)
+      return { ok: false, message: "Select a project before changing coordination." }
+    if (
+      (body.resume !== undefined && typeof body.resume !== "boolean") ||
+      (body.interrupt_managed !== undefined && typeof body.interrupt_managed !== "boolean") ||
+      (body.resume && body.interrupt_managed)
+    )
+      return { ok: false, message: "Choose resume or stop with optional managed interruption." }
+    const api = orchestratorApi
+    const managed = orchestratorStore
+    const resume = body.resume === true
+    if (!resume) {
+      deliveryController?.close()
+      deliveryController = null
+    }
+    const result = await setCoordination(store, managed, resume)
+    broadcast("refresh", { reason: resume ? "coordination_resumed" : "coordination_stopped" })
+    if (!result.ok || resume) return result
+    const outcomes: Array<{ agent_id: string; ok: boolean; message: string }> = []
+    if (body.interrupt_managed === true) {
+      const state = managed.load()
+      for (const a of state.agents) {
+        if (a.node_id !== state.local_node_id || !a.host_session_id || a.status === "stopped") continue
+        const outcome = await api
+          .stopAgent({ agent_id: a.id, force: true })
+          .catch(() => ({ ok: false, message: "Interruption failed. Inspect the managed host." }))
+        outcomes.push({ agent_id: a.id, ok: outcome.ok, message: outcome.message })
       }
     }
-    coordinationStopped = true
-    deliveryController?.close()
-    deliveryController = null
-    await activeStore.withLock(() => {
-      const state = activeStore.load()
-      for (const channel of Object.values(state.channels))
-        if (!channel.paused) {
-          emergencyPaused.add(channel.name)
-          setSessionPausedAsOperator(state, { channel: channel.name, paused: true })
-        }
-      activeStore.save(state)
-      const managed = managedStore.load()
-      managed.coordination = { stopped: true, emergency_paused_channels: [...emergencyPaused] }
-      managedStore.save(managed)
-    })
-    const outcomes: Array<{ agent_id: string; ok: boolean; message: string }> = []
-    if (body["interrupt_managed"] === true)
-      for (const agent of managedStore.load().agents) {
-        if (agent.node_id !== managedStore.load().local_node_id || !agent.host_session_id || agent.status === "stopped")
-          continue
-        try {
-          const runtime = managedRuntime(agent)
-          const resumed = await runtime.resume(agent)
-          if (!resumed.ok) throw new Error(resumed.message)
-          await resumed.handle.stop()
-          await managedStore.withLock(() => {
-            const state = managedStore.load(),
-              fresh = state.agents.find((a) => a.id === agent.id)
-            if (fresh) fresh.status = "stopped"
-            managedStore.save(state)
-          })
-          outcomes.push({ agent_id: agent.id, ok: true, message: "Host interruption accepted." })
-        } catch (error) {
-          outcomes.push({
-            agent_id: agent.id,
-            ok: false,
-            message: redactDiagnostic((error as Error).message, [servePassword()]),
-          })
-        }
-      }
-    broadcast("refresh", { reason: "coordination_stopped" })
     return {
       ok: outcomes.every((o) => o.ok),
       message:
-        "OpenComms delivery paused. Linked host processes continue running." +
-        (outcomes.some((o) => !o.ok) ? " Some managed interruptions failed; inspect outcomes." : ""),
+        "Delivery stopped. Linked sessions stay open." +
+        (outcomes.some((o) => !o.ok) ? " Review managed interruption failures." : ""),
       data: { outcomes },
     }
   }
 
-  const managedRuntime = (agent: import("../orchestrator/state.js").AgentRecord) =>
-    orchestratorApi?.runtimeForAgent(agent) ??
-    createOpencodeRuntime({
-      projectDir: projectDir!,
-      port: servePort,
-      env: {
-        ...process.env,
-        OPENCOMMS_ORCH_SERVE_PASSWORD: resolvedServePassword(),
-        OPENCOMMS_ORCH_SERVE_MODEL: agent.model ?? "",
-      },
-    })
-  const managedTimer = setInterval(() => {
-    if (!store || !orchestratorStore || coordinationStopped || closing) return
-    if (servePort <= 0 && !orchestratorStore.load().agents.some((a) => a.runtime === "acp" && a.status !== "stopped"))
-      return
-    if (!deliveryController)
-      deliveryController = createManagedDelivery({
-        store,
-        orchestrator: orchestratorStore,
-        runtime: managedRuntime,
-        changed: () => broadcast("refresh", { reason: "managed_delivery" }),
-        redact: (detail) => redactDiagnostic(detail, [servePassword(), resolvedServePassword(), serveAuthHeader ?? ""]),
-      })
-    void deliveryController
-      .tick()
-      .catch((error) => recordError(redactDiagnostic((error as Error).message, [servePassword()])))
-  }, 1500)
+  let polling = false
+  const pollManaged = async () => {
+    if (!projectDir || !store || !orchestratorStore || !orchestratorApi || closing || polling) return
+    const active = orchestratorStore
+    const api = orchestratorApi
+    const snapshot = active.load()
+    if (snapshot.coordination?.stopped || snapshot.recovery_required) return
+    const schedule = snapshot.scheduler?.enabled && !snapshot.scheduler.paused
+    const poll = snapshot.agents.some(
+      (a) =>
+        a.host_session_id &&
+        !a.lifecycle_operation &&
+        ["idle", "stale", "running"].includes(a.status) &&
+        (a.runtime !== "opencode" || servePort > 0),
+    )
+    if (!poll && !schedule) return
+    if (store.load().coordination_stopped) return
+    polling = true
+    try {
+      if (poll) {
+        deliveryController ??= createManagedDelivery({
+          store,
+          orchestrator: active,
+          runtime: (agent) => api.runtimeForAgent(agent),
+          changed: () => broadcast("refresh", { reason: "managed_delivery" }),
+          redact: (detail) =>
+            redactDiagnostic(detail, [servePassword(), resolvedServePassword(), serveAuthHeader ?? "", token]),
+        })
+        await deliveryController.tick()
+      }
+      if (schedule && !closing && active === orchestratorStore) await api.scheduler.schedule()
+    } finally {
+      polling = false
+    }
+  }
+  const managedTimer = setInterval(() => void pollManaged().catch(() => recordError("Managed poll failed.")), 1500)
   managedTimer.unref()
 
-  const sharedBridgeDeps = (): BridgeCoreDeps | null => {
-    const base = bridgeDepsProvider?.()
-    if (!base) return null
-    const locked =
-      (fn: (body: Record<string, unknown>) => Promise<ApiResult>) => async (body: Record<string, unknown>) => {
-        if (!projectDir || !store) return { ok: false, message: "Select a project first." }
-        return store.withLock(() => fn(body))
-      }
+  const diagnostics = (): ApiResult => {
+    const state = load()
     return {
-      ...base,
+      ok: true,
+      message: "Local diagnostics.",
+      data: {
+        version: VERSION,
+        project: projectDir,
+        state_file: store?.file ?? null,
+        state_exists: !!store && existsSync(store.file),
+        state_schema: state.schema_version,
+        archive_directory: archives?.dir ?? null,
+        archive_exists: !!archives && existsSync(archives.dir),
+        backend:
+          state.recovery_required || orchestratorStore?.load().recovery_required
+            ? "recovery_required"
+            : projectDir
+              ? "healthy"
+              : "no_project",
+        port: deps.listen === false ? null : instance.port,
+        app_config: workspaceConfigDir(),
+        errors: projectDir ? diagnosticExport(projectDir, { limit: 20 }).errors : [],
+      },
+    }
+  }
+  const workspaceSelect = async (body: Record<string, unknown>): Promise<ApiResult> => {
+    try {
+      if (typeof body.path !== "string" || !body.path.trim())
+        return { ok: false, message: "Choose an existing project directory." }
+      const selected = selectProject(body.path)
+      return { ok: true, message: "Project selected.", data: { ...workspaceSummary(selected), project_epoch: epoch } }
+    } catch (error) {
+      return { ok: false, message: (error as Error).message }
+    }
+  }
+  const sharedBridgeDeps = (): BridgeCoreDeps | null => {
+    if (!orchestratorApi || !orchestratorStore || !archives || !store) return null
+    const api = orchestratorApi
+    const boundStore = store
+    const boundOrchestration = orchestratorStore
+    const channels = channelOperations(boundStore, archives, boundOrchestration)
+    return {
+      api,
+      channels,
+      projectEpoch: epoch,
+      workspaceChanges: () => workspaceChanges(boundStore.projectDir, boundOrchestration.load().tasks),
+      projectDir: projectDir ?? undefined,
+      projectSelected: !!projectDir,
+      getCoreDeps: sharedBridgeDeps,
       withMutation: async (fn) => {
-        activeMutations += 1
+        if (store !== boundStore || closing) throw new Error("Workspace changed. Reload before retrying.")
+        activeMutations++
         try {
           return await fn()
         } finally {
-          activeMutations -= 1
+          activeMutations--
         }
       },
       normalizeResult: (result) => {
         const secrets = [
+          token,
           servePassword(),
           serveAuthHeader ?? "",
-          orchestratorStore?.load().trust.owner_confirm_token ?? "",
+          boundOrchestration.load().trust.owner_confirm_token,
         ]
         if (serveAuthHeader?.startsWith("Basic "))
           secrets.push(Buffer.from(serveAuthHeader.slice(6), "base64").toString("utf8").split(":").slice(1).join(":"))
@@ -1166,7 +880,13 @@ export function startGuiServer(deps: GuiDeps): Promise<GuiServerHandle> {
         ) as ApiResult
       },
       guiReads: {
-        ...base.guiReads,
+        workspaceState: () => ({
+          ok: true,
+          message: "Workspace selection.",
+          data: { ...workspaceSummary(projectDir), project_epoch: epoch },
+        }),
+        integrationsList: () => ({ ok: true, message: "Integration state.", data: integrationsListSync(projectDir) }),
+        diagnostics,
         sessions: sessionsPayload,
         sessionMembers: sessionDetailPayload,
         sessionDetail: sessionDetailPayload,
@@ -1182,24 +902,16 @@ export function startGuiServer(deps: GuiDeps): Promise<GuiServerHandle> {
             : { ok: false, message: "Select a project first." },
       },
       guiWrites: {
-        ...base.guiWrites,
-        sessionCreate: createGuiSession,
-        sessionSave: locked(base.guiWrites.sessionSave),
-        sessionResume: locked(base.guiWrites.sessionResume),
-        sessionDelete: locked(base.guiWrites.sessionDelete),
-        memberRemove: locked(base.guiWrites.memberRemove),
-        setSessionPaused: (body, paused) => locked((b) => base.guiWrites.setSessionPaused(b, paused))(body),
+        ...channels,
+        workspaceSelect,
+        sessionCreate: async (body) => {
+          const result = await channels.sessionCreate(body)
+          if (result.ok) broadcast("refresh", { reason: "session_created" })
+          return result
+        },
         agentCreate: createManagedAgent,
         agentLink: linkManagedAgent,
         emergencyStop,
-        taskAssign: (body) =>
-          coordinationStopped
-            ? Promise.resolve({ ok: false, message: "Resume coordination before assigning tasks." })
-            : base.api.assignTask(body),
-        taskReassign: (taskId, body) =>
-          coordinationStopped
-            ? Promise.resolve({ ok: false, message: "Resume coordination before reassigning work." })
-            : base.api.reassignTask(taskId, body),
         integrationAction: async (body) => {
           if (!projectDir) return { ok: false, message: "Select a project first." }
           const report = await integrationAction(projectDir, String(body["id"] ?? ""), String(body["action"] ?? ""))
@@ -1214,576 +926,250 @@ export function startGuiServer(deps: GuiDeps): Promise<GuiServerHandle> {
     }
   }
 
-  const server: Server = createServer((req, res) => {
+  const server: Server = createServer({ requestTimeout: 15000, headersTimeout: 10000 }, (req, res) => {
+    const header = req.headers["x-opencomms-operation-id"]
     const requestId =
-      typeof req.headers["x-opencomms-operation-id"] === "string" &&
-      /^[A-Za-z0-9_-]{1,100}$/.test(req.headers["x-opencomms-operation-id"])
-        ? req.headers["x-opencomms-operation-id"]
+      typeof header === "string" && !header.includes(token) && /^[A-Za-z0-9_-]{1,100}$/.test(header)
+        ? header
         : randomUUID()
     res.setHeader("X-OpenComms-Request-Id", requestId)
-    const rejected = guard(req)
-    if (rejected) {
-      recordError(`GUI request rejected: ${rejected}`)
-      json(res, 403, { ok: false, message: rejected })
+    res.setHeader("X-Content-Type-Options", "nosniff")
+    res.setHeader("Referrer-Policy", "no-referrer")
+    res.setHeader("Cross-Origin-Resource-Policy", "same-origin")
+    res.setHeader("X-Frame-Options", "DENY")
+    res.setHeader("Cache-Control", "no-store")
+    const exchange = req.method === "POST" && req.url === "/api/unlock"
+    const secret = exchange ? (launchTicket && Date.now() < launchTicket.until ? launchTicket.value : "") : token
+    const rejected = validateClient(req, instance.port, secret)
+    if (rejected || closing) {
+      // Never consult the project or echo request input on a denied connection.
+      res.writeHead(rejected?.status ?? 503, { "Content-Type": "application/json" })
+      res.end(
+        JSON.stringify({
+          ok: false,
+          request_id: requestId,
+          message: rejected?.message ?? "Coordinator is shutting down.",
+        }),
+      )
       return
     }
-    if (MUTATING.has(req.method ?? "GET")) activeMutations += 1
-    void handle(req, res)
+    if (exchange) {
+      launchTicket = undefined
+      res.writeHead(200, { "Content-Type": "application/json" })
+      res.end(JSON.stringify({ key: token }))
+      return
+    }
+    const mutation = MUTATING.has(req.method ?? "GET")
+    const requestedEpoch = req.headers["x-opencomms-project"]
+    if (((mutation && switched) || requestedEpoch !== undefined) && requestedEpoch !== epoch) {
+      json(res, 409, {
+        ok: false,
+        code: "temporarily_unavailable",
+        message: "Project changed. Reload the workspace and inspect the intended target.",
+      })
+      return
+    }
+    if (mutation) activeMutations++
+    void handle(req, res, requestId)
       .catch((error) => {
-        const message = redactDiagnostic((error as Error).message, [servePassword()])
-        recordError(`GUI request ${requestId} failed: ${message}`)
-        if (!res.headersSent) json(res, (error as { status?: number }).status ?? 500, { ok: false, message })
+        const status = Number(error.status) === 413 ? 413 : Number(error.status) === 400 ? 400 : 500
+        const message = status === 500 ? "Operation failed. Inspect local project diagnostics." : error.message
+        recordError(message)
+        if (!res.headersSent && !res.destroyed) {
+          res.writeHead(status, { "Content-Type": "application/json" })
+          res.end(JSON.stringify({ ok: false, request_id: requestId, message }))
+        }
       })
       .finally(() => {
-        if (MUTATING.has(req.method ?? "GET")) activeMutations -= 1
+        if (mutation) activeMutations--
       })
   })
-
-  const handle = async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
-    const url = new URL(req.url ?? "/", `http://127.0.0.1:${deps.port}`)
+  server.maxConnections = 64
+  const handle = async (req: IncomingMessage, res: ServerResponse, requestId: string): Promise<void> => {
+    const url = new URL(req.url ?? "/", "http://127.0.0.1")
     const path = url.pathname.replace(/\/+$/, "") || "/"
     const method = req.method ?? "GET"
-
-    if (method === "GET" && path === "/api/capabilities") {
-      json(res, 200, capabilityPayload())
-      return
-    }
-    if (method === "POST" && path === "/api/emergency-stop") {
-      const result = await emergencyStop(await readBody(req))
-      json(res, result.ok ? 200 : 409, result)
-      return
-    }
-
     if (method === "GET" && path === "/") {
-      res.writeHead(200, { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" })
-      res.end(GUI_HTML)
+      const challenge = req.headers["x-opencomms-challenge"]
+      if (typeof challenge === "string" && /^[a-f0-9]{64}$/.test(challenge)) {
+        res.writeHead(204, { "X-OpenComms-Proof": consoleProof(token, challenge) })
+        res.end()
+        return
+      }
+      const nonce = randomUUID()
+      res.writeHead(200, {
+        "Content-Type": "text/html; charset=utf-8",
+        "Content-Security-Policy":
+          "default-src 'none'; frame-ancestors 'none'; base-uri 'none'; object-src 'none'; form-action 'none'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'nonce-" +
+          nonce +
+          "'; connect-src 'self'",
+      })
+      res.end(GUI_HTML.replaceAll("<script>", '<script nonce="' + nonce + '">'))
       return
     }
     if (method === "GET" && path === "/api/events") {
+      if (sseClients.size >= 16) {
+        json(res, 429, { ok: false, message: "Too many event streams." })
+        return
+      }
       res.writeHead(200, { "Content-Type": "text/event-stream", "Cache-Control": "no-store", Connection: "keep-alive" })
-      res.write(`event: hello\ndata: {}\n\n`)
+      res.write("event: hello\ndata: {}\n\n")
       sseClients.add(res)
       const ping = setInterval(() => {
-        for (const client of sseClients) {
-          try {
-            client.write(`: ping\n\n`)
-          } catch {
-            sseClients.delete(client)
-          }
-        }
-      }, 10_000)
+        if (!res.write(": ping\n\n")) res.destroy()
+      }, 15000)
       ping.unref?.()
-      req.on("close", () => {
+      res.on("close", () => {
         clearInterval(ping)
         sseClients.delete(res)
       })
       return
     }
-
-    const orchMatch = path.match(/^\/api\/orchestrator(\/.*)?$/)
-    if (orchMatch) {
-      const activeApi = orchestratorApi
-      const activeFeed = feed
-      if (!activeApi || !activeFeed || !orchestratorStore) {
-        json(res, 409, { ok: false, message: "Select a project before using orchestrator routes." })
-        return
-      }
-      const orchestratorDispatch = async (): Promise<void> => {
-        const sub = orchMatch[1] ?? "/"
-        if (method === "GET" && sub === "/nodes") {
-          json(res, 200, activeApi.listNodes())
-          return
-        }
-        const runtimesMatch = sub.match(/^\/nodes\/([^/]+)\/runtimes$/)
-        if (method === "GET" && runtimesMatch) {
-          const result = await activeApi.listRuntimes(decodeURIComponent(runtimesMatch[1] ?? ""))
-          json(res, result.ok ? 200 : 400, result)
-          return
-        }
-        if (method === "GET" && sub === "/agents") {
-          json(res, 200, activeApi.listAgents())
-          return
-        }
-        const agentDetail = sub.match(/^\/agents\/([^/]+)$/)
-        if (method === "GET" && agentDetail) {
-          json(res, 200, activeApi.getAgent(decodeURIComponent(agentDetail[1] ?? "")))
-          return
-        }
-        if (method === "POST" && sub === "/agents/create") {
-          const result = await createManagedAgent(await readBody(req))
-          if (result.ok) broadcast("refresh", { reason: "managed_agent_created" })
-          json(res, result.ok ? 200 : 400, result)
-          return
-        }
-        if (method === "POST" && sub === "/agents/link") {
-          const result = await linkManagedAgent(await readBody(req))
-          json(res, result.ok ? 200 : 400, result)
-          return
-        }
-        const taskDetailMatch = sub.match(/^\/tasks\/([^/]+)$/)
-        const taskTransitionMatch = sub.match(/^\/tasks\/([^/]+)\/transition$/)
-        if (method === "GET" && taskDetailMatch) {
-          const result = activeApi.getTask(decodeURIComponent(taskDetailMatch[1]!))
-          json(res, result.ok ? 200 : 404, result)
-          return
-        }
-        if (method === "POST" && taskTransitionMatch) {
-          const result = await activeApi.transitionTask(
-            decodeURIComponent(taskTransitionMatch[1]!),
-            await readBody(req),
-          )
-          if (result.ok) broadcast("refresh", { reason: "task_transition" })
-          json(res, result.ok ? 200 : 400, result)
-          return
-        }
-        if (method === "GET" && sub === "/context") {
-          json(res, 200, activeApi.listContext(url.searchParams.get("query") ?? ""))
-          return
-        }
-        if (method === "GET" && sub === "/context/handoff") {
-          json(res, 200, activeApi.contextHandoff())
-          return
-        }
-        if (method === "POST" && sub === "/context") {
-          const result = await activeApi.addContext(await readBody(req))
-          json(res, result.ok ? 200 : 400, result)
-          return
-        }
-        if (method === "POST" && sub === "/agents/stop") {
-          const body = await readBody(req)
-          const result = await activeApi.stopAgent(body)
-          if (result.ok) broadcast("refresh", { reason: "orchestrator_agent_stopped" })
-          json(res, result.ok ? 200 : 400, result)
-          return
-        }
-        if (method === "POST" && sub === "/agents/restart") {
-          const body = await readBody(req)
-          const result = await activeApi.restartAgent(body)
-          if (result.ok) broadcast("refresh", { reason: "orchestrator_agent_restarted" })
-          json(res, result.ok ? 200 : 400, result)
-          return
-        }
-        if (method === "GET" && sub === "/events") {
-          const since = Number(url.searchParams.get("since") ?? "0")
-          json(res, 200, activeApi.listEvents(Number.isFinite(since) ? since : 0))
-          return
-        }
-        if (method === "GET" && sub === "/trust") {
-          json(res, 200, activeApi.trustView())
-          return
-        }
-        if (method === "POST" && sub === "/audit") {
-          const body = await readBody(req)
-          const result = activeApi.auditLog(body)
-          json(res, result.ok ? 200 : result.message.startsWith("Owner approval") ? 403 : 400, result)
-          return
-        }
-        if (method === "GET" && sub === "/tasks") {
-          json(res, 200, activeApi.listTasks())
-          return
-        }
-        if (method === "GET" && sub === "/team-templates") {
-          json(res, 200, activeApi.listTeamTemplates())
-          return
-        }
-        if (method === "POST" && sub === "/team-templates") {
-          const result = await activeApi.saveTeamTemplate(await readBody(req))
-          json(res, result.ok ? 200 : 400, result)
-          return
-        }
-        const templateDelete = sub.match(/^\/team-templates\/([^/]+)$/)
-        if (method === "DELETE" && templateDelete) {
-          const result = await activeApi.deleteTeamTemplate(decodeURIComponent(templateDelete[1]!), await readBody(req))
-          json(res, result.ok ? 200 : 400, result)
-          return
-        }
-        const reassignMatch = sub.match(/^\/tasks\/([^/]+)\/reassign$/)
-        if (method === "POST" && reassignMatch) {
-          const result = coordinationStopped
-            ? { ok: false, message: "Resume coordination before reassigning work." }
-            : await activeApi.reassignTask(decodeURIComponent(reassignMatch[1]!), {
-                ...(await readBody(req)),
-                actor_id: "operator",
-              })
-          if (result.ok) broadcast("refresh", { reason: "task_reassigned" })
-          json(res, result.ok ? 200 : 400, result)
-          return
-        }
-        if (method === "POST" && sub === "/tasks/assign") {
-          const body = await readBody(req)
-          const result = coordinationStopped
-            ? { ok: false, message: "Resume coordination before assigning tasks." }
-            : await activeApi.assignTask(body)
-          if (result.ok) broadcast("refresh", { reason: "orchestrator_task_assigned" })
-          json(res, result.ok ? 200 : 400, result)
-          return
-        }
-        if (method === "POST" && (sub === "/nodes/approve" || sub === "/nodes/revoke")) {
-          const body = await readBody(req)
-          const result = await activeApi.approveOrRevoke(body, sub === "/nodes/approve" ? "approve" : "revoke")
-          json(res, result.ok ? 200 : result.message.startsWith("Owner approval") ? 403 : 400, result)
-          return
-        }
-        if (method === "POST" && sub === "/nodes/pairing-code") {
-          const body = await readBody(req)
-          const result = await activeApi.createPairingCode(body)
-          json(res, result.ok ? 200 : result.message.startsWith("Owner approval") ? 403 : 400, result)
-          return
-        }
-        if (method === "POST" && sub === "/nodes/claim-pairing") {
-          const body = await readBody(req)
-          const result = await activeApi.claimPairingCode(body)
-          json(res, result.ok ? 200 : 400, result)
-          return
-        }
-        const permListMatch = sub.match(/^\/agents\/([^/]+)\/permissions$/)
-        if (method === "GET" && permListMatch) {
-          const result = await activeApi.listPermissions(decodeURIComponent(permListMatch[1] ?? ""))
-          json(res, result.ok ? 200 : 400, result)
-          return
-        }
-        const permRespondMatch = sub.match(/^\/agents\/([^/]+)\/permissions\/([^/]+)$/)
-        if (method === "POST" && permRespondMatch) {
-          const body = await readBody(req)
-          const result = await activeApi.respondPermission(
-            decodeURIComponent(permRespondMatch[1] ?? ""),
-            decodeURIComponent(permRespondMatch[2] ?? ""),
-            body,
-          )
-          json(res, result.ok ? 200 : 400, result)
-          return
-        }
-        json(res, 404, { ok: false, message: `No orchestrator route for ${method} ${sub}` })
-      }
-      await orchestratorDispatch().catch((error) => {
-        recordError(`Orchestrator API failed: ${(error as Error).message}`)
-        if (!res.headersSent) json(res, 500, { ok: false, message: `Internal error: ${(error as Error).message}` })
-      })
+    if (method === "POST" && path === "/api/workspace/browse") {
+      const dir = await browseForDirectory()
+      const result = dir
+        ? await workspaceSelect({ path: dir })
+        : { ok: false, message: "No directory selected. Native browsing is available on Windows." }
+      json(res, result.ok ? 200 : 400, result)
       return
     }
-
-    if (path === "/api/workspace") {
-      if (method === "GET") {
-        json(res, 200, { ok: true, data: workspaceSummary(projectDir) })
-        return
-      }
-      if (method === "POST") {
-        const body = await readBody(req)
-        try {
-          const selected = selectProject(String(body["path"] ?? ""))
-          json(res, 200, { ok: true, message: `Project selected: ${selected}`, data: workspaceSummary(selected) })
-        } catch (error) {
-          json(res, 400, { ok: false, message: (error as Error).message })
-        }
-        return
-      }
-    }
-
-    if (path === "/api/workspace/browse" && method === "POST") {
-      const selected = await browseForDirectory()
-      if (!selected) {
-        json(res, 200, { ok: false, message: "No directory was selected (native browsing is available on Windows)." })
-        return
-      }
-      try {
-        const normalized = selectProject(selected)
-        json(res, 200, { ok: true, message: `Project selected: ${normalized}`, data: workspaceSummary(normalized) })
-      } catch (error) {
-        json(res, 400, { ok: false, message: (error as Error).message })
-      }
+    if (method === "GET" && path === "/api/workspace") {
+      json(res, 200, { ok: true, data: { ...workspaceSummary(projectDir), project_epoch: epoch } })
       return
     }
-
-    if (method === "GET" && path === "/api/integrations") {
-      if (!projectDir) {
-        json(res, 409, { ok: false, message: "Select a project before inspecting integrations." })
-        return
-      }
-      const selected = projectDir
-      const overview = await integrationsOverview(selected)
-      json(res, 200, { ok: true, data: overview })
+    if (method === "POST" && path === "/api/workspace") {
+      const result = await workspaceSelect(await requestObject(req, token))
+      json(res, result.ok ? 200 : 400, result)
       return
     }
-
-    const bootstrapMatch = path === "/api/integrations/bootstrap"
-    if (method === "GET" && bootstrapMatch) {
-      if (!projectDir) {
-        json(res, 409, { ok: false, message: "Select a project before requesting the bootstrap status." })
-        return
-      }
-      const decision = await projectBootstrap(projectDir)
-      json(res, 200, { ok: true, data: decision })
+    if (method === "GET" && path === "/api/capabilities") {
+      json(res, 200, capabilityPayload())
       return
     }
-
-    const integrationActionMatch = path.match(/^\/api\/integrations\/([^/]+)\/([^/]+)$/)
-    if (integrationActionMatch && method === "POST") {
-      if (!projectDir) {
-        json(res, 409, { ok: false, message: "Select a project before changing integrations." })
-        return
-      }
-      const id = decodeURIComponent(integrationActionMatch[1]!)
-      const action = decodeURIComponent(integrationActionMatch[2]!)
-      const report = await integrationAction(projectDir, id, action)
-      if (report.ok) broadcast("refresh", { reason: `integration_${action}` })
-      json(res, report.ok ? 200 : 400, report)
-      return
-    }
-
     if (method === "GET" && path === "/api/diagnostics") {
-      const stateFile = store?.file ?? null
-      const archiveDir = archives?.dir ?? null
-      const state = load()
-      json(res, 200, {
-        ok: true,
-        data: {
-          version: VERSION,
-          project: projectDir,
-          state_file: stateFile,
-          state_exists: Boolean(stateFile && existsSync(stateFile)),
-          state_schema: state.schema_version,
-          archive_directory: archiveDir,
-          archive_exists: Boolean(archiveDir && existsSync(archiveDir)),
-          backend: "healthy",
-          port: (server.address() as { port: number } | null)?.port ?? deps.port,
-          app_config: workspaceConfigDir(),
-          errors: state.errors.slice(-20).map((e) => ({ at: e.at, message: e.message })),
-        },
-      })
+      json(res, 200, diagnostics())
       return
     }
-
-    if (path === "/api/sessions") {
-      if (method === "GET") {
-        json(res, 200, sessionsPayload())
-        return
-      }
-      if (method === "POST") {
-        if (!store || !archives || !projectDir) {
-          json(res, 409, { ok: false, message: "Select a project before creating a session." })
-          return
-        }
-        const body = await readBody(req)
-        const result = await createGuiSession(body)
-        json(res, result.ok ? 200 : 400, result)
-        return
-      }
+    if (method === "GET" && path === "/api/sessions") {
+      json(res, 200, sessionsPayload())
+      return
     }
-
-    const sessionMatch = path.match(/^\/api\/sessions\/([^/]+)$/)
-    if (sessionMatch && method === "DELETE") {
-      if (!store || !archives) {
-        json(res, 409, { ok: false, message: "Select a project before deleting a session." })
-        return
-      }
-      const activeStore = store
-      const activeArchives = archives
-      const name = decodeURIComponent(sessionMatch[1]!)
-      const result = await activeStore.withLock(() => {
-        const state = activeStore.load()
-        const decided = deleteSession(state, { channel: name, session_id: null, confirm: true, operator: true })
-        if (!decided.ok) return decided
-        const { phase, channel_id: channelId } = decided.data as { phase: string; channel_id: string }
-        if (phase === "live") {
-          const doomed = new Set(
-            Object.values(state.messages)
-              .filter((m: { channel_id: string }) => m.channel_id === channelId)
-              .map((m: { message_id: string }) => m.message_id),
-          )
-          for (const id of doomed) {
-            delete state.messages[id]
-            delete state.delivered_to[id]
-          }
-          for (const key of Object.keys(state.queues)) {
-            const ids: string[] = state.queues[key] ?? []
-            const filtered = ids.filter((id: string) => !doomed.has(id))
-            if (filtered.length !== ids.length) state.queues[key] = filtered
-          }
-          for (const key of Object.keys(state.channels)) {
-            const ch = state.channels[key]
-            if (ch && ch.id === channelId) delete state.channels[key]
-          }
-          activeStore.save(state)
-          return { ok: true, message: `Session ${channelId} DELETED.` }
-        }
-        const archiveId = channelId.startsWith("chn_")
-          ? channelId
-          : (activeArchives.findByName(channelId)?.channel_id ?? null)
-        const removed = archiveId ? activeArchives.delete(archiveId) : false
-        return {
-          ok: removed,
-          message: removed ? "Archived session DELETED." : `No archive found for ${channelId}.`,
-        }
-      })
-      if (result.ok) broadcast("refresh", { reason: "session_deleted" })
+    const core = sharedBridgeDeps()
+    if (!projectDir || !core) {
+      json(res, 409, { ok: false, code: "not_configured", message: "Select a project first." })
+      return
+    }
+    // Preserve the HTTP-only local endpoints. Never expose arbitrary route
+    // forwarding to the native webview.
+    const agent = path.match(/^\/api\/orchestrator\/agents\/([A-Za-z0-9_-]+)$/)
+    if (method === "GET" && agent) {
+      json(res, 200, core.api.getAgent(agent[1]!))
+      return
+    }
+    if (
+      method === "POST" &&
+      ["/api/orchestrator/nodes/pairing-code", "/api/orchestrator/nodes/claim-pairing"].includes(path)
+    ) {
+      const body = await requestObject(req, token)
+      const result = path.endsWith("pairing-code")
+        ? await core.api.createPairingCode(body)
+        : await core.api.claimPairingCode(body)
       json(res, result.ok ? 200 : 400, result)
       return
     }
-
-    const saveMatch = path.match(/^\/api\/sessions\/([^/]+)\/save$/)
-    if (saveMatch && method === "POST") {
-      if (!store || !archives) {
-        json(res, 409, { ok: false, message: "Select a project before saving a session." })
-        return
-      }
-      const activeStore = store
-      const activeArchives = archives
-      const name = decodeURIComponent(saveMatch[1]!)
-      const body = await readBody(req)
-      const result = await activeStore.withLock(() => {
-        const state = activeStore.load()
-        const built = buildSessionArchive(state, {
-          channel: name,
-          session_id: null,
-          summary: typeof body["summary"] === "string" ? body["summary"] : null,
-        })
-        if (!built.ok) return built
-        const inputs = (built.data as { archive_inputs: Record<string, unknown> }).archive_inputs
-        const archive: SessionArchive = activeArchives.fromChannel(
-          inputs as never,
-          inputs["messages"] as never,
-          null,
-          null,
-          (inputs["summary"] as string | null) ?? null,
-        )
-        if (!archive.summary)
-          archive.summary = `Session "${archive.name}" archived. ${archive.description ?? "No description recorded."}`
-        activeArchives.save(archive)
-        commitSessionSave(state, archive.channel_id)
-        activeStore.save(state)
-        return {
-          ok: true,
-          message: `Session "${archive.name}" SAVED (${archive.message_count} messages archived).`,
-          data: { archive_id: archive.channel_id },
-        }
+    const body = MUTATING.has(method) ? await requestObject(req, token) : {}
+    let route
+    try {
+      route = resolveAction(path + url.search, method, body)
+    } catch {
+      json(res, 400, { ok: false, message: "Invalid route encoding." })
+      return
+    }
+    if (!route) {
+      json(res, 404, { ok: false, message: "No GUI route for this operation.", code: "unsupported" })
+      return
+    }
+    const snapshotEpoch = epoch
+    const result = await dispatchBridgeCommand(
+      { ...core, withMutation: undefined, getCoreDeps: undefined },
+      { id: requestId, cmd: route.command, args: route.args },
+      "gui",
+    )
+    if (result.ok && MUTATING.has(method)) broadcast("refresh", { reason: route.command })
+    if (epoch !== snapshotEpoch) {
+      json(res, 409, {
+        ok: false,
+        code: "temporarily_unavailable",
+        message: "Workspace changed during the operation. Refresh the current workspace.",
       })
-      if (result.ok) broadcast("refresh", { reason: "session_saved" })
-      json(res, result.ok ? 200 : 400, result)
       return
     }
-
-    const resumeMatch = path.match(/^\/api\/sessions\/([^/]+)\/resume$/)
-    if (resumeMatch && method === "POST") {
-      if (!store || !archives || !projectDir) {
-        json(res, 409, { ok: false, message: "Select a project before resuming a session." })
-        return
-      }
-      const activeStore = store
-      const activeArchives = archives
-      const activeProjectDir = projectDir
-      const name = decodeURIComponent(resumeMatch[1]!)
-      const body = await readBody(req)
-      const result = await activeStore.withLock(() => {
-        const state = activeStore.load()
-        const archive = activeArchives.findByName(name) ?? activeArchives.get(name)
-        if (!archive) return { ok: false as const, message: `No archived session matches "${name}".` }
-        const resumed = resumeSession(state, {
-          archive,
-          new_name: typeof body["new_name"] === "string" ? body["new_name"] : null,
-          project_id: "gui-local-project",
-          worktree: activeProjectDir,
-        })
-        if (resumed.ok) activeStore.save(state)
-        return resumed
-      })
-      if (result.ok) broadcast("refresh", { reason: "session_resumed" })
-      json(res, result.ok ? 200 : 400, result)
-      return
-    }
-
-    const membersMatch = path.match(/^\/api\/sessions\/([^/]+)\/members$/)
-    if (membersMatch && method === "GET") {
-      const result = sessionDetailPayload(decodeURIComponent(membersMatch[1]!))
-      json(res, result.ok ? 200 : 404, result)
-      return
-    }
-
-    const pauseMatch = path.match(/^\/api\/sessions\/([^/]+)\/(pause|unpause)$/)
-    if (pauseMatch && method === "POST") {
-      if (!store) {
-        json(res, 409, { ok: false, message: "Select a project before changing session state." })
-        return
-      }
-      const activeStore = store
-      const name = decodeURIComponent(pauseMatch[1]!)
-      const paused = pauseMatch[2] === "pause"
-      const result = await activeStore.withLock(() => {
-        const state = activeStore.load()
-        const changed = setSessionPausedAsOperator(state, { channel: name, paused })
-        if (changed.ok) activeStore.save(state)
-        return changed
-      })
-      if (result.ok) broadcast("refresh", { reason: paused ? "session_paused" : "session_resumed" })
-      json(res, result.ok ? 200 : 400, result)
-      return
-    }
-
-    const removeMatch = path.match(/^\/api\/sessions\/([^/]+)\/members\/remove$/)
-    if (removeMatch && method === "POST") {
-      if (!store) {
-        json(res, 409, { ok: false, message: "Select a project before removing an agent." })
-        return
-      }
-      const activeStore = store
-      const name = decodeURIComponent(removeMatch[1]!)
-      const body = await readBody(req)
-      const result = await activeStore.withLock(() => {
-        const state = activeStore.load()
-        const removed = removeMemberAsOperator(state, {
-          channel: name,
-          target_session_id: typeof body["target_session_id"] === "string" ? body["target_session_id"] : null,
-          target_role: typeof body["target_role"] === "string" ? body["target_role"] : null,
-        })
-        if (removed.ok) activeStore.save(state)
-        return removed
-      })
-      if (result.ok) broadcast("refresh", { reason: "member_removed" })
-      json(res, result.ok ? 200 : 400, result)
-      return
-    }
-
-    const joinMatch = path.match(/^\/api\/sessions\/([^/]+)\/join-command$/)
-    if (joinMatch && method === "GET") {
-      const name = decodeURIComponent(joinMatch[1]!)
-      const host = url.searchParams.get("host") ?? "opencode"
-      const result = joinPayload(name, host)
-      json(res, result.ok ? 200 : 400, result)
-      return
-    }
-
-    json(res, 404, { ok: false, message: `No GUI route for ${method} ${path}` })
+    const status = result.ok
+      ? 200
+      : result.message.startsWith("Owner approval")
+        ? 403
+        : route.command === "task_get"
+          ? 404
+          : 400
+    json(res, status, result)
   }
 
-  return new Promise((resolve) => {
+  let closePromise: Promise<void> | undefined
+  const instance: GuiServerHandle = {
+    server,
+    token,
+    issueTicket() {
+      if (!token || closing) throw new Error("No browser console is running.")
+      launchTicket = { value: newConsoleKey(), until: Date.now() + 60_000 }
+      return launchTicket.value
+    },
+    port: 0,
+    bridgeDeps: sharedBridgeDeps,
+    close() {
+      return (closePromise ??= (async () => {
+        closing = true
+        if (refreshTimer) clearTimeout(refreshTimer)
+        clearInterval(managedTimer)
+        deliveryController?.close()
+        stopWatchers()
+        for (const res of sseClients) res.end()
+        sseClients.clear()
+        try {
+          if (serveChild && !serveChild.killed && serveChild.exitCode === null) serveChild.kill("SIGTERM")
+        } catch {
+          /* already closed */
+        }
+        serveChild = null
+        await Promise.all([
+          orchestratorApi?.shutdownRuntimes().catch(() => recordError("A managed runtime did not shut down cleanly.")),
+          server.listening
+            ? new Promise<void>((done) => {
+                const deadline = setTimeout(() => server.closeAllConnections(), 2500)
+                deadline.unref()
+                server.close(() => {
+                  clearTimeout(deadline)
+                  done()
+                })
+                server.closeIdleConnections()
+              })
+            : Promise.resolve(),
+        ])
+      })())
+    },
+  }
+  if (deps.listen === false) return Promise.resolve(instance)
+  return new Promise((ready, reject) => {
+    const failed = (err: Error) => {
+      void instance.close().then(
+        () => reject(err),
+        () => reject(err),
+      )
+    }
+    server.once("error", failed)
     server.listen(deps.port, deps.hostname, () => {
-      resolve({
-        server,
-        port: (server.address() as { port: number }).port,
-        bridgeDeps: sharedBridgeDeps,
-        close: () =>
-          new Promise<void>((resolveClose) => {
-            closing = true
-            if (refreshTimer) clearTimeout(refreshTimer)
-            clearInterval(managedTimer)
-            deliveryController?.close()
-            stopWatchers()
-            for (const res of sseClients) res.end()
-            sseClients.clear()
-            try {
-              if (serveChild && !serveChild.killed && serveChild.exitCode === null) {
-                serveChild.kill("SIGTERM")
-              }
-            } catch {
-              /* best effort; the child may have already exited */
-            }
-            serveChild = null
-            const runtimesClosed =
-              orchestratorApi?.shutdownRuntimes().catch((error) => recordError(String(error))) ?? Promise.resolve()
-            server.close(() => {
-              void runtimesClosed.then(() => resolveClose())
-            })
-          }),
-      })
+      server.off("error", failed)
+      instance.port = (server.address() as { port: number }).port
+      ready(instance)
     })
   })
 }

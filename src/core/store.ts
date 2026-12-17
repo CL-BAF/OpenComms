@@ -171,6 +171,8 @@ export function validateState(
   if (
     parsed.recovery_required !== undefined ||
     (parsed.migrated_from_v1 !== undefined && parsed.migrated_from_v1 !== true) ||
+    (parsed.emergency_pause_ids !== undefined &&
+      (!Array.isArray(parsed.emergency_pause_ids) || !parsed.emergency_pause_ids.every(safeKey))) ||
     (parsed.coordination_stopped !== undefined && typeof parsed.coordination_stopped !== "boolean")
   )
     return { ok: false, reason: "invalid recovery or stop state" }
@@ -517,12 +519,14 @@ export class StateStore {
     saveDocument(this.file, state, this.validate)
   }
 
-  async restore(backup: string): Promise<void> {
+  async restore(backup: string, beforeRestore?: () => void): Promise<void> {
     return this.withLock(() =>
       restoreDocument(this.file, backup, this.validate, (state) => {
+        beforeRestore?.()
         backfillState(state)
         state.project_binding = this.binding
         state.coordination_stopped = true
+        state.emergency_pause_ids = []
         for (const msg of Object.values(state.messages)) {
           if (msg.delivery_status === "pending" || msg.delivery_status === "in_flight") {
             msg.delivery_status = "uncertain"

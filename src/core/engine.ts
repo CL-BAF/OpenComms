@@ -680,9 +680,80 @@ export function updateRole(state: State, input: UpdateRoleInput): ToolResult {
   if (!member) {
     return fail(`This session is not a member of channel "${input.channel}".`)
   }
-  if (!input.role_prompt.trim()) return fail("A role prompt is required.")
+  if (typeof input.role_prompt !== "string" || !input.role_prompt.trim() || input.role_prompt.length > 32000)
+    return fail("A role prompt of 1–32000 characters is required.")
   member.role_prompt = input.role_prompt
   return ok(`Role prompt updated for ${member.role} on channel "${input.channel}".`)
+}
+
+/** The operator can relabel a linked member, never its immutable routing
+ * identifier or its native session. Managed roles are part of the runtime. */
+export function editLinkedRole(
+  state: State,
+  input: { channel: string; member_id: string; role: string; role_prompt?: string },
+): ToolResult {
+  const channel = findChannel(state, input.channel)
+  const member = channel && memberOf(channel, input.member_id)
+  if (!channel || !member || channel.lifecycle !== "active") return fail("Select a current channel member.")
+  if (member.surface === "api") return fail("Managed roles belong to the configured runtime. Select a linked member.")
+  const role = typeof input.role === "string" ? normalizeRole(input.role) : null
+  if (!role) return fail("Enter a role starting with a letter and up to 32 characters.")
+  if (
+    channel.members.some(
+      (m) =>
+        m !== member &&
+        (m.role.toLowerCase() === role.toLowerCase() || m.session_id.toLowerCase() === role.toLowerCase()),
+    )
+  )
+    return fail("The new role conflicts with another member or role.")
+  if (
+    Object.values(state.messages).some(
+      (m) =>
+        m.channel_id === channel.id &&
+        m.recipient_session_id === member.session_id &&
+        ["in_flight", "uncertain", "pending"].includes(m.delivery_status),
+    )
+  )
+    return fail("Resolve or receive queued messages for the existing role before changing it.")
+  if (input.role_prompt !== undefined) {
+    const changed = updateRole(state, {
+      channel: channel.name,
+      session_id: member.session_id,
+      role_prompt: input.role_prompt,
+    })
+    if (!changed.ok) return changed
+  }
+  member.role = role
+  return ok("Linked role updated.", { channel: channel.name, member_id: member.session_id, role })
+}
+
+export function changeSessionLimits(state: State, channelName: string, args: Record<string, unknown>): ToolResult {
+  const channel = findChannel(state, channelName)
+  if (!channel || channel.lifecycle !== "active") return fail("Select an active session.")
+  const limits = {
+    rate_limit: [1, 1000],
+    max_hops: [1, 50],
+    max_runtime_ms: [60000, 30 * 24 * 60 * 60000],
+    max_delivered_messages: [1, 1000000],
+  } as const
+  const keys = (Object.keys(limits) as (keyof typeof limits)[]).filter((k) => Object.hasOwn(args, k))
+  if (!keys.length) return fail("Supply at least one channel limit.")
+  for (const key of keys) {
+    const value = args[key]
+    const [lo, hi] = limits[key]
+    if (value === null && (key === "max_runtime_ms" || key === "max_delivered_messages")) continue
+    if (typeof value !== "number" || !Number.isSafeInteger(value) || value < lo || value > hi)
+      return fail(key + " must be an integer from " + lo + " to " + hi + ".")
+  }
+  for (const k of keys) {
+    if (k === "rate_limit" || k === "max_hops") channel[k] = args[k] as number
+    else channel.budgets[k] = args[k] as number | null
+  }
+  return ok("Updated limits without resetting usage.", {
+    rate_limit: channel.rate_limit,
+    max_hops: channel.max_hops,
+    budgets: channel.budgets,
+  })
 }
 
 export function pauseChannel(state: State, input: PauseInput): ToolResult {
@@ -732,9 +803,10 @@ export function setSessionPausedAsOperator(state: State, input: { channel: strin
 /**
  * Shared member-removal cleanup: drop membership, purge the departing
  * session's queue (marking those envelopes rejected), and fold/stop their
- * timer segment if they were on the clock. Used by disconnect and kick.
+ * timer segment if they were on the clock.
+ * @internal Call only after authorizing the specific channel membership.
  */
-function removeMember(state: State, channel: Channel, sessionId: string): void {
+export function removeMember(state: State, channel: Channel, sessionId: string): void {
   channel.members = channel.members.filter((m) => m.session_id !== sessionId)
   for (const message of Object.values(state.messages)) {
     if (
@@ -1269,7 +1341,7 @@ export function sweepInFlight(
 }
 
 /** Immutable endpoint evidence for an operator decision after uncertain delivery. */
-function handoverRecipient(member: Member): string {
+export function handoverRecipient(member: Member): string {
   return createHash("sha256")
     .update(
       JSON.stringify([

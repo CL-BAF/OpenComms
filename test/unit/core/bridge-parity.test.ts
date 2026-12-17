@@ -74,7 +74,23 @@ function bridgeFixture(
     return { ok: true, message: `${name}: persisted outcome`, data: { name, args } }
   }
   return {
+    channels: {
+      messagesList: (args: unknown) => call("messages_list", args),
+      messageSend: async (args: unknown) => call("message_send", args),
+      deliveryResolve: async (args: unknown) => call("delivery_resolve", args),
+      memberRole: async (args: unknown) => call("member_role", args),
+      sessionLimits: async (args: unknown) => call("session_limits", args),
+    } as NonNullable<BridgeDeps["channels"]>,
+    workspaceChanges: async () => call("workspace_changes"),
     api: {
+      scheduler: {
+        status: () => call("scheduler_status"),
+        workflows: () => call("workflows_list"),
+        configure: (args: unknown) => call("scheduler_configure", args),
+        plan: (args: unknown) => call("task_plan", args),
+        schedule: (args: unknown) => call("task_schedule", args),
+        createWorkflow: (args: unknown) => call("workflow_create", args),
+      },
       listNodes: () => call("nodes_list"),
       listAgents: () => call("agents_list"),
       listTasks: () => call("tasks_list"),
@@ -112,6 +128,7 @@ function bridgeFixture(
       integrationsOverview: async () => call("integrations_overview"),
       integrationBootstrap: async () => call("integration_bootstrap"),
       diagnostics: () => call("diagnostics"),
+      diagnosticExport: () => call("diagnostic_export"),
     },
     guiWrites: {
       sessionCreate: async (args) => call("session_create", args),

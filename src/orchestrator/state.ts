@@ -5,6 +5,7 @@
  * The owner token never appears in read APIs or agent-facing tools.
  */
 
+import { validNativeSession, validMemberId } from "../core/identity.js"
 import { join, resolve } from "node:path"
 import { createPrivateFile, ensurePrivateDirectory } from "../core/atomic-file.js"
 import { loadDocument, saveDocument, restoreDocument, projectBinding } from "../core/document.js"
@@ -19,6 +20,7 @@ import {
   type TaskRecord,
   type ProjectContextRecord,
 } from "./tasks.js"
+import { validWorkflowGraph } from "./workflows.js"
 import {
   TEAM_TEMPLATE_SCHEMA_VERSION,
   MAX_TEAM_TEMPLATES,
@@ -160,6 +162,35 @@ export interface TrustState {
   }>
 }
 
+/** Optional for v1.5 projects. A missing policy grants no automation authority. */
+export interface SchedulerSettings {
+  enabled: boolean
+  paused: boolean
+  concurrency: number
+  fallback: boolean
+  retry_base_ms: number
+  max_attempts: number
+}
+
+export function defaultSchedulerSettings(): SchedulerSettings {
+  return { enabled: false, paused: false, concurrency: 1, fallback: false, retry_base_ms: 5000, max_attempts: 5 }
+}
+
+export function validSchedulerSettings(value: unknown): value is SchedulerSettings {
+  const integer = (n: unknown, low: number, high: number) =>
+    Number.isInteger(n) && Number(n) >= low && Number(n) <= high
+  return (
+    isRecord(value) &&
+    Object.keys(value).every((key) => Object.hasOwn(defaultSchedulerSettings(), key)) &&
+    typeof value.enabled === "boolean" &&
+    typeof value.paused === "boolean" &&
+    typeof value.fallback === "boolean" &&
+    integer(value.concurrency, 1, MAX_ORCHESTRATOR_AGENTS) &&
+    integer(value.retry_base_ms, 5000, 60000) &&
+    integer(value.max_attempts, 1, 5)
+  )
+}
+
 export interface OrchestratorState {
   project_binding?: string
   recovery_required?: boolean
@@ -174,6 +205,7 @@ export interface OrchestratorState {
   /** Additive versioned extension of the existing orchestration store. */
   task_schema_version: number
   tasks: TaskRecord[]
+  scheduler?: SchedulerSettings
   project_context: ProjectContextRecord[]
   team_template_schema_version: number
   team_templates: TeamTemplate[]
@@ -248,6 +280,7 @@ function isValidNode(n: unknown): boolean {
   )
 }
 
+const nonNegativeInteger = (v: unknown) => typeof v === "number" && Number.isSafeInteger(v) && v >= 0
 function isValidAgent(a: unknown): boolean {
   if (!isRecord(a)) return false
   const designated = a["designated"]
@@ -255,6 +288,13 @@ function isValidAgent(a: unknown): boolean {
     typeof a["id"] === "string" &&
     AGENT_ID_PATTERN.test(a["id"]) &&
     typeof a["name"] === "string" &&
+    typeof a.role_prompt === "string" &&
+    nonNegativeInteger(a.created_at) &&
+    (a.last_heartbeat === undefined || a.last_heartbeat === null || nonNegativeInteger(a.last_heartbeat)) &&
+    (a.restart_count === undefined || nonNegativeInteger(a.restart_count)) &&
+    (a.model === undefined ||
+      a.model === null ||
+      (typeof a.model === "string" && a.model.length <= 512 && !/[\x00-\x1f\x7f]/.test(a.model))) &&
     typeof a["host"] === "string" &&
     typeof a["role"] === "string" &&
     ROLE_PATTERN.test(a["role"]) &&
@@ -267,19 +307,19 @@ function isValidAgent(a: unknown): boolean {
     (a["status_detail"] === undefined ||
       a["status_detail"] === null ||
       (typeof a["status_detail"] === "string" && a["status_detail"].length <= 2_000)) &&
-    (typeof a["host_session_id"] === "string" || a["host_session_id"] === null) &&
+    (validNativeSession(a["host_session_id"]) || a["host_session_id"] === null) &&
     typeof a["spawn_cmd_redacted"] === "string" &&
     (designated === "lead" || designated === null) &&
     Array.isArray(a["channel_ids"]) &&
     a["channel_ids"].every((id: unknown) => typeof id === "string" && id.length <= 200) &&
     (a["member_id"] === undefined ||
-      (typeof a["member_id"] === "string" && /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/.test(a["member_id"]))) &&
+      (validMemberId(a["member_id"]) && /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/.test(a["member_id"]))) &&
     (a["lifecycle_operation"] === undefined ||
       (isRecord(a["lifecycle_operation"]) &&
         typeof a["lifecycle_operation"].id === "string" &&
         /^[A-Za-z0-9_-]{1,128}$/.test(a["lifecycle_operation"].id) &&
         (a["lifecycle_operation"].kind === "stop" || a["lifecycle_operation"].kind === "restart") &&
-        Number.isFinite(a["lifecycle_operation"].at))) &&
+        nonNegativeInteger(a["lifecycle_operation"].at))) &&
     (a["operation_id"] === undefined ||
       (typeof a["operation_id"] === "string" && /^[A-Za-z0-9_-]{1,128}$/.test(a["operation_id"]))) &&
     (a["operation_fingerprint"] === undefined ||
@@ -405,6 +445,8 @@ export function validateOrchestratorState(
     return { ok: false, reason: "team_templates has invalid shape" }
   if (taskVersion !== undefined && taskVersion !== TASK_SCHEMA_VERSION)
     return { ok: false, reason: "task_schema_version mismatch" }
+  if (parsed.scheduler !== undefined && !validSchedulerSettings(parsed.scheduler))
+    return { ok: false, reason: "scheduler has invalid settings" }
   if (
     parsed["tasks"] !== undefined &&
     (!Array.isArray(parsed["tasks"]) || parsed["tasks"].length > MAX_TASKS || !parsed["tasks"].every(validTask))
@@ -422,6 +464,8 @@ export function validateOrchestratorState(
     new Set(parsed["tasks"].map((t) => (t as TaskRecord).task_id)).size !== parsed["tasks"].length
   )
     return { ok: false, reason: "duplicate task ids" }
+  if (Array.isArray(parsed.tasks) && !validWorkflowGraph(parsed.tasks as TaskRecord[]))
+    return { ok: false, reason: "invalid workflow sequence" }
   return { ok: true, state: parsed as unknown as OrchestratorState }
 }
 
@@ -544,12 +588,21 @@ export class OrchestratorStore {
     saveDocument(this.file, state, this.validate, "orchestrator.pre-tasks-v1.json")
   }
 
-  async restore(backup: string): Promise<void> {
+  async restore(backup: string, beforeRestore?: () => void): Promise<void> {
     return this.withLock(() =>
       restoreDocument(this.file, backup, this.validate, (state) => {
+        beforeRestore?.()
         backfillOrchestratorState(state)
         state.project_binding = this.binding
         state.coordination = { stopped: true, emergency_paused_channels: [] }
+        if (state.scheduler) state.scheduler = { ...state.scheduler, enabled: false, paused: true, fallback: false }
+        // A restored plan may already have executed in a newer incarnation.
+        for (const task of state.tasks) {
+          if (task.schedule) {
+            task.schedule.requires_confirmation = true
+            task.revision++
+          }
+        }
         // A backup may predate revocation. Do not resurrect credentials, grants or sessions.
         state.trust = {
           owner_confirm_token: newConfirmToken(),
@@ -566,7 +619,7 @@ export class OrchestratorStore {
             node.grants = []
           }
         for (const agent of state.agents)
-          if (agent.status !== "stopped") {
+          if (agent.status !== "stopped" || agent.lifecycle_operation) {
             agent.status = "stopped"
             delete agent.lifecycle_operation
             agent.status_detail = "Restored backup. Verify the host before explicitly resuming."
