@@ -67,7 +67,7 @@ In the channel, choose **To**, check the member and enter an **Operator message*
 
 If the coordinator confirms a refusal before queueing, the composer keeps your text for correction. While waiting for a receipt, the channel holds new sends even if you visit another view. A verified queue receipt still leaves host delivery and execution unconfirmed.
 
-**Message outcome unknown** means the console could not verify the receipt. The message might already be queued. The console clears the submitted text, reply link and recipients. Check the latest history and the intended hosts for each recipient. Use **Load latest messages** if needed. Missing history alone cannot establish that a message was never received. Once you have checked, choose **Review uncertain send**, acknowledge the duplication risk and select **Clear warning**. The composer starts blank. This action sends nothing and leaves delivery records unchanged. The warning is local to this open project window. If you reload or switch projects, check history again before composing any replacement.
+**Message outcome unknown** means the console could not verify the receipt. The message might already be queued. The console clears the submitted text, reply link and recipients. Check the latest history and the intended hosts for each recipient. Use **Load latest messages** if needed. After a failed read, a search or a visit to older pages, the review option waits for the unfiltered latest page. A successful refresh can reveal it without another click. Missing history alone cannot establish that a message was never received. Once you have checked, choose **Review uncertain send**, acknowledge the duplication risk and select **Clear warning**. The composer starts blank. This action sends nothing and leaves delivery records unchanged. The warning is local to this open project window. If you reload or switch projects, check history again before composing any replacement.
 
 **Edit role** updates a linked member's channel role. **Remove Agent** disconnects that membership and leaves the host conversation running. Use **Edit limits** to manage rates, reply hops and lifetime budgets.
 
@@ -132,6 +132,8 @@ A host permission covers the requested operation. Task acceptance needs evidence
 4. Only the local operator may choose **Accept verified completion** after independent review, confirm acceptance and **Record outcome**. Check that **Verified** appears on the board. A failed, blocked, cancelled or merely reviewed prerequisite keeps downstream work gated.
 
 Use **List** to filter by execution group or agent, **Kanban** to scan progress and **Dependencies** to follow prerequisites or downstream tasks. A review, permission decision or message receipt cannot replace the other checks.
+
+In **Execution history**, use **Older transitions** and **Newest transitions** to inspect large restored proof sets. Read the retained range and the separate count of pruned entries. Task actions still apply to the current revision. A stale or incomplete read removes the actions until **Load newest transitions** succeeds. Inspect the [backup policy](MIGRATION.md#oversized-task-histories) before editing a restored journal.
 
 A new or edited criterion appears in **Add evidence** immediately. Existing evidence remains attached to the original text. If you remove that criterion, restore it or clear the affected proof before saving. Review all evidence, including earlier failed checks. Adding a pass leaves a failure in place.
 

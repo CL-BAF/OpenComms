@@ -79,6 +79,8 @@ Select an agent marked **review required** or **operation pending**. Compare its
 3. Use Tab and Shift+Tab to change sections, Left and Right to cycle through records, and the arrow or page keys to scroll. Left on the first item opens the last item. Home and End move within the current record. Esc closes the reader.
 4. Refresh with `r` before acting on a changed task. The board and large detail records are read in pages tied to one snapshot. A failed or inconsistent read disables actions on that task until a complete current record is available. The local operator remains responsible for verifying independent review and deciding whether to accept the work.
 
+For a large restored history, press `o` in the reader for the next group of older transitions and `n` for the newest group. Use Tab to reach **Replaced** for superseded evidence. The range counts from the oldest retained transition. Earlier records already removed by retention have a separate count. Esc after paging reloads current task details before editing. If the workspace, evidence or cursor changes, close the warning, check the selected project and press `r` to refresh.
+
 The reader displays the records retained by the coordinator. It identifies omitted history and clipped message excerpts. Use Channels for the original message where available. Artifact references remain plain text.
 
 ### Prepare evidence and request review

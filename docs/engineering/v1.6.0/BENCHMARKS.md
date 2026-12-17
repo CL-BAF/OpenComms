@@ -149,3 +149,19 @@ A separate Windows experiment compared `e151036` with the ownership matcher and 
 Values are medians. Heap change is the immediate change in Node’s reported used heap across one call, including garbage collection effects. It does not measure peak memory. The shared path was `src/first.ts`. Disjoint tasks claimed separate files, and the mixed set alternated a directory and child paths with additional repeated claims. The journals were 1,887,626, 1,892,516 and 1,943,713 bytes respectively. Matched results had identical digests. See the [read parity cases](../../../test/unit/core/task-read-views.test.ts) for ordering, visibility and release of hidden claims.
 
 These are synthetic stored histories. Ordinary assignment checks prevent many overlaps. An explicit operator override, an older journal or previous owners can still yield many matches. The optimisation helps detail and board projections with heavy overlap. The unpaged full-list result still materialises every reference. That call and the disjoint board were slower in this sample. Do not extrapolate a general throughput improvement.
+
+## Restored history reads
+
+The [opt-in fixture](../../../test/fixtures/retained-history.ts) is available after `npm run build:test`. Run `node --test dist-test/test/fixtures/retained-history.js`. This is a local recovery stress case for historical records outside normal retention. The fixture creates 27 prior transitions with 128 superseded proofs each, for a 34,822,300-byte detail projection. A plain detail read must stop without partial output. The next three independent CLI processes use the loopback console to retrieve nine records per page. A transition then omits 18 older records. The verified private backup must restore all 27.
+
+Windows x64, build 26200, Node 22.14.0, AMD Ryzen 9 9950X3D2, 32 logical CPUs and 61.64 GiB physical RAM. Each duration includes one CLI process start, project validation, server reads, redaction, byte pagination, checksum verification and JSON decoding by the fixture. Peak resident memory covers the fixture and the in-process coordinator through restoration. It excludes separate CLI children. Use these values to assess unusually large project records. They are unrelated to provider response times.
+
+| Windows build | Median elapsed time per page | Median peak KiB over three runs |
+| --- | ---: | ---: |
+| `db087b9` before the read changes | 1,697 ms | 508,228 |
+| First revision-bound display mask experiment | 1,158 ms | 553,864 |
+| Integrated read path through `c027734` | 1,020 ms | 478,336 |
+
+Each row has nine page timings across three separate runs. The mask experiment reduced repeated document reads but did not reduce peak memory. A separate internal reviewer alternated four matched baseline and prototype pairs with no intentional competing builds. Reusing only the immutable text of superseded proofs reduced median page time from 1,147.5 to 1,039.5 ms and median process peak from 550,698 to 477,292 KiB. The integrated version also checks the field types before reusing strings and keeps every mutable array, evidence object and extension independent. [Parity test](../../../test/unit/core/task-history-copy.test.ts).
+
+The isolated Debian guest completed the integrated workload in a separate run with 902, 1,605 and 927 ms per page and 496,500 KiB peak. The guest shares physical resources. Avoid direct speed comparisons with Windows. Large journals still require substantial memory for parsing, display filtering and recovery. No universal speedup or upper bound is inferred from this sample.
