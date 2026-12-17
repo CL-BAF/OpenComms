@@ -59,7 +59,6 @@ function keyboard(t: TestContext, overrides: Partial<Snapshot> = {}) {
     sessions_list: { live: [channel] },
     session_detail: channel,
     tasks_list: { tasks: [review] },
-    task_get: { task: review },
     permissions_list: { pending: [{ permission_id: "test-id", request: { tool: "check" } }] },
     scheduler_status: { enabled: false, paused: false, concurrency: 2 },
     ...overrides,
@@ -73,6 +72,26 @@ function keyboard(t: TestContext, overrides: Partial<Snapshot> = {}) {
     project,
     call: async (cmd, args = {}) => {
       calls.push({ cmd, args })
+      if (cmd === "tasks_list") {
+        const tasks = data.tasks_list!.tasks as Fields[]
+        return {
+          ok: true,
+          message: "ok",
+          data: { tasks, snapshot: "a".repeat(64), total: tasks.length, next_offset: null },
+        }
+      }
+      if (cmd === "task_get" && !data.task_get) {
+        const task = (data.tasks_list!.tasks as Fields[]).find((t) => t.task_id === args.task_id)!
+        const transitions =
+          task.dispatch_state === "dispatching"
+            ? []
+            : task.execution_state === "review"
+              ? ["running", "verified_complete", "failed", "cancelled"]
+              : ["review", "blocked", "failed", "cancelled"]
+        const handoff =
+          task.execution_state === "review" && task.dispatch_state === "sent" && task.delivery_state !== "uncertain"
+        return { ok: true, message: "ok", data: { task, transitions, handoff } }
+      }
       return { ok: true, message: "ok", data: data[cmd] ?? {} }
     },
     async close() {},
@@ -199,6 +218,7 @@ test("TUI review forms carry the selected revision, keep changes separate from o
     {
       agent_id: managed.id,
       channel: "dev",
+      channel_id: channel.id,
       task_id: review.task_id,
       expected_revision: 5,
       reason: "Original agent offline",
@@ -227,6 +247,7 @@ test("TUI plans preserve dependencies, explicit scheduler consent and workflow s
   assert.deepEqual(requests("task_plan"), [
     {
       channel: "dev",
+      channel_id: channel.id,
       description: "Verify",
       priority: 89,
       acceptance_criteria: ["Passing checks", "Review"],
@@ -243,7 +264,13 @@ test("TUI plans preserve dependencies, explicit scheduler consent and workflow s
   assert.equal(requests("scheduler_configure").length, 0)
   await press("n", "tab", "@Audit", "tab", "right", "right", "tab", "@Gather, Check, Record", "^s", "@yes", "return")
   assert.deepEqual(requests("workflow_create"), [
-    { channel: "dev", description: "Audit", template: "audit", stages: ["Gather", "Check", "Record"] },
+    {
+      channel: "dev",
+      channel_id: channel.id,
+      description: "Audit",
+      template: "audit",
+      stages: ["Gather", "Check", "Record"],
+    },
   ])
   await action("configure scheduler")
   await press("right", "^s", "@yes", "return")

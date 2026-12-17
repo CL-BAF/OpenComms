@@ -1,5 +1,4 @@
 /** Declarative operator forms. There is no shell or free-form bridge dispatch in the palette. */
-import { MAX_TASK_REASSIGNMENTS } from "../orchestrator/tasks.js"
 import type { BridgeCommand } from "../orchestrator/bridge.js"
 import type { Fields, Preferences } from "./backend.js"
 import { entries, object, strings, stateOf, text, views, type Selection, type Snapshot, type View } from "./data.js"
@@ -21,7 +20,7 @@ export interface Action {
   key?: string
   command?: BridgeCommand
   target?: View
-  local?: "help" | "refresh" | "filter" | "history" | "preferences"
+  local?: "help" | "refresh" | "filter" | "history" | "preferences" | "inspect" | "stage" | "pause"
   fields?: Field[]
   warning?: string
   review?: string[]
@@ -89,6 +88,8 @@ interface Scope {
   selection: Selection
   data: Snapshot
   row?: Row
+  detail: Fields
+  activityPaused: boolean
   filters: Fields
   prefs: Preferences
   permissions?: string[]
@@ -390,17 +391,12 @@ function taskActions(scope: Scope, channel?: Field): Action[] {
         warning: "Dispatch work to an existing linked managed agent.",
       })
   }
-  const task = scope.row?.value
-  if (!task) return actions
+  const task = object(scope.detail.task)
+  if (!task.task_id || task.task_id !== scope.row?.value.task_id) return actions
+  actions.unshift({ title: "Inspect task records", key: "i", local: "inspect" })
   const id = { task_id: task.task_id, expected_revision: task.revision }
   const status = text(task.execution_state)
-  const handoffs = entries(task.reassignments)
-  if (
-    ["failed", "cancelled", "verified_complete"].includes(status) ||
-    task.dispatch_state === "dispatching" ||
-    handoffs.some((h) => h.dispatch_state === "dispatching")
-  )
-    return actions
+  const transitions = strings(scope.detail.transitions)
   const destinations = agents.filter((a) => a.id !== task.owner).map((a) => text(a.id))
   if (task.dispatch_state === "planned") {
     if (
@@ -418,10 +414,7 @@ function taskActions(scope: Scope, channel?: Field): Action[] {
   } else if (
     destinations.length &&
     channel &&
-    ["assigned", "blocked", "review"].includes(status) &&
-    !["uncertain", "in_flight"].includes(text(task.delivery_state)) &&
-    handoffs.length < MAX_TASK_REASSIGNMENTS &&
-    !strings(task.dependency_blockers).length &&
+    scope.detail.handoff === true &&
     !strings(task.ownership_conflicts).length
   ) {
     actions.push({
@@ -437,27 +430,26 @@ function taskActions(scope: Scope, channel?: Field): Action[] {
       warning: "Confirm a handoff only after checking the previous worker and unresolved delivery.",
     })
   }
-  const transition = (title: string, state: string, fields: Field[] = [], review?: string): Action => ({
-    title,
-    command: "task_transition",
-    fields,
-    confirm: state === "verified_complete" ? "accept" : "yes",
-    warning: review ? reviewWarning : "Change execution state as the local operator.",
-    args: (v) => ({ ...id, state, actor_id: "operator", ...(review ? { review: { outcome: review, ...v } } : v) }),
-  })
-  if (["assigned", "blocked"].includes(status)) actions.push(transition("Mark running", "running"))
-  if (["assigned", "running"].includes(status))
-    actions.push(transition("Mark blocked", "blocked", [input("blocker", "Blocker")]))
-  if (status === "running") actions.push(transition("Request review", "review"))
+  const transition = (title: string, state: string, fields: Field[] = [], review?: string) => {
+    if (!transitions.includes(state)) return
+    actions.push({
+      title,
+      command: "task_transition",
+      fields,
+      confirm: state === "verified_complete" ? "accept" : "yes",
+      warning: review ? reviewWarning : "Change execution state as the local operator.",
+      args: (v) => ({ ...id, state, actor_id: "operator", ...(review ? { review: { outcome: review, ...v } } : v) }),
+    })
+  }
   if (status === "review") {
     const fields = [input("reviewer", "Independent reviewer"), input("summary", "Recorded findings")]
-    actions.push(
-      transition("Request changes", "running", fields, "changes_requested"),
-      transition("Accept verified completion", "verified_complete", fields, "accepted"),
-    )
-  }
-  if (status !== "ready") actions.push(transition("Record failure", "failed", [input("blocker", "Cause and recovery")]))
-  actions.push(transition("Cancel task", "cancelled"))
+    transition("Request changes", "running", fields, "changes_requested")
+    transition("Accept verified completion", "verified_complete", fields, "accepted")
+  } else transition("Mark running", "running")
+  transition("Mark blocked", "blocked", [input("blocker", "Blocker")])
+  transition("Request review", "review")
+  transition("Record failure", "failed", [input("blocker", "Cause and recovery")])
+  transition("Cancel task", "cancelled")
   return actions
 }
 
@@ -496,6 +488,17 @@ function operations(scope: Scope): Action[] {
     case "Workflows": {
       const settings = data.scheduler_status ?? {}
       const actions: Action[] = []
+      const stages = entries(current?.stages).filter((s) => typeof s.task_id === "string" && s.task_id)
+      if (stages.length) {
+        const labels = stages.map((s, i) => i + 1 + ". " + text(s.name) + " · " + text(s.task_id))
+        actions.push({
+          title: "Open stage task",
+          local: "stage",
+          key: "o",
+          fields: [choose("stage", "Stage", labels)],
+          args: (v) => ({ task_id: stages[labels.indexOf(String(v.stage))]?.task_id }),
+        })
+      }
       if (channel)
         actions.push({
           title: "Create workflow",
@@ -588,6 +591,11 @@ function operations(scope: Scope): Action[] {
     case "Activity":
       return [
         {
+          title: scope.activityPaused ? "Resume activity display" : "Pause activity display",
+          key: "p",
+          local: "pause",
+        },
+        {
           title: "Filter activity",
           key: "f",
           local: "filter",
@@ -596,6 +604,22 @@ function operations(scope: Scope): Action[] {
             input("component", "Component", true, text(filters.component, "")),
             input("agent_id", "Agent ID", true, text(filters.agent_id, "")),
           ],
+        },
+        {
+          title: "Trace activity by ID",
+          key: "t",
+          local: "filter",
+          fields: [
+            input("task_id", "Exact task ID", true, text(filters.task_id, "")),
+            input("correlation_id", "Exact correlation ID", true, text(filters.correlation_id, "")),
+            input("message_id", "Exact message ID", true, text(filters.message_id, "")),
+          ],
+        },
+        {
+          title: filters.level === "error" ? "Show all severities" : "Show errors only",
+          key: "e",
+          local: "filter",
+          args: () => ({ level: filters.level === "error" ? "all" : "error" }),
         },
         { title: "Inspect diagnostic export", command: "diagnostic_export" },
       ]

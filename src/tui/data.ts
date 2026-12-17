@@ -2,6 +2,7 @@ import type { BridgeCommand } from "../orchestrator/bridge.js"
 import { MAX_ORCHESTRATOR_EVENTS } from "../orchestrator/state.js"
 import type { Call, Fields } from "./backend.js"
 import { clean } from "./text.js"
+import { readBoard } from "./task-pages.js"
 
 export const views = [
   "Overview",
@@ -50,7 +51,8 @@ export async function snapshot(call: Call, selection: Selection) {
   const { view, timeline, search } = selection
   const result: Snapshot = { issues: [] }
   const read = async (cmd: BridgeCommand, args: Fields = {}) => {
-    const response = await call(cmd, args)
+    const response =
+      cmd === "tasks_list" ? await readBoard(call, view === "Tasks" ? search : "") : await call(cmd, args)
     if (!response.ok) {
       result.issues.push(cmd + " · " + operationFeedback(response).join(" · "))
       return {}
@@ -62,7 +64,7 @@ export async function snapshot(call: Call, selection: Selection) {
   if (wanted("Overview", "Agents", "Channels", "Tasks", "Settings", "Workflows"))
     result.sessions_list = await read("sessions_list")
   if (wanted("Overview", "Agents", "Tasks")) result.agents_list = await read("agents_list")
-  if (wanted("Overview", "Agents", "Tasks", "Workflows")) result.tasks_list = await read("tasks_list")
+  if (wanted("Overview", "Agents", "Tasks")) result.tasks_list = await read("tasks_list")
   if (wanted("Overview", "Settings", "Activity")) result.diagnostic_export = await read("diagnostic_export")
   if (wanted("Overview", "Activity")) {
     const events: Fields[] = []
@@ -92,7 +94,6 @@ export async function snapshot(call: Call, selection: Selection) {
 }
 
 export function selectedDetail(view: View, record: Fields, data: Snapshot) {
-  if (view === "Tasks" && record.task_id) return { cmd: "task_get" as const, args: { task_id: record.task_id } }
   if (view === "Channels" && record.name && !record.archived)
     return { cmd: "session_detail" as const, args: { name: record.name } }
   if (view === "Agents" && record.channel && record.session_id) {

@@ -135,7 +135,10 @@ export async function runTui(options: TuiOptions): Promise<number> {
       if (pasted.length < 16000 && character && !key.ctrl && !key.meta) pasted += character.replace(/[\r\n\t]/g, " ")
       return
     }
-    if (key.meta || queue.length >= 256) return
+    // Node's readline decoder marks even a standalone Escape as Meta.
+    // Keep Alt chords out of forms while allowing the cancel key through.
+    const escape = key.name === "escape" && key.sequence === "\x1b"
+    if ((key.meta && !escape) || queue.length >= 256) return
     queue.push({ name: key.name === "enter" ? "return" : key.name, character, ctrl: key.ctrl, shift: key.shift })
     startWork()
   }

@@ -1,6 +1,6 @@
 import type { Fields, Preferences } from "./backend.js"
 import { date, entries, linkedRows, object, strings, taskSummary, text, type Snapshot, type Selection } from "./data.js"
-import { clean } from "./text.js"
+import { clean, fit } from "./text.js"
 
 export interface Row {
   id: string
@@ -29,7 +29,7 @@ function row(
 
 const messageOrigin = (m: Fields) =>
   m.operator_origin === true ? "Local operator" : m.message_type === "system" ? "System notice" : "Untrusted peer"
-function messageDetails(m: Fields) {
+export function messageDetails(m: Fields) {
   return [
     m.operator_origin === true
       ? "Origin · local operator"
@@ -47,6 +47,7 @@ function messageDetails(m: Fields) {
     ...(m.reply_to ? ["Reply to · " + text(m.reply_to)] : []),
     "",
     text(m.content),
+    ...(m.truncated ? ["Excerpt only. Check the original channel message."] : []),
   ]
 }
 
@@ -197,6 +198,15 @@ function channelRows(data: Snapshot) {
   })
 }
 
+function preview(input: unknown) {
+  const fields = strings(input)
+  return (
+    (fields
+      .slice(0, 3)
+      .map((v) => fit(clean(v), 120))
+      .join(", ") || "none") + (fields.length > 3 ? " · +" + (fields.length - 3) : "")
+  )
+}
 function taskRows(data: Snapshot) {
   return entries(data.tasks_list?.tasks).map((task) =>
     row(
@@ -206,10 +216,17 @@ function taskRows(data: Snapshot) {
       text(task.execution_state),
       task,
       (detail) => {
-        const current = Object.keys(object(detail.task)).length ? object(detail.task) : task
+        const current = object(detail.task)
+        if (!current.task_id)
+          return [
+            "Task · " + text(task.task_id),
+            "Refresh to inspect this revision.",
+            "Delivery · " + text(task.delivery_state),
+          ]
         const review = object(current.review)
         return [
           "Task · " + text(current.task_id) + "   revision " + text(current.revision),
+          "I · Inspect all available records, evidence and history",
           "Execution · " + text(current.execution_state) + "   delivery · " + text(current.delivery_state),
           "Owner · " + text(current.owner, "unassigned"),
           "Member · " + text(current.recipient_session_id),
@@ -225,13 +242,13 @@ function taskRows(data: Snapshot) {
               ]
             : []),
           "Channel · " + text(current.channel),
-          "Dependencies · " + join(current.dependencies),
-          "Blocked by · " + join(current.dependency_blockers),
+          "Dependencies · " + preview(current.dependencies),
+          "Blocked by · " + preview(current.dependency_blockers),
           ...(current.blocker ? ["Blocker · " + text(current.blocker)] : []),
-          "Ownership · " + join(current.ownership),
-          "Conflicts · " + join(current.ownership_conflicts),
-          "Acceptance · " + join(current.acceptance_criteria),
-          "Artifacts · " + join(current.artifacts),
+          "Ownership · " + preview(current.ownership),
+          "Conflicts · " + preview(current.ownership_conflicts),
+          "Acceptance · " + preview(current.acceptance_criteria),
+          "Artifacts · " + preview(current.artifacts),
           "Review · " +
             text(review.outcome, "none") +
             "   " +
@@ -241,17 +258,23 @@ function taskRows(data: Snapshot) {
           ...(review.summary ? [text(review.reviewer) + " · " + text(review.summary)] : []),
           "",
           "Evidence · " + entries(current.evidence).length,
-          ...entries(current.evidence).flatMap((e) => [
-            (e.passed ? "PASS" : "FAIL") + " · " + text(e.kind) + " · " + text(e.criterion),
-            text(e.reference) + " · " + text(e.summary),
-          ]),
+          ...entries(current.evidence)
+            .slice(0, 3)
+            .flatMap((e) => [
+              (e.passed ? "PASS" : "FAIL") + " · " + text(e.kind) + " · " + fit(text(e.criterion), 120),
+              fit(text(e.reference), 120) + " · " + fit(text(e.summary), 200),
+            ]),
           "",
           "Task content · untrusted",
-          text(current.body),
+          fit(text(current.body), 800),
           ...entries(current.reassignments).map(
             (h) => "Handoff · " + text(h.from_owner) + " to " + text(h.to_owner) + " · " + text(h.reason),
           ),
-          ...entries(detail.messages).flatMap((m) => ["", ...messageDetails(m)]),
+          "Transitions · " +
+            entries(current.history).length +
+            " · Earlier omitted " +
+            text(current.history_omitted, "0"),
+          "Recent messages · " + entries(detail.messages).length + " · I for records",
         ]
       },
     ),
@@ -284,6 +307,7 @@ function workflowRows(data: Snapshot) {
     ...entries(data.workflows_list?.workflows).map((w) =>
       row(key(w, "workflow_id"), text(w.description), text(w.channel), text(w.template), w, () => [
         "Workflow · " + text(w.workflow_id),
+        "O · Open one of these tasks",
         "Channel · " + text(w.channel),
         ...entries(w.stages).flatMap((s) => [
           "",
@@ -324,7 +348,22 @@ function integrationRows(data: Snapshot) {
 function eventRows(data: Snapshot) {
   const report = data.diagnostic_export
   const live = entries(data.events_list?.events)
+  // The separate error window can retain older errors beyond the recent event
+  // window. Preserve their multiplicity without duplicating shared rows.
   const snapshots = entries(report?.events).filter((e) => e.source !== "orchestration" || !live.length)
+  const seen = new Map<string, number>()
+  for (const entry of snapshots)
+    if (entry.level === "error") {
+      const key = JSON.stringify(entry)
+      seen.set(key, (seen.get(key) ?? 0) + 1)
+    }
+  for (const error of entries(report?.errors)) {
+    if (error.source === "orchestration" && live.length) continue
+    const key = JSON.stringify(error)
+    const count = seen.get(key) ?? 0
+    if (count) seen.set(key, count - 1)
+    else snapshots.push(error)
+  }
   return [...live, ...snapshots]
     .sort((a, b) => Number(b.at) - Number(a.at))
     .slice(0, 1000)
@@ -345,6 +384,7 @@ function eventRows(data: Snapshot) {
           date(event.at),
           "Severity · " + severity,
           "Component · " + component,
+          "Source · " + text(event.source, "orchestration"),
           "Event · " + type,
           ...[
             "agent_id",

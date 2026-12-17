@@ -84,7 +84,14 @@ export function render(model: TuiController, columns: number, rows: number, colo
   const body = (lines: string[], scroll: number) => {
     for (let i = 0; i < room; i++) screen.push(line(" " + (lines[scroll + i] ?? "")))
   }
-  if (modal?.kind === "commands") {
+  if (modal?.kind === "reader") {
+    const reader = modal.reader
+    const lines = reader.page(w - 2, room)
+    const position = lines.length > room ? " · " + (reader.scroll + 1) + "/" + lines.length : ""
+    scrim(reader.heading + position)
+    body(lines, reader.scroll)
+    footer = " Tab section   ← → record   ↑ ↓ scroll   Esc close"
+  } else if (modal?.kind === "commands") {
     const matches = model.palette
     const start = offset(modal.index, matches.length, room)
     scrim("Actions  /  " + inputLine(modal.input, w - 14))
@@ -223,9 +230,11 @@ export function render(model: TuiController, columns: number, rows: number, colo
   }
   const status =
     model.notice ||
-    (modal
-      ? " Esc cancels without applying changes"
-      : " Tab next view   ↑↓ move   R refresh   ! stop / resume   Q quit")
+    (modal?.kind === "reader"
+      ? " Untrusted records · Esc closes the reader"
+      : modal
+        ? " Esc cancels without applying changes"
+        : " Tab next view   ↑↓ move   R refresh   ! stop / resume   Q quit")
   screen.push(line(footer, "accent"), line(" " + status, model.error ? "error" : "muted"))
   return screen
 }

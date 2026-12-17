@@ -56,6 +56,25 @@ The active row has a `>` marker. Brackets identify the current tab. At 91 column
 
 Actions depend on coordinator capabilities and the selected row. A managed lifecycle command can consume provider resources. Resume requests preserve the existing managed identity and prohibit replacement. When the runtime supports permissions, inspect pending requests first, verify the complete request in the host, then choose a decision. The default answer is deny.
 
+### Inspect a workflow and review evidence
+
+1. In Workflows (`5`), select a workflow and press `o`. Choose the stage with Left or Right and press Enter to open its task. If that task has disappeared, refresh the list and inspect the current plan.
+2. In Tasks (`4`), press `i` on a selected task to open its records. The main pane contains excerpts. The reader includes the available task text, evidence, criteria, artifacts, ownership, dependencies, review transitions, superseded records, handoffs, messages and events. Empty sections are skipped.
+3. Use Tab and Shift+Tab to change sections, Left and Right to cycle through records, and the arrow or page keys to scroll. Left on the first item opens the last item. Home and End move within the current record. Esc closes the reader.
+4. Refresh with `r` before acting on a changed task. The board and large detail records are read in pages tied to one snapshot. A failed or inconsistent read disables actions on that task until a complete current record is available. The local operator remains responsible for verifying independent review and deciding whether to accept the work.
+
+The reader displays the records retained by the coordinator. It identifies omitted history and clipped message excerpts. Use Channels for the original message where available. Artifact references remain plain text.
+
+### Investigate activity without stopping work
+
+In Activity (`8`), press `p` to pause the display. Coordination and logging continue. Press `r` to load the latest records once while paused, or `p` again to resume live refresh.
+
+- Press `f` to filter severity, component and agent. Press `e` to toggle errors only.
+- Press `t` to match an exact task, correlation or message ID. Enter the identifier as displayed. Diagnostic exports can use project-local pseudonyms. Leave unused fields blank and press Ctrl+S to apply.
+- Use `/` for a text search. Esc from the list clears the active filters. The display includes the recent event window and retained diagnostic errors.
+
+Display preferences are stored in the selected project's `.opencomms/tui.json` after confirmation. Only the refresh interval, colour and split-pane choices are saved by the TUI. Drafts and filters stay in memory. If a different writer is active or the file changed, refresh Settings and review the current values before saving. A malformed or unknown settings version must be repaired before saving.
+
 ### First exchange with an existing session
 
 1. Check integration files and any trust or sign-in requirements in Integrations. A detected program or valid configuration alone leaves model communication unverified.

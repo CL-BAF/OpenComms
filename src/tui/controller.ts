@@ -25,8 +25,11 @@ import {
 import { buildRows, healthLines, type Row } from "./rows.js"
 import { clean } from "./text.js"
 import { permissionView } from "../gui/permission-view.js"
+import { readTask } from "./task-pages.js"
+import { TaskReader } from "./task-reader.js"
 
 export type Modal =
+  | { kind: "reader"; reader: TaskReader }
   | { kind: "commands"; input: string; index: number }
   | { kind: "search"; input: string }
   | { kind: "form"; action: Action; field: number; values: string[]; cursor?: number }
@@ -58,6 +61,9 @@ const help = [
   "Enter / →   Inspect and scroll details     ←   Return to list",
   "A or :   Find an action for this view or selection",
   "/   Search     F   Filters on Tasks and Activity     R   Refresh",
+  "I   Inspect task records     O   Open a workflow stage",
+  "Task reader · Tab / Shift+Tab sections   ← → records   ↑ ↓ scroll",
+  "Activity · P pause or resume display   T trace IDs   E errors",
   "Esc   Cancel, clear filters or leave history     Q   Quit",
   "Ctrl+C   Exit     !   Emergency stop or resume (confirmation required)",
   "",
@@ -197,6 +203,7 @@ export class TuiController {
   index = 0
   detail: Fields = {}
   filters: Fields = {}
+  activityPaused = false
   focus: "list" | "details" = "list"
   scroll = 0
   modal?: Modal
@@ -209,13 +216,13 @@ export class TuiController {
   private preferenceError = ""
   constructor(
     private backend: Coordinator,
-    options: Partial<Preferences> = {},
+    private options: Partial<Preferences> = {},
   ) {
     this.project = backend.project
-    this.prefs = this.readSettings(options)
+    this.prefs = this.readSettings()
   }
 
-  private readSettings(options: Partial<Preferences> = {}) {
+  private readSettings() {
     this.settings = undefined
     this.preferenceError = ""
     try {
@@ -223,7 +230,7 @@ export class TuiController {
     } catch (error) {
       this.preferenceError = clean((error as Error).message)
     }
-    return validatePreferences({ ...(this.settings?.settings ?? defaults), ...options })
+    return validatePreferences({ ...(this.settings?.settings ?? defaults), ...this.options })
   }
   get row() {
     return this.rows[this.index]
@@ -234,6 +241,8 @@ export class TuiController {
       selection: this.selection,
       data: this.data,
       row: this.row,
+      detail: this.detail,
+      activityPaused: this.activityPaused,
       filters: this.filters,
       prefs: this.prefs,
       permissions: this.inspected && [...this.inspected.keys()],
@@ -241,6 +250,7 @@ export class TuiController {
     }).filter((action) => action.title.toLowerCase().includes(query))
   }
   get heading() {
+    if (this.selection.view === "Activity") return this.activityPaused ? "Activity · paused" : "Activity · live"
     return this.selection.timeline
       ? "#" + this.selection.timeline + (this.selection.archived ? " · archive" : " · history")
       : this.selection.view
@@ -257,27 +267,47 @@ export class TuiController {
     this.modal = { kind: "info", title, lines, scroll: 0 }
   }
 
-  async refresh(force = true) {
-    if (this.modal) return false
+  async refresh(force = true, selectedTask?: string) {
+    if (this.modal || (!force && this.activityPaused)) return false
     const signature = revision(this.project, this.selection.view === "Integrations")
     if (!force && signature === this.lastRevision) return false
     this.lastRevision = signature
+    if (this.selection.view === "Settings") this.prefs = this.readSettings()
+    this.data = await snapshot(this.backend.call, this.selection)
+    return this.rebuild(selectedTask)
+  }
+  private async refilter() {
+    return this.activityPaused ? this.rebuild() : this.refresh()
+  }
+  private async rebuild(selectedTask?: string) {
     const follow =
       this.focus === "list" && this.index === 0 && (this.selection.view === "Activity" || this.selection.timeline)
-    const previous = follow ? undefined : this.row?.id
-    this.data = await snapshot(this.backend.call, this.selection)
+    const previous = selectedTask ?? (follow ? undefined : this.row?.id)
     const query = this.selection.search.toLowerCase()
     this.rows = buildRows(this.selection, this.data, this.prefs, this.project).filter((row) => {
       for (const [key, value] of Object.entries(this.filters)) {
         if (!value || value === "all") continue
-        if (!text(row.value[key], "").toLowerCase().includes(String(value).toLowerCase())) return false
+        const actual = text(row.value[key], "").toLowerCase(),
+          expected = String(value).toLowerCase()
+        if (
+          ["task_id", "correlation_id", "message_id", "level", "execution_state"].includes(key)
+            ? actual !== expected
+            : !actual.includes(expected)
+        )
+          return false
       }
       if (!query || this.selection.view === "Context" || this.selection.timeline) return true
+      if (this.selection.view === "Tasks" && row.value.matches === true) return true
       return [row.title, row.subtitle, row.badge, row.id, ...row.details({})].some((v) =>
         clean(v).toLowerCase().includes(query),
       )
     })
     const found = this.rows.findIndex((row) => row.id === previous)
+    if (selectedTask && found < 0) {
+      this.rows = []
+      this.inform("Workflow task unavailable. Refresh to review the current task list.", true)
+      return true
+    }
     this.index = found < 0 ? 0 : found
     if (found < 0) this.scroll = 0
     if (!this.rows.length) this.focus = "list"
@@ -290,6 +320,12 @@ export class TuiController {
     this.detail = {}
     this.inspected = undefined
     if (!this.row || this.selection.timeline) return
+    if (this.selection.view === "Tasks") {
+      const response = await readTask(this.backend.call, this.row.value)
+      if (response.ok) this.detail = object(response.data)
+      else this.inform(response.message, true)
+      return
+    }
     const request = selectedDetail(this.selection.view, this.row.value, this.data)
     if (!request) return
     const response = await this.backend.call(request.cmd, request.args)
@@ -297,7 +333,7 @@ export class TuiController {
     else this.inform(response.message, true)
   }
 
-  private async go(view: View, timeline?: string) {
+  private async go(view: View, timeline?: string, selectedTask?: string) {
     this.selection = {
       view,
       search: "",
@@ -311,17 +347,32 @@ export class TuiController {
     }
     this.modal = undefined
     this.filters = {}
+    this.activityPaused = false
     this.focus = "list"
     this.scroll = this.index = 0
     this.rows = []
     this.detail = {}
-    await this.refresh()
+    await this.refresh(true, selectedTask)
   }
 
   private async show(action: Action) {
     this.modal = undefined
     this.inform("")
     if (action.target) return this.go(action.target)
+    if (action.local === "pause") {
+      this.activityPaused = !this.activityPaused
+      if (!this.activityPaused) await this.refresh()
+      this.inform(
+        this.activityPaused
+          ? "Activity display paused. R refreshes once. Coordination continues."
+          : "Activity display resumed.",
+      )
+      return
+    }
+    if (action.local === "inspect") {
+      this.modal = { kind: "reader", reader: new TaskReader(this.detail) }
+      return
+    }
     if (action.local === "help") return this.info("Keyboard help", help)
     if (action.local === "refresh") {
       await this.refresh()
@@ -337,13 +388,25 @@ export class TuiController {
 
   private async prepare(action: Action, values: string[]) {
     const args = formValues(action, values)
+    if (action.local === "stage") {
+      if (typeof args.task_id !== "string" || !args.task_id) throw new Error("Choose an existing task.")
+      return this.go("Tasks", undefined, args.task_id)
+    }
     if (action.local === "filter") {
-      this.filters = args
+      for (const field of action.fields ?? []) delete this.filters[field.name]
+      Object.assign(this.filters, args)
+      for (const key of Object.keys(this.filters)) if (this.filters[key] === "all") delete this.filters[key]
       this.modal = undefined
-      await this.refresh()
+      await this.refilter()
       return
     }
     if (action.command === "workspace_select") args.path = existingProject(String(args.path))
+    if (action.command && ["task_reassign", "task_assign", "task_plan", "workflow_create"].includes(action.command)) {
+      const channel = action.command === "task_assign" ? object(args.task).channel : args.channel
+      const live = entries(this.data.sessions_list?.live).find((c) => c.name === channel)
+      if (!live?.id) throw new Error("Channel identity unavailable. Refresh before continuing.")
+      args.channel_id = live.id
+    }
     if (action.command && channelWrites.has(action.command)) {
       const name = args.channel ?? args.name
       const live = entries(this.data.sessions_list?.live).find((c) => c.name === name)
@@ -361,17 +424,18 @@ export class TuiController {
     }
     if (
       action.command &&
-      ["agent_link", "agent_stop", "agent_restart", "permission_respond", "task_assign", "task_reassign"].includes(
-        action.command,
-      )
+      [
+        "agent_link",
+        "agent_stop",
+        "agent_restart",
+        "permission_respond",
+        "task_assign",
+        "task_reassign",
+        "task_schedule",
+      ].includes(action.command)
     ) {
       const agent = entries(this.data.agents_list?.agents).find((a) => a.id === args.agent_id)
       if (agent?.identity_revision) args.expected_agent = agent.identity_revision
-      if (action.command === "task_assign") {
-        const channel = object(args.task).channel
-        const current = entries(this.data.sessions_list?.live).find((c) => c.name === channel)
-        if (current?.id) args.channel_id = current.id
-      }
     }
     if (action.command && readCommands.has(action.command)) {
       this.modal = undefined
@@ -413,6 +477,7 @@ export class TuiController {
     if (action.local === "preferences") {
       if (!this.settings) throw new Error(this.preferenceError || "Check the project display settings.")
       this.settings.save(validatePreferences(args))
+      this.options = {}
       this.prefs = this.readSettings()
       await this.refresh()
       this.inform("Display preferences saved.")
@@ -456,6 +521,10 @@ export class TuiController {
       this.inform("")
       return
     }
+    if (modal.kind === "reader") {
+      modal.reader.move(name, key.shift === true, page)
+      return
+    }
     if (modal.kind === "info" || modal.kind === "confirm") {
       if (["up", "down", "pageup", "pagedown", "home", "end"].includes(name ?? "")) {
         const delta =
@@ -494,7 +563,7 @@ export class TuiController {
       if (name === "return") {
         this.selection.search = modal.input.trim()
         this.modal = undefined
-        await this.refresh()
+        await this.refilter()
       } else modal.input = edited(modal.input, key, 200)
     } else if (modal.kind === "confirm") {
       if (key.paste) return
@@ -542,7 +611,7 @@ export class TuiController {
         else if (this.selection.search || Object.keys(this.filters).length) {
           this.selection.search = ""
           this.filters = {}
-          await this.refresh()
+          await this.refilter()
         } else if (this.selection.timeline) await this.go("Channels")
       } else if (name === "left") this.focus = "list"
       else if (name === "return" || name === "right") {

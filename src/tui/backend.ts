@@ -8,6 +8,7 @@ import { parseProjectJson, projectFile, readProjectFile, writeProjectFile } from
 import { dispatchBridgeCommand, type BridgeCommand } from "../orchestrator/bridge.js"
 import type { ApiResult } from "../orchestrator/api.js"
 import { clean } from "./text.js"
+import { withProjectLockSync } from "../core/project-lock.js"
 
 export type Fields = Record<string, unknown>
 export type Call = (cmd: BridgeCommand, args?: Fields) => Promise<ApiResult>
@@ -77,8 +78,10 @@ export function preferences(project: string) {
   return {
     settings: validatePreferences(parsed),
     save(next: Preferences) {
-      validatePreferences({ ...next })
-      writeProjectFile(project, prefsPath, JSON.stringify({ ...parsed, ...next }, null, 2) + "\n", before)
+      const display = validatePreferences({ ...next })
+      withProjectLockSync(dirname(projectFile(project, prefsPath)), () => {
+        writeProjectFile(project, prefsPath, JSON.stringify({ ...parsed, ...display }, null, 2) + "\n", before)
+      })
     },
   }
 }
@@ -87,6 +90,7 @@ export function preferences(project: string) {
 // No channel or provider contents are read here. Recheck through the bridge after a change.
 export function revision(project: string, integrations: boolean) {
   const files = [
+    prefsPath,
     ".opencomms/state.json",
     ".opencomms/orchestrator.json",
     ".opencomms/integration.json",
