@@ -1,6 +1,6 @@
 /** Loopback-only operator client shared by task and managed agent commands. */
 import { randomBytes, randomUUID, timingSafeEqual } from "node:crypto"
-import { lstatSync, opendirSync, readFileSync, realpathSync } from "node:fs"
+import { lstatSync, opendirSync, readFileSync, realpathSync, statSync } from "node:fs"
 import { join, relative, resolve } from "node:path"
 import { checkPrivateDirectory, documentRevision } from "../core/atomic-file.js"
 import { consoleProof } from "../gui/access.js"
@@ -90,6 +90,18 @@ export async function consoleRequest(
     "Cannot verify the local console. Start opencomms gui --server in the intended project and check OPENCOMMS_ORCH_API_PORT."
   try {
     if (!test?.fetch) {
+      // Bind the CLI invocation before any network awaits. The active console
+      // can legitimately have switched to a different checkout or worktree.
+      let requested: string
+      try {
+        const selected = project ?? process.cwd()
+        if (!selected.trim()) return failure("Select an existing project directory with --project.", 400)
+        requested = realpathSync.native(resolve(selected))
+        if (!statSync(requested).isDirectory())
+          return failure("Select an existing project directory with --project.", 400)
+      } catch {
+        return failure("Cannot open the project directory. Pass an existing, accessible directory with --project.", 400)
+      }
       const challenge = randomBytes(32).toString("hex")
       const proof = await fetch(base + "/", {
         headers: { "X-OpenComms-Challenge": challenge },
@@ -119,9 +131,9 @@ export async function consoleRequest(
         !data.project_epoch
       )
         return failure("Select a project in the running console first.", 409)
-      if (project && relative(realpathSync.native(resolve(project)), data.current_project) !== "")
+      if (relative(requested, data.current_project) !== "")
         return failure(
-          "The running console is on a different project. Select the intended project before retrying.",
+          "The running console is on a different project. Select the intended project in the console, then run from its root or pass --project.",
           409,
         )
       headers["X-OpenComms-Project"] = data.project_epoch

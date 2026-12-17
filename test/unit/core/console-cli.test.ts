@@ -17,12 +17,14 @@ import { consoleRequest } from "../../../src/cli/console-client.js"
 
 const command = fileURLToPath(new URL("../../../src/cli/main.js", import.meta.url))
 const execute = promisify(execFile)
-const run = async (port: number, dir: string, ...args: string[]) => {
-  const params = [command, ...args, "--json", "--project", dir]
+const run = (port: number, dir: string, ...args: string[]) => runAt(port, process.cwd(), ...args, "--project", dir)
+const runAt = async (port: number, cwd: string, ...args: string[]) => {
+  const params = [command, ...args, "--json"]
   try {
     return {
       code: 0,
       ...(await execute(process.execPath, params, {
+        cwd,
         timeout: 15000,
         env: { ...process.env, OPENCOMMS_ORCH_API_PORT: String(port) },
         windowsHide: true,
@@ -33,6 +35,52 @@ const run = async (port: number, dir: string, ...args: string[]) => {
     return err as { code: number; stdout: string; stderr: string }
   }
 }
+
+test("Console actions default to the caller's project, including reads and scheduler writes", async (t) => {
+  const dir = realpathSync.native(mkdtempSync(join(tmpdir(), "oc active project ")))
+  const other = join(dir, "other")
+  mkdirSync(other)
+  const config = process.env.OPENCOMMS_CONFIG_DIR
+  process.env.OPENCOMMS_CONFIG_DIR = join(dir, "config")
+  t.after(() => {
+    if (config === undefined) delete process.env.OPENCOMMS_CONFIG_DIR
+    else process.env.OPENCOMMS_CONFIG_DIR = config
+    rmSync(dir, { recursive: true, force: true, maxRetries: 5 })
+  })
+  const server = await startGuiServer({ projectDir: dir, hostname: "127.0.0.1", port: 0 })
+  const key = exposeConsoleKey(server.port, server.token)
+  const sent: string[] = []
+  server.server.on("request", (req) => {
+    if (req.url !== "/" && req.url !== "/api/workspace") sent.push(req.url!)
+  })
+  try {
+    for (const args of [
+      ["scheduler", "enable"],
+      ["scheduler", "status"],
+      ["agent", "list"],
+      ["task", "list"],
+      ["message", "list", "--channel", "review"],
+      ["workspace", "changes"],
+    ]) {
+      const result = await runAt(server.port, other, ...args)
+      assert.equal(result.code, 3, args.join(" ") + " " + result.stdout)
+      assert.match(result.stdout, /different project/i)
+      assert.ok(!result.stdout.includes(server.token))
+    }
+    assert.deepEqual(sent, [])
+    const local = await runAt(server.port, dir, "scheduler", "status")
+    assert.equal(local.code, 0, local.stdout)
+    assert.equal(JSON.parse(local.stdout).data.enabled, false)
+    const explicit = await runAt(server.port, other, "task", "list", "--project", dir)
+    assert.equal(explicit.code, 0, explicit.stdout)
+    const missing = await runAt(server.port, other, "task", "list", "--project", join(other, "absent"))
+    assert.equal(missing.code, 2, missing.stdout)
+    assert.match(missing.stdout, /existing project|project directory/i)
+  } finally {
+    key.close()
+    await server.close()
+  }
+})
 
 test("CLI proves the live console, checks the target, preserves timeline pages and schedules only after opt-in", async (t) => {
   const dir = realpathSync.native(mkdtempSync(join(tmpdir(), "oc operator-cli ")))

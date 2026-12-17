@@ -13,7 +13,7 @@ Use this reference with OpenComms v1.6.0. Start with [project setup](ONBOARDING.
 
 Run `opencomms help` (`--help` or `-h`) for the command index and `opencomms version` (`--version` or `-v`) to check your build. Use spaces between option names and values. Quote paths and text containing spaces. Examples use a shell in the project root. Text inside `<...>` denotes a value you supply. Square brackets denote optional arguments.
 
-Most project commands accept `--project <existing-directory>`. Use it explicitly in scripts. File arguments such as `--record-file` are relative to your shell's working directory. A provider conversation ID, OpenComms member ID, managed agent ID, task ID and channel ID each select different things. Copy them from the relevant records.
+Most project commands accept `--project <existing-directory>`. The default for console-backed commands is your shell’s current directory. Both reads and writes require the console to be on that exact project. Run from its root or pass `--project` explicitly, even when your current directory is a subfolder. A project change during the request also stops the operation. File arguments such as `--record-file` are relative to your shell's working directory. A provider conversation ID, OpenComms member ID, managed agent ID, task ID and channel ID each select different things. Copy them from the relevant records.
 
 ## First project
 
@@ -120,15 +120,18 @@ opencomms message list --channel review --limit 20 --project . --json
 opencomms members review --project .
 ```
 
-`message list` accepts `--search <text>`, `--channel-id <id>`, `--limit <1-500>` and `--before-id <message-id>`. Read `data.messages` newest first. To go back one page use `data.next_before_id` while keeping the same channel ID and search. Stop at `null`. A page can be smaller than the requested count due to response limits.
+`message list` accepts `--search <text>`, `--channel-id <id>`, `--limit <1-500>` and `--before-id <message-id>`. The first page contains the newest messages. Within each page, `data.messages` is in chronological order. To go back one page use `data.next_before_id` while keeping the same channel ID and search. Stop at `null`. A page can be smaller than the requested count due to response limits.
 
 ```text
 opencomms message send --channel <name> (--to <member-id> | --broadcast) (--text <text> | --file <utf8-file>) [--reply-to <message-id>]
+opencomms message unresolved [--limit <1-500>] [--before-id <cursor>] [--project <dir>] [--json]
 opencomms message resolve --id <message-id> --attempts <count> --decision accepted|retry|reject --confirm [--channel <name> --channel-id <id>]
 opencomms members remove <channel> <member-id> --confirm
 ```
 
-Add `--channel-id <id> --expected-roster <revision>` from the reviewed live timeline to all three writes. When scoping `resolve`, include the channel name too. A targeted operator send requires the exact member ID. Use a non-null `reply_member_id` from the original message as the single destination for a reply. A broadcast creates separate envelopes with a shared correlation ID. Check `data.message_ids` and `data.delivery_status`. A queued message still needs delivery and a separate recipient response.
+For writes to a live channel, add `--channel-id <id> --expected-roster <revision>` from the reviewed timeline. When scoping `resolve`, include the channel name too. A targeted operator send requires the exact member ID. Use a non-null `reply_member_id` from the original message as the single destination for a reply. A broadcast creates separate envelopes with a shared correlation ID. Check `data.message_ids` and `data.delivery_status`. A queued message still needs delivery and a separate recipient response.
+
+Use `message unresolved --json` to inspect project-wide holds, including retained messages whose original channel disappeared. It returns metadata, most recent first, in pages of up to 100 rows by default. Pass the returned `data.next_before_id` to `--before-id` for another page. It never starts or retries a delivery. Verify the outcome with the original recipient before recording an allowed `accepted` or `reject` decision with the exact `message_id` and `attempts`. Leave unresolved cases on hold. A replacement channel with the same name cannot receive the old message. See [recovery after a disconnect](engineering/v1.6.0/ORPHAN_RECOVERY.md).
 
 For `uncertain`, check the actual receiving host first. Use the current `attempts` count. Select `accepted` only after confirming handover, `reject` to end delivery or `retry` only when a duplicate has been ruled out. A `retry_blocker` explains why redelivery is unavailable. Removing a member disconnects its OpenComms link. The provider session remains under its owner's control.
 

@@ -6,6 +6,7 @@ import { managedAgentIssue } from "./runtime.js"
 import type { ApiResult } from "./api.js"
 import type { OrchestratorStore } from "./state.js"
 import { recoverAbandonedDeliveries, type StateStore } from "../core/store.js"
+import { processIsGone } from "../core/project-lock.js"
 import { type State, type MessageEnvelope } from "../core/types.js"
 import type { ArchiveStore } from "../core/archive.js"
 import {
@@ -38,6 +39,106 @@ const fail = (message: string): ApiResult => ({ ok: false, message })
 const name = (body: Args) => normalizeChannelName(text(body.channel ?? body.name))
 function retainedChannel(state: State, key: string) {
   return Object.hasOwn(state.channels, key) ? state.channels[key] : undefined
+}
+
+// Engine-generated identifiers have had these public shapes since v1.5.
+// A state file may also contain opaque legacy keys. Never copy arbitrary
+// keys, native identities, error strings or message text to this index.
+const publicMessageId = (id: string) => (/^ocm_[a-f0-9]{32}$/.test(id) ? id : null)
+function unresolvedCursor(state: State, id: string) {
+  return (
+    publicMessageId(id) ??
+    "hold_" +
+      createHash("sha256")
+        .update(JSON.stringify([state.project_binding, id]))
+        .digest("hex")
+        .slice(0, 32)
+  )
+}
+
+function heldDelivery(message: MessageEnvelope, channel: Channel | undefined, gone: Map<number, boolean>) {
+  const id = publicMessageId(message.message_id)
+  const inFlight = message.delivery_status === "in_flight"
+  // Match recoverAbandonedDeliveries without changing the saved envelope.
+  // The locked write checks ownership again. A failed probe is inconclusive.
+  const owner = message.delivery_owner_pid
+  if (inFlight && owner && !gone.has(owner)) gone.set(owner, processIsGone(owner))
+  const ownerLost = inFlight ? !owner || gone.get(owner) === true : null
+  const waiting = inFlight && !ownerLost
+  const reason = !id
+    ? "Nonstandard message ID withheld. Inspect the original project journal with the operator."
+    : waiting
+      ? "The owner may still be delivering this message. Wait for settlement and refresh."
+      : ownerLost
+        ? "No live delivery lease is recorded. Check the receiving host before recording an outcome."
+        : "Handover is uncertain. Verify the outcome with the original recipient."
+  return {
+    message_id: id,
+    channel_id: /^chn_[a-f0-9]{32}$/.test(message.channel_id) ? message.channel_id : null,
+    correlation_id: /^cor_[a-f0-9]{32}$/.test(message.correlation_id) ? message.correlation_id : null,
+    attempts: message.attempts,
+    timestamp: message.timestamp,
+    delivery_started_at: message.delivery_started_at ?? null,
+    delivery_status: message.delivery_status,
+    provenance: message.operator_origin ? "operator" : message.message_type === "system" ? "notice" : "untrusted_peer",
+    channel_lifecycle: channel?.lifecycle ?? "missing",
+    owner_lost: ownerLost,
+    reason,
+    retry_blocker: !channel
+      ? "The original channel is missing. A new channel cannot receive this delivery."
+      : inFlight
+        ? reason
+        : deliveryRetryBlocker(channel, message),
+    // This recovery view only offers recording a verified outcome. Reviewing
+    // redelivery to a still-current endpoint belongs in its live timeline.
+    allowed_decisions: id && !waiting ? ["accepted", "reject"] : [],
+  }
+}
+
+/** Authenticated operator view. A pre-v1.6 last disconnect could remove the
+ * channel while a handover was still outstanding. Always start with the
+ * retained envelope index and match the immutable channel ID, never a name. */
+function unresolvedPage(state: State, args: Args): ApiResult {
+  const fields = new Set(["channel", "before_id", "limit", "request_id", "operation_id"])
+  if (Object.keys(args).some((key) => !fields.has(key)))
+    return fail("This recovery view covers the selected project. Use only a limit and an optional before_id.")
+  const limit = args.limit === undefined ? 100 : args.limit
+  if (typeof limit !== "number" || !Number.isInteger(limit) || limit < 1 || limit > 500)
+    return fail("Choose a recovery page size from 1 to 500.")
+  const cursor = args.before_id
+  if (cursor !== undefined && (typeof cursor !== "string" || !/^(?:ocm|hold)_[a-f0-9]{32}$/.test(cursor)))
+    return fail("Use the next_before_id returned by the previous recovery page.")
+  const held = Object.values(state.messages)
+    .filter((m) => m.delivery_status === "uncertain" || m.delivery_status === "in_flight")
+    .sort((a, b) => a.timestamp - b.timestamp)
+  const end =
+    cursor === undefined ? held.length : held.findIndex((m) => unresolvedCursor(state, m.message_id) === cursor)
+  if (end < 0) return fail("This delivery is no longer on hold. Refresh the recovery list.")
+  const channels = new Map(Object.values(state.channels).map((c) => [c.id, c]))
+  const gone = new Map<number, boolean>()
+  const messages: ReturnType<typeof heldDelivery>[] = []
+  let bytes = 2
+  for (let index = end - 1; index >= 0 && messages.length < limit; index--) {
+    const envelope = held[index]!
+    const row = heldDelivery(envelope, channels.get(envelope.channel_id), gone)
+    bytes += Buffer.byteLength(JSON.stringify(row)) + (messages.length ? 1 : 0)
+    if (bytes > 750_000) break
+    messages.push(row)
+  }
+  const next = end - messages.length
+  return {
+    ok: true,
+    message: "Unresolved project deliveries. No messages were sent or settled.",
+    data: {
+      total: held.length,
+      messages,
+      next_before_id: next > 0 && messages.length ? unresolvedCursor(state, held[next]!.message_id) : null,
+      guidance:
+        "Check the original receiving host first. Leave unknown outcomes on hold. Only use an allowed decision. " +
+        "Use accepted for verified handover or reject to end delivery without replay. " +
+        "opencomms message resolve --project <directory> --id <message_id> --attempts <attempts> --decision <accepted|reject> --confirm",
+    },
+  }
 }
 
 /** Optimistic guard for a reviewed roster. An ID alone can be re-used by a new
@@ -134,6 +235,7 @@ export function channelOperations(store: StateStore, archives: ArchiveStore, orc
     messagesList(body: Args): ApiResult {
       const state = store.load()
       if (state.recovery_required) return fail("Channel history is unavailable until recovery.")
+      if (body.channel === "@unresolved") return unresolvedPage(state, body)
       const key = name(body)
       const live = retainedChannel(state, key)
       const saved = !live ? (archives.get(key) ?? archives.findByName(key)) : null
@@ -246,7 +348,7 @@ export function channelOperations(store: StateStore, archives: ArchiveStore, orc
         const id = text(body.message_id)
         if (body.channel_id !== undefined && state.messages[id]?.channel_id !== body.channel_id)
           return fail("Delivery belongs to a different channel. Refresh the timeline.")
-        if (body.expected_attempts !== undefined && state.messages[id]?.attempts !== body.expected_attempts)
+        if (!Number.isSafeInteger(body.expected_attempts) || state.messages[id]?.attempts !== body.expected_attempts)
           return fail("The delivery attempt changed. Verify the latest host outcome before deciding.")
         return resolveUncertainDelivery(state, {
           message_id: id,

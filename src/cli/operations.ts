@@ -23,6 +23,7 @@ const routes = {
   "scheduler run": ["/api/orchestrator/tasks/schedule", "task agent revision expected-agent"],
   "workspace changes": ["/api/workspace/changes", ""],
   "message list": ["", "channel search limit before-id channel-id"],
+  "message unresolved": ["", "limit before-id"],
   "message send": ["", "channel to broadcast text file reply-to channel-id expected-roster"],
   "message resolve": ["", "id decision confirm attempts channel channel-id expected-roster"],
 } as const
@@ -115,12 +116,15 @@ export async function runOperation(argv: string[]) {
       } else body = {}
       break
     }
+    case "message unresolved":
     case "message list":
     case "message send": {
-      if (!args.channel || !/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$/.test(args.channel))
+      const recovery = cmd === "message unresolved"
+      const channel = recovery ? "@unresolved" : args.channel
+      if (!channel || (!recovery && !/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$/.test(channel)))
         return invalid("Provide a valid --channel.")
-      path = "/api/sessions/" + encodeURIComponent(args.channel) + "/messages"
-      if (cmd === "message list") {
+      path = "/api/sessions/" + encodeURIComponent(channel) + "/messages"
+      if (cmd !== "message send") {
         const query = new URLSearchParams()
         if (args.search) query.set("search", args.search)
         if (channel_id) query.set("channel_id", channel_id)
@@ -129,7 +133,11 @@ export async function runOperation(argv: string[]) {
           if (!limit || limit > 500) return invalid("Use a decimal message limit from 1 to 500.")
           query.set("limit", args.limit)
         }
-        if (args["before-id"]) query.set("before_id", args["before-id"])
+        if (args["before-id"]) {
+          if (recovery && !/^(?:ocm|hold)_[a-f0-9]{32}$/.test(args["before-id"]))
+            return invalid("Use --before-id with the next_before_id from message unresolved.")
+          query.set("before_id", args["before-id"])
+        }
         if (query.size) path += "?" + query
       } else {
         if (!!args.to === !!args.broadcast || !!args.text === !!args.file)
@@ -158,14 +166,15 @@ export async function runOperation(argv: string[]) {
       if (!!args.channel !== !!channel_id || (args.channel && !/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$/.test(args.channel)))
         return invalid("Provide both --channel and --channel-id to scope a delivery decision.")
       path = "/api/deliveries/" + args.id + "/resolve"
-      if (!args.attempts || !/^(0|[1-9][0-9]{0,5})$/.test(args.attempts))
-        return invalid("Provide --attempts with the exact attempt count from message list.")
+      const attempts = args.attempts === "0" ? 0 : positiveDecimal(args.attempts)
+      if (attempts === undefined)
+        return invalid("Provide --attempts with the exact attempt count from message list or message unresolved.")
       body = {
         confirm: true,
         decision: args.decision,
         ...guard,
         channel: args.channel,
-        expected_attempts: Number(args.attempts),
+        expected_attempts: attempts,
       }
       break
     }
