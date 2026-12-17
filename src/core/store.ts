@@ -15,7 +15,7 @@ import {
 } from "./atomic-file.js"
 import { loadDocument, saveDocument, restoreDocument, rememberRevision, projectBinding } from "./document.js"
 import { safeKey } from "./identity.js"
-import { migrateUnderLock, withProjectLock } from "./project-lock.js"
+import { withProjectLockSync, withProjectLock, processIsGone } from "./project-lock.js"
 export { LOCK_TIMEOUT_MS, LOCK_STALE_MS } from "./project-lock.js"
 import {
   DEFAULT_MAX_MEMBERS,
@@ -30,7 +30,7 @@ import {
   type State,
   type StalePolicy,
 } from "./types.js"
-import { defaultTimer, effectiveEndpointCapabilities, makeMember } from "./engine.js"
+import { sweepInFlight, defaultTimer, effectiveEndpointCapabilities, makeMember } from "./engine.js"
 
 /** Classic PUSH-distribution stale window (v1 behavior). */
 export const DEFAULT_STALE_POLICY: StalePolicy = { mode: "window", window_ms: 5 * 60_000 }
@@ -147,6 +147,8 @@ export function isValidEnvelope(msg: unknown, id: string): boolean {
     Number(msg.attempts) >= 0 &&
     typeof msg.delivery_status === "string" &&
     messageStatuses.has(msg.delivery_status) &&
+    (msg.delivery_recipient === undefined ||
+      (typeof msg.delivery_recipient === "string" && /^[a-f0-9]{64}$/.test(msg.delivery_recipient))) &&
     (msg.delivery_owner_pid === undefined ||
       (Number.isSafeInteger(msg.delivery_owner_pid) && Number(msg.delivery_owner_pid) > 0)) &&
     (msg.delivery_started_at === undefined || Number.isFinite(msg.delivery_started_at)) &&
@@ -197,6 +199,7 @@ export function validateState(
     }
   }
   if (!isRecord(queues)) return { ok: false, reason: "queues is not an object" }
+  const queued = new Set<string>()
   for (const key of Object.keys(queues)) {
     const q = (queues as Record<string, unknown>)[key]!
     if (
@@ -208,6 +211,11 @@ export function validateState(
     ) {
       return { ok: false, reason: `queue "${key}" is not a string array` }
     }
+    for (const id of q) queued.add(id)
+  }
+  for (const [id, msg] of Object.entries(messages)) {
+    if (isRecord(msg) && msg.delivery_status === "pending" && !queued.has(id))
+      return { ok: false, reason: "Pending message is missing from its recipient queue" }
   }
   if (!isRecord(deliveredTo)) return { ok: false, reason: "delivered_to is not an object" }
   for (const key of Object.keys(deliveredTo)) {
@@ -234,10 +242,13 @@ export function validateState(
  */
 function isEmptyOperatorState(state: State): boolean {
   return (
+    !state.coordination_stopped &&
     Object.keys(state.messages).length === 0 &&
     Object.values(state.queues).every((queue) => queue.length === 0) &&
     Object.values(state.delivered_to).every((recipients) => recipients.length === 0) &&
-    Object.values(state.channels).every((channel) => channel.lifecycle === "active" && channel.members.length === 0)
+    Object.values(state.channels).every(
+      (channel) => channel.lifecycle === "active" && !channel.paused && channel.members.length === 0,
+    )
   )
 }
 
@@ -379,7 +390,7 @@ export class StateStore {
     const legacyDir = join(this.projectDir, LEGACY_STATE_DIR)
     checkPrivateDirectory(legacyDir)
     if (documentRevision(join(legacyDir, STATE_FILE)) === null) return null
-    return migrateUnderLock(this.dir, () => this.migrateLocked())
+    return withProjectLockSync(this.dir, () => this.migrateLocked())
   }
   private migrateLocked(): string | null {
     const markerPath = join(this.dir, MIGRATION_MARKER)
@@ -392,7 +403,9 @@ export class StateStore {
     let placeholderState: State | null = null
     if (documentRevision(this.file) !== null) {
       try {
-        const current = this.validate(JSON.parse(readFileSync(this.file, "utf8")))
+        const current = this.validate(
+          JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(readFileSync(this.file))),
+        )
         if (!current.ok) return null
         if (current.state.migrated_from_v1) {
           createPrivateFile(markerPath, JSON.stringify({ recovered_at: Date.now(), from: LEGACY_STATE_DIR, schema: 1 }))
@@ -405,17 +418,17 @@ export class StateStore {
       }
     }
 
-    let legacyRaw: string
+    let legacyRaw: Buffer
     try {
-      legacyRaw = readFileSync(legacyFile, "utf8")
+      legacyRaw = readFileSync(legacyFile)
     } catch (error) {
       return `Legacy state at ${LEGACY_STATE_DIR}/ unreadable (${(error as Error).message}); starting fresh in ${STATE_DIR}/.`
     }
     let parsed: unknown
     try {
-      parsed = JSON.parse(legacyRaw)
+      parsed = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(legacyRaw))
     } catch (error) {
-      return `Legacy state unreadable (not JSON); starting fresh in ${STATE_DIR}/.`
+      return `Legacy state unreadable (not JSON or invalid UTF-8); starting fresh in ${STATE_DIR}/.`
     }
     const result = validateState(parsed, { legacy: true })
     if (!result.ok) {
@@ -465,9 +478,9 @@ export class StateStore {
       if (!createPrivateFile(file, bytes) && !readFileSync(file).equals(bytes))
         throw new Error("An earlier migration backup differs. Inspect the preserved files before migrating.")
     }
-    backup("state.v1.bak.json", Buffer.from(legacyRaw, "utf8"))
+    backup("state.v1.bak.json", legacyRaw)
     if (placeholderState) backup("state.v2.empty.bak.json", readFileSync(this.file))
-    this.save(migrated)
+    this.save(rememberRevision(migrated, this.file, documentRevision(this.file)))
     writePrivateFile(markerPath, JSON.stringify({ migrated_at: Date.now(), from: LEGACY_STATE_DIR, schema: 1 }))
     return `Migrated OpenComms state from ${LEGACY_STATE_DIR}/state.json (schema v1) to ${STATE_DIR}/state.json (schema v2)${placeholderState ? ", recovering over empty GUI placeholders" : ""}. Channels, members, queues, and timers preserved.`
   }
@@ -532,6 +545,12 @@ export class StateStore {
       return state
     })
   }
+}
+
+/** Call from a locked mutation. Missing owners are pre-lease handovers.
+ * An inconclusive process probe must leave the lease alone. */
+export function recoverAbandonedDeliveries(state: State): string[] {
+  return sweepInFlight(state, (m) => !m.delivery_owner_pid || processIsGone(m.delivery_owner_pid))
 }
 
 export function stateDirFor(projectDir: string): string {

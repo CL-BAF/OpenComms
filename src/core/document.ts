@@ -10,7 +10,7 @@ import {
   preserveDocument,
   writePrivateFile,
 } from "./atomic-file.js"
-import { assertLease } from "./project-lock.js"
+import { assertLease, withProjectLockSync } from "./project-lock.js"
 
 export function projectBinding(dir: string): string {
   let path = resolve(dir)
@@ -74,29 +74,32 @@ export function saveDocument<T extends object & { recovery_required?: boolean }>
   validate: (value: unknown) => Validation<T>,
   migrationBackup?: string,
 ): void {
-  if (state.recovery_required)
-    throw new Error("Recovery required. Inspect the preserved document and restore a verified backup before writing.")
-  const result = validate(state)
-  if (!result.ok)
-    throw new Error(
-      "Invalid " + basename(file) + " candidate rejected (" + result.reason + "). Existing state is unchanged.",
-    )
-  const dir = dirname(file)
-  ensurePrivateDirectory(dir)
-  assertLease(dir)
-  const current = documentRevision(file)
-  const rev = revisions.get(state)
-  if (rev && (rev.file !== file || rev.value !== current))
-    throw new Error("Project state changed or belongs to another project. Reload before writing.")
-  if (current !== null && (!rev || rev.migration)) {
-    const raw = readFileSync(file)
-    const old = parse(raw, validate)
-    if (!old.ok) throw new Error("Recovery required. Refusing to overwrite an invalid " + basename(file) + ".")
-    if (migrationBackup && rev?.migration) createPrivateFile(join(dir, migrationBackup), raw)
-  }
-  const payload = JSON.stringify(state)
-  writePrivateFile(file, payload)
-  rememberRevision(state, file, documentRevision(file))
+  withProjectLockSync(dirname(file), () => {
+    if (state.recovery_required)
+      throw new Error("Recovery required. Inspect the preserved document and restore a verified backup before writing.")
+    const result = validate(state)
+    if (!result.ok)
+      throw new Error(
+        "Invalid " + basename(file) + " candidate rejected (" + result.reason + "). Existing state is unchanged.",
+      )
+    const dir = dirname(file)
+    ensurePrivateDirectory(dir)
+    assertLease(dir)
+    const current = documentRevision(file)
+    const rev = revisions.get(state)
+    if (rev && (rev.file !== file || rev.value !== current))
+      throw new Error("Project state changed or belongs to another project. Reload before writing.")
+    if (current !== null && (!rev || rev.migration)) {
+      const raw = readFileSync(file)
+      const old = parse(raw, validate)
+      if (!old.ok) throw new Error("Recovery required. Refusing to overwrite an invalid " + basename(file) + ".")
+      if (!rev) throw new Error("Project state changed. Reload the current document before writing.")
+      if (migrationBackup && rev.migration) createPrivateFile(join(dir, migrationBackup), raw)
+    }
+    const payload = JSON.stringify(state)
+    writePrivateFile(file, payload)
+    rememberRevision(state, file, documentRevision(file))
+  })
 }
 
 /** Recovery is deliberately separate from normal saves. Validate a local backup,

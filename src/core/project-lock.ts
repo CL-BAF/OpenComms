@@ -183,9 +183,9 @@ export async function withProjectLock<T>(dir: string, fn: () => T | Promise<T>):
   }
 }
 
-/** The synchronous legacy read path can migrate under the writer's own lease.
+/** Synchronous CLI configuration or migration may run inside the current writer's lease.
  * Never block the event loop while a different writer is still making progress. */
-export function migrateUnderLock<T>(dir: string, fn: () => T): T {
+export function withProjectLockSync<T>(dir: string, fn: () => T): T {
   const path = lockPath(dir)
   const active = context.getStore()
   if (active?.active && active.path === path) {
@@ -194,7 +194,7 @@ export function migrateUnderLock<T>(dir: string, fn: () => T): T {
   }
   ensurePrivateDirectory(dir)
   const lease = acquire(path) ?? acquire(path)
-  if (!lease) throw new Error("OpenComms migration is busy. Retry after the active writer finishes.")
+  if (!lease) throw new Error("OpenComms project is busy. Retry after the active writer finishes.")
   try {
     return context.run(lease, fn)
   } finally {

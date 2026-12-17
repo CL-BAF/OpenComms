@@ -325,9 +325,8 @@ export async function deliverViaSpawn(deps: SpawnRunnerDeps, member: Member): Pr
  * host session once with the framed batch. Two-phase + FIFO-requeue on
  * failure, identical guarantees to the OpenCode push path.
  *
- * Oversized batches are refused BEFORE draining: queued
- * mail is preserved untouched, one actionable error is recorded, and no
- * doomed spawn loop is ever entered. Peer content is never truncated.
+ * Size the engine-selected batch on a private draft. Only publish a drain
+ * if the whole frame fits, so a refusal charges no attempts or budgets.
  */
 async function deliverViaSpawnInner(deps: SpawnRunnerDeps, member: Member): Promise<SpawnOutcome> {
   const refusal = spawnDeliveryRefusal(member)
@@ -350,13 +349,30 @@ async function deliverViaSpawnInner(deps: SpawnRunnerDeps, member: Member): Prom
       if (state.coordination_stopped || !members.length || members.some((m) => !sameEndpoint(m))) return null
       const cmd = builder.buildResumeCommand({ hostSessionId: member.host_session_id!, cwd: deps.cwd })
       const queue = state.queues[member.session_id] ?? []
-      const budget = spawnArgvBudget()
-      let cost = [cmd.command, ...cmd.args].reduce((sum, arg) => sum + spawnArgumentCost(arg), 64)
+      if (!queue.length) return null
+      // The core selector owns pauses, stale checks, uncertain predecessors,
+      // cooldowns and lifetime budgets. Copy only the records drain/prune can
+      // change, sharing immutable strings even for large project histories.
+      const draft: State = {
+        ...state,
+        messages: { ...state.messages },
+        delivered_to: { ...state.delivered_to },
+        queues: { ...state.queues },
+        channels: Object.fromEntries(
+          Object.entries(state.channels).map(([name, c]) => [name, { ...c, cooldown_until: { ...c.cooldown_until } }]),
+        ),
+      }
       for (const id of queue) {
         const msg = state.messages[id]
-        if (!msg || msg.delivery_status !== "pending") continue
-        const name = Object.values(state.channels).find((c) => c.id === msg.channel_id)?.name ?? msg.channel_id
-        cost += spawnArgumentCost(formatUntrustedMessage(msg, name) + "\n\n---\n\n")
+        if (msg) draft.messages[id] = { ...msg }
+      }
+      const pairs = drainForDelivery(draft, member.session_id)
+      const budget = spawnArgvBudget()
+      let cost = [cmd.command, ...cmd.args].reduce((sum, arg) => sum + spawnArgumentCost(arg), 64)
+      const frames: string[] = []
+      for (const { message_id: id, channel_name } of pairs) {
+        const frame = formatUntrustedMessage(draft.messages[id]!, channel_name)
+        cost += spawnArgumentCost(frame + "\n\n---\n\n")
         if (cost > budget) {
           if (!sizeGuardReported.has(id)) {
             sizeGuardReported.add(id)
@@ -368,12 +384,13 @@ async function deliverViaSpawnInner(deps: SpawnRunnerDeps, member: Member): Prom
           }
           return "oversize"
         }
+        frames.push(frame)
       }
-      const pairs = drainForDelivery(state, member.session_id)
-      const framed = pairs
-        .map((p) => formatUntrustedMessage(state.messages[p.message_id]!, p.channel_name))
-        .join("\n\n---\n\n")
-      if (pairs.length || queue.length !== (state.queues[member.session_id]?.length ?? 0)) deps.save(state)
+      const framed = frames.join("\n\n---\n\n")
+      if (pairs.length || queue.length !== draft.queues[member.session_id]?.length) {
+        // Keep the loaded object's revision token for the store's stale-write guard.
+        deps.save(Object.assign(state, draft))
+      }
       return pairs.length ? { ids: pairs.map((p) => p.message_id), cmd, framed } : null
     })
   } catch {

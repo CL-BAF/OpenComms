@@ -736,6 +736,14 @@ export function setSessionPausedAsOperator(state: State, input: { channel: strin
  */
 function removeMember(state: State, channel: Channel, sessionId: string): void {
   channel.members = channel.members.filter((m) => m.session_id !== sessionId)
+  for (const message of Object.values(state.messages)) {
+    if (
+      message.recipient_session_id === sessionId &&
+      message.channel_id === channel.id &&
+      (message.delivery_status === "in_flight" || message.delivery_status === "uncertain")
+    )
+      delete message.delivery_recipient
+  }
 
   const remaining = (state.queues[sessionId] ?? []).filter((id) => {
     const msg = state.messages[id]
@@ -1260,6 +1268,21 @@ export function sweepInFlight(
   return swept
 }
 
+/** Immutable endpoint evidence for an operator decision after uncertain delivery. */
+function handoverRecipient(member: Member): string {
+  return createHash("sha256")
+    .update(
+      JSON.stringify([
+        member.session_id,
+        member.host,
+        member.surface,
+        member.host_session_id ?? null,
+        member.joined_at,
+      ]),
+    )
+    .digest("hex")
+}
+
 /** Available only on a local operator surface. The caller must first check
  * the actual receiving host, as even a timed out request may have executed. */
 export function resolveUncertainDelivery(
@@ -1272,7 +1295,13 @@ export function resolveUncertainDelivery(
   if (input.decision === "retry") {
     const channel = Object.values(state.channels).find((c) => c.id === msg.channel_id)
     const member = channel && memberOf(channel, msg.recipient_session_id)
-    if (!member || member.stale || member.role !== msg.recipient_role || msg.attempts >= MAX_DELIVERY_ATTEMPTS)
+    if (
+      !member ||
+      member.stale ||
+      member.role !== msg.recipient_role ||
+      msg.delivery_recipient !== handoverRecipient(member) ||
+      msg.attempts >= MAX_DELIVERY_ATTEMPTS
+    )
       return fail("The original recipient is unavailable, changed role or reached the retry cap. Inspect the handover.")
     msg.delivery_status = "pending"
     delete msg.delivery_started_at
@@ -1364,6 +1393,12 @@ export function drainQueue(
       remaining.push(id)
       continue
     }
+    if (msg.delivery_recipient && msg.delivery_recipient !== handoverRecipient(recipient)) {
+      msg.delivery_status = "uncertain"
+      msg.delivery_error = "Recipient changed before retry. Check the original handover."
+      blocked.add(channel.id)
+      continue
+    }
     if (msg.attempts >= MAX_DELIVERY_ATTEMPTS) {
       msg.delivery_status = "failed"
       continue
@@ -1403,6 +1438,7 @@ export function drainQueue(
 
     msg.delivery_status = "in_flight"
     msg.delivery_owner_pid = process.pid
+    msg.delivery_recipient = handoverRecipient(recipient)
     msg.delivery_started_at = now
     msg.attempts += 1
     size += msg.content.length
