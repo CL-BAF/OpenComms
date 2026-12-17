@@ -37,11 +37,14 @@ import { appendContext, browseContext, memberTaskAccess, type ContextScope } fro
 import { createAcpRuntime } from "./runtimes/acp.js"
 import { createManagedWorktree } from "./worktrees.js"
 import { taskActivity, taskBoardPage } from "./task-board.js"
+import { handoffRecovery, reconcileTask } from "./task-recovery.js"
 import { managedCapabilities, requiredCapabilityIssue } from "./managed-capabilities.js"
 import { NodeCertificateAuthority, fingerprintForPublicKeyPem } from "./node-ca.js"
 import {
   taskViews,
   taskRecipient,
+  hasDeliveryDecision,
+  unattemptedAssignment,
   taskDispatchContent,
   dispatchSizeIssue,
   validTaskChannel,
@@ -131,6 +134,13 @@ function uncertainDelivery(task: TaskRecord, engine: TaskEngineSnapshot): boolea
   )
 }
 
+/** A restored or operator-retried envelope can look newly queued even if
+ * the receiving host has already started work. Keep it on its own route. */
+function pendingRecovery(task: TaskRecord, engine: TaskEngineSnapshot): boolean {
+  const id = task.message_id
+  return !!id && engine.messages[id]?.delivery_status === "pending" && hasDeliveryDecision(engine, id)
+}
+
 /**
  * Temporarily close exact managed routes before the host call. A crash leaves
  * the old identity and lifecycle operation available for explicit recovery.
@@ -149,7 +159,7 @@ function replacementRoutes(
   const engine = deps.loadChannelEngineState()
   if (engine.recovery_required) return "Recover the channel state before changing managed membership."
   if (action !== "restore") {
-    const views = taskViews(state.tasks ?? [], engine.messages, state.agents, state.local_node_id)
+    const views = taskViews(state.tasks ?? [], engine.messages, state.agents, state.local_node_id, engine)
     if (
       engine.queues?.[id]?.length ||
       Object.values(engine.messages).some(
@@ -1630,11 +1640,13 @@ export class OrchestratorApi {
     if (requestId !== null) {
       if (state.tasks?.some((t) => t.reassignments?.some((r) => r.request_id === requestId)))
         return fail("request_id was already used for a task handoff; use a distinct assignment operation id.")
+      const channelState = this.deps.loadChannelEngineState()
       const previous = taskViews(
         state.tasks ?? [],
-        this.deps.loadChannelEngineState().messages,
+        channelState.messages,
         state.agents,
         state.local_node_id,
+        channelState,
       ).find((t) => t.request_id === requestId)
       if (previous) {
         if (previous.request_fingerprint !== requestFingerprint || targetChanged(body, previous.request_target))
@@ -1698,7 +1710,7 @@ export class OrchestratorApi {
         return fail("Recover project state before assigning tasks.")
       if (containsCredential(body, fresh.trust.owner_confirm_token))
         return fail("Remove the owner credential from this assignment.")
-      fresh.tasks = taskViews(fresh.tasks ?? [], channelState.messages, fresh.agents, fresh.local_node_id)
+      fresh.tasks = taskViews(fresh.tasks ?? [], channelState.messages, fresh.agents, fresh.local_node_id, channelState)
       if (requestId !== null && fresh.tasks.some((t) => t.reassignments?.some((r) => r.request_id === requestId)))
         return fail("request_id was already used for a task handoff; use a distinct assignment operation id.")
       const previous = requestId === null ? undefined : fresh.tasks.find((t) => t.request_id === requestId)
@@ -1809,7 +1821,13 @@ export class OrchestratorApi {
     const state = this.deps.loadOrchestrator()
     const engineState = this.deps.loadChannelEngineState()
     const constraints = indexTaskConstraints(state.tasks ?? [])
-    const tasks = taskViews(state.tasks ?? [], engineState.messages, state.agents, state.local_node_id).map((t) => ({
+    const tasks = taskViews(
+      state.tasks ?? [],
+      engineState.messages,
+      state.agents,
+      state.local_node_id,
+      engineState,
+    ).map((t) => ({
       ...t,
       assignment_withdrawn:
         !!t.message_id &&
@@ -1852,7 +1870,15 @@ export class OrchestratorApi {
       )
       return pass("ok", { task, messages: visible })
     }
-    if (!detail) return pass("ok", { task, messages: related })
+    // Reads may already project a published envelope as sent. Expose the
+    // raw pending receipt only on the local operator's inspection path.
+    const recovery = handoffRecovery(
+      this.deps.projectDir,
+      state,
+      engineState,
+      state.tasks.find((t) => t.task_id === taskId),
+    )
+    if (!detail) return pass("ok", { task, messages: related, recovery })
     const history = taskActivity(task, state.events)
     const dispatching =
       task.dispatch_state === "dispatching" || task.reassignments?.some((r) => r.dispatch_state === "dispatching")
@@ -1869,6 +1895,7 @@ export class OrchestratorApi {
       (task.reassignments?.length ?? 0) < MAX_TASK_REASSIGNMENTS &&
       !dispatching &&
       !uncertain &&
+      !pendingRecovery(task, engineState) &&
       !stopped &&
       ["assigned", "blocked", "review"].includes(task.execution_state) &&
       !task.dependency_blockers.length
@@ -1886,6 +1913,7 @@ export class OrchestratorApi {
     }))
     return pass("ok", {
       task,
+      recovery,
       ...history,
       active_count: tasks.filter((t) => !["verified_complete", "failed", "cancelled"].includes(t.execution_state))
         .length,
@@ -1898,6 +1926,49 @@ export class OrchestratorApi {
     })
   }
 
+  async recoverTask(taskId: string, body: Record<string, unknown>): Promise<ApiResult> {
+    if (body.actor_id !== "operator" || body.confirm !== true)
+      return {
+        ok: false,
+        code: "permission_denied",
+        message: "Only the local operator may explicitly confirm handoff recovery.",
+      }
+    if (containsCredential(body, this.deps.servePassword()))
+      return fail("Remove coordinator credentials before requesting task recovery.")
+    let writing = false
+    try {
+      return await this.deps.withLock(() => {
+        const state = this.deps.loadOrchestrator()
+        if (containsCredential(body, state.trust.owner_confirm_token))
+          return fail("Remove owner credentials before requesting task recovery.")
+        return reconcileTask(
+          this.deps.projectDir,
+          state,
+          this.deps.loadChannelEngineState(),
+          taskId,
+          body,
+          (updated) => {
+            writing = true
+            this.deps.saveOrchestrator(updated)
+          },
+        )
+      })
+    } catch {
+      return writing
+        ? {
+            ok: false,
+            code: "outcome_uncertain",
+            message:
+              "Handoff recovery write is uncertain. Inspect the same task and handoff receipt before retrying the identical decision.",
+          }
+        : {
+            ok: false,
+            code: "temporarily_unavailable",
+            message: "Cannot inspect the project journals. Check storage and reload the task.",
+          }
+    }
+  }
+
   async transitionTask(taskId: string, body: Record<string, unknown>): Promise<ApiResult> {
     if (containsCredential(body, this.deps.servePassword()))
       return fail("Task reports must not contain the coordinator credential; remove it before recording evidence.")
@@ -1908,7 +1979,7 @@ export class OrchestratorApi {
         return fail("Recover the project state before changing a task.")
       if (containsCredential(body, state.trust.owner_confirm_token))
         return fail("Remove the owner credential from this task report.")
-      state.tasks = taskViews(state.tasks ?? [], engine.messages, state.agents, state.local_node_id)
+      state.tasks = taskViews(state.tasks ?? [], engine.messages, state.agents, state.local_node_id, engine)
       if (state.tasks.length > MAX_TASKS)
         return fail(
           `Task limit reached (${MAX_TASKS}); existing task evidence is retained, but additional legacy records cannot be persisted.`,
@@ -2002,7 +2073,7 @@ export class OrchestratorApi {
         return fail("Recover project state before handing off work.")
       if (containsCredential(body, state.trust.owner_confirm_token))
         return fail("Remove the owner credential from this task handoff.")
-      state.tasks = taskViews(state.tasks ?? [], engine.messages, state.agents, state.local_node_id)
+      state.tasks = taskViews(state.tasks ?? [], engine.messages, state.agents, state.local_node_id, engine)
       if (state.tasks.length > MAX_TASKS)
         return fail(
           `Task limit reached (${MAX_TASKS}); retain existing history before persisting additional legacy tasks.`,
@@ -2046,11 +2117,19 @@ export class OrchestratorApi {
       if (task.owner === agentId) return fail("Task is already owned by this agent.")
       if (uncertainDelivery(task, engine))
         return fail("Host acceptance is uncertain for in-flight work; reconcile that delivery before reassigning.")
+      if (pendingRecovery(task, engine))
+        return fail(
+          "A recovered delivery is queued for its original owner. Reconcile that delivery before reassigning.",
+        )
+      const current = task.message_id && engine.messages[task.message_id]
       if (
         (task.execution_state !== "assigned" ||
           !["queued", "failed", "stale"].includes(task.delivery_state) ||
+          (!!current && hasDeliveryDecision(engine, current.message_id)) ||
           (task.delivery_state === "queued" &&
-            (!task.message_id || !engine.queues?.[task.recipient_session_id]?.includes(task.message_id)))) &&
+            (!current ||
+              !unattemptedAssignment(current, task.task_id) ||
+              !engine.queues?.[task.recipient_session_id]?.includes(current.message_id)))) &&
         body["handoff_confirmed"] !== true
       )
         return fail(

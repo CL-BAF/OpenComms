@@ -1,0 +1,53 @@
+# RT-04 · Interrupted task handoffs
+
+A handoff reserves a request ID, stages the new assignment in the task journal, publishes the channel snapshot, then records success in the journal. The channel update withdraws the original pending message and adds its replacement atomically. A crash between those writes may leave the task marked `dispatching`.
+
+## Operator procedure
+
+1. Stop competing activity if needed. Inspect the original project and task, both owners and both delivery histories. Keep the existing coordinator, memberships and project journals intact.
+2. Read `OrchestratorApi.getTask` as the local operator. Its `data.recovery` is null when no interrupted transfer remains. Otherwise it reports the handoff request ID, current task revision, source and target agents, both message IDs and the reason for each available decision. A read can already show the published assignment as queued while its final journal update is outstanding.
+3. Verify the evidence independently. Select only the available decision. If neither is available, keep the task on hold. A missing queue, an absent worker or a failed process does not establish that the work never ran.
+4. Confirm the decision once. Inspect the resulting owner, task history and handoff receipt. A stopped coordinator stays stopped. Existing queues remain unchanged. Once coordination is active, the normal controller can deliver the selected original or replacement assignment.
+
+## Operator API
+
+The trusted operator boundary supplies `actor_id`. A peer cannot invoke recovery or provide an actor on the operator's behalf. Member-scoped `getTask` responses do not include the recovery descriptor. An authenticated transport request ID and an operation ID, when present, are distinct from the original handoff request ID.
+
+```ts
+await api.recoverTask(taskId, {
+  actor_id: "operator",
+  handoff_request_id: recovery.handoff_request_id,
+  expected_revision: recovery.expected_revision,
+  decision: "restore_previous",
+  confirm: true,
+})
+```
+
+| Decision           | Required queue evidence                                                                                                                                                             | Journal change                                                                                                                                                           |
+| ------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `restore_previous` | The original operator assignment exists exactly once at its original destination, pending with zero attempts. No proposed ID, receipt or correlation evidence exists.               | Restore the original owner, routing, message references, prior execution state, blocker, review and schedule. Retain the failed handoff request and proposed message ID. |
+| `confirm_queued`   | The original is withdrawn, absent from every queue and unattempted. The exact proposed envelope remains pending once at the intended destination with a matching correlation entry. | Confirm the replacement as assigned and queued. Host acceptance, execution and review remain outstanding.                                                                |
+
+Success returns `data.task_id`, `task`, `reassignment`, `resolution` (`restored` or `confirmed_queued`) and `replayed`. The journal stores a bounded resolution on the original handoff with the actor, decision, time, reviewed revision and resulting revision. One `task_handoff_recovered` event is saved in the same write. Retrying the same handoff ID, original revision and decision returns this receipt and the current task, even after a later handoff. A different decision or reviewed revision is refused.
+
+After `outcome_uncertain`, inspect the task journal before retrying. Use the identical request to recover a lost response. Repeating the original assignment or issuing a fresh transfer can create separate work.
+
+## Evidence and limits
+
+- The project lock covers a fresh read of both journals, the proof checks and one guarded orchestration write. The recovery helper has no dispatch or channel-write callback.
+- New eligible transfers retain the source generation and channel ID, endpoint digest, prior list of at most 256 message IDs, prior schedule when applicable, correlation ID, and SHA-256 consistency digests of both immutable envelope records and the staged task. The checkpoint is removed when the receipt is finalized. The existing task schema remains readable. A local consistency digest does not authenticate the writer.
+- Recovery requires the latest unique pending receipt, matching project and managed session generations, active original channels, the same roles and native memberships, non-conflicting ownership and satisfied dependencies. The review and evidence history, artifact references, original request targets, and previous handoff receipts remain available.
+- The checks reject incomplete reservations, older transfers lacking a checkpoint, replaced or stale links, conflicting requests, inconsistent stop controls, duplicate queues, replies, delivery attempts, competing transfers and unsettled receipts. Aged-out correlation history can also make proof unavailable. Preserve both journals and verify both hosts when recovery is unavailable. Never edit a queue to force a decision.
+- Restored or explicitly retried messages can show zero attempts. The durable `delivery_recovered` marker and any retained legacy resolution record prohibit treating them as pristine. Pending recovered mail remains on its original route. Independent, positively verified host delivery can later appear as delivered with matching timestamp and recipient evidence. That record does not establish execution.
+- A recovered envelope is excluded from automatic fallback, even if the previous owner remains offline. After checking the owner's actual state, an operator can deliberately issue a separate eligible handoff with a fresh request ID. Previously enabled scheduling policies remain in force for other work.
+- Task and context readers can recognize positive publication from the exact engine snapshot. An already finalized handoff needs no recovery operation. Delivery reconciliation and operator acceptance of completed work remain separate decisions.
+
+## Verification on the local Windows checkout
+
+`test/unit/core/task-recovery.test.ts` contains 12 deterministic groups. They exercise the actual project and orchestration stores with injected persistence interruptions, concurrent identical requests, request conflicts, endpoint and owner changes, cross-channel transfers, a full 256-entry reference list, missing and duplicated queues, role changes, retained legacy decisions, conflicting ownership, emergency stop, fallback retention, retry after lost write acknowledgement, and a real project backup and restoration followed by an explicit retry and removal of all 200 earlier error records. No provider session was started.
+
+The initial multi-suite run exposed a context projection missing the queue snapshot, plus a separate delayed-draft test failure. The shared context reader now passes the complete engine snapshot. The delayed-draft correction was verified in the integrated rerun.
+
+Isolated compilation used `node node_modules/typescript/bin/tsc -p tsconfig.test.json --outDir test/output/task-recovery/checks --pretty false`. Node 22.14.0 on Windows then ran 20 compiled test files with `--test-concurrency=3`, disposable profile directories, and host spawning and the wizard disabled. The final run passed **274/274** with no skips. This verifies local backend and fixture behavior. It supplies no authenticated provider, packaged desktop, or live operator-session evidence.
+
+The regression set under `test/unit/core` comprised `task-recovery.test.ts`, `managed-review.test.ts`, `managed-delivery.test.ts`, `review-runtime.test.ts`, `review-runtime-scheduling.test.ts`, `review-opencode.test.ts`, `runtime-ownership.test.ts`, `opencode-runtime.test.ts`, `opencode-owner-delivery.test.ts`, `linked-delivery-cleanup.test.ts`, `tasks.test.ts`, `review-board.test.ts`, `scheduling-workflows.test.ts`, `gui-upgrade.test.ts`, `review-channels.test.ts`, `review-context.test.ts`, `mcp-principal.test.ts`, `context-history.test.ts`, `context-transports.test.ts`, `orchestrator.test.ts`.

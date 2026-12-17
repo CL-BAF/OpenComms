@@ -16,6 +16,8 @@ import {
   MAX_TASK_REASSIGNMENTS,
   taskViews,
   taskRecipient,
+  unattemptedAssignment,
+  hasDeliveryDecision,
   validTaskChannel,
   stringList,
   validTaskSchedule,
@@ -322,6 +324,17 @@ function disconnected(agent: AgentRecord | undefined, now: number) {
 /** Only a positively identified, never-drained operator envelope can move automatically. */
 function movable(task: TaskRecord, engine: TaskEngineSnapshot, owner: AgentRecord | undefined): boolean {
   const message = task.message_id ? engine.messages[task.message_id] : undefined
+  // A recovered assignment is an explicit operator decision. Preserve its
+  // original scheduling history without immediately undoing that decision
+  // on the next fallback pass. A later explicit handoff has a distinct ID.
+  if (
+    task.reassignments?.some(
+      (r) =>
+        r.resolution &&
+        (r.resolution.decision === "restore_previous" ? r.from_message_id : r.message_id) === task.message_id,
+    )
+  )
+    return false
   if (
     task.reassignments?.some(
       (r) =>
@@ -351,14 +364,9 @@ function movable(task: TaskRecord, engine: TaskEngineSnapshot, owner: AgentRecor
     message.message_id === task.message_id &&
     message.channel_id === task.channel_id &&
     message.recipient_session_id === task.recipient_session_id &&
-    message.sender_session_id === "operator" &&
-    message.sender_role === "Operator" &&
-    message.operator_origin === true &&
-    message.message_type === "review_request" &&
-    message.hop_count === 0 &&
-    message.attempts === 0 &&
+    unattemptedAssignment(message, task.task_id) &&
+    !hasDeliveryDecision(engine, message.message_id) &&
     message.delivery_status === "pending" &&
-    message.content.endsWith("[task " + task.task_id + "]") &&
     engine.queues?.[task.recipient_session_id]?.filter((id) => id === message.message_id).length === 1
   )
 }
@@ -640,6 +648,7 @@ function performDispatch(
 ) {
   const plan = task.schedule!
   const policy = policyFor(state)
+  const priorSchedule = fallback ? structuredClone(plan) : undefined
   const previous = manual ? 0 : plan.attempts
   plan.attempts = 0
   plan.last_agent_id = agent.id
@@ -694,7 +703,7 @@ function performDispatch(
       blocker: null,
     }
     const content = fallbackContent(task, agent)
-    return commitTaskHandoff(deps, state, engine, task, agent, handoff, content, refused)
+    return commitTaskHandoff(deps, state, engine, task, agent, handoff, content, refused, priorSchedule)
   }
   task.agent_id = agent.id
   task.owner = agent.id
@@ -711,7 +720,7 @@ export function createScheduler(deps: SchedulerDeps) {
   const clock = deps.now ?? Date.now
   function snapshot(state = deps.loadOrchestrator()) {
     const engine = deps.loadChannelEngineState()
-    state.tasks = taskViews(state.tasks, engine.messages, state.agents, state.local_node_id)
+    state.tasks = taskViews(state.tasks, engine.messages, state.agents, state.local_node_id, engine)
     return { state, engine }
   }
   const write = async (fn: () => ApiResult): Promise<ApiResult> => {

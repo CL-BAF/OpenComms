@@ -449,7 +449,9 @@ export function browseContext(
   const access = scope !== undefined ? memberTaskAccess(scope, engine!, deps.projectDir) : null
   if (access && !access.hasAccess) return invalid("Context reads require a current pinned channel member.")
   const tasks = (
-    engine ? taskViews(state.tasks ?? [], engine.messages, state.agents, state.local_node_id) : (state.tasks ?? [])
+    engine
+      ? taskViews(state.tasks ?? [], engine.messages, state.agents, state.local_node_id, engine)
+      : (state.tasks ?? [])
   ).filter((task) => !access || access.owns(task))
   const visible = new Set(tasks.map((t) => t.task_id))
   const selected = select(
