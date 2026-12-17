@@ -239,6 +239,102 @@ async function rosterWorkflow(page, fixture, prefix, orchestrator) {
   await page.getByRole("button", { name: "View join instructions", exact: true }).click()
   await page.locator("#hostSel").waitFor()
 }
+async function permissionWorkflow(page, fixture, prefix) {
+  const api = server.bridgeDeps().api
+  const original = api.runtimeForAgent
+  const responses = []
+  const actions = [
+    {
+      permission_id: "permit-note",
+      request: { type: "commandExecution", command: "example read notes", cwd: "fixture", scope: "once" },
+    },
+    {
+      permission_id: "restricted",
+      request: {
+        type: "commandExecution",
+        command: "example --token=exampleHiddenFixture",
+        cwd: "fixture",
+        scope: "once",
+      },
+    },
+    { permission_id: "incomplete", request: { title: "<i>unknown</i>" } },
+  ]
+  api.runtimeForAgent = (agent) => ({
+    runtime: agent.runtime,
+    host: agent.host,
+    async resume() {
+      return {
+        ok: true,
+        handle: {
+          async permissionsDrain() {
+            return agent.id === fixture.id ? structuredClone(actions) : []
+          },
+          async permissionsRespond(id, response, authorize) {
+            const index = actions.findIndex((r) => r.permission_id === id)
+            assert.ok(index >= 0)
+            assert.ok(authorize(actions[index].request))
+            responses.push({ id, response })
+            actions.splice(index, 1)
+            return { ok: true, message: "Fixture decision recorded." }
+          },
+        },
+      }
+    },
+  })
+  const open = async () => {
+    await page.locator('[data-approval-agent="' + fixture.id + '"]').click()
+    await page.locator(".permission-body").waitFor()
+  }
+  const close = async () => page.locator("#modalCancel").click()
+  const allow = page.locator('[data-response="allow"]')
+  const confirm = page.getByRole("button", { name: "Confirm allow once", exact: true })
+  try {
+    await page.locator('[data-nav="approvals"]').click()
+    await open()
+    await page.locator("[data-permission-next]").click()
+    assert.doesNotMatch(await page.locator("#modalForm").innerText(), /exampleHiddenFixture/)
+    assert.match(await page.locator(".permission-body").innerText(), /Cannot approve/)
+    assert.equal(await allow.count(), 0)
+    await page.locator("[data-permission-next]").click()
+    assert.equal(await page.locator(".permission-body i").count(), 0)
+    assert.equal(await allow.count(), 0)
+    await page.locator("[data-permission-prev]").click()
+    await page.locator('[data-response="deny"]').click()
+    await page.locator("#modalForm").waitFor({ state: "detached" })
+    assert.deepEqual(responses, [{ id: "restricted", response: "deny" }])
+    await open()
+    await allow.click()
+    assert.equal(await confirm.isVisible(), true)
+    assert.equal(responses.length, 1)
+    await close()
+    await open()
+    await page.setViewportSize({ width: 372, height: 786 })
+    await noPageOverflow(page, "permissions")
+    await page.screenshot({ path: ".verification/" + prefix + "-permissions.png", fullPage: true })
+    await allow.click()
+    actions[0].request.command = "example read changes"
+    await confirm.click()
+    await page
+      .locator('#modalForm [role="alert"]')
+      .filter({ hasText: /changed or expired/ })
+      .waitFor()
+    assert.equal(await allow.count(), 0)
+    assert.equal(responses.length, 1)
+    await close()
+    await page.setViewportSize({ width: 1400, height: 900 })
+    await open()
+    assert.match(await page.locator(".permission-body").innerText(), /example read changes/)
+    await allow.click()
+    await confirm.click()
+    await page.locator("#modalForm").waitFor({ state: "detached" })
+    assert.deepEqual(responses[1], { id: "permit-note", response: "allow" })
+    assert.equal(responses.length, 2)
+    await page.locator('[data-nav="sessions"]').click()
+  } finally {
+    api.runtimeForAgent = original
+  }
+}
+
 async function planningBoardWorkflow(page, store, orchestrator, channel, prefix, assigned) {
   const form = page.locator("#modalForm")
   const submit = async (name) => {
@@ -457,10 +553,14 @@ try {
       await page.exposeFunction("__nativeBridge", async (cmd, args) => {
         if (cmd === "pick_project") return project
         const deps = server.bridgeDeps()
-        return dispatchBridgeCommand(
+        // Rust generates an independent frame ID and validates both IDs and
+        // the command. The operation ID inside args remains caller-owned.
+        const frame = "contract_" + crypto.randomUUID()
+        const reply = await dispatchBridgeCommand(
           { ...deps, getCoreDeps: server.bridgeDeps, write() {}, error() {} },
-          { id: args.operation_id || "browser", cmd, args },
+          { id: frame, cmd, args },
         )
+        return { ...reply, id: frame, request_id: frame, operation: cmd }
       })
       await page.addInitScript(() => {
         window.__TAURI__ = {
@@ -475,6 +575,33 @@ try {
     const prefix = native ? "native-contract" : "browser"
     await page.goto(native ? base : base + "/#ticket=" + server.issueTicket())
     await page.locator("#teamStrip").waitFor()
+    // Substitute only the response to a test write. An uncorrelated
+    // success must not be displayed or automatically repeated.
+    const invalidReceipt = await page.evaluate(async () => {
+      const native = invokeNative,
+        http = consoleLink.request
+      let count = 0
+      try {
+        if (native)
+          invokeNative = async (cmd) => {
+            count++
+            return { ok: true, id: "a", request_id: "b", operation: cmd }
+          }
+        else
+          consoleLink.request = async (_path, init) => {
+            count++
+            return new Response(JSON.stringify({ ok: true, request_id: "other" }), {
+              headers: { "X-OpenComms-Request-Id": init.headers["X-OpenComms-Operation-Id"] },
+            })
+          }
+        const reply = await api("/api/sessions", { method: "POST", body: JSON.stringify({ name: "mismatched-test" }) })
+        return [reply.ok, reply.outcome, count]
+      } finally {
+        invokeNative = native
+        consoleLink.request = http
+      }
+    })
+    assert.deepEqual(invalidReceipt, [false, "uncertain", 1])
     // Simulate an unsupported HTTP picker capability; the native picker is independently available.
     const browseCapability = await page.evaluate(() => capabilityData.folder_browse)
     await page.evaluate(() => {
@@ -779,6 +906,7 @@ try {
     assert.equal(await page.locator('#taskSearch input[name="query"]').inputValue(), taskTitle)
     await channelWorkflow(page, store, channel, fixture, prefix)
     await rosterWorkflow(page, fixture, prefix, orchestrator)
+    await permissionWorkflow(page, fixture, prefix)
     await planningBoardWorkflow(page, store, orchestrator, channel, prefix, assigned)
     await handoffWorkflow(page, store, orchestrator, channel, prefix, fixture, completed)
     await orchestrator.withLock(() => {
@@ -849,6 +977,7 @@ try {
       task_id: assigned.task_id,
       checks: [
         "create",
+        "unrelated mutation receipt is uncertain with no replay",
         "unsupported folder picker capability disables HTTP only",
         "join query",
         "remove persisted",
@@ -879,6 +1008,8 @@ try {
         "overview totals, channel metadata and unknown usage",
         "roster lookup, identity and managed controls remain separate",
         "managed resume cancelled and linked setup opens join instructions",
+        "redacted or incomplete permission requests cannot be allowed",
+        "permission decision checks original revision and supports explicit deny and one-time allow",
         "request changes and retain multiple proofs across review rounds",
         "old artifact and failed proof visible in execution history",
         "explicit handoff validates the selected agent, workspace and destination channel",

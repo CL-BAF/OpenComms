@@ -96,7 +96,11 @@ var modal = function (title, content, submitText, onSubmit) {
     const data = new FormData(form)
     return perform(() => onSubmit(data))
   }
-  if (!onSubmit) form.querySelector('[type="submit"]').disabled = true
+  if (!onSubmit) {
+    const submit = form.querySelector('[type="submit"]')
+    submit.disabled = true
+    if (!submitText) submit.hidden = true
+  }
   const focusable = () =>
     Array.from(
       dialog.querySelectorAll(

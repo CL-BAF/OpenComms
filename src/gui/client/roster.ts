@@ -334,7 +334,7 @@ async function renderTeam() {
       bindAll("[data-" + key + "]", (el) => fn(filtered[Number(el.getAttribute("data-" + key))].a), panel)
     rowButton("stop", (a) => confirmLifecycle(a, "stop"))
     rowButton("restart", (a) => confirmLifecycle(a, "restart"))
-    rowButton("host-permissions", (a) => openPermissions(a.id, a.identity_revision))
+    rowButton("host-permissions", (a) => openPermissions(a.id, a.identity_revision, a.name))
     rowButton("link-agent", (a) => openAgentLinkModal(a, channels))
     if (agentFocus) {
       const target = qAll("details[data-agent]", panel).find((el) => el.dataset.agent === agentFocus)

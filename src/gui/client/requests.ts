@@ -56,13 +56,35 @@ var safeParse = function (raw) {
     return {}
   }
 }
+// The browser supplies an HTTP request id. Tauri generates a separate
+// bridge id and validates the corresponding operation and response in Rust.
+function unconfirmedWrite(id) {
+  return {
+    ok: false,
+    request_id: id,
+    outcome: "uncertain",
+    error: { state: "temporarily_unavailable" },
+    message:
+      "The coordinator receipt could not be verified. The outcome is uncertain. Inspect state before retrying. Request " +
+      id,
+  }
+}
 var api = async function (path, options) {
   var opts = options || {},
     method = opts.method || "GET",
     body = opts.body ? safeParse(opts.body) : {},
-    key = method + ":" + path + ":" + JSON.stringify(body),
+    key = projectEpoch + ":" + method + ":" + path + ":" + JSON.stringify(body),
     id = method !== "GET" && $("#modalForm") ? $("#modalForm").dataset.operationId : requestId()
-  if (method !== "GET") body.request_id = body.request_id || id
+  if (method !== "GET") {
+    const specified = body.request_id ?? body.operation_id ?? id
+    if (
+      typeof specified !== "string" ||
+      !/^[A-Za-z0-9_-]{1,128}$/.test(specified) ||
+      (body.operation_id !== undefined && body.operation_id !== specified)
+    )
+      return { ok: false, message: "Use one public request ID for this operation." }
+    body.request_id = id = specified
+  }
   if (method !== "GET" && pendingWrites.has(key)) return pendingWrites.get(key)
   var run = (async function () {
     try {
@@ -89,6 +111,13 @@ var api = async function (path, options) {
           Object.assign({}, opts, { headers: headers, body: method !== "GET" ? JSON.stringify(body) : undefined }),
         )
         result = await res.json()
+        if (
+          method !== "GET" &&
+          (res.headers.get("X-OpenComms-Request-Id") !== id ||
+            result?.request_id !== id ||
+            typeof result.ok !== "boolean")
+        )
+          return unconfirmedWrite(id)
         if (!res.ok) result.ok = false
       }
       consoleLink.checkTarget(result, method === "POST" && path.startsWith("/api/workspace") && result.ok)
@@ -108,6 +137,7 @@ var api = async function (path, options) {
       return {
         ok: false,
         request_id: id,
+        outcome: method !== "GET" ? "uncertain" : "unknown",
         error: { state: "temporarily_unavailable" },
         message:
           "Coordinator connection lost. " +
@@ -135,7 +165,16 @@ var invokeRoute = async function (path, method, body) {
       message:
         "This transport has no supported action for " + method + " " + path + ". Use the CLI for this operation.",
     }
-  return invokeNative(action.command, action.args)
+  const reply = await invokeNative(action.command, action.args)
+  if (
+    method !== "GET" &&
+    (!reply ||
+      typeof reply.ok !== "boolean" ||
+      (reply.operation !== undefined && reply.operation !== action.command) ||
+      ((reply.id !== undefined || reply.request_id !== undefined) && (!reply.id || reply.id !== reply.request_id)))
+  )
+    return unconfirmedWrite(body.operation_id)
+  return reply
 }
 var loadCapabilities = async function () {
   var epoch = projectEpoch,

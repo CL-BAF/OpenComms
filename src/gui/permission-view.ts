@@ -34,6 +34,7 @@ export function permissionView(
     lines.push("Host request · " + (allow ? "one decision" : "incomplete details"))
     if (Object.keys(data).length) lines.push(...JSON.stringify(data, null, 2).slice(0, 16001).split("\n"))
   }
+  let hidden = false
   let remaining = 16000
   const visible: string[] = []
   for (const line of lines) {
@@ -43,9 +44,15 @@ export function permissionView(
       break
     }
     const safe = cleanLine(line)
-    if (safe !== line || /\[redacted\]|-----BEGIN .*PRIVATE KEY-----/i.test(line)) allow = false
+    if (safe !== line || /\[redacted\]|-----BEGIN .*PRIVATE KEY-----/i.test(line)) {
+      allow = false
+      hidden = true
+    }
     visible.push(safe)
   }
+  // A secret may continue across lines of a diff or a serialized tool input.
+  // Never expose the surrounding lines of a redacted permission request.
+  if (hidden) visible.splice(0, visible.length, "Sensitive or hidden request details withheld.")
   if (!allow) visible.push("Cannot approve incomplete or hidden details. Deny the request or inspect the host.")
   return { lines: visible, allow }
 }
