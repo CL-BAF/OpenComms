@@ -26,8 +26,7 @@ export const RESPONSIVE = String.raw`
     font-weight: 500;
   }
   .agent-row,
-  .data-row,
-  .flow-row {
+  .data-row {
     flex-wrap: wrap;
   }
   .agent-actions {

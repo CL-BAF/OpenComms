@@ -301,20 +301,21 @@ async function renderPlanning() {
     w.workflows
       .map(
         (flow) =>
-          '<div class="flow-row"><div class="eyebrow">' +
+          '<div class="flow-row"><div class="flow-info"><div class="eyebrow">' +
           esc(flow.template) +
           " / " +
           esc(flow.channel) +
           "</div><strong>" +
           esc(flow.description) +
-          '</strong><div class="stages">' +
+          '</strong></div><ol class="stages">' +
           flow.stages
             .map(
               (stage, i) =>
-                (i ? icon("arrow") : "") +
-                '<button class="stage" data-task-ref="' +
+                '<li><button class="stage" data-task-ref="' +
                 esc(stage.task_id) +
-                '"><span>' +
+                '"><span class="stage-index">' +
+                (i + 1) +
+                '</span><span class="stage-label">' +
                 esc(stage.name) +
                 "</span>" +
                 statePill(
@@ -324,10 +325,10 @@ async function renderPlanning() {
                       : "Planned"
                     : stage.execution_state,
                 ) +
-                "</button>",
+                "</button></li>",
             )
             .join("") +
-          "</div></div>",
+          "</ol></div>",
       )
       .join("") ||
     notice("No workflow runs", "Choose a template and tailor the stages to your project. Each stage becomes a task.")

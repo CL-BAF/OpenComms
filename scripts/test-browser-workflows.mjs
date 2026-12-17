@@ -806,8 +806,23 @@ async function planningBoardWorkflow(page, store, orchestrator, channel, prefix,
   }
   const stage = page.locator('.stage[data-task-ref="' + flow[1].task_id + '"]')
   await stage.waitFor()
+  await page.keyboard.press("Tab")
+  await page.locator("#toastRoot .toast").waitFor({ state: "hidden" })
   await noPageOverflow(page, "workflow runs")
+  const stages = page.locator(".flow-row ol.stages").filter({ has: stage })
+  assert.deepEqual(await stages.locator(".stage-label").allTextContents(), ["Measure", "Validate", "Report"])
+  assert.deepEqual(await stages.locator(".stage-index").allTextContents(), ["1", "2", "3"])
   await page.screenshot({ path: ".verification/" + prefix + "-workflow-stages.png" })
+  await page.setViewportSize({ width: 360, height: 800 })
+  await page.screenshot({ path: ".verification/" + prefix + "-workflows-mobile.png", fullPage: true })
+  await noPageOverflow(page, "mobile workflow runs")
+  const positions = await stages.locator(".stage").evaluateAll((nodes) => nodes.map((n) => n.getBoundingClientRect()))
+  assert.ok(positions.every((p, i) => p.width >= 200 && (i === 0 || p.top >= positions[i - 1].bottom)))
+  for (const width of [821, 1081, 1280]) {
+    await page.setViewportSize({ width, height: 900 })
+    await noPageOverflow(page, "workflow stages at " + width)
+  }
+  await page.setViewportSize({ width: 1400, height: 900 })
   await stage.click()
   await page.locator('#view [data-execution="ready"]').waitFor()
   assert.equal(await page.evaluate(() => taskDetailId), flow[1].task_id)
@@ -1506,7 +1521,7 @@ try {
       Object.values(store.load().channels).every((c) => c.paused),
       true,
     )
-    await page.screenshot({ path: `.verification/${prefix}-workflows.png`, fullPage: true })
+    await page.screenshot({ path: `.verification/${prefix}-emergency-stop.png`, fullPage: true })
     if (native) {
       // A different coordinator has its own project epoch. Keep the same
       // page, shell and original view to exercise stale native reads.
