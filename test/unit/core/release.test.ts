@@ -138,6 +138,16 @@ test("publishing is an explicit opt-in bound to the reviewed main commit and pac
       "Verify Windows npm command shims and bare plugin imports before packaging Windows installers",
     )
     assert.match(job, /OPENCOMMS_DISPOSABLE_WINDOWS_PROFILE: "1"\n        run: npm run test:windows-release/)
+    assert.match(
+      job,
+      /OPENCOMMS_DISPOSABLE_WINDOWS_PROFILE: "1"\n          OPENCOMMS_TEST_INNO_PATH: "1"\n        run: npm run test:windows-release/,
+    )
+    assert.equal(
+      (job.match(/OPENCOMMS_TEST_INNO_PATH/g) ?? []).length,
+      1,
+      "PATH opt-in must be scoped to one disposable test",
+    )
+    assert.equal((job.match(/run: npm run test:windows-release\n/g) ?? []).length, 2)
   }
   for (const os of ["windows", "linux"]) {
     const build = workflow(os + "-release")

@@ -21,13 +21,18 @@ function check(condition, message) {
   if (!condition) throw new Error(message)
 }
 
-export function requireDisposableProfile(platform, consent, args = []) {
+export function requireDisposableProfile(platform, consent, args = [], choice = undefined) {
   check(!args.length, "This installer smoke test accepts no arguments. Use the unit fixtures for a dry run.")
   check(platform === "win32", "The Windows release smoke test must run on Windows.")
   check(
     consent === "1",
     "This test changes per-user installer records and shortcuts. Set OPENCOMMS_DISPOSABLE_WINDOWS_PROFILE=1 only on a disposable Windows account.",
   )
+  check(
+    choice === undefined || choice === "1",
+    "Leave OPENCOMMS_TEST_INNO_PATH unset or set it to 1 in the disposable account.",
+  )
+  return choice === "1"
 }
 
 function powershell(command, extra = {}) {
@@ -47,36 +52,65 @@ function powershell(command, extra = {}) {
 }
 
 // Query only the raw per-user registry value, never the inherited process
-// environment or expanded references. Only its kind and digest leave PowerShell.
+// environment or expanded references. Only its kind and digests leave PowerShell.
 // Neither is logged, written to disk or included in an assertion diagnostic.
-export const profileProbe = [
+const openProfile = [
   "$user=[Microsoft.Win32.Registry]::CurrentUser",
   "$installation=$user.OpenSubKey('Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\{B1E8B7CF-4A9D-4E16-9D3B-0000C0A22026}_is1')",
   "$markers=$user.OpenSubKey('Software\\OpenComms')",
   "$environment=$user.OpenSubKey('Environment')",
-  "$hasMarker=$null -ne $markers -and (($markers.GetValueNames() -contains 'AddedPathByInstaller') -or ($markers.GetValueNames() -contains 'CreatedPathByInstaller'))",
+  "$desktop=[Environment]::GetFolderPath('DesktopDirectory')",
+  "$programs=[Environment]::GetFolderPath('Programs')",
+].join("\n")
+
+// A separate expression allows tests to pass inert objects to PowerShell.
+export const profileReport = [
+  "$added=$null -ne $markers -and ($markers.GetValueNames() -contains 'AddedPathByInstaller')",
+  "$created=$null -ne $markers -and ($markers.GetValueNames() -contains 'CreatedPathByInstaller')",
+  "$owned=$null; $app=$env:OPENCOMMS_SMOKE_APP",
+  "if ($added -xor $created) {",
+  "  $name=if ($added) { 'AddedPathByInstaller' } else { 'CreatedPathByInstaller' }",
+  "  if ($markers.GetValueKind($name).ToString() -eq 'String' -and $markers.GetValue($name) -ceq $app) {",
+  "    $owned=if ($added) { 'added' } else { 'created' }",
+  "  }",
+  "}",
   "$present=$null -ne $environment -and ($environment.GetValueNames() -contains 'Path')",
-  "$kind=$null; $digest=$null; $directory=$null",
+  "$kind=$null; $digest=$null; $directory=$null; $raw=''",
   "if ($null -ne $installation) { $directory=$installation.GetValue('Inno Setup: App Path') }",
   "if ($present) {",
   "  $kind=$environment.GetValueKind('Path').ToString()",
   "  $raw=$environment.GetValue('Path',$null,[Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)",
   "  if ($raw -isnot [string]) { throw 'Unreadable user PATH.' }",
-  "  $sha=[Security.Cryptography.SHA256]::Create()",
-  "  try { $digest=[BitConverter]::ToString($sha.ComputeHash([Text.Encoding]::Unicode.GetBytes($raw))).Replace('-','') } finally { $sha.Dispose() }",
   "}",
-  "[pscustomobject]@{ Installed=($null -ne $installation); Directory=$directory; HasMarker=$hasMarker; Present=$present; Kind=$kind; Digest=$digest; Desktop=[Environment]::GetFolderPath('DesktopDirectory'); Programs=[Environment]::GetFolderPath('Programs') } | ConvertTo-Json -Compress",
+  "function MeasurePath([string]$Value) {",
+  "  $sha=[Security.Cryptography.SHA256]::Create()",
+  "  try { return [BitConverter]::ToString($sha.ComputeHash([Text.Encoding]::Unicode.GetBytes($Value))).Replace('-','') } finally { $sha.Dispose() }",
+  "}",
+  "if ($present) { $digest=MeasurePath $raw }",
+  "$next=if ($raw.Length) { $raw + ';' + $app } else { $app }",
+  "$withApp=MeasurePath $next",
+  "[pscustomobject]@{ Installed=($null -ne $installation); Directory=$directory; HasMarker=($added -or $created); OwnedMarker=$owned; WithApp=$withApp; Present=$present; Kind=$kind; Digest=$digest; Desktop=$desktop; Programs=$programs } | ConvertTo-Json -Compress",
 ].join("\n")
-function profile() {
+export const profileProbe = openProfile + "\n" + profileReport
+
+function profile(app) {
   try {
-    return JSON.parse(powershell(profileProbe))
+    return JSON.parse(powershell(profileProbe, { OPENCOMMS_SMOKE_APP: app }))
   } catch {
     throw new Error("Cannot read the disposable Windows installer record or user PATH privately.")
   }
 }
 
-function inspectProfile(now, original, expectedDir) {
-  check(now?.HasMarker === false, "An installer PATH marker exists despite opting out. Inspect the disposable account.")
+function inspectProfile(now, original, expectedDir, optIn = false) {
+  const added = expectedDir && optIn
+  if (added) {
+    check(
+      now?.HasMarker === true && now.OwnedMarker === (original.Present ? "added" : "created"),
+      "Expected a single PATH marker owned by the disposable installation.",
+    )
+  } else {
+    check(now?.HasMarker === false, "Found an unexpected installer PATH marker. Inspect the disposable account.")
+  }
   const valid =
     (now.Present === false && now.Kind === null && now.Digest === null) ||
     (now.Present === true &&
@@ -89,10 +123,17 @@ function inspectProfile(now, original, expectedDir) {
     "Unexpected Inno registration. Use a clean disposable profile and inspect the recorded install directory.",
   )
   if (!original) return
-  check(
-    original.Present === now.Present && original.Kind === now.Kind && original.Digest === now.Digest,
-    "The per-user PATH changed despite opting out.",
-  )
+  if (added) {
+    check(
+      now.Present && now.Kind === (original.Kind ?? "String") && original.WithApp === now.Digest,
+      "The opted-in PATH must append the install directory exactly once without changing other entries or the original type.",
+    )
+  } else {
+    check(
+      original.Present === now.Present && original.Kind === now.Kind && original.Digest === now.Digest,
+      "The per-user PATH changed when the original value was required.",
+    )
+  }
   check(
     samePath(now.Desktop, original.Desktop) && samePath(now.Programs, original.Programs),
     "The disposable account's shortcut folders changed.",
@@ -123,8 +164,15 @@ const silent = ["/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART"]
 
 // The live adapter is private. Fixture tests exercise every checkpoint with
 // inert local files and no executable, registry or desktop access.
-export async function checkInstallationCycle(root, repoRoot, adapter) {
-  const before = adapter.profile()
+export async function checkInstallationCycle(root, repoRoot, adapter, optIn = false) {
+  check(typeof optIn === "boolean", "Use an explicit PATH choice.")
+  const app = join(root, "Install with spaces")
+  const before = adapter.profile(app)
+  if (optIn)
+    check(
+      typeof before?.WithApp === "string" && /^[0-9A-F]{64}$/.test(before.WithApp),
+      "Cannot verify the expected opted-in PATH before installation.",
+    )
   inspectProfile(before, null, null)
   check(
     [before.Desktop, before.Programs].every(
@@ -146,7 +194,6 @@ export async function checkInstallationCycle(root, repoRoot, adapter) {
   const release = join(repoRoot, "dist-release")
   const installer = join(release, "OpenComms-Setup-" + version + ".exe")
   const installerHash = sha256(installer)
-  const app = join(root, "Install with spaces")
   check(absent(app), "Install directory must be new.")
   const executable = join(app, "opencomms.exe")
   const launcher = join(app, "OpenComms.vbs")
@@ -170,8 +217,8 @@ export async function checkInstallationCycle(root, repoRoot, adapter) {
   let uninstallHash
   for (const step of ["install", "reinstall"]) {
     check(sha256(installer) === installerHash, "Installer changed during verification.")
-    adapter.setup(installer, [...silent, "/DIR=" + app, "/TASKS=desktopicon"])
-    inspectProfile(adapter.profile(), before, app)
+    adapter.setup(installer, [...silent, "/DIR=" + app, optIn ? "/TASKS=desktopicon,addtopath" : "/TASKS=desktopicon"])
+    inspectProfile(adapter.profile(app), before, app, optIn)
     check(lstatSync(app).isDirectory() && realpathSync.native(app) === app, "Unexpected installer destination.")
     for (const [path, digest] of payload)
       check(sha256(path) === digest, "Installed payload differs after " + step + ".")
@@ -195,12 +242,12 @@ export async function checkInstallationCycle(root, repoRoot, adapter) {
     uninstallHash = sha256(uninstaller)
   }
   await adapter.gui({ executable, launcher, version })
-  inspectProfile(adapter.profile(), before, app)
+  inspectProfile(adapter.profile(app), before, app, optIn)
   checkData()
   check(absent(join(app, ".opencomms")), "GUI created project state inside the install directory.")
   check(sha256(uninstaller) === uninstallHash, "Uninstaller changed during the GUI test.")
   adapter.remove(uninstaller, [...silent])
-  inspectProfile(adapter.profile(), before, null)
+  inspectProfile(adapter.profile(app), before, null)
   for (const path of [...payload.keys(), desktopShortcut, startShortcut, uninstallShortcut]) {
     check(absent(path), "Uninstall left an installed file or shortcut behind.")
   }
@@ -255,7 +302,12 @@ async function verifyInstalledConsole(config, env, { executable, launcher, versi
 }
 
 async function main() {
-  requireDisposableProfile(process.platform, process.env.OPENCOMMS_DISPOSABLE_WINDOWS_PROFILE, process.argv.slice(2))
+  const optIn = requireDisposableProfile(
+    process.platform,
+    process.env.OPENCOMMS_DISPOSABLE_WINDOWS_PROFILE,
+    process.argv.slice(2),
+    process.env.OPENCOMMS_TEST_INNO_PATH,
+  )
   const temp = realpathSync.native(tmpdir())
   const root = mkdtempSync(join(temp, "opencomms-release-smoke-"))
   const config = join(root, "Config")
@@ -263,25 +315,35 @@ async function main() {
   const env = { ...process.env, OPENCOMMS_CONFIG_DIR: config, OPENCOMMS_NO_SPAWN: "1", OPENCOMMS_NO_WIZARD: "1" }
   delete env.OPENCOMMS_VERSION
   delete env.OPENCOMMS_PROJECT
+  delete env.OPENCOMMS_PROJECT_DIR
+  delete env.OPENCOMMS_DISPOSABLE_WINDOWS_PROFILE
+  delete env.OPENCOMMS_TEST_INNO_PATH
   delete env.OPENCOMMS_MEMBER_ID
   const run = (exe, args) => execFileSync(exe, args, { stdio: "inherit", windowsHide: true, timeout: 120_000 })
   // On a failure preserve the disposable account's files for inspection.
   // Removing them without a verified uninstall could strand Inno registration.
-  await checkInstallationCycle(root, dirname(dirname(fileURLToPath(import.meta.url))), {
-    profile,
-    shortcut: shortcutInfo,
-    setup: run,
-    remove: run,
-    version: (exe) => execFileSync(exe, ["version"], { encoding: "utf8", env, windowsHide: true, timeout: 15_000 }),
-    gui: (args) => verifyInstalledConsole(config, env, args),
-  })
+  await checkInstallationCycle(
+    root,
+    dirname(dirname(fileURLToPath(import.meta.url))),
+    {
+      profile,
+      shortcut: shortcutInfo,
+      setup: run,
+      remove: run,
+      version: (exe) => execFileSync(exe, ["version"], { encoding: "utf8", env, windowsHide: true, timeout: 15_000 }),
+      gui: (args) => verifyInstalledConsole(config, env, args),
+    },
+    optIn,
+  )
   check(
     dirname(realpathSync.native(root)) === temp && basename(root).startsWith("opencomms-release-smoke-"),
     "Unexpected temporary directory.",
   )
   rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 300 })
   console.log(
-    "[opencomms-windows-release] spaced install, same-version reinstall, opted-out PATH, shortcuts, GUI launch, preserved files, and uninstall passed",
+    "[opencomms-windows-release] spaced install, same-version reinstall, " +
+      (optIn ? "opted-in and restored" : "opted-out") +
+      " PATH, shortcuts, GUI launch, preserved files, and uninstall passed",
   )
 }
 

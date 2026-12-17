@@ -52,6 +52,11 @@ jobs:
         env:
           OPENCOMMS_DISPOSABLE_WINDOWS_PROFILE: "1"
         run: npm run test:windows-release
+      - name: Verify optional PATH integration and restoration
+        env:
+          OPENCOMMS_DISPOSABLE_WINDOWS_PROFILE: "1"
+          OPENCOMMS_TEST_INNO_PATH: "1"
+        run: npm run test:windows-release
       - name: Exercise copied standalone adapters and console
         run: node scripts/test-standalone-artifacts.mjs dist-release/opencomms.exe
       - name: Upload release artifacts
