@@ -618,10 +618,17 @@ export class OrchestratorStore {
         if (state.scheduler) state.scheduler = { ...state.scheduler, enabled: false, paused: true, fallback: false }
         // A restored plan may already have executed in a newer incarnation.
         for (const task of state.tasks) {
-          if (task.schedule) {
-            task.schedule.requires_confirmation = true
-            task.revision++
-          }
+          if (!task.schedule) continue
+          // An interrupted publication already has an operator-only hold.
+          // Its digest covers the revision and schedule. Preserve the exact
+          // checkpoint so recovery can still verify it against the live queue.
+          if (
+            task.dispatch_state === "dispatching" &&
+            (task.dispatch_checkpoint || task.reassignments?.some((handoff) => handoff.checkpoint))
+          )
+            continue
+          task.schedule.requires_confirmation = true
+          task.revision++
         }
         // A backup may predate revocation. Do not resurrect credentials, grants or sessions.
         state.trust = {

@@ -101,3 +101,9 @@ The corrected Windows build passed 291/291 cases across 20 focused files with no
 ### Operator surfaces
 
 The CLI validation cases cover the inspected revision, decision, handoff ID, confirmation, stale or mismatched response, and replay. The TUI and parity run passed 77/77 cases. The real browser workflow passed 64 checks over loopback HTTP and the same 64 through a simulated native transport against the real backend, including the rerun after the journal fix. The browser verified the SHA-256 digest of the reassembled paged detail and rejected a syntactically valid altered fragment. These runs cover recovery dialogs and command mapping. The native-contract fixture does not exercise a packaged window or vendor session.
+
+## Restore discipline
+
+Restoring just the orchestrator document leaves coordination stopped, pauses and disables scheduling and disables fallback. It increments the revision and requires explicit confirmation for ordinary scheduled plans. A staged assignment or transfer already has its own hold. Rewriting its revision or schedule would invalidate the digest needed to review it. Preserve the original checkpoint and inspect both journals before resuming. A resume can change the queue version, closing the cancellation option even when the original assignment never appeared.
+
+Restoring the channel document as well moves pending and in-flight messages to uncertain delivery. Use the original host to reconcile those outcomes. Neither restore authorises automatic fallback, replay or task acceptance. See the [restore regression suite](../../../test/unit/core/dispatch-restore.test.ts).
