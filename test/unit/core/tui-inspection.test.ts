@@ -114,8 +114,10 @@ test("TUI can reach an older context page without guessing a search term", async
       kind: "finding",
       status: "verified",
       title: "Note " + i,
-      body: "Generated",
-      references: ["test"],
+      body: i === 76 ? "Generated release summary" : "Generated",
+      // A search term can also occur in another field, including a generated
+      // context ID. Make the overlap deterministic rather than relying on luck.
+      references: [i === 0 ? "test/run-76" : "test"],
     })
     assert.ok(saved.ok, saved.message)
   }
@@ -126,6 +128,13 @@ test("TUI can reach an older context page without guessing a search term", async
   await press("[", "end")
   assert.equal(model.row?.title, "Note 0")
   await press("/", "@Note 76", "return")
+  assert.equal(model.rows[0]?.title, "Note 76")
+  assert.equal(model.row?.title, "Note 0", "keep a matching selection when the new page includes it")
+  await press("escape", "/", "@Note release summary", "return")
+  assert.deepEqual(
+    model.rows.map((row) => row.title),
+    ["Note 76"],
+  )
   assert.equal(model.row?.title, "Note 76")
   assert.equal(
     model.palette.some((a) => a.key === "]"),
