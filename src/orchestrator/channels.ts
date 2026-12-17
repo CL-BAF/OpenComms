@@ -394,6 +394,12 @@ export function channelOperations(store: StateStore, archives: ArchiveStore, orc
           broadcast: body.broadcast === true,
           reply_to: body.reply_to as string | undefined,
         })
+      }).then((result) => {
+        // write returns failed sends only before publishing. Exceptions,
+        // including a lost acknowledgement after save, must propagate.
+        if (result.ok) return result
+        const detail = result.data && typeof result.data === "object" ? result.data : {}
+        return { ...result, data: { ...detail, queued: false } }
       }),
     deliveryResolve: (body: Args) =>
       write(body, (state) => {

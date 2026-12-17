@@ -31,14 +31,8 @@ import { permissionView } from "../gui/permission-view.js"
 import { readTask } from "./task-pages.js"
 import { TaskReader } from "./task-reader.js"
 import { TaskEvidence, type RecordEdit } from "./task-evidence.js"
-import {
-  hasQueueReceipt,
-  messageDraft,
-  messageReview,
-  reselectRecipients,
-  sameChannel,
-  type MessageDraft,
-} from "./message-draft.js"
+import { messageDraft, messageReview, reselectRecipients, sameChannel, type MessageDraft } from "./message-draft.js"
+import { matchesQueueReceipt } from "../gui/message-receipt.js"
 import { matchesDispatchReceipt } from "../gui/dispatch-view.js"
 import { matchesDeliveryReceipt, unresolved } from "./recovery.js"
 
@@ -641,7 +635,7 @@ export class TuiController {
     if (
       action.command === "message_send" &&
       !refused &&
-      (!response.ok || (args.__workspace_epoch && !hasQueueReceipt(args, response.data)))
+      (!response.ok || (args.__workspace_epoch && !matchesQueueReceipt(args, response.data)))
     ) {
       this.lastRevision = undefined
       this.info("Message outcome unknown", [

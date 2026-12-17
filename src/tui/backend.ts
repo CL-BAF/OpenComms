@@ -60,8 +60,7 @@ export async function openCoordinator(projectDir: string): Promise<Coordinator> 
         const refused =
           cmd === "message_send" &&
           result.ok === false &&
-          result.code === undefined &&
-          result.data === undefined &&
+          (result.data as { queued?: unknown } | undefined)?.queued === false &&
           !!deps.channels &&
           deps.projectSelected === true &&
           args.expected_lifecycle === "active" &&

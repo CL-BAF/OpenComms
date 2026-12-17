@@ -2,7 +2,7 @@
  * No previous member, endpoint, reply, roster or confirmation is reusable. */
 import { choose, input, type Action } from "./actions.js"
 import type { Coordinator, Fields } from "./backend.js"
-import { entries, object, text, type Snapshot } from "./data.js"
+import { entries, text, type Snapshot } from "./data.js"
 
 export interface MessageDraft {
   project: string
@@ -84,25 +84,5 @@ function uniqueIds(value: unknown): value is string[] {
     value.length > 0 &&
     value.every((id) => typeof id === "string" && id.trim() !== "") &&
     new Set(value).size === value.length
-  )
-}
-
-/** A successful local enqueue identifies every envelope and exact recipient.
- * An incomplete response cannot authorize replay. */
-export function hasQueueReceipt(args: Fields, value: unknown) {
-  const data = object(value)
-  const expected = args.broadcast === true ? args.expected_recipients : [args.to]
-  const actual = data.recipients
-  const messages = data.message_ids
-  return (
-    data.delivery_status === "pending" &&
-    typeof data.correlation_id === "string" &&
-    !!data.correlation_id.trim() &&
-    uniqueIds(expected) &&
-    uniqueIds(actual) &&
-    uniqueIds(messages) &&
-    actual.length === expected.length &&
-    messages.length === expected.length &&
-    expected.every((id) => actual.includes(id))
   )
 }
