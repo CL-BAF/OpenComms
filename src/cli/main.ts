@@ -613,6 +613,8 @@ export function runCli(argv: string[]): CliResult {
           "    Read one page. Search marks matches in JSON. Continue with the same query until next_offset is null.",
           "  opencomms task show <task_id> [--detail] [--project <dir>] [--json]",
           "    Use --detail for the public task record, evidence, recovery options and recent message excerpts.",
+          "  opencomms task show <task_id> --detail --history [--offset <positive> --snapshot <hex>] [--project <dir>] [--json]",
+          "    Read the newest retained transitions first. Use each next_offset with its snapshot to review older pages.",
           "  opencomms task recover <task_id> --dispatch-id <id> --revision <n> --decision <cancel_unpublished|confirm_queued> --confirm",
           "  opencomms task recover <task_id> --handoff-request <id> --revision <n> --decision <restore_previous|confirm_queued> --confirm",
           "  opencomms task plan --record-file <plan.json> [--request-id <id>]",

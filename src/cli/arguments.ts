@@ -31,7 +31,7 @@ const agentOptions: Record<string, Options> = {
 const taskOptions: Record<string, Options> = {
   list: { switches: "board", values: "query offset snapshot" },
   plan: { values: "record-file request-id" },
-  show: { arguments: 1, minArguments: 0, values: "id", switches: "detail" },
+  show: { arguments: 1, minArguments: 0, values: "id offset snapshot", switches: "detail history" },
   assign: {
     values: "agent title body channel request-id scope expected-agent channel-id",
     repeated: "criterion dependency owns",
@@ -190,6 +190,13 @@ export function invalidArguments(argv: string[]): string | undefined {
       return "Use --board with --query or a task board cursor."
     if (seen.has("offset") !== seen.has("snapshot"))
       return "Use --offset and --snapshot together, copied from the preceding board page."
+  }
+  if (command === "task" && sub === "show") {
+    if (seen.has("history") && !seen.has("detail")) return "Use --history with --detail."
+    if (!seen.has("history") && (seen.has("offset") || seen.has("snapshot")))
+      return "Use --detail --history with a retained history cursor."
+    if (seen.has("offset") !== seen.has("snapshot"))
+      return "Use --offset and --snapshot together, copied from the preceding history page."
   }
   if (
     command === "session" &&

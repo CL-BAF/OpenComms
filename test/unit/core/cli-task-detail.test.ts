@@ -299,6 +299,200 @@ test("task detail bounds an individual HTTP response, restored historical data a
   assert.equal(calls.length, 35)
 })
 
+const historyHash = "e".repeat(64)
+const historyFlags = [...args, "--history"]
+const continuation = ["--offset", "2", "--snapshot", historyHash]
+const retained = (offset = 0) => ({
+  ...data,
+  task: {
+    ...data.task,
+    revision: 10,
+    history_omitted: 4,
+    history: [
+      { revision: 7 - offset, actor_id: "reader", from: "running", to: "blocked" },
+      { revision: 8 - offset, actor_id: "reader", from: "blocked", to: "running" },
+    ],
+  },
+  history_page: { offset, total: 4, next_offset: offset === 0 ? 2 : null, snapshot: historyHash },
+})
+
+test("history window rejects explicit invalid selectors and incomplete cursor pairs locally", async (t) => {
+  const calls = fake(t, () => reply(retained()))
+  for (const options of [
+    ["--history"],
+    continuation,
+    ["--detail", ...continuation],
+    ["--history", ...continuation],
+    ["--detail", "--history", "--offset", "2"],
+    ["--detail", "--history", "--snapshot", historyHash],
+    ["--detail", "--history", "--history"],
+    ["--detail", "--history", ...continuation, "--offset", "2"],
+    ...["0", "01", "-1", "1.0", "1e1", "64", "9007199254740993"].map((n) => [
+      "--detail",
+      "--history",
+      "--offset",
+      n,
+      "--snapshot",
+      historyHash,
+    ]),
+    ...[historyHash.toUpperCase(), historyHash.slice(1), "x".repeat(64)].map((s) => [
+      "--detail",
+      "--history",
+      "--offset",
+      "1",
+      "--snapshot",
+      s,
+    ]),
+  ]) {
+    const result = await taskShow([id, ...options, "--json"])
+    assert.equal(result.code, 2, result.output)
+    assert.equal(JSON.parse(result.output).ok, false)
+  }
+  assert.equal(calls.length, 0)
+})
+
+test("history window keeps row and byte cursors separate across a multi-fragment continuation", async (t) => {
+  const earlier = retained(2)
+  const bytes = Buffer.from(JSON.stringify(earlier))
+  const digest = createHash("sha256").update(bytes).digest("hex")
+  const part = (n: number) => ({
+    snapshot: digest,
+    total: bytes.length,
+    offset: n,
+    next_offset: n === 0 ? 12 : null,
+    fragment: bytes.subarray(n, n === 0 ? 12 : bytes.length).toString("base64"),
+  })
+  const calls = fake(t, (_url, i) => reply(i === 0 ? retained() : part(i === 1 ? 0 : 12)))
+  const latest = await taskShow(historyFlags)
+  assert.equal(latest.code, 0, latest.output)
+  assert.deepEqual(JSON.parse(latest.output).data, retained())
+  const page = await taskShow(["--detail", "--history", ...continuation, "--id", id, "--json"])
+  assert.equal(page.code, 0, page.output)
+  assert.deepEqual(JSON.parse(page.output).data, earlier)
+  assert.deepEqual(
+    calls.map((c) => Object.fromEntries(c.url.searchParams)),
+    [
+      { view: "detail", history_offset: "0" },
+      { view: "detail", history_offset: "2", history_snapshot: historyHash },
+      { view: "detail", history_offset: "2", history_snapshot: historyHash, offset: "12", snapshot: digest },
+    ],
+  )
+  assert.ok(calls.every((c) => c.method === "GET" && c.url.pathname.endsWith("/" + id)))
+})
+
+test("history window explains retained counts, storage omissions, review before editing and continuation", async (t) => {
+  const latest = retained()
+  const empty = {
+    ...latest,
+    task: { ...latest.task, history: [] },
+    history_page: { ...latest.history_page, total: 0, next_offset: null },
+  }
+  const calls = fake(t, (_url, i) => reply([latest, retained(2), empty][i]))
+  const show = [id, "--detail", "--history"]
+  const top = await taskShow(show)
+  assert.equal(top.code, 0, top.output)
+  assert.match(top.output, /retained history.*2 of 4/i)
+  assert.match(top.output, /earlier transitions omitted.*4/i)
+  assert.match(top.output, /trim.*private backup/i)
+  assert.ok(top.output.includes("--offset 2 --snapshot " + historyHash))
+  const bottom = await taskShow([...show, ...continuation])
+  assert.equal(bottom.code, 0, bottom.output)
+  assert.doesNotMatch(bottom.output, /--offset/)
+  assert.match(bottom.output, /private backup/i)
+  const none = await taskShow(show)
+  assert.equal(none.code, 0, none.output)
+  assert.match(none.output, /retained history.*0 of 0/i)
+  assert.doesNotMatch(none.output, /--offset|private backup/)
+  assert.equal(calls.length, 3)
+})
+
+test("history window fails closed on unexpected, mismatched or incomplete retained records", async (t) => {
+  const latest = retained()
+  let value: unknown
+  const calls = fake(t, () => reply(value))
+  const reject = async (options: string[]) => {
+    const before = calls.length
+    const result = await taskShow(options)
+    assert.notEqual(result.code, 0, result.output)
+    assert.equal(calls.length, before + 1)
+    assert.equal(JSON.parse(result.output).data, undefined)
+    assert.doesNotMatch(result.output, /receipt\.log|EXCERPT/)
+    return result
+  }
+  value = latest
+  await reject(args)
+  await reject([id, "--json"])
+  await reject([...historyFlags, ...continuation])
+  value = { ...retained(2), history_page: { ...retained(2).history_page, snapshot: "d".repeat(64) } }
+  assert.equal((await reject([...historyFlags, ...continuation])).code, 3)
+  for (value of [
+    data,
+    { ...latest, history_page: null },
+    ...[
+      { snapshot: "A".repeat(64) },
+      { offset: 1 },
+      { total: 65 },
+      { total: 0 },
+      { total: -2 },
+      { total: 3.5 },
+      { total: 1 },
+      { total: 2 },
+      { next_offset: 0 },
+      { next_offset: 1 },
+      { next_offset: 3 },
+      { next_offset: null },
+      { next_offset: undefined },
+    ].map((change) => ({ ...latest, history_page: { ...latest.history_page, ...change } })),
+    ...[
+      undefined,
+      [],
+      [{ revision: 8 }, { revision: 7 }],
+      [{ revision: 8 }, { revision: 8 }],
+      [{ revision: 0 }, { revision: 8 }],
+      [{ revision: 8 }, { revision: 11 }],
+    ].map((history) => ({ ...latest, task: { ...latest.task, history } })),
+  ])
+    await reject(historyFlags)
+})
+
+test("history window accepts the oldest possible offset and never retries a stale server snapshot", async (t) => {
+  const page = retained()
+  const final = {
+    ...page,
+    task: { ...page.task, revision: 70, history: [{ revision: 2 }] },
+    history_page: { offset: 63, total: 64, next_offset: null, snapshot: historyHash },
+  }
+  const calls = fake(t, (_url, i) =>
+    i === 0
+      ? reply(final)
+      : Response.json(
+          { ok: false, code: "snapshot_changed", message: "Task history changed. Start again at history_offset=0." },
+          { status: 409 },
+        ),
+  )
+  const options = [...historyFlags, "--offset", "63", "--snapshot", historyHash]
+  const first = await taskShow(options)
+  assert.equal(first.code, 0, first.output)
+  assert.deepEqual(JSON.parse(first.output).data, final)
+  const changed = await taskShow(options)
+  assert.equal(changed.code, 3)
+  assert.ok(JSON.parse(changed.output).message.includes("opencomms task show " + id + " --detail --history"))
+  assert.equal(calls.length, 2)
+})
+
+test("history window guidance only on an oversized ordinary detail read, no automatic fallback", async (t) => {
+  const calls = fake(t, () => reply({ ...first, total: 32 * 1024 * 1024 + 1 }))
+  const normal = await taskShow(args)
+  assert.notEqual(normal.code, 0)
+  assert.ok(JSON.parse(normal.output).message.includes("opencomms task show " + id + " --detail --history"))
+  assert.equal(calls.length, 1)
+  assert.equal(calls[0]?.url.searchParams.has("history_offset"), false)
+  const oversized = await taskShow(historyFlags)
+  assert.notEqual(oversized.code, 0)
+  assert.equal(JSON.parse(oversized.output).code, "response_unavailable")
+  assert.equal(calls.length, 2)
+})
+
 function profile(t: TestContext, project: string) {
   const old = process.env
   process.env = {

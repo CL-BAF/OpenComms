@@ -3,7 +3,7 @@
 import { resolve } from "node:path"
 import { dispatchView, matchesDispatchReceipt } from "../gui/dispatch-view.js"
 import { handoffView } from "../gui/handoff-view.js"
-import { readOperatorDetail } from "../orchestrator/task-detail-reader.js"
+import { readOperatorDetail, validHistoryWindow } from "../orchestrator/task-detail-reader.js"
 import { cleanDisplayLine } from "../core/display.js"
 import { MAX_RETAINED_TASKS } from "../core/task-limits.js"
 import { consoleRequest, exitCodeForStatus } from "./console-client.js"
@@ -288,8 +288,10 @@ export async function taskAssign(argv: string[]): Promise<TaskCliResult> {
   return ok(`${payload.message ?? `Task assigned to ${agentId}.`}\nrequest_id=${requestId}`)
 }
 
+type HistoryCursor = { offset: number; snapshot?: string }
 type TaskDetail = TaskLabel & {
   task: TaskLabel
+  history_page?: { offset: number; total: number; next_offset: number | null; snapshot: string }
   messages: TaskLabel[]
   events: TaskLabel[]
   transitions: string[]
@@ -413,10 +415,28 @@ function detailText(data: TaskDetail) {
     "Transitions available · " + (data.transitions.map(cleanDisplayLine).join(", ") || "none"),
     ...(data.review_limit ? [cleanDisplayLine(data.review_limit)] : []),
     "Handoff available · " + (data.handoff ? "yes" : "no"),
-    "Earlier transitions omitted · " + (t.history_omitted ?? 0),
+    (data.history_page ? "Earlier transitions omitted from storage · " : "Earlier transitions omitted · ") +
+      (t.history_omitted ?? 0),
     "Earlier messages omitted · " + data.omitted_messages,
     "Earlier events omitted · " + data.omitted_events,
   ]
+  const page = data.history_page
+  if (page && Array.isArray(t.history)) {
+    const shown = t.history.length
+    lines.push(
+      "Retained history · " +
+        shown +
+        " of " +
+        page.total +
+        " entries · " +
+        page.offset +
+        " newer · chronological within this page",
+    )
+    if (page.total > shown)
+      lines.push(
+        "Review all retained pages before editing. The first edit may trim oversized history after saving a private backup.",
+      )
+  }
   if (recovery)
     lines.push(
       "",
@@ -497,13 +517,40 @@ function detailText(data: TaskDetail) {
         .map(cleanDisplayLine)
         .join(" | "),
     )
+  if (page && page.next_offset !== null)
+    lines.push(
+      "",
+      "Continue on this task and project with --detail --history --offset " +
+        page.next_offset +
+        " --snapshot " +
+        page.snapshot,
+    )
   return lines.join("\n")
 }
 
 async function showDetail(argv: string[], id: string): Promise<TaskCliResult> {
   const json = argv.includes("--json")
+  let history: HistoryCursor | undefined
+  if (argv.includes("--history")) {
+    const snapshot = flagValue(argv, "--snapshot")
+    const offset = snapshot === undefined ? 0 : positiveDecimal(flagValue(argv, "--offset"))
+    if (offset === undefined || offset >= 64 || (snapshot !== undefined && !cursorPattern.test(snapshot)))
+      return invalid(
+        argv,
+        "Copy the positive decimal --offset and 64-character lowercase hexadecimal --snapshot from the preceding history page.",
+      )
+    history = { offset, snapshot }
+  }
   const issue = (exit: number, code: string, message: string) =>
     fail(exit, json ? boardJson({ ok: false, code, message }) : cleanDisplayLine(message))
+  const restart = () =>
+    issue(
+      3,
+      "snapshot_changed",
+      "The task history or workspace changed. Verify the project and start again with opencomms task show " +
+        id +
+        " --detail --history.",
+    )
   const binding: { epoch?: string } = {}
   const port = process.env.OPENCOMMS_ORCH_API_PORT
   const deps = injectedDeps
@@ -517,6 +564,10 @@ async function showDetail(argv: string[], id: string): Promise<TaskCliResult> {
         message: "The console port changed. Verify the selected project and start over.",
       }
     const query = new URLSearchParams({ view: "detail" })
+    if (history) {
+      query.set("history_offset", String(history.offset))
+      if (history.snapshot) query.set("history_snapshot", history.snapshot)
+    }
     if (cursor) {
       query.set("offset", String(cursor.offset))
       query.set("snapshot", cursor.snapshot)
@@ -543,14 +594,35 @@ async function showDetail(argv: string[], id: string): Promise<TaskCliResult> {
     }
     return { ok: true, message: "ok", data: p.data }
   })
-  if (!result.ok)
+  if (!result.ok) {
+    if (history && result.code === "snapshot_changed") return restart()
+    const hint =
+      !history && result.code === "response_unavailable"
+        ? " Use opencomms task show " + id + " --detail --history to review one retained history page at a time."
+        : ""
     return issue(
       result.code === "snapshot_changed" ? 3 : exitCodeForStatus(status),
       result.code ?? "invalid_response",
-      result.message,
+      result.message + hint,
     )
-  if (!validDetail(result.data, id))
+  }
+  if (!validDetail(result.data, id) || (!history && Object.hasOwn(result.data, "history_page")))
     return issue(1, "invalid_response", "Invalid task detail. Verify the task ID and console version before acting.")
+  if (history && !validHistoryWindow(result.data, history.offset, history.snapshot)) {
+    const observed = result.data.history_page?.snapshot
+    if (
+      history.snapshot &&
+      typeof observed === "string" &&
+      cursorPattern.test(observed) &&
+      history.snapshot !== observed
+    )
+      return restart()
+    return issue(
+      1,
+      "invalid_response",
+      "Invalid task history page. Verify the console version and begin with --detail --history.",
+    )
+  }
   try {
     return ok(json ? detailJson(result, result.data.task) : detailText(result.data))
   } catch (error) {
@@ -572,12 +644,16 @@ export async function taskShow(argv: string[]): Promise<TaskCliResult> {
   const syntax = invalidArguments(["task", "show", ...argv])
   if (syntax) return invalid(argv, syntax)
   const id = flagValue(argv, "--id") ?? taskPositionals("show", argv)[0]
-  if (!id) return invalid(argv, "Usage: opencomms task show <task_id> [--detail] [--json]")
+  if (!id) return invalid(argv, "Usage: opencomms task show <task_id> [--detail [--history]] [--json]")
   if (argv.includes("--detail")) {
     if (!/^tsk_[0-9a-f]{24}$/.test(id)) return invalid(argv, "Use the exact task ID from opencomms task list --board.")
     return showDetail(argv, id)
   }
   const { status, payload } = await fetchJson(argv, "/api/orchestrator/tasks/" + encodeURIComponent(id))
+  if (payload.ok && record(payload.data) && Object.hasOwn(payload.data, "history_page")) {
+    const message = "The console returned a partial task record. Check the selected project and use --detail --history."
+    return fail(1, argv.includes("--json") ? boardJson({ ok: false, code: "invalid_response", message }) : message)
+  }
   const tooLarge = () => {
     const key = /^tsk_[0-9a-f]{24}$/.test(id) ? id : "<task_id>"
     const message =

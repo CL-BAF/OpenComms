@@ -25,6 +25,7 @@ import {
 import { orchestratorTools } from "../../../src/mcp/orchestrator-tools.js"
 import { buildOrchestratorApi } from "../../../src/mcp/main.js"
 import { startGuiServer } from "../../../src/gui/server.js"
+import { exposeConsoleKey } from "../../../src/gui/access.js"
 import { resolveAction } from "../../../src/gui/contracts.js"
 import { readOperatorDetail, validHistoryWindow } from "../../../src/orchestrator/task-detail-reader.js"
 import { dispatchBridgeCommand, type BridgeDeps, type BridgeCoreDeps } from "../../../src/orchestrator/bridge.js"
@@ -462,6 +463,62 @@ test("a history backup requires the original live document revision", (t) => {
   const backup = f.store.backup(copy)
   assert.equal(backup.sha256, createHash("sha256").update(readFileSync(f.store.file)).digest("hex"))
   assert.equal(f.store.backup().file, backup.file)
+})
+
+test("loopback CLI reads the full retained history in windows and stops on a changed earlier proof", async () => {
+  const f = fixture()
+  const previous = process.env
+  process.env = {
+    ...previous,
+    OPENCOMMS_NO_SPAWN: "1",
+    OPENCOMMS_NO_WIZARD: "1",
+    OPENCOMMS_CONFIG_DIR: join(f.dir, "private-settings"),
+    OPENCOMMS_ORCH_SERVE_PASSWORD: "",
+  }
+  try {
+    const task = await historicalTask(f)
+    await f.store.update((state) => {
+      state.coordination = { stopped: true, emergency_paused_channels: [] }
+      state.tasks[0]!.history![0]!.superseded_evidence![0]!.summary = "Bearer fixture-discard-this-credential"
+    })
+    const server = await startGuiServer({ projectDir: f.dir, hostname: "127.0.0.1", port: 0 })
+    const key = exposeConsoleKey(server.port, server.token)
+    process.env.OPENCOMMS_ORCH_API_PORT = String(server.port)
+    try {
+      const args = [task.task_id, "--detail", "--history", "--project", f.dir, "--json"]
+      const start = await taskShow(args)
+      assert.equal(start.code, 0, start.output.slice(0, 140))
+      const first = JSON.parse(start.output).data
+      assert.ok(validHistoryWindow(first, 0))
+      assert.equal(first.history_page.next_offset, 3)
+      const flags = ["--offset", String(first.history_page.next_offset), "--snapshot", first.history_page.snapshot]
+      const last = await taskShow([...args, ...flags])
+      assert.equal(last.code, 0, last.output.slice(0, 140))
+      assert.ok(!last.output.includes("fixture-discard-this-credential"))
+      assert.ok(!last.output.includes(server.token))
+      const oldest = JSON.parse(last.output).data
+      assert.ok(validHistoryWindow(oldest, 3, first.history_page.snapshot))
+      assert.equal(oldest.history_page.next_offset, null)
+      const revisions = (rows: TaskRecord["history"]) => rows?.map((row) => row.revision)
+      assert.deepEqual(revisions([...oldest.task.history, ...first.task.history]), revisions(task.history))
+      assert.match(oldest.task.history[0].superseded_evidence[0].summary, /REDACTED/)
+      await f.store.update((state) => {
+        state.tasks[0]!.history![0]!.blocker = "review details"
+      })
+      const changed = await taskShow([...args, ...flags])
+      assert.equal(changed.code, 3)
+      assert.equal(JSON.parse(changed.output).code, "snapshot_changed")
+      assert.ok(!changed.output.includes("review details"))
+      assert.equal(f.store.load().tasks[0]!.history?.length, 4)
+      assert.ok(!readdirSync(f.store.dir).some((name) => name.startsWith("orchestrator.backup.")))
+    } finally {
+      key.close()
+      await server.close()
+    }
+  } finally {
+    process.env = previous
+    f.cleanup()
+  }
 })
 
 test("a conflicting history backup stops closure before revoking an assignment", async (t) => {
