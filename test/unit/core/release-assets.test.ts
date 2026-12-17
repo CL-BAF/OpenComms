@@ -1,6 +1,7 @@
 import { test, type TestContext } from "node:test"
 import assert from "node:assert/strict"
 import { execFileSync, spawnSync } from "node:child_process"
+import { createHash } from "node:crypto"
 import {
   copyFileSync,
   existsSync,
@@ -31,6 +32,7 @@ const root = repositoryRoot(dirname(fileURLToPath(import.meta.url)))
 const scripts = join(root, "scripts")
 const tauri = join(root, "desktop", "src-tauri")
 const builder = await import(pathToFileURL(join(scripts, "build-exe.mjs")).href)
+const installer = await import(pathToFileURL(join(scripts, "build-installer.mjs")).href)
 
 function fixture(t: TestContext): string {
   const dir = join(root, "test", "output")
@@ -100,6 +102,17 @@ test("Linux produces repeatable RGBA icons from the project drawing and leaves t
   assert.deepEqual(readFileSync(embedded), before)
 })
 
+function headerFixture(directories = 112) {
+  // A header fixture with no certificate data or executable code.
+  const header = Buffer.alloc(64 + 24 + directories + 16 * 8)
+  header.write("MZ", 0)
+  header.writeUInt32LE(64, 60)
+  header.write("PE", 64)
+  header.writeUInt16LE(directories + 16 * 8, 64 + 20)
+  header.writeUInt16LE(directories === 96 ? 0x10b : 0x20b, 64 + 24)
+  return header
+}
+
 test("Windows release gate rejects malformed headers and treats either nonzero certificate field as present", (t) => {
   const file = join(fixture(t), "header.dat")
   const check = (bytes: Buffer) => {
@@ -109,13 +122,7 @@ test("Windows release gate rejects malformed headers and treats either nonzero c
   assert.throws(() => check(Buffer.alloc(0)), /Truncated/)
   assert.throws(() => check(Buffer.alloc(64)), /Windows executable/)
   for (const directories of [96, 112]) {
-    // A header fixture with no certificate data or executable code.
-    const header = Buffer.alloc(64 + 24 + directories + 16 * 8)
-    header.write("MZ", 0)
-    header.writeUInt32LE(64, 60)
-    header.write("PE", 64)
-    header.writeUInt16LE(directories + 16 * 8, 64 + 20)
-    header.writeUInt16LE(directories === 96 ? 0x10b : 0x20b, 64 + 24)
+    const header = headerFixture(directories)
     const start = 64 + 24 + directories
     assert.throws(() => check(header), /certificate directory/)
     header.writeUInt32LE(16, start - 4)
@@ -126,6 +133,102 @@ test("Windows release gate rejects malformed headers and treats either nonzero c
     header.writeUInt32LE(1, start + 36)
     assert.equal(check(header), true)
     assert.throws(() => check(header.subarray(0, -1)), /Truncated/)
+  }
+})
+
+test("installer preflight refuses an inherited certificate field before any SDK verification", (t) => {
+  const file = join(fixture(t), "input.dat")
+  const header = headerFixture()
+  header.writeUInt32LE(16, 64 + 24 + 112 - 4)
+  writeFileSync(file, header)
+  const expected = createHash("sha256").update(header).digest("hex")
+  assert.equal(installer.verifyInstallerInput(file), expected)
+  assert.throws(() => installer.verifyInstallerInput(file, expected), /missing its certificate table/)
+  header.writeUInt32LE(1, 64 + 24 + 112 + 32)
+  writeFileSync(file, header)
+  assert.throws(() => installer.verifyInstallerInput(file), /require-unsigned/)
+  assert.throws(() => installer.verifyInstallerInput(file, expected), /checksum does not match/)
+})
+
+test("installer staging requires a fresh compiler output and leaves the previous one after failure", (t) => {
+  const scratch = fixture(t)
+  const name = "OpenComms-Setup-1.2.3.exe"
+  const old = join(scratch, name)
+  writeFileSync(old, "previous")
+  const stage = (compile: (dir: string) => void) => installer.stageInstaller(scratch, "1.2.3", compile)
+  assert.throws(() => stage(() => {}), /fresh current-version/)
+  assert.throws(() => stage((dir) => writeFileSync(join(dir, name), "invalid")), /Truncated/)
+  assert.throws(
+    () =>
+      stage((dir) => {
+        writeFileSync(join(dir, name), "interrupted")
+        throw new Error("compiler failure")
+      }),
+    /compiler failure/,
+  )
+  assert.equal(readFileSync(old, "utf8"), "previous")
+  assert.deepEqual(readdirSync(scratch).sort(), [name, "scripts"])
+  const inert = headerFixture()
+  inert.writeUInt32LE(16, 64 + 24 + 112 - 4)
+  assert.equal(
+    stage((dir) => writeFileSync(join(dir, name), inert)),
+    old,
+  )
+  assert.deepEqual(readFileSync(old), inert)
+  assert.deepEqual(readdirSync(scratch).sort(), [name, "scripts"])
+})
+
+test("Linux payload-only inspection works on inert files and rejects substituted or missing checksums", (t) => {
+  const scratch = fixture(t)
+  const root = join(scratch, "extracted")
+  const payload = join(root, "opencomms")
+  mkdirSync(payload, { recursive: true })
+  const manifest = join(payload, "SHA256SUMS")
+  const lines = ["opencomms", "install.sh", "opencomms.service", "README-linux.txt"].map((name) => {
+    writeFileSync(join(payload, name), name)
+    return createHash("sha256").update(name).digest("hex") + "  opencomms/" + name
+  })
+  const inspect = (entries: string[]) => {
+    writeFileSync(manifest, entries.join("\r\n") + "\r\n")
+    const result = spawnSync(process.execPath, [join(scripts, "test-linux-release.mjs"), "--check-payload", root], {
+      cwd: scratch,
+      encoding: "utf8",
+      timeout: 15000,
+      windowsHide: true,
+    })
+    assert.ifError(result.error)
+    assert.match(result.stdout, /Read-only structure and checksum check/)
+    return result
+  }
+  const valid = inspect(lines)
+  assert.equal(valid.status, 0, valid.stderr)
+  assert.match(valid.stdout, /declared SHA-256 values match/)
+  assert.equal(inspect(lines.slice(1)).status, 1)
+  assert.equal(inspect([...lines.slice(0, 3), lines[0]!]).status, 1)
+  assert.equal(inspect(lines.map((line) => line.replace("opencomms/install.sh", "opencomms/../install.sh"))).status, 1)
+  writeFileSync(join(payload, "install.sh"), "different")
+  assert.equal(inspect(lines).status, 1)
+  assert.equal(readFileSync(join(payload, "install.sh"), "utf8"), "different")
+})
+
+test("bundling removes the SEA source anchor without altering ESM directory lookup", (t) => {
+  const scratch = fixture(t)
+  const source = join(scratch, "anchor.mjs")
+  writeFileSync(source, "console.log(JSON.stringify(import.meta.dirname ?? null))")
+  for (const format of ["cjs", "esm"]) {
+    const out = join(scratch, format === "cjs" ? "cli.cjs" : "cli.mjs")
+    const result = spawnSync(
+      process.execPath,
+      [join(scripts, "bundle.mjs"), "--entry", source, "--format", format, "--outfile", out],
+      { cwd: scratch, encoding: "utf8", windowsHide: true, timeout: 15000 },
+    )
+    assert.ifError(result.error)
+    assert.equal(result.status, 0, result.stderr)
+    assert.doesNotMatch(result.stderr, /empty-import-meta/)
+    const anchor = JSON.parse(
+      execFileSync(process.execPath, [out], { cwd: scratch, encoding: "utf8", windowsHide: true, timeout: 15000 }),
+    )
+    assert.equal(anchor, format === "cjs" ? null : scratch)
   }
 })
 

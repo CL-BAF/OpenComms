@@ -1,0 +1,41 @@
+# Release and CI checks for v1.6.0
+
+## Selecting the verification path
+
+| Workflow                                       | What it checks                                                                                | When files leave the runner                                                                                                                          |
+| ---------------------------------------------- | --------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `linux-release.yml`                            | Ubuntu 24.04 x86_64 source, contract, offline asset, tarball, installer and copied CLI checks | Only a manual run with `retain_artifacts` selected uploads the tarball and checksum, or failed source checks if available.                           |
+| `windows-release.yml`                          | Windows x64 source, contract, Inno installer and copied CLI checks                            | Only a manual run with `retain_artifacts` selected uploads the standalone executable, installer and checksums.                                       |
+| `publish-release.yml` with `publish` unchecked | Both platform builds and the Windows desktop checks for an independently reviewed commit      | No release files, verification artifacts or build caches are uploaded by these steps. Normal Actions logs remain available.                          |
+| `publish-release.yml` with `publish` checked   | The same checks followed by a separate publication job                                        | Requires explicit authorization to publish. It uploads the platform artifacts, prepares a GitHub draft and verifies the downloads before publishing. |
+
+The full verification path requires a manual dispatch on the public repository's `main` branch. Supply the full reviewed commit SHA and exact tag, for example `v1.6.0`. The workflow matches them against the checkout, current remote main reference and package version. It requires a nonempty `docs/releases/v1.6.0.md` and refuses an existing release or draft. It does not merge branches or decide whether a review was satisfactory. A branch under development can use the platform smoke workflows without placing that branch on main.
+
+Only the explicitly requested publication job has `contents: write`. GitHub Actions must be enabled and repository rules must permit the relevant workflow, token permissions and tag creation. No new token or signing trust is configured. A later publication run rebuilds from the reviewed commit. Reverify its actual bytes even if an earlier verification-only run succeeded.
+
+## Findings and safeguards
+
+- [GitHub’s PowerShell runner](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#exit-codes-and-error-action-preference) checks the last native exit code. [PowerShell’s native error preference](https://learn.microsoft.com/en-us/powershell/module/microsoft.powershell.core/about/about_preference_variables#psnativecommanduseerroractionpreference) defaults to false. A successful copied-executable test could previously mask an installed-release failure. Native commands now run in separate steps or check their own exit status before continuing. Linux piped source checks preserve individual exit codes and collect first-run output.
+- The single-executable CLI has no checkout to search. The [esbuild compile-time definition](https://esbuild.github.io/api/#define) for CommonJS sets `import.meta.dirname` to `undefined` explicitly. ESM still resolves installed package resources. This addresses the CommonJS warning recorded during the [earlier unsigned build](NATIVE_VERIFICATION.md#release-asset-checks).
+- Windows release builds require a clean unsigned executable. Direct Inno packaging rejects inherited certificate data before running the executable. A separately approved, intentionally signed input must supply `--signed-sha256` with its exact, independently reviewed lowercase digest and pass [Windows SDK verification](https://learn.microsoft.com/en-us/windows/win32/seccrypto/signtool#verify-command-options) for all signatures. The workflows never select this path. No signer or certificate is installed. The compiler must produce a fresh installer in a private output directory before the previous installer is replaced. The [Windows 2022 runner image](https://github.com/actions/runner-images/blob/main/images/windows/Windows2022-Readme.md) listed InnoSetup 6.7.1 when checked. Verify the actual runner tool versions on each release.
+- Run installer tests only on a disposable Windows account. Inno and NSIS can modify per-user records and shortcuts even with a temporary destination. The runner jobs explicitly opt in to that test boundary. Never opt in on the operator's everyday account.
+- Linux checks require an x86_64 host for execution. They verify the outer release checksums before extraction, require one checksum per expected payload file and compare the extracted executable to the current build before invoking it. The Linux desktop packages remain outside the published download set.
+
+## Local checks without a Linux installation
+
+After a trusted `npm run build`, inspect an already extracted Linux archive from any supported Node host. Pass a dedicated directory containing just the top-level `opencomms/` folder.
+
+```sh
+node scripts/test-linux-release.mjs --check-payload /path/to/extraction-root
+```
+
+This read-only check compares the exact file set and declared SHA-256 values. It never executes the payload. It cannot authenticate a publisher, verify Unix permissions, run systemd or establish Linux compatibility. For the full test without changing a local workstation, use an authorized run of the [GitHub-hosted Ubuntu x64 runner](https://docs.github.com/en/actions/reference/runners/github-hosted-runners) in the Linux smoke workflow. Leave artifact retention unchecked unless downloads are specifically needed.
+
+## Evidence from the isolated checkout
+
+The test checkout used `830d762` with these packaging changes, Windows x64, Node 22.14.0 and the matching dependency lock.
+
+- The TypeScript test build and both release suites passed 13/13. Cases include a compiler interruption with an earlier output still present, inert PE headers, missing SDK refusal, an invalid input digest, ESM versus CommonJS lookup and synthetic Linux files with missing, duplicate, substituted and changed checksum entries. No fixture calls a real installer or verifies a signature against the Windows trust store.
+- Three workflow documents parsed locally with 56 steps. Git Bash syntax-only mode passed on nine Bash run blocks and `scripts/install.sh`. The Windows PowerShell parser accepted 27 run blocks. These checks do not evaluate the Actions expression engine or execute hosted jobs.
+- The isolated `--require-unsigned` Windows executable reported OpenComms 1.6.0, state schema v2. Its SHA-256 was `a4920f9f4bc5693499684ca36a58c4c78ab1ed8fe6d98b9fcb6063b660e8d762`. Both PE certificate fields were zero. The build emitted neither the inherited signature warning nor the CommonJS metadata warning. An isolated `doctor` finished with zero failures and left its empty project unchanged. The ESM lookup read the actual compiled plugin bundle.
+- Hosted Actions, Linux execution, Inno compilation, installed applications and an intentionally signed input remain unverified by this run. No installers, publication jobs or signing operations ran during these checks.

@@ -1,10 +1,10 @@
-name: Publish verified release
+name: Verify or publish reviewed release
 
 on:
   workflow_dispatch:
     inputs:
       publish:
-        description: Publish this reviewed version on GitHub after verification
+        description: Publish on GitHub after verification (leave unchecked to verify only)
         type: boolean
         required: true
         default: false
@@ -26,7 +26,7 @@ concurrency:
 
 jobs:
   prepare:
-    if: github.event_name == 'workflow_dispatch' && github.repository == 'CL-BAF/OpenComms' && github.ref == 'refs/heads/main' && inputs.publish == true
+    if: github.event_name == 'workflow_dispatch' && github.repository == 'CL-BAF/OpenComms' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     outputs:
       version: ${{ steps.release.outputs.version }}
@@ -76,7 +76,7 @@ jobs:
       - uses: actions/setup-node@v4.4.0
         with:
           node-version: 22.14.0
-          cache: npm
+          cache: ${{ inputs.publish && 'npm' || '' }}
           cache-dependency-path: |
             package-lock.json
             desktop/package-lock.json
@@ -84,38 +84,44 @@ jobs:
         with:
           toolchain: 1.99.0
       - uses: Swatinem/rust-cache@v2
+        if: inputs.publish == true
         with:
           workspaces: desktop/src-tauri -> target
           cache-on-failure: true
+      # Keep one native process per pwsh step. A later successful process
+      # would otherwise replace the failed command's LASTEXITCODE.
       - name: Install locked dependencies
-        run: |
-          npm ci
-          npm ci --prefix desktop
-      - name: Validate source
-        run: |
-          npm run typecheck
-          npm run format:check
-          npm run test:unit
-          npm run test:contract
+        run: npm ci
+      - name: Install locked desktop dependencies
+        run: npm ci --prefix desktop
+      - name: Typecheck source
+        run: npm run typecheck
+      - name: Check formatting
+        run: npm run format:check
+      - name: Run unit tests
+        run: npm run test:unit
+      - name: Run contract tests
+        run: npm run test:contract
       - name: Locate Inno Setup
         shell: pwsh
         run: |
           $compiler = Join-Path ${env:ProgramFiles(x86)} 'Inno Setup 6\ISCC.exe'
           if (-not (Test-Path -LiteralPath $compiler)) { throw 'Runner Inno Setup compiler is missing.' }
           "ISCC_EXE=$compiler" >> $env:GITHUB_ENV
-      - name: Build and test standalone release
+      - name: Build standalone release
+        run: npm run build:release
+      - name: Test the installed Windows CLI
         env:
           OPENCOMMS_DISPOSABLE_WINDOWS_PROFILE: "1"
-        run: |
-          npm run build:release
-          npm run test:windows-release
-          node scripts/test-standalone-artifacts.mjs dist-release/opencomms.exe
-      - name: Prepare native assets and coordinator
-        shell: pwsh
-        run: |
-          node scripts/build-shell-asset.mjs
-          node scripts/test-native-assets.mjs
-          node scripts/build-desktop-sidecar.mjs --target x86_64-pc-windows-msvc
+        run: npm run test:windows-release
+      - name: Exercise copied standalone adapters and console
+        run: node scripts/test-standalone-artifacts.mjs dist-release/opencomms.exe
+      - name: Prepare native assets
+        run: node scripts/build-shell-asset.mjs
+      - name: Verify native assets
+        run: node scripts/test-native-assets.mjs
+      - name: Stage the matching coordinator
+        run: node scripts/build-desktop-sidecar.mjs --target x86_64-pc-windows-msvc
       - name: Test Rust coordinator transport
         working-directory: desktop/src-tauri
         run: cargo test --locked
@@ -125,9 +131,9 @@ jobs:
         working-directory: desktop
         run: node node_modules/@tauri-apps/cli/tauri.js build --target x86_64-pc-windows-msvc --bundles nsis -- --locked
       - name: Install native WebDriver
-        run: |
-          cargo install tauri-driver --locked
-          cargo install --git https://github.com/chippers/msedgedriver-tool --locked
+        run: cargo install tauri-driver --locked
+      - name: Install WebView2 driver helper
+        run: cargo install --git https://github.com/chippers/msedgedriver-tool --locked
       - name: Smoke-test installed native GUI
         shell: pwsh
         env:
@@ -147,7 +153,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Installed native GUI verification failed.' }
           Copy-Item -LiteralPath $installers[0].FullName -Destination "dist-release/OpenComms-GUI-Setup-$env:RELEASE_VERSION.exe"
       - name: Retain native verification result
-        if: always()
+        if: always() && inputs.publish == true
         uses: actions/upload-artifact@v4.6.2
         with:
           name: native-verification
@@ -155,6 +161,7 @@ jobs:
           include-hidden-files: true
           path: .verification/native-release-summary.json
       - name: Upload verified Windows downloads
+        if: github.ref == 'refs/heads/main' && inputs.publish == true
         uses: actions/upload-artifact@v4.6.2
         with:
           name: release-windows
@@ -175,17 +182,22 @@ jobs:
       - uses: actions/setup-node@v4.4.0
         with:
           node-version: 22.14.0
-          cache: npm
+          cache: ${{ inputs.publish && 'npm' || '' }}
       - run: npm ci
       - name: Validate and build Linux release
+        shell: bash
         run: |
+          set -euo pipefail
           npm run typecheck
           npm run test:unit
           npm run test:contract
+          node scripts/build-shell-asset.mjs
+          node scripts/test-native-assets.mjs
           npm run build:release
           node scripts/test-linux-release.mjs
           node scripts/test-standalone-artifacts.mjs dist-release/opencomms
       - name: Upload verified Linux download
+        if: github.ref == 'refs/heads/main' && inputs.publish == true
         uses: actions/upload-artifact@v4.6.2
         with:
           name: release-linux

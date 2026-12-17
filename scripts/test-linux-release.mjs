@@ -3,6 +3,7 @@
 import { execFileSync, spawn } from "node:child_process"
 import {
   existsSync,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
   realpathSync,
@@ -19,9 +20,20 @@ import { fileURLToPath } from "node:url"
 import { smokeConsoleHeaders } from "./console-access.mjs"
 import { createHash } from "node:crypto"
 
-if (process.platform !== "linux") {
+const args = process.argv.slice(2)
+if (args.length) {
+  if (args.length !== 2 || args[0] !== "--check-payload" || !args[1])
+    throw new Error("Usage: node scripts/test-linux-release.mjs [--check-payload <extraction-root>]")
+  console.log(
+    "[opencomms-linux-payload] Read-only structure and checksum check. No Linux execution or publisher verification.",
+  )
+  await verifyPayload(resolve(args[1]))
+  console.log("[opencomms-linux-payload] Extracted files and declared SHA-256 values match.")
+  process.exit(0)
+}
+if (process.platform !== "linux" || process.arch !== "x64") {
   throw new Error(
-    "The Linux release smoke test must run on Linux (scripts/test-windows-release.mjs is its Windows counterpart).",
+    "The full Linux release smoke test requires Linux x86_64. Use --check-payload for static inspection alone.",
   )
 }
 
@@ -71,6 +83,43 @@ function annotated(error) {
 
 function sha256(file) {
   return createHash("sha256").update(readFileSync(file)).digest("hex")
+}
+
+function plainFile(path) {
+  const entry = lstatSync(path)
+  check(entry.isFile() && entry.nlink === 1 && entry.size > 0, "Expected an unlinked, nonempty " + basename(path))
+}
+
+async function verifyManifest(dir, manifest, expected) {
+  const { digest, releaseDigest } = await import("../dist/cli/update.js")
+  plainFile(manifest)
+  const contents = readFileSync(manifest, "utf8")
+  check(
+    contents.split(/\r?\n/).filter((line) => line.trim()).length === expected.length,
+    "Unexpected checksum entry count in " + basename(manifest),
+  )
+  // Resolve only known paths. Every name must occur exactly once.
+  for (const name of expected) {
+    const file = join(dir, name)
+    plainFile(file)
+    const checksum = releaseDigest(contents, name)
+    check((await digest(file)) === checksum, "SHA256 mismatch for " + name)
+  }
+}
+
+async function verifyPayload(dir) {
+  const payload = join(dir, "opencomms")
+  check(lstatSync(dir).isDirectory() && lstatSync(payload).isDirectory(), "Expected a plain extraction directory.")
+  const names = ["opencomms", "opencomms.service", "install.sh", "README-linux.txt"]
+  check(
+    readdirSync(dir).length === 1 && readdirSync(payload).length === names.length + 1,
+    "Unexpected payload entries.",
+  )
+  await verifyManifest(
+    dir,
+    join(payload, "SHA256SUMS"),
+    names.map((name) => "opencomms/" + name),
+  )
 }
 
 function verifyDownloadChecksums(installer) {
@@ -148,14 +197,16 @@ fi
   }
 }
 
-async function waitForGui(url, timeoutMs = 30_000) {
+async function readGui(path, headers, timeoutMs = 30_000) {
+  const url = "http://127.0.0.1:" + port + "/api/" + path
   const end = Date.now() + timeoutMs
   let lastError = "unknown error"
   while (Date.now() < end) {
     try {
-      const response = await fetch(url)
-      if (response.ok) return response
+      const response = await fetch(url, { headers, redirect: "error", signal: AbortSignal.timeout(3000) })
+      if (response.ok) return await response.json()
       lastError = `HTTP ${response.status}`
+      await response.body?.cancel()
     } catch (error) {
       lastError = error.message
     }
@@ -199,16 +250,12 @@ try {
   delete smokeEnv.SUDO_USER
   delete smokeEnv.TAR_OPTIONS
   delete smokeEnv.GZIP
-  execFileSync("tar", ["-xzf", tarball, "-C", extractDir], { env: smokeEnv, stdio: "inherit" })
+  await verifyManifest(releaseDir, join(releaseDir, "SHA256SUMS"), ["opencomms", basename(tarball)])
+  await verifyManifest(releaseDir, tarball + ".sha256", [basename(tarball)])
+  execFileSync("tar", ["-xzf", tarball, "-C", extractDir], { env: smokeEnv, stdio: "inherit", timeout: 60000 })
+  await verifyPayload(extractDir)
   const payloadDir = join(extractDir, "opencomms")
 
-  // SHA256SUMS lists payload files and cannot include its own hash.
-  const expected = ["opencomms", "opencomms.service", "install.sh", "README-linux.txt", "SHA256SUMS"]
-  for (const name of expected) {
-    check(existsSync(join(payloadDir, name)), `Tarball payload missing: opencomms/${name}`)
-  }
-  const extra = readdirSync(payloadDir).filter((name) => !expected.includes(name))
-  check(extra.length === 0, `Unexpected tarball payload entries: ${extra.join(", ")}`)
   // Exec-bit assertions (copyFileSync does not preserve modes — the builder
   // must chmod; without this the smoke test's direct exec fails EACCES).
   for (const name of ["opencomms", "install.sh"]) {
@@ -216,32 +263,19 @@ try {
     check((mode & 0o111) === 0o111, `Tarball payload opencomms/${name} is not executable (mode ${mode.toString(8)}).`)
   }
 
-  // Normalize CRLF and trailing whitespace before checking checksum entries.
-  const sums = readFileSync(join(payloadDir, "SHA256SUMS"), "utf8")
-    .split("\n")
-    .map((line) => line.replace(/\r$/, "").trim())
-    .filter((line) => line !== "")
-  const checksummed = expected.filter((name) => name !== "SHA256SUMS")
-  check(sums.length === checksummed.length, `SHA256SUMS has ${sums.length} entries, expected ${checksummed.length}.`)
-  for (const line of sums) {
-    const parts = line.split(/ {2}/).map((part) => part.trim())
-    check(parts.length === 2, `SHA256SUMS entry is malformed (expected "hash  name"): ${line}`)
-    const [hash, name] = parts
-    check(/^[0-9a-f]{64}$/.test(hash), `SHA256SUMS hash is malformed: ${hash}`)
-    check(/^opencomms\//.test(name), `SHA256SUMS entry escapes payload dir: ${name}`)
-    check(existsSync(join(extractDir, name)), `SHA256SUMS references a file the tarball does not contain: ${name}`)
-    const actual = sha256(join(extractDir, name))
-    check(actual === hash, `SHA256 mismatch for ${name}.`)
-  }
-
   const exe = join(payloadDir, "opencomms")
+  check(sha256(exe) === sha256(sourceExe), "Tarball contains a different executable from the current release build.")
   check(
-    execFileSync(exe, ["version"], { encoding: "utf8", env: smokeEnv }).match(/^opencomms ([^\s]+)/)?.[1] ===
-      packageVersion,
+    execFileSync(exe, ["version"], { encoding: "utf8", env: smokeEnv, timeout: 30000 }).match(
+      /^opencomms ([^\s]+)/,
+    )?.[1] === packageVersion,
     "Tarball executable does not report the current package version.",
   )
-  check(sha256(exe) === sha256(sourceExe), "Tarball contains a different executable from the current release build.")
-  const doctor = execFileSync(exe, ["doctor", "--project", projectDir], { encoding: "utf8", env: smokeEnv })
+  const doctor = execFileSync(exe, ["doctor", "--project", projectDir], {
+    encoding: "utf8",
+    env: smokeEnv,
+    timeout: 30000,
+  })
   check(doctor.includes("OpenComms doctor"), "Exe did not answer to doctor.")
 
   const spacedProject = join(root, "My Projects", "demo repo & lab | #1")
@@ -358,23 +392,9 @@ try {
   smokeProcess = gui
   gui.unref()
   const headers = await smokeConsoleHeaders(smokeEnv.OPENCOMMS_CONFIG_DIR, port)
-  let workspaceOk = false
-  for (let i = 0; i < 120 && !workspaceOk; i++) {
-    try {
-      const response = await fetch(`http://127.0.0.1:${port}/api/workspace`, { headers, redirect: "error" })
-      if (response.ok) {
-        const workspace = await response.json()
-        check(workspace.ok === true, "GUI workspace endpoint failed.")
-        workspaceOk = true
-      }
-    } catch {
-      await new Promise((done) => setTimeout(done, 250))
-    }
-  }
-  check(workspaceOk, `GUI did not answer at http://127.0.0.1:${port}/api/workspace within 30s.`)
-  const capabilities = await (
-    await fetch(`http://127.0.0.1:${port}/api/capabilities`, { headers, redirect: "error" })
-  ).json()
+  const workspace = await readGui("workspace", headers)
+  check(workspace.ok === true, "GUI workspace endpoint failed.")
+  const capabilities = await readGui("capabilities", headers)
   check(
     capabilities.ok === true && capabilities.data?.version === packageVersion,
     "Installed Linux GUI backend does not report the current release version.",

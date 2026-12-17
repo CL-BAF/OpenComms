@@ -17,14 +17,23 @@ permissions:
 jobs:
   windows:
     runs-on: windows-2022
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4.2.2
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@v4.4.0
         with:
           node-version: 22.14.0
           cache: npm
       - name: Install dependencies
         run: npm ci
+      - name: Typecheck source
+        run: npm run typecheck
+      - name: Run unit tests
+        run: npm run test:unit
+      - name: Run contract tests
+        run: npm run test:contract
       - name: Locate Inno Setup
         shell: pwsh
         run: |
@@ -37,9 +46,15 @@ jobs:
         env:
           OPENCOMMS_DISPOSABLE_WINDOWS_PROFILE: "1"
         run: npm run test:windows-release
+      - name: Exercise copied standalone adapters and console
+        run: node scripts/test-standalone-artifacts.mjs dist-release/opencomms.exe
       - name: Upload release artifacts
         if: github.event_name == 'workflow_dispatch' && inputs.retain_artifacts == true
         uses: actions/upload-artifact@v4.6.2
         with:
           name: opencomms-windows
-          path: dist-release/*
+          if-no-files-found: error
+          path: |
+            dist-release/opencomms.exe
+            dist-release/OpenComms-Setup-*.exe
+            dist-release/SHA256SUMS

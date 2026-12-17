@@ -46,6 +46,9 @@ const result = await build({
   },
   bundle: true,
   format,
+  // Only the standalone CLI targets CommonJS. Its assets are embedded in
+  // Node SEA, so it must never infer the source checkout from the executable.
+  define: format === "cjs" ? { "import.meta.dirname": "undefined" } : undefined,
   platform: "node",
   outfile,
   logLevel: "warning",
