@@ -1030,6 +1030,25 @@ test("legacy ownership spellings stay visible to conflict checks and exact reque
   assert.deepEqual(ownershipConflicts([], claims), [])
 })
 
+test("a last-round decision requires resolving an uncertain delivery before recommending closure", async (t) => {
+  const f = fixture()
+  t.after(f.cleanup)
+  const assigned = await f.api.assignTask(f.assignment({ max_review_rounds: 1 }))
+  const { task_id } = assigned.data as { task_id: string }
+  const engine = f.channelStore.load()
+  const ids = drainQueue(engine, "worker-session").map((message) => message.message_id)
+  assert.equal(ids.length, 1)
+  markDeliveryUncertain(engine, "worker-session", ids, "lost acceptance")
+  f.channelStore.save(engine)
+  assert.ok((await change(f.api, task_id, "running", { actor_id: "operator" })).ok)
+  assert.ok((await change(f.api, task_id, "review", { actor_id: "operator" })).ok)
+  const view = f.api.getTask(task_id, true).data as { transitions: string[]; review_limit: string }
+  assert.match(view.review_limit, /final review round/i)
+  assert.match(view.review_limit, /resolve.*delivery/i)
+  assert.doesNotMatch(view.review_limit, /record (a|the) failure|cancel/i)
+  for (const state of ["failed", "verified_complete", "cancelled"]) assert.ok(!view.transitions.includes(state))
+})
+
 test("task revisions, dependency admission, advisory ownership conflicts and bounded review cycles are enforced", async () => {
   const f = fixture()
   try {

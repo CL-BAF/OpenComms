@@ -2045,12 +2045,22 @@ export class OrchestratorApi {
       !task.dependency_blockers.length
     // Running remains an explicit choice for follow-up work. Once this
     // round is spent, neither another review nor a handoff can be scheduled.
-    const reviewLimit =
-      task.review_rounds < task.max_review_rounds || !transitions.length
-        ? undefined
-        : task.execution_state === "review"
-          ? "Final review round. Returning to work prevents another review or verified completion. If checks failed, record the failure and plan a follow-up. Dependencies stay blocked."
-          : "No review rounds remain. Record a failure or cancel and plan a follow-up. Dependencies stay blocked."
+    let reviewLimit: string | undefined
+    if (
+      task.review_rounds >= task.max_review_rounds &&
+      (transitions.length || (uncertain && taskTransitions[task.execution_state].length))
+    ) {
+      const finalReview = task.execution_state === "review"
+      const limit = finalReview
+        ? "Final review round. Returning to work prevents another review or verified completion."
+        : "No review rounds remain."
+      const advice = uncertain
+        ? "Resolve the original delivery before closing this task."
+        : finalReview
+          ? "If checks failed, record the failure and plan a follow-up."
+          : "Record a failure or cancel and plan a follow-up."
+      reviewLimit = `${limit} ${advice} Dependencies stay blocked.`
+    }
     const recent = related.slice(-24).map((m) => ({
       message_id: m.message_id,
       message_type: m.message_type,
