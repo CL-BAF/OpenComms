@@ -1,0 +1,347 @@
+export const PLANNING = String.raw`
+const schedulerPath = "/api/orchestrator/scheduler"
+function queueState(value) {
+  return value.emergency_stopped ? "Emergency stop" : !value.enabled ? "Disabled" : value.paused ? "Paused" : "Running"
+}
+function openScheduler(settings) {
+  const field = (key, title, min, max) =>
+    '<label class="field">' +
+    title +
+    '<input type="number" name="' +
+    key +
+    '" min="' +
+    min +
+    '" max="' +
+    max +
+    '" required value="' +
+    esc(settings[key]) +
+    '"></label>'
+  modal(
+    "Scheduling policy",
+    "<p>Automatic scheduling assigns ready plans to eligible idle agents while a coordinator is running. It never creates provider sessions. Existing agents may consume quota.</p>" +
+      '<label class="check"><input type="checkbox" name="enabled" ' +
+      (settings.enabled ? "checked" : "") +
+      "> Enable automatic scheduling</label>" +
+      '<label class="check"><input type="checkbox" name="paused" ' +
+      (settings.paused ? "checked" : "") +
+      "> Keep scheduling paused</label>" +
+      '<div class="inline-fields">' +
+      field("concurrency", "Concurrent tasks", 1, 64) +
+      field("max_attempts", "Attempt limit", 1, 5) +
+      "</div>" +
+      field("retry_base_ms", "Initial retry delay in milliseconds", 5000, 60000) +
+      '<label class="check"><input type="checkbox" name="fallback" ' +
+      (settings.fallback ? "checked" : "") +
+      "> Allow fallback to another eligible worker</label>" +
+      '<p class="muted">Fallback is limited to unstarted, undelivered plans. A worker with evidence, prior attempts or an uncertain outcome requires operator review.</p><p class="form-error" role="alert"></p>',
+    "Apply policy",
+    async (fd) => {
+      const body = {
+        enabled: fd.has("enabled"),
+        paused: fd.has("paused"),
+        fallback: fd.has("fallback"),
+        concurrency: Number(fd.get("concurrency")),
+        retry_base_ms: Number(fd.get("retry_base_ms")),
+        max_attempts: Number(fd.get("max_attempts")),
+      }
+      const result = await api(schedulerPath, { method: "POST", body: JSON.stringify(body) })
+      if (!result.ok) return formError(result.message)
+      closeModal()
+      toast(result.message)
+      renderPlanning()
+    },
+  )
+}
+function selectChannel(channels) {
+  return (
+    '<label class="field">Channel<select required name="channel"><option value="">Choose an active channel</option>' +
+    channels
+      .map((c) => '<option value="' + esc(c.name) + '">' + esc(c.name) + (c.paused ? " · paused" : "") + "</option>")
+      .join("") +
+    "</select></label>"
+  )
+}
+const listField = (name, label, hint = "One per line") =>
+  '<label class="field">' +
+  esc(label) +
+  '<textarea rows="2" name="' +
+  name +
+  '" placeholder="' +
+  esc(hint) +
+  '" maxlength="16000"></textarea></label>'
+async function openPlan(workflow = false) {
+  const token = viewToken
+  const [sessions, templates, allTasks] = await Promise.all([
+    api("/api/sessions"),
+    workflow ? api("/api/orchestrator/workflows") : Promise.resolve({ ok: true }),
+    api("/api/orchestrator/tasks"),
+  ])
+  if (token !== viewToken) return
+  const failure = [sessions, templates, allTasks].find((x) => !x.ok)
+  if (failure) {
+    toast(failure.message)
+    return
+  }
+  const channels = sessions.data.live || []
+  if (!channels.length) {
+    modal(
+      "Create a channel first",
+      "<p>Each plan belongs to a live channel in the selected project. Create one before planning work.</p>",
+      "Create channel",
+      () => {
+        closeModal()
+        openNewModal()
+      },
+    )
+    return
+  }
+  const choices = templates.data?.templates || []
+  const tasks = allTasks.data?.tasks || []
+  let body = '<p class="muted">Planning records work locally. An enabled scheduler may assign eligible tasks.</p>'
+  if (workflow)
+    body +=
+      '<label class="field">Template<select name="template" id="workflowTemplate">' +
+      choices.map((t) => '<option value="' + esc(t.id) + '">' + esc(t.name) + "</option>").join("") +
+      '</select></label><label class="field">Stages · one per line<textarea name="stages" rows="4" id="workflowStages" required maxlength="1616"></textarea></label>'
+  body +=
+    '<div class="inline-fields">' +
+    selectChannel(channels) +
+    '<label class="field">Priority · 0 to 100<input type="number" name="priority" min="0" max="100" required value="50"></label></div>' +
+    '<label class="field">Description<textarea id="planDescription" name="description" rows="3" required maxlength="16000" placeholder="Describe the work and the expected result"></textarea></label>' +
+    listField("acceptance_criteria", "Acceptance criteria") +
+    listField("ownership", "Paths to own", "Project-relative files or directories") +
+    '<details class="form-extra"><summary>Dependencies and agent selection</summary>' +
+    (tasks.length
+      ? '<label class="field">Dependencies · all must be verified<select name="dependencies" multiple size="4">' +
+        tasks
+          .map(
+            (t) =>
+              '<option value="' +
+              esc(t.task_id) +
+              '">' +
+              esc(t.title) +
+              " · " +
+              esc(words(t.execution_state)) +
+              "</option>",
+          )
+          .join("") +
+        "</select></label>"
+      : '<p class="muted">No existing tasks to depend on.</p>') +
+    '<div class="inline-fields"><label class="field">Required role<input name="required_role" maxlength="32"></label><label class="field">Required model<input name="required_model" maxlength="256"></label></div>' +
+    listField("required_capabilities", "Required capabilities", "Exact capability names, one per line") +
+    listField("preferred_agents", "Preferred agents", "Agent IDs, in preference order") +
+    '</details><p class="form-error" role="alert"></p>'
+  modal(workflow ? "Create workflow" : "Plan a task", body, workflow ? "Create workflow" : "Save plan", async (fd) => {
+    const args = {
+      channel: fd.get("channel"),
+      description: fd.get("description"),
+      priority: Number(fd.get("priority")),
+      dependencies: fd.getAll("dependencies"),
+    }
+    for (const key of ["required_role", "required_model"]) if (fd.get(key)?.trim()) args[key] = fd.get(key).trim()
+    for (const key of ["acceptance_criteria", "ownership", "required_capabilities", "preferred_agents"])
+      args[key] = lines(fd.get(key))
+    if (workflow) {
+      args.template = fd.get("template")
+      args.stages = lines(fd.get("stages"))
+    }
+    const r = await api(workflow ? "/api/orchestrator/workflows" : "/api/orchestrator/tasks/plan", {
+      method: "POST",
+      body: JSON.stringify(args),
+    })
+    if (!r.ok) {
+      formError(r.message)
+      return
+    }
+    closeModal()
+    toast(r.message)
+    renderRoute(workflow ? "workflows" : "tasks")
+  })
+  if (workflow) {
+    const select = $("#workflowTemplate")
+    select.onchange = () => {
+      $("#workflowStages").value = choices.find((t) => t.id === select.value)?.stages.join("\n") || ""
+    }
+    select.onchange()
+  }
+}
+function runSchedule(entry, agents) {
+  const copy = entry
+    ? "Assign <strong>" +
+      esc(entry.title) +
+      "</strong> using the current task revision. This still requires an eligible worker, ownership clearance and verified dependencies."
+    : "Evaluate the queue now. This may dispatch ready plans to existing agents within the current concurrency limit."
+  modal(
+    entry ? "Choose a worker" : "Run scheduling",
+    "<p>" +
+      copy +
+      "</p>" +
+      (entry
+        ? '<label class="field">Agent<select name="agent" required><option value="">Choose an eligible worker</option>' +
+          agents
+            .filter((a) => entry.eligible_agents.includes(a.id) || !entry.eligible_agents.length)
+            .map(
+              (a) =>
+                '<option value="' +
+                esc(a.id) +
+                '">' +
+                esc(a.name) +
+                " · " +
+                esc(a.role) +
+                " · " +
+                esc(a.status) +
+                "</option>",
+            )
+            .join("") +
+          "</select></label>"
+        : "") +
+      '<p class="form-error" role="alert"></p>',
+    entry ? "Assign" : "Run now",
+    async (fd) => {
+      const result = await api("/api/orchestrator/tasks/schedule", {
+        method: "POST",
+        body: JSON.stringify(
+          entry ? { task_id: entry.task_id, expected_revision: entry.revision, agent_id: fd.get("agent") } : {},
+        ),
+      })
+      if (!result.ok) return formError(result.message)
+      closeModal()
+      toast(result.message)
+      renderPlanning()
+    },
+  )
+}
+async function renderPlanning() {
+  const token = viewToken
+  const [policy, workflows, roster] = await Promise.all([
+    api(schedulerPath),
+    api("/api/orchestrator/workflows"),
+    api("/api/orchestrator/agents"),
+  ])
+  if (token !== viewToken || app.route !== "workflows") return
+  if (!policy.ok || !workflows.ok) {
+    $("#view").innerHTML = unavailable("Scheduling", !policy.ok ? policy : workflows)
+    wireRecovery(renderPlanning)
+    return
+  }
+  const s = policy.data,
+    w = workflows.data,
+    agents = roster.data?.agents || []
+  const active = s.enabled && !s.paused && !s.emergency_stopped
+  const entries = s.ready.concat(s.blocked)
+  let h =
+    '<div class="toolbar"><div><h2>Scheduling</h2><p>Plan work and release stages after verification.</p></div><div class="detail-actions"><button id="queuePlan">Plan a task</button><button id="newWorkflow" class="primary">' +
+    icon("add") +
+    "New workflow</button></div></div>"
+  h +=
+    '<section class="panel scheduler"><div class="section-head"><h3>' +
+    icon("workflows") +
+    "Automatic dispatch</h3>" +
+    statePill(queueState(s)) +
+    '<div class="grow"></div><button id="policyButton">' +
+    icon("settings") +
+    "Policy</button>"
+  if (s.enabled)
+    h +=
+      '<button id="schedulePause" ' +
+      (s.emergency_stopped ? "disabled" : "") +
+      ">" +
+      icon(s.paused ? "play" : "pause") +
+      (s.paused ? "Resume" : "Pause") +
+      "</button>"
+  if (active) h += '<button id="scheduleRun">Run now</button>'
+  h +=
+    '</div><div class="inline-stats"><span>In progress <b>' +
+    esc(s.active) +
+    " / " +
+    esc(s.concurrency) +
+    "</b></span><span>Ready <b>" +
+    s.ready.length +
+    "</b></span><span>Blocked <b>" +
+    s.blocked.length +
+    "</b></span><span>Fallback <b>" +
+    (s.fallback ? "On" : "Off") +
+    "</b></span><span>Attempt limit <b>" +
+    esc(s.max_attempts) +
+    "</b></span></div>"
+  if (!active)
+    h +=
+      '<p class="muted">' +
+      (s.emergency_stopped
+        ? "Resume project coordination before scheduling."
+        : s.enabled
+          ? "The queue is paused. Active tasks continue."
+          : "Plans stay in the queue until you enable scheduling in Policy.") +
+      "</p>"
+  h +=
+    '</section><section class="panel"><div class="section-head"><h3>Workflow runs</h3><span class="count">' +
+    w.workflows.length +
+    "</span></div>"
+  h +=
+    w.workflows
+      .map(
+        (flow) =>
+          '<div class="flow-row"><div class="eyebrow">' +
+          esc(flow.template) +
+          " / " +
+          esc(flow.channel) +
+          "</div><strong>" +
+          esc(flow.description) +
+          '</strong><div class="stages">' +
+          flow.stages
+            .map(
+              (stage, i) =>
+                (i ? icon("arrow") : "") +
+                '<button class="stage" data-task-ref="' +
+                esc(stage.task_id) +
+                '"><span>' +
+                esc(stage.name) +
+                "</span>" +
+                statePill(stage.execution_state) +
+                "</button>",
+            )
+            .join("") +
+          "</div></div>",
+      )
+      .join("") ||
+    notice("No workflow runs", "Choose a template and tailor the stages to your project. Each stage becomes a task.")
+  h +=
+    '</section><section class="panel"><div class="section-head"><h3>Dispatch queue</h3><span class="count">' +
+    entries.length +
+    "</span></div>"
+  h +=
+    entries
+      .map(
+        (entry, i) =>
+          '<div class="data-row"><span class="badge">P' +
+          esc(entry.priority) +
+          '</span><div class="grow">' +
+          taskRef(entry.task_id, entry.title) +
+          '<div class="muted">' +
+          esc(entry.channel) +
+          " · " +
+          esc(entry.reason || plural(entry.eligible_agents.length, "eligible worker")) +
+          "</div></div>" +
+          (active && agents.length ? '<button data-override="' + i + '">Select worker</button>' : "") +
+          "</div>",
+      )
+      .join("") || '<p class="muted">No tasks waiting for dispatch.</p>'
+  $("#view").innerHTML = h + "</section>"
+  $("#queuePlan").onclick = () => openPlan()
+  $("#newWorkflow").onclick = () => openPlan(true)
+  $("#policyButton").onclick = () => openScheduler(s)
+  if ($("#scheduleRun")) $("#scheduleRun").onclick = () => runSchedule(null, agents)
+  if ($("#schedulePause"))
+    $("#schedulePause").onclick = async () => {
+      if (s.paused) {
+        openScheduler({ ...s, paused: false })
+        return
+      }
+      const r = await api(schedulerPath, { method: "POST", body: JSON.stringify({ paused: true }) })
+      toast(r.message)
+      if (r.ok) renderPlanning()
+    }
+  bindAll("[data-override]", (button) => runSchedule(entries[Number(button.dataset.override)], agents))
+  wireTaskRefs()
+}
+`
