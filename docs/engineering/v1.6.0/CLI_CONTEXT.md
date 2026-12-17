@@ -75,3 +75,32 @@ opencomms message resolve --id "$MESSAGE" --attempts "$COUNT" --channel work --c
 The same optional identity pair is available for `session pause`, `session unpause`, `session save`, `session delete` and `members remove`. A guarded delete defaults to the active channel. An archive must be selected by its archive ID with `--channel-id <archive-id> --lifecycle saved` for guarded removal. A guarded resume uses `--channel-id <archive-id>` and creates a new channel. All deletions and member removals still require `--confirm`.
 
 The original CLI failed four of five checks with the new tests. The updated Windows build passed 179/179 cases, then 404/404 with scheduler and release changes. These tests exercised real CLI processes, a temporary local console and synthetic members.
+
+## Public reference verification
+
+Checked [the CLI reference](../../CLI.md) and [tool inventory](../../TOOLS_AND_COMMANDS.md) against a separate Windows build of `0aea377` under Node.js 22.14.0. The four source changes since `ce23b19` matched the Git blobs for `0aea377`. The fixture used temporary projects with spaces in their paths, isolated home and configuration directories, synthetic members and a loopback console on an ephemeral port. No provider, production project, personal configuration or real task approval was involved.
+
+The compiled CLI printed its command index and the specialised help for `init`, `linked`, `install`, `install-member`, `uninstall`, `doctor` and `update`. Use top-level help for `join-command`. This build interpreted `join-command --help` as an invalid channel name.
+
+| Real CLI calls in four independent fixtures | Success | Expected refusal | Observations                                                                                                                                                                                                                              |
+| ------------------------------------------- | ------: | ---------------: | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Setup and operator selection                |      12 |                4 | Read-only setup, inspected roster, pause and unpause, a pending send, diagnostics and a state backup. A stale send, a stale pause, disabled scheduling and a different console project were refused.                                      |
+| Task, context and workflow                  |      16 |                2 | Repeating a plan ID returned one stored task. The selected task matched the scoped context list and handoff. Read filters on a write and a scheduling pass during pause were refused.                                                     |
+| Session lifecycle                           |      10 |                1 | Saving retained an archive and resuming made an empty linked child. An active-only deletion of a saved archive was refused. Explicit deletion targeted each selected object.                                                              |
+| Delivery decisions                          |       8 |                3 | Paged a two-recipient broadcast and marked one synthetic delivery uncertain. Deletion, a stale attempt count and a repeated decision were refused. A confirmed rejection settled the fixture. Member removal changed the roster revision. |
+
+All 56 calls returned their expected exit code and JSON. The PowerShell example was checked separately by creating a channel, reading the guard fields through `ConvertFrom-Json`, pausing and verifying the result on a second read. The TypeScript-only build tests command behaviour. It supplies no evidence for installer payloads or live host interoperability.
+
+### Independent tool and lifecycle checks
+
+The actual plugin module registered 16 tools. An in-process SDK fixture exercised all 16 and eight slash requests, including the refusal of slash `Send`. A reached timer limit remained advisory. The standalone MCP definitions exposed 26 standard tools and 28 with administrator privileges after excluding unavailable lifecycle verbs. These counts describe registered tools. A host can filter them and every invocation still has its own authority checks.
+
+Before `0aea377`, the plugin could delete a channel with an in-flight or uncertain delivery despite a save refusal. A preliminary deletion fix protected the messages but the last disconnect still removed their timeline. Independent checks of the revised engine verified both statuses. Member and operator deletion were refused. A stale purge decision threw before changing any state. Final disconnect preserved the empty channel, exact message, status and timeline while removing the old delivery endpoint. Rejoining with the same ID drained zero old messages. Retry to the replacement endpoint was refused.
+
+### Archive selection and pagination
+
+On `0aea377`, a mistyped mode returned messages in both the plugin and the direct MCP handler. A second saved channel named after the original archive ID redirected both summary and resume to the wrong session. A 13-message multibyte fixture returned an entire response in one call. The plugin response was 2,733,276 bytes and the MCP tool payload was 5,471,329 bytes.
+
+The independent build of `fefefee` matched the five changed source files. Both adapters rejected 11 malformed or unavailable selections each, including a cursor from a different archive. Both chose the original archive by ID, rechecked identity on each page and refused a changed member. With 13 messages sharing one timestamp, the exclusive cursor returned 4, 4, 4 and 1 messages, each exactly once in reverse insertion order. The largest encoded messages array was 1,683,739 bytes. The last cursor was null. The 2 MiB content limit applies to the messages array. It does not bound the archive list or the entire transport frame.
+
+The compiled OpenCode join hint included the required role prompt. With the placeholders replaced in the slash handler, a new synthetic session joined the resumed channel and received framed purpose, summary and roster. A separate MCP member received the same fields. Neither join included role instructions or a preview of the last message. Neither new member could read or resume the parent archive.
