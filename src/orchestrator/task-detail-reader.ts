@@ -16,6 +16,53 @@ const tooLarge = (): ApiResult => ({
     "Task detail exceeds the 32 MiB or 32-page read limit. Inspect the task board and preserve the project journal for review.",
 })
 
+/** Keep this function self-contained. The same validation runs in the
+ * terminal, CLI and embedded browser and desktop script. History offsets
+ * count complete records from the newest end, not transport bytes. */
+export function validHistoryWindow(data: unknown, expectedOffset: number, expectedSnapshot?: string): boolean {
+  const object = (v: unknown): v is Record<string, unknown> => !!v && typeof v === "object" && !Array.isArray(v)
+  if (!object(data) || !object(data.task) || !object(data.history_page)) return false
+  const page = data.history_page
+  const { history, revision } = data.task
+  const { snapshot, offset, total } = page
+  if (
+    !Array.isArray(history) ||
+    typeof revision !== "number" ||
+    !Number.isSafeInteger(revision) ||
+    revision < 1 ||
+    typeof total !== "number" ||
+    !Number.isSafeInteger(total) ||
+    total < 0 ||
+    total > 64 ||
+    total > revision ||
+    !Number.isSafeInteger(expectedOffset) ||
+    expectedOffset < 0 ||
+    offset !== expectedOffset ||
+    expectedOffset >= Math.max(total, 1) ||
+    (total > 0 && history.length === 0) ||
+    typeof snapshot !== "string" ||
+    snapshot.length !== 64 ||
+    !/^[0-9a-f]+$/.test(snapshot) ||
+    ((expectedOffset > 0 || expectedSnapshot !== undefined) && snapshot !== expectedSnapshot)
+  )
+    return false
+  const end = expectedOffset + history.length
+  if (end > total || page.next_offset !== (end === total ? null : end)) return false
+  let previous = total - end
+  for (const row of history) {
+    if (
+      !object(row) ||
+      typeof row.revision !== "number" ||
+      !Number.isSafeInteger(row.revision) ||
+      row.revision <= previous ||
+      row.revision > revision - expectedOffset
+    )
+      return false
+    previous = row.revision
+  }
+  return true
+}
+
 function complete(data: unknown): ApiResult {
   if (
     !record(data) ||

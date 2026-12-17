@@ -26,7 +26,7 @@ import { orchestratorTools } from "../../../src/mcp/orchestrator-tools.js"
 import { buildOrchestratorApi } from "../../../src/mcp/main.js"
 import { startGuiServer } from "../../../src/gui/server.js"
 import { resolveAction } from "../../../src/gui/contracts.js"
-import { readOperatorDetail } from "../../../src/orchestrator/task-detail-reader.js"
+import { readOperatorDetail, validHistoryWindow } from "../../../src/orchestrator/task-detail-reader.js"
 import { dispatchBridgeCommand, type BridgeDeps, type BridgeCoreDeps } from "../../../src/orchestrator/bridge.js"
 import {
   taskList,
@@ -301,6 +301,39 @@ async function historicalTask(f: ReturnType<typeof fixture>, length = 4) {
   return task
 }
 
+test("bounded history reader verifies the entire retained range and exact cursor", () => {
+  const snapshot = "a".repeat(64)
+  const result = (revisions: number[], metadata: Record<string, unknown> = {}) => ({
+    task: { revision: 6, history: revisions.map((revision) => ({ revision })) },
+    history_page: { snapshot, total: 4, offset: 1, next_offset: 3, ...metadata },
+  })
+  assert.ok(validHistoryWindow(result([2, 5]), 1, snapshot))
+  assert.ok(validHistoryWindow(result([], { offset: 0, total: 0, next_offset: null }), 0))
+  assert.ok(validHistoryWindow(result([1], { offset: 3, next_offset: null }), 3, snapshot))
+  for (const pending of [
+    null,
+    [],
+    {},
+    result([]),
+    result([2, 2]),
+    result([4, 3]),
+    result([1, 3]),
+    result([3, 6]),
+    ...[
+      { next_offset: null },
+      { next_offset: 4 },
+      { snapshot: "b".repeat(64) },
+      { total: 65 },
+      { total: 3 },
+      { total: 7 },
+      { total: "4" },
+    ].map((page) => result([2, 4], page)),
+  ])
+    assert.ok(!validHistoryWindow(pending, 1, snapshot))
+  assert.ok(!validHistoryWindow(result([3, 4]), 0, snapshot))
+  assert.ok(!validHistoryWindow(result([3, 4]), 1))
+})
+
 test("operator history slices precede redaction, fit detail reads and bind retained evidence independently of byte pages", async (t) => {
   const f = fixture()
   t.after(f.cleanup)
@@ -334,6 +367,7 @@ test("operator history slices precede redaction, fit detail reads and bind retai
     task.history!.slice(1).map((e) => e.revision),
   )
   assert.equal(recent.task.history_omitted, 1)
+  assert.ok(validHistoryWindow(recent, 0))
   assert.equal(recent.history_page.total, 4)
   assert.equal(recent.history_page.next_offset, 3)
   assert.equal(recent.history_page.offset, 0)
@@ -342,6 +376,7 @@ test("operator history slices precede redaction, fit detail reads and bind retai
   const cursor = { history_offset: 3, history_snapshot: recent.history_page.snapshot }
   const last = (await read(cursor)).data as Window
   assert.equal(last.history_page.next_offset, null)
+  assert.ok(validHistoryWindow(last, 3, recent.history_page.snapshot))
   assert.equal(last.history_page.offset, 3)
   assert.equal(last.history_page.snapshot, recent.history_page.snapshot)
   assert.equal(last.task.history?.length, 1)

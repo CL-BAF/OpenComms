@@ -8,6 +8,7 @@ import { lifecycleChoice, matchesLifecycleReceipt } from "./lifecycle-receipt.js
 import { matchesQueueReceipt } from "./message-receipt.js"
 import { dispatchView, matchesDispatchReceipt } from "./dispatch-view.js"
 import { permissionView } from "./permission-view.js"
+import { validHistoryWindow } from "../orchestrator/task-detail-reader.js"
 import { cleanDisplayLine } from "../core/display.js"
 import { ACTION_ROUTES, resolveAction, dispatchAvailability, queueState } from "./contracts.js"
 import { WORKFLOW_SCRIPT } from "./workflows.js"
@@ -112,6 +113,7 @@ const client = [
   "var matchesLifecycleReceipt=" + matchesLifecycleReceipt.toString(),
   "var matchesQueueReceipt=" + matchesQueueReceipt.toString(),
   "var matchesDispatchReceipt=" + matchesDispatchReceipt.toString(),
+  "var validHistoryWindow=" + validHistoryWindow.toString(),
   "var cleanDisplayLine=" + cleanDisplayLine.toString(),
   "var iconPaths=" + JSON.stringify(paths) + ", drawIcon=" + drawIcon.toString(),
   "var icon=function(key){return drawIcon(key,iconPaths)}",
