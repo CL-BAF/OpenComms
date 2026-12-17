@@ -116,3 +116,17 @@ These Windows x64 results cover overlapping test selections from different local
 | `fefefee` archived pages | 8/36 failed before repair. 266/266 passed after repair. | Independent plugin and MCP probes read 13 same-time rows in four pages with no repeated IDs. The changed identity could not continue a page. See [archive verification](CLI_CONTEXT.md). |
 
 Live vendor checks are still gated. A connected UI, a passing local fixture, an assigned task and a verified vendor exchange represent different evidence.
+
+## Controller, interface and project scope checks
+
+| Change | Evidence | What the run establishes |
+| --- | --- | --- |
+| `2b9fb83`, `a37f1c0` | [Linux installation and desktop tests](LINUX_VERIFICATION.md). The installed view matched the packaged view. | Real WebKitGTK, native sidecar, Debian install, reinstall and purge inside a disposable Linux guest. |
+| `d3319ef` | Six focused orphan cases, 62 broader operator checks. One project-scope regression in 106 before repair. 316 checks then passed. | A shell in another project cannot change the selected console through an omitted project flag. Unresolved messages remain inspectable after the channel is gone. |
+| `18eab50` | Six initial failures in 43. Broader checks passed 301 then 318 cases. | Includes 350 multilingual archive summaries. The independent compiled CLI and stdio checks also covered changed endpoints and missing cursors. |
+| `f424968` | Isolated controller suite 188/188. Independent run 110/110, including 36 scratch checks. Two additional blocked fallback cases reproduced redundant passes, then passed without polling writes or duplicate dispatch. | Local runtime fixtures. Scheduling never infers an idle host from the saved status. |
+| `edb9e4c`, `1ccbdb7` | Broader integration 355/355. A status regression failed one of 16 terminal cases before correction, then 204/204 checks passed. Chrome passed 68 workflow checks per transport, startup, keyboard, layout and Git checks. | The second Chrome path simulates native transport. Desktop and 360 px captures were inspected. One first attempt selected both workflows in the shared fixture. Scoping assertions to the created workflow preserved the independent checks on both transports. |
+| `ece485a` | Compared 57 HTTP command and route pairs, 59 bridge commands, 31 MCP tool names and 63 links and anchors. | A matching interface inventory does not demonstrate external provider communication. |
+| `22a025d` | Eight failures in 19 plugin tests against the prior revision. 243/243 checks passed with the changes. | The archive rollover fixture initially carried messages belonging to the original archive into the second archive. Both versions were rerun with a valid, empty second archive before counting the failures. See [review](REVIEW_OPENCODE.md). |
+
+Each count is a separate run. Overlapping suites are not added together.

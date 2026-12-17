@@ -50,3 +50,11 @@ Repeat the same test command after bundling. The repository-wide test compilatio
 ### Integration review
 
 The linked plugin's `opencomms_inbox` previews pending messages without consuming them. The provider record now advertises `inbox_preview` and owner-side push separately from the explicit pull available in MCP hosts. Both V1 setup records show the required version range and separate server health from authentication. A parent Windows build of both modes and the channel lifecycle changes passed 316 local checks, then 325 with the capability regression and bridge parity tests. No authenticated vendor execution took place.
+
+### Root lifecycle and reviewed targets
+
+The independent runtime review held the project writer, started a saved channel resume and signalled either server disposal or deletion of the originating session. The old call created a durable channel after the lifecycle change. A disposed plugin could also read another archive page.
+
+Commit `22a025d` groups only outstanding calls for each root. A matching deletion invalidates that group immediately. Disposing the matching host invalidates all groups. A fresh SDK lookup is required for archive reads and resume. The plugin releases the provider call before acquiring the project writer. Within that writer it checks the original channel or archive and rechecks the roster for live member operations. A changed target requires a new decision by the caller.
+
+[Plugin fixtures](../../../test/unit/plugin.test.ts) exercised two simultaneous roots, a changed native project or parent, delayed deletion and disposal, actor and recipient rejoin, same-name archive rollover and live channel recreation during a join. The earlier build passed 11 of 19 tests. All eight new cases failed against it, then passed in a 243-test run with the plugin, engine, operator and managed delivery suites. The tests use synthetic OpenCode callbacks, with no authenticated OpenCode runtime.
