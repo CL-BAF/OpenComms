@@ -27,6 +27,8 @@ import type { MessageEnvelope } from "../../../src/core/types.js"
 import { CHANNELS } from "../../../src/gui/client/channels.js"
 import { DIALOGS } from "../../../src/gui/client/dialogs.js"
 import { REQUESTS } from "../../../src/gui/client/requests.js"
+import { matchesQueueReceipt } from "../../../src/gui/message-receipt.js"
+import { cleanDisplayLine } from "../../../src/core/display.js"
 import { TIMELINE } from "../../../src/gui/client/timeline.js"
 import { resolveAction } from "../../../src/gui/contracts.js"
 import { startGuiServer, type GuiServerHandle } from "../../../src/gui/server.js"
@@ -121,6 +123,8 @@ test("pagination retains both broadcast copies and respects the byte budget and 
 function client(f: Awaited<ReturnType<typeof fixture>>, receipt: "matching" | "absent" | "mismatched" = "matching") {
   const controls = () => ({
     compose: {
+      elements: [],
+      hidden: false,
       dataset: { channel: f.original.channel_id, roster: f.guard().expected_roster, reply: "" },
       isConnected: true,
       toggleAttribute() {},
@@ -144,7 +148,11 @@ function client(f: Awaited<ReturnType<typeof fixture>>, receipt: "matching" | "a
     historyCount: {},
     historyPages: {},
     clearReply: {},
-    replyState: {},
+    replyState: { replaceChildren() {} },
+    messageReceipt: { dataset: { channel: f.original.channel_id }, hidden: true },
+    sendState: { textContent: "" },
+    sendReload: { hidden: true },
+    sendReview: { hidden: true },
   })
   let nodes = controls()
   let release!: (result: ApiResult) => void
@@ -163,6 +171,10 @@ function client(f: Awaited<ReturnType<typeof fixture>>, receipt: "matching" | "a
     {
       document: { querySelector: (selector: string) => nodes[selector.slice(1) as keyof typeof nodes] },
       window: {},
+      qAll: () => [],
+      refreshCurrent: async () => {},
+      matchesQueueReceipt,
+      cleanDisplayLine,
       URLSearchParams,
       crypto: { randomUUID: () => "fixture" },
       icon: () => "",
@@ -297,9 +309,31 @@ for (const outcome of [
       reopened.messageBody.value = "initial draft"
       reopened.compose.oninput()
     }
-    ui.release({ ok: outcome !== "failed", message: "fixture response" })
+    if (outcome !== "new project") {
+      assert.equal(reopened.compose.hidden, true)
+      await reopened.compose.onsubmit({ preventDefault() {} })
+      assert.equal(ui.requests.length, 1)
+    }
+    const data =
+      outcome === "failed"
+        ? { queued: false }
+        : {
+            message_ids: ["ocm_" + "a".repeat(32)],
+            correlation_id: "cor_" + "b".repeat(32),
+            recipients: ["first"],
+            delivery_status: "pending",
+          }
+    ui.release({ ok: outcome !== "failed", message: "fixture response", data })
     await sending
-    const expected = outcome === "accepted" ? "" : outcome === "new draft" ? "replacement" : "initial draft"
+    const unknown = outcome === "absent" || outcome === "mismatched"
+    // Unverifiable responses now lock the channel instead of putting the
+    // submitted body back into an actionable form.
+    if (unknown) {
+      assert.equal(reopened.compose.hidden, true)
+      assert.match(reopened.sendState.textContent, /outcome unknown/i)
+      assert.equal(reopened.messageTarget.value, "")
+    } else assert.equal(reopened.compose.hidden, false)
+    const expected = outcome === "accepted" || unknown ? "" : outcome === "new draft" ? "replacement" : "initial draft"
     assert.equal(reopened.messageBody.value, expected)
     assert.equal((await ui.attach()).messageBody.value, expected)
     assert.equal(ui.requests.length, 1)

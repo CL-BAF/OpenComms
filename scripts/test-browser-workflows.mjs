@@ -319,6 +319,132 @@ async function noPageOverflow(page, label) {
   }))
   assert.ok(report.document <= report.viewport + 1, label + " overflow " + JSON.stringify(report))
 }
+async function messageReceipts(page, store, channel, sessions, prefix) {
+  const open = async () => {
+    await page.locator('[data-nav="sessions"]').click()
+    await page.locator('[data-open="' + channel + '"]').click()
+  }
+  const body = page.locator("#messageBody")
+  const to = page.locator("#messageTarget")
+  const review = page.locator("#sendReview")
+  for (const mode of ["lost", "mismatch"]) {
+    const content = prefix + " receipt fixture " + mode
+    const messages = () => Object.values(store.load().messages).filter((m) => m.content === content)
+    // Let the real channel writer persist this request. Change only the
+    // response on its way back to the HTTP or native-contract client.
+    await page.evaluate((mode) => {
+      const native = invokeNative
+      const http = consoleLink.request
+      const inject = async (receipt) => {
+        if (!receipt.ok) return receipt
+        if (mode === "lost") {
+          await new Promise((finish) => {
+            window.releaseSend = finish
+          })
+          throw new Error("Lost the response after the queue committed")
+        }
+        const original = api
+        api = async (path, options) =>
+          path.includes("/messages?") ? { ok: false, message: "Fixture history unavailable" } : original(path, options)
+        window.restoreHistory = () => {
+          api = original
+        }
+        return {
+          ...receipt,
+          data: { ...receipt.data, recipients: receipt.data.recipients.map((r, i) => (i ? r : "wrong-member")) },
+        }
+      }
+      if (native) {
+        invokeNative = async (cmd, args) => {
+          if (cmd !== "message_send") return native(cmd, args)
+          invokeNative = native
+          return inject(await native(cmd, args))
+        }
+      } else {
+        consoleLink.request = async (path, opts) => {
+          if (opts?.method !== "POST" || !path.endsWith("/messages")) return http(path, opts)
+          consoleLink.request = http
+          const response = await http(path, opts)
+          return new Response(JSON.stringify(await inject(await response.json())), {
+            status: response.status,
+            headers: response.headers,
+          })
+        }
+      }
+    }, mode)
+    await to.selectOption(mode === "lost" ? "member:" + sessions[2] : "broadcast")
+    await body.fill(content)
+    await body.press("Control+Enter")
+    if (mode === "lost") {
+      await page.waitForFunction(() => !!window.releaseSend)
+      assert.equal(messages().length, 1)
+      await open()
+      await page.locator("#sendState").filter({ hasText: "Waiting for a queue receipt" }).waitFor()
+      assert.equal(await body.isVisible(), false)
+      await page.evaluate(() => {
+        // A submit event from the re-opened view cannot send this body twice.
+        document.querySelector("#compose").requestSubmit()
+        window.releaseSend()
+        delete window.releaseSend
+      })
+    } else {
+      await page.locator("#modalForm").getByRole("button", { name: "Broadcast", exact: true }).click()
+      await page.locator("#modalForm").waitFor({ state: "detached" })
+    }
+    await page.locator("#sendState").filter({ hasText: "Message outcome unknown" }).waitFor()
+    if (mode === "mismatch") {
+      await page.locator("#historyRows").filter({ hasText: "Fixture history unavailable" }).waitFor()
+      assert.equal(await review.isVisible(), false)
+      await page.evaluate(() => {
+        window.restoreHistory()
+        delete window.restoreHistory
+      })
+      await page.locator("#sendReload").click()
+      await review.waitFor()
+    }
+    await open()
+    await review.waitFor()
+    assert.equal(await body.inputValue(), "")
+    assert.equal(await body.isVisible(), false)
+    assert.equal(await to.inputValue(), "")
+    assert.equal(await page.locator("#historyRows [data-reply]:enabled").count(), 0)
+    assert.equal(await page.locator("article.message").filter({ hasText: content }).count(), mode === "lost" ? 1 : 3)
+    await page.setViewportSize({ width: 382, height: 800 })
+    await noPageOverflow(page, "uncertain message receipt")
+    if (mode === "lost")
+      await page.screenshot({ path: ".verification/" + prefix + "-uncertain-send-mobile.png", animations: "disabled" })
+    assert.equal(
+      await review.evaluate((button) => {
+        const rect = button.getBoundingClientRect()
+        return (
+          rect.y >= 0 &&
+          rect.bottom <=
+            Math.min(window.innerHeight, document.querySelector("#conversation").getBoundingClientRect().bottom + 1)
+        )
+      }),
+      true,
+    )
+    await review.click()
+    const clear = page.getByRole("button", { name: "Clear warning" })
+    await clear.click()
+    assert.equal(await clear.isVisible(), true, "Review must be acknowledged first")
+    await page.locator("#modalCancel").click()
+    await review.click()
+    await page.locator('#modalForm [name="reviewed"]').check()
+    await clear.click()
+    await body.waitFor()
+    assert.equal(await body.inputValue(), "")
+    assert.equal(await to.inputValue(), "")
+    assert.equal(await page.locator("#replyState").isVisible(), false)
+    assert.deepEqual(
+      messages()
+        .map((m) => m.recipient_session_id)
+        .sort(),
+      mode === "lost" ? [sessions[2]] : sessions.slice().sort(),
+    )
+    await page.setViewportSize({ width: 1400, height: 900 })
+  }
+}
 async function channelWorkflow(page, store, channel, fixture, prefix) {
   const { sessions } = fixture
   const peerText = "Peer fixture <strong>Check the build</strong> & preserve the summary"
@@ -342,7 +468,28 @@ async function channelWorkflow(page, store, channel, fixture, prefix) {
   await page.getByRole("button", { name: "Save role", exact: true }).click()
   await page.locator("#modalForm").waitFor({ state: "detached" })
   assert.equal(store.load().channels[channel].members[0].role, "Release lead")
+  await page.evaluate(() => {
+    const original = postJson
+    postJson = async (...args) => {
+      postJson = original
+      const result = await original(...args)
+      await new Promise((finish) => {
+        window.releasePause = finish
+      })
+      return result
+    }
+  })
   await page.locator("#pauseBtn").click()
+  await page.waitForFunction(() => !!window.releasePause)
+  await page.locator("#backBtn").click()
+  await page.locator("#newBtnInline").waitFor()
+  await page.evaluate(async () => {
+    window.releasePause()
+    delete window.releasePause
+    await new Promise(requestAnimationFrame)
+  })
+  assert.equal(await page.evaluate(() => app.detail), null, "A late pause cannot navigate back into the old channel")
+  await page.locator('[data-open="' + channel + '"]').click()
   await page.getByRole("button", { name: "Resume", exact: true }).waitFor()
   assert.equal(await page.locator("#sendMessage").count(), 0)
   await page.locator("#pauseBtn").click()
@@ -453,6 +600,7 @@ async function channelWorkflow(page, store, channel, fixture, prefix) {
   assert.equal(store.load().messages[received.message_id].delivery_status, "rejected")
   assert.ok(!store.load().queues[sessions[0]].includes(received.message_id))
   await page.locator("#messageBody").fill("")
+  await messageReceipts(page, store, channel, sessions, prefix)
   await page.keyboard.press("Control+k")
   await page.locator("#commandSearch").fill("Channels")
   await page.locator("#commandSearch").press("Enter")
@@ -1021,8 +1169,37 @@ async function planningBoardWorkflow(page, store, orchestrator, channel, prefix,
   const choose = async (key) => form.locator('[name="' + key + '"]').check()
   const fill = async (key, value) => form.locator('[name="' + key + '"]').fill(value)
   const before = Object.keys(store.load().messages).length
+  // The two surfaces share a journal. Re-establish a disabled, unpaused
+  // starting policy so the intervening pause actually changes it on both.
+  const other = server.bridgeDeps().api.scheduler
+  const initial = await other.configure({ enabled: false, paused: false })
+  assert.equal(initial.ok, true, initial.message)
   await page.locator('[data-nav="workflows"]').click()
   await page.locator("#policyButton").click()
+  assert.equal(await form.locator('[name="paused"]').isChecked(), false)
+  // A second operator pauses between form load and submission. The first
+  // form cannot enable dispatch or silently undo a concurrent pause.
+  await choose("enabled")
+  await fill("concurrency", "3")
+  const pause = await other.configure({ paused: true })
+  assert.equal(pause.ok, true, pause.message)
+  const guarded = orchestrator.load().scheduler
+  const apply = form.getByRole("button", { name: "Apply policy", exact: true })
+  await apply.click()
+  await form
+    .getByRole("alert")
+    .filter({ hasText: /policy changed/i })
+    .waitFor()
+  await form.locator("#modalCancel:enabled").waitFor()
+  assert.equal(await apply.isDisabled(), true)
+  assert.deepEqual(orchestrator.load().scheduler, guarded)
+  assert.equal(guarded.paused, true)
+  assert.equal(guarded.enabled, false)
+  assert.equal(Object.keys(store.load().messages).length, before)
+  await page.screenshot({ path: ".verification/" + prefix + "-policy-conflict.png" })
+  await page.locator("#modalCancel").click()
+  await page.locator("#policyButton").click()
+  assert.equal(await form.locator('[name="paused"]').isChecked(), true)
   await choose("paused")
   await choose("enabled")
   await fill("concurrency", "2")
@@ -2073,6 +2250,10 @@ try {
         "retired handover refuses a stale retry and preserves the draft for explicit reconciliation",
         "concurrent roster edits invalidate review and preserve text",
         "broadcast requires review and creates one envelope per member",
+        "late pause keeps the operator on the channel list",
+        "lost direct send receipt stays held through navigation and fresh history",
+        "mismatched broadcast recipients require acknowledgement before a blank message",
+        "unavailable timeline history keeps a new composer locked until a successful latest read",
         "timeline search and details",
         "channel mobile layout and keyboard palette",
         "overview totals, channel metadata and unknown usage",
@@ -2091,6 +2272,7 @@ try {
         "recovery preview, required confirmation, cancellation and narrow layout",
         "paginated multi-megabyte multilingual evidence read",
         "digest mismatch in a valid task fragment fails closed",
+        "stale policy edits cannot undo another operator pause",
         "enable paused scheduling without dispatch",
         "create and persist customized workflow stages",
         "navigate task dependencies with the keyboard",

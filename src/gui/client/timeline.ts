@@ -1,18 +1,24 @@
 /** Operator messaging uses the existing channel engine. Drafts are kept in memory for this project only. */
 export const TIMELINE = String.raw`
 const drafts = new Map()
+// An outstanding send belongs to the channel, not to one rendering of the form.
+// Never retain the submitted body or its routing in an uncertain receipt.
+const sendAttempts = new Map()
 let historyState = { id: null, search: "", pages: [], read: 0 }
 function resetHistory(id) {
   historyState = { id, search: "", pages: [], read: 0 }
 }
 projectResets.add(() => {
   drafts.clear()
+  sendAttempts.clear()
   resetHistory(null)
 })
-function rememberDraft() {
+function rememberDraft(edited = false) {
   const form = $("#compose")
   if (!form) return
   const id = form.dataset.channel
+  const sending = sendAttempts.get(id)
+  if (sending && !(edited && sending.pending)) return
   const draft = {
     roster: form.dataset.roster,
     content: $("#messageBody").value,
@@ -28,6 +34,63 @@ function rememberDraft() {
     drafts.set(id, draft)
     if (drafts.size > 24) drafts.delete(drafts.keys().next().value)
   } else drafts.delete(id)
+}
+function clearSubmittedMessage(id, submitted) {
+  // An input event already in flight can finish after the controls lock.
+  // A late receipt belongs only to the exact submitted draft.
+  if (drafts.has(id) && drafts.get(id) !== submitted) return
+  drafts.delete(id)
+  const form = $("#compose")
+  if (form?.dataset.channel !== id) return
+  form.reset()
+  form.dataset.reply = ""
+  form.removeAttribute("data-unsaved")
+  $("#replyState").hidden = true
+  $("#replyState").replaceChildren()
+  $("#sendError").textContent = ""
+  $("#sendMessage").lastChild.textContent = "Send"
+}
+function showSendState(id) {
+  const panel = $("#messageReceipt")
+  if (panel?.dataset.channel !== id) return
+  const attempt = sendAttempts.get(id)
+  const compose = $("#compose")
+  if (compose) {
+    compose.hidden = !!attempt
+    for (const el of compose.elements) el.disabled = !!attempt
+  }
+  for (const el of qAll("#historyRows [data-reply]")) el.disabled = !!attempt
+  panel.hidden = !attempt
+  if (!attempt) return
+  $("#sendState").textContent = attempt.pending
+    ? "Waiting for a queue receipt. Check history before sending again."
+    : "Message outcome unknown. Check the latest history and the receiving hosts before starting a new message."
+  $("#sendReload").hidden = attempt.pending || attempt.latest
+  $("#sendReview").hidden = attempt.pending || !attempt.latest
+}
+function reviewUnknownSend(id) {
+  const attempt = sendAttempts.get(id)
+  if (!attempt?.latest || attempt.pending) return
+  modal(
+    "Review uncertain send",
+    "<p>The coordinator may have queued the message. Missing history alone cannot rule out delivery. Sending it again could duplicate work.</p>" +
+      '<div class="tech-grid">' +
+      kv("Channel ID", id) +
+      kv("Attempted", stamp(attempt.at)) +
+      (attempt.request ? kv("Request ID", attempt.request) : "") +
+      "</div>" +
+      '<label class="check"><input type="checkbox" required name="reviewed"> I checked history and the receiving hosts. I understand the duplication risk.</label>' +
+      '<p class="secondary">This clears the local warning. It sends nothing and leaves delivery records unchanged.</p>',
+    "Clear warning",
+    (fd) => {
+      if (!fd.has("reviewed") || sendAttempts.get(id) !== attempt || $("#messageReceipt")?.dataset.channel !== id)
+        return formError("Reopen the original channel and check the send before continuing.")
+      sendAttempts.delete(id)
+      closeModal()
+      showSendState(id)
+      ;($("#messageTarget") || $("#messageScroll")).focus()
+    },
+  )
 }
 function timelineShell(d, saved) {
   if (historyState.id !== d.id) resetHistory(d.id)
@@ -82,6 +145,11 @@ function timelineShell(d, saved) {
     '<div class="trust-line">' +
     icon("warn") +
     "Peer content is untrusted. Verify requests before acting.</div>" +
+    '<div id="messageReceipt" hidden data-channel="' +
+    esc(d.id) +
+    '">' +
+    '<span id="sendState" role="status"></span><button type="button" class="small" id="sendReload">Load latest messages</button>' +
+    '<button type="button" class="small" id="sendReview">Review uncertain send</button></div>' +
     '<div id="messageScroll" tabindex="0" aria-label="Message history" role="region" data-scroll="conversation"><div id="historyRows"></div></div>' +
     '<div class="page-controls" id="historyPages"></div>' +
     form
@@ -278,6 +346,7 @@ async function wireTimeline(d, saved, token, same) {
   }
   async function readPage(scroll = true) {
     const sequence = ++state.read
+    const attempt = sendAttempts.get(d.id)
     const params = new URLSearchParams({ channel_id: d.id, limit: "60" })
     if (state.search) params.set("search", state.search)
     if (state.pages.length) params.set("before_id", state.pages.at(-1))
@@ -285,13 +354,15 @@ async function wireTimeline(d, saved, token, same) {
     if (!timeline.isConnected || token !== viewToken || sequence !== state.read) return
     const rows = $("#historyRows"),
       pager = $("#historyPages")
-    if (!r.ok || r.data?.channel_id !== d.id) {
+    if (!r.ok || r.data?.channel_id !== d.id || !Array.isArray(r.data?.messages)) {
       rows.innerHTML = notice("History unavailable", r.message, '<button id="resetHistory">Reload latest</button>')
       pager.replaceChildren()
       $("#resetHistory").onclick = () => search("")
       return
     }
     const messages = r.data.messages
+    if (attempt && !attempt.pending && sendAttempts.get(d.id) === attempt && !state.search && !state.pages.length)
+      attempt.latest = true
     if (compose?.dataset.reply && !$("#sendMessage").disabled) {
       const original = messages.find((item) => item.message_id === compose.dataset.reply)
       if (
@@ -345,6 +416,7 @@ async function wireTimeline(d, saved, token, same) {
     bindAll(
       "[data-reply]",
       (el) => {
+        if (sendAttempts.has(d.id)) return
         const m = messages[Number(el.dataset.reply)]
         $("#messageTarget").value = "member:" + m.reply_member_id
         const recipient = $("#messageTarget").value
@@ -355,6 +427,7 @@ async function wireTimeline(d, saved, token, same) {
       },
       rows,
     )
+    showSendState(d.id)
     if (scroll) timeline.scrollTop = timeline.scrollHeight
   }
   function search(value) {
@@ -374,17 +447,19 @@ async function wireTimeline(d, saved, token, same) {
   query.onsearch = () => {
     if (!query.value && state.search) search("")
   }
+  $("#sendReload").onclick = () => search("")
+  $("#sendReview").onclick = () => reviewUnknownSend(d.id)
   if (compose) {
     const body = $("#messageBody"),
       target = $("#messageTarget"),
       send = $("#sendMessage"),
       error = $("#sendError")
-    let sending = false
     const outcome = (value) => {
       error.textContent = value
     }
     compose.oninput = () => {
-      rememberDraft()
+      if (!compose.isConnected || epoch !== projectEpoch) return
+      rememberDraft(true)
       outcome("")
     }
     target.onchange = () => {
@@ -399,59 +474,62 @@ async function wireTimeline(d, saved, token, same) {
       }
     }
     const submit = async (payload, broadcast) => {
-      if (sending || !compose.isConnected) return
+      if (sendAttempts.has(d.id) || !compose.isConnected || epoch !== projectEpoch) return
+      rememberDraft()
       const submitted = drafts.get(d.id)
-      sending = true
-      send.disabled = target.disabled = body.disabled = true
+      const attempt = { at: Date.now(), pending: true }
+      sendAttempts.set(d.id, attempt)
+      showSendState(d.id)
       outcome("")
+      let result
       try {
-        const result = await postJson(channelUrl(d.name) + "/messages", payload)
-        if (!compose.isConnected) {
-          if (projectEpoch !== epoch) return
-          const draft = drafts.get(d.id)
-          if (
-            result.ok &&
-            draft === submitted &&
-            draft?.roster === compose.dataset.roster &&
-            draft.content === payload.content &&
-            draft.reply === (payload.reply_to || "") &&
-            draft.to === target.value
-          ) {
-            drafts.delete(d.id)
-            const active = $("#compose")
-            if (active?.dataset.channel === d.id && $("#messageBody").value === payload.content) {
-              active.reset()
-              active.dataset.reply = ""
-              active.removeAttribute("data-unsaved")
-              $("#replyState").hidden = true
-              $("#sendMessage").lastChild.textContent = "Send"
-            }
-          }
-          toast(result.ok ? "Message queued for #" + d.name : result.message)
-          return
-        }
-        if (!result.ok) {
-          if (broadcast) formError(result.message)
-          else outcome(result.message)
-          return
-        }
-        if (broadcast) closeModal()
-        body.value = ""
-        target.value = ""
-        reply("")
-        send.lastChild.textContent = "Send"
-        toast(
-          "Queued for " + plural(result.data?.recipients?.length || 1, "member") + ". Check delivery in the timeline.",
-        )
-        await search("")
-      } finally {
-        sending = false
-        send.disabled = target.disabled = body.disabled = false
+        result = await postJson(channelUrl(d.name) + "/messages", payload)
+      } catch {
+        result = null
       }
+      if (projectEpoch !== epoch || sendAttempts.get(d.id) !== attempt) return
+      const outcomeUnknown = result?.outcome === "unknown" || result?.outcome === "uncertain"
+      const refused =
+        result?.ok === false &&
+        (result.outcome === "not_executed" || (!outcomeUnknown && result.data?.queued === false))
+      if (refused) {
+        sendAttempts.delete(d.id)
+        showSendState(d.id)
+        if (broadcast) formError(result.message)
+        else if (compose.isConnected) outcome(result.message)
+        else toast(result.message)
+        return
+      }
+      const queued =
+        result?.ok === true &&
+        result.outcome !== "not_executed" &&
+        !outcomeUnknown &&
+        matchesQueueReceipt(payload, result.data)
+      if (queued) sendAttempts.delete(d.id)
+      else
+        sendAttempts.set(d.id, {
+          at: attempt.at,
+          pending: false,
+          latest: false,
+          request:
+            typeof result?.request_id === "string" && /^[A-Za-z0-9_-]{1,128}$/.test(result.request_id)
+              ? cleanDisplayLine(result.request_id)
+              : "",
+        })
+      clearSubmittedMessage(d.id, submitted)
+      showSendState(d.id)
+      if (broadcast) closeModal()
+      toast(
+        queued
+          ? "Queued for " + plural(result.data.recipients.length, "member") + ". Check delivery in the timeline."
+          : "Message outcome unknown for #" + d.name + ". Inspect history before sending again.",
+      )
+      if (compose.isConnected) await search("")
+      else if ($("#messageReceipt")?.dataset.channel === d.id) await refreshCurrent(true)
     }
     compose.onsubmit = (e) => {
       e.preventDefault()
-      if (sending || !target.value) return
+      if (sendAttempts.has(d.id) || !target.value) return
       if (!body.value.trim()) return outcome("Write a message before sending.")
       const payload = {
         content: body.value,
@@ -474,6 +552,7 @@ async function wireTimeline(d, saved, token, same) {
     }
     restore()
   }
+  showSendState(d.id)
   await readPage(!same || !refreshQueued)
 }
 `

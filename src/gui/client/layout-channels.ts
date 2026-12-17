@@ -125,6 +125,21 @@ export const CHANNEL_STYLES = String.raw`
   align-items: center;
   gap: 8px;
 }
+#messageReceipt {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 12px var(--pad);
+  background: var(--surface-2);
+  border-block: 1px solid var(--line);
+  border-inline-start: 3px solid var(--warn);
+}
+#sendState {
+  flex: 1 1 240px;
+  font-size: 13px;
+  color: var(--text);
+}
 #messageScroll {
   flex: 1 1 auto;
   overflow: auto;
