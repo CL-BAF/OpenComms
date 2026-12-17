@@ -94,3 +94,25 @@ The counts below describe separate, overlapping Windows runs. They must not be a
 - Seventeen of 21 new receipt tests failed before correction. The post-fix run passed 277/277 and an independent subset passed 250/250. The atomic writer changes passed 174/174 plus 117/117 in integration. Three new checks had failed before those changes.
 - The [workspace checks](WORKSPACE.md) passed 142/142. The first browser script run failed to resolve Git in its restricted environment. Preserving the executable search path under the correctly cased key fixed this and the two browser transports passed. A further run checked keyboard and evidence recovery and repeated the main console suite at 65/65 per surface.
 - Packaging passed 9/9 in isolation. The first integration run passed 11/13 because the copied source lacked the tracked icon under `assets/`. Including that directory produced 13/13 on the same build. The Windows SDK gate passed in strict mode, the standalone version, linked CLI, five adapter installs, plugin import and loopback GUI passed. `c87c320` resolves the earlier inherited Node signature warning on SDK builds. The resulting binary is unsigned.
+
+## Lifecycle, connector and control surface regression runs
+
+These Windows x64 results cover overlapping test selections from different local commits. Counts cannot be added to obtain a total. Each red run was retained for comparison. Independent checks refer to a separate internal engineer unless a provider is named with live evidence.
+
+| Change | Before and after | Additional evidence |
+|---|---|---|
+| `df76af3` message endpoints and drafts | 12 failures in 41. A later 194/195 run showed the form correctly refused an unconfirmed action. Corrected the fixture to enter its confirmation. 251/251 passed. | Another 113 passed. Chrome completed 66 checks each over authenticated loopback and the JavaScript native contract. |
+| `c591177` managed Codex lifecycle | 176/176 passed. | 209 passed in integration. No authenticated turn was submitted. |
+| `5c849e8` CLI context | Four of five focused regressions failed originally. 179/179 passed after repair. | Combined release and scheduling checks passed 404/404. The [CLI check](CLI_CONTEXT.md) used an isolated console. |
+| `d81a15e` release guards | 13/13 release checks. | Original 56 workflow steps and 10 Bash and 27 PowerShell scripts parsed. Hosted execution remains separate. |
+| `e7ee647` handoffs and reviewers | 19/36 failed before repair. After repair 256/256 passed. | 506/506 integration, including FIFO selection and prior contributor exclusions. |
+| `da417b5`, `c8c36d4` inactive channels | Seven initial failures, then 631/631. Four emergency and status regressions, then 78/78. | Retained history remained available without active mutations. |
+| `6586429` Git paths | Five failures, then 19 focused checks passed. | 51 broader checks, browser workflow and 18 POSIX tests. |
+| `ac40e9c`, `e7e6a19` desktop and startup | Windows Rust 34/34, transport 28/28 and 21 focused checks. The later run passed 46 focused checks, 34 Rust and 28 transport tests. | Chrome 66 checks per surface plus keyboard, Git and startup scenarios. Hidden Windows WebView2 with the matching coordinator passed in 2.56 seconds. |
+| `69fcd20` OpenCode discovery | 212, 316 and 325 checks passed in successive runs. | V1 fixtures and opt-in protections only. Preview never establishes a pull receipt. |
+| `795bb3e` Inno and `b060c51` provider guides | 15/15 installer checks and embedded byte comparison. 66/66 connector checks and 53 guide links checked. | No host installation or provider launch. |
+| `ce23b19` terminal | Ten original failures. 46 and 81 checks passed in focused and broader runs. | Windows and Linux pseudoterminal checks included 510 retained entries. |
+| `0aea377` outstanding handovers | Ten original failures, then 240 checks passed. Two last-disconnect regressions failed before the follow-up. 243 then passed. | Independent fixtures checked rejoining and stale purge refusal. |
+| `fefefee` archived pages | 8/36 failed before repair. 266/266 passed after repair. | Independent plugin and MCP probes read 13 same-time rows in four pages with no repeated IDs. The changed identity could not continue a page. See [archive verification](CLI_CONTEXT.md). |
+
+Live vendor checks are still gated. A connected UI, a passing local fixture, an assigned task and a verified vendor exchange represent different evidence.
