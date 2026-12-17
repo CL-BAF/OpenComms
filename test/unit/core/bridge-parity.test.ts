@@ -373,7 +373,29 @@ test("bridge probe: packaged sidecar handshakes, acks, and serves runtimes_list"
     return
   }
   const dir = mkdtempSync(join(tmpdir(), "oc-bridge-probe-"))
-  const child = spawn(SIDECAR, ["bridge", "--port", "4919", "--project", dir], { stdio: ["pipe", "pipe", "pipe"] })
+  // Match the Rust launcher's stdio-only bootstrap. Keep installation,
+  // private settings, and the operator-selected project separate.
+  const profile = mkdtempSync(join(dir, "profile-"))
+  const project = mkdtempSync(join(dir, "project-"))
+  const child = spawn(SIDECAR, ["bridge", "--project", profile, "--bootstrap"], {
+    cwd: profile,
+    windowsHide: true,
+    stdio: ["pipe", "pipe", "pipe"],
+    env: {
+      SystemRoot: process.env.SystemRoot,
+      windir: process.env.windir,
+      PATH: profile,
+      HOME: profile,
+      USERPROFILE: profile,
+      APPDATA: profile,
+      LOCALAPPDATA: profile,
+      TEMP: profile,
+      TMP: profile,
+      OPENCOMMS_CONFIG_DIR: join(profile, "settings"),
+      OPENCOMMS_NO_WIZARD: "1",
+      OPENCOMMS_NO_SPAWN: "1",
+    },
+  })
   const reader = lineReader(child)
   try {
     const helloRaw = await reader.nextLine(30_000)
@@ -398,6 +420,11 @@ test("bridge probe: packaged sidecar handshakes, acks, and serves runtimes_list"
       return JSON.parse(raw) as Record<string, unknown>
     }
 
+    const initial = await send("initial", "workspace_state", {})
+    assert.equal(initial.ok, true)
+    assert.equal((initial.data as { current_project: unknown }).current_project, null)
+    const selected = await send("select", "workspace_select", { path: project })
+    assert.equal(selected.ok, true, "the isolated project must be selected before reading nodes")
     const nodes = await send("t1", "nodes_list", {})
     assert.equal(nodes["id"], "t1")
     assert.equal(nodes["ok"], true, `nodes_list must succeed: ${JSON.stringify(nodes).slice(0, 300)}`)

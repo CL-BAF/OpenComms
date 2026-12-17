@@ -4,7 +4,7 @@
  * Requests run sequentially with bounded frames. Args and tokens are never logged.
  */
 
-import { StringDecoder } from "node:string_decoder"
+import { boundedJsonFrames, parseFrameObject, type JsonFrame } from "../core/json-frames.js"
 import type { channelOperations } from "./channels.js"
 import { diagnosticExport, logDiagnostic } from "../core/diagnostics.js"
 import { taskDetailPage, taskReceipt } from "./task-board.js"
@@ -137,8 +137,8 @@ export interface BridgeDeps {
     agentLink?: (body: Record<string, unknown>) => Promise<ApiResult>
     emergencyStop?: (body: Record<string, unknown>) => Promise<ApiResult>
   }
-  /** Test seam / production: write one response line (process.stdout). */
-  write: (line: string) => void
+  /** Await the production pipe write. Test sinks may return synchronously. */
+  write: (line: string) => unknown
   /** Handshake timeout (gate A): ms the sidecar waits before its first line. */
   handshakeTimeoutMs?: number
   /** Injected error sink (production: process.stderr; tests: collector). */
@@ -157,18 +157,16 @@ export interface BridgeRequest {
   args: Record<string, unknown>
 }
 
-/** Parse one request line; null when unparseable (responds with an error). */
+/** Invalid input is never included in a response or diagnostic. */
 export function parseBridgeRequest(line: string): BridgeRequest | { error: string } {
-  let parsed: unknown
+  if (line.length > BRIDGE_MAX_LINE_CHARS) return { error: "request line too large" }
+  let rec: Record<string, unknown> | null
   try {
-    parsed = JSON.parse(line)
+    rec = parseFrameObject(line)
   } catch {
-    // JSON parser errors can quote the input (including tokens).
     return { error: "invalid JSON request" }
   }
-  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed))
-    return { error: "request must be a JSON object" }
-  const rec = parsed as Record<string, unknown>
+  if (!rec) return { error: "request must be a JSON object" }
   const id = typeof rec["id"] === "string" ? rec["id"] : null
   const cmd = typeof rec["cmd"] === "string" ? rec["cmd"] : null
   if (!id || !cmd) return { error: 'request requires string "id" and "cmd"' }
@@ -466,7 +464,7 @@ function invalid(message: string): ApiResult {
   return { ok: false, message, data: { code: "invalid_request" } }
 }
 
-function respond(deps: BridgeDeps, req: BridgeRequest, result: ApiResult): void {
+function encodeResponse(req: BridgeRequest, result: ApiResult): string {
   const metadata = result as ApiResult & { code?: string; error?: { state: string; recovery?: string } }
   const data = result.data && typeof result.data === "object" ? (result.data as Record<string, unknown>) : null
   const code = metadata.code ?? data?.["code"] ?? "failed"
@@ -479,7 +477,7 @@ function respond(deps: BridgeDeps, req: BridgeRequest, result: ApiResult): void 
   ].includes(String(code))
     ? code
     : "execution_failed"
-  const line = JSON.stringify({
+  return JSON.stringify({
     ...result,
     id: req.id,
     request_id: req.id,
@@ -495,51 +493,48 @@ function respond(deps: BridgeDeps, req: BridgeRequest, result: ApiResult): void 
       : {}),
     data: result.data ?? null,
   })
-  deps.write(line)
 }
 
-/**
- * Announce first, then process one bounded request and response at a time.
- * Pre-ack input cannot execute. Errors never include bodies or credentials.
- */
+/** Match desktop/src-tauri/src/bridge_io.rs. The byte limit includes LF,
+ * while the request character limit counts UTF-16 units before LF. */
 export const BRIDGE_MAX_LINE_CHARS = 1_000_000
+export const BRIDGE_MAX_LINE_BYTES = 4_000_000
 
-type BridgeLine = { line: string } | { error: "oversized" | "partial" }
-
-/** Bound incomplete frames while receiving them, before JSON parsing. */
-export async function* boundedBridgeLines(input: NodeJS.ReadableStream): AsyncGenerator<BridgeLine> {
-  const decoder = new StringDecoder("utf8")
-  let buffered = ""
-  let oversized = false
-  for await (const chunk of input as NodeJS.ReadableStream & AsyncIterable<Buffer | string>) {
-    const text = typeof chunk === "string" ? chunk : decoder.write(chunk)
-    let start = 0
-    while (start < text.length) {
-      const newline = text.indexOf("\n", start)
-      const end = newline < 0 ? text.length : newline
-      const fragment = text.slice(start, end)
-      if (!oversized) {
-        if (buffered.length + fragment.length > BRIDGE_MAX_LINE_CHARS) {
-          buffered = ""
-          oversized = true
-        } else buffered += fragment
-      }
-      if (newline < 0) break
-      yield oversized ? { error: "oversized" } : { line: buffered.replace(/\r$/, "") }
-      buffered = ""
-      oversized = false
-      start = newline + 1
-    }
+function boundedResponse(req: BridgeRequest, result: ApiResult): string {
+  let reason = "Response exceeds the native bridge size limit."
+  try {
+    const line = encodeResponse(req, result)
+    if (Buffer.byteLength(line) < BRIDGE_MAX_LINE_BYTES) return line
+  } catch {
+    reason = "Response could not be encoded."
   }
-  const tail = decoder.end()
-  if (oversized || buffered.length + tail.length > BRIDGE_MAX_LINE_CHARS) yield { error: "oversized" }
-  else if (buffered.length > 0 || tail.length > 0) yield { error: "partial" }
+  // A compact, correlated reply keeps the Rust reader synchronized. An
+  // operation may have committed before we learned the result did not fit.
+  const mutation = MUTATING_COMMANDS.has(req.cmd)
+  const recovery = mutation
+    ? "Outcome uncertain. Check persisted state using this request ID before retrying."
+    : "Request a smaller result or use a paginated view where available."
+  return JSON.stringify({
+    id: req.id,
+    request_id: req.id,
+    operation: req.cmd,
+    ok: false,
+    code: mutation ? "outcome_uncertain" : "response_unavailable",
+    ...(mutation ? { outcome: "unknown" } : {}),
+    message: reason + " " + recovery,
+    error: { state: "execution_failed", recovery },
+    data: null,
+  })
+}
+
+export function boundedBridgeLines(input: NodeJS.ReadableStream): AsyncGenerator<JsonFrame> {
+  return boundedJsonFrames(input, { maxBytes: BRIDGE_MAX_LINE_BYTES - 1, maxUnits: BRIDGE_MAX_LINE_CHARS })
 }
 
 export async function runBridge(deps: BridgeDeps, input: NodeJS.ReadableStream): Promise<void> {
   // HANDSHAKE FIRST: speak before listening (anti-spoofing; the Rust host
   // validates this line before writing any command).
-  deps.write(handshakeAnnouncement())
+  const announcement = deps.write(handshakeAnnouncement())
   let handshakeDone = false
   const handshakeTimer = setTimeout(() => {
     // Stop if the host does not acknowledge the handshake within the timeout.
@@ -549,6 +544,7 @@ export async function runBridge(deps: BridgeDeps, input: NodeJS.ReadableStream):
   handshakeTimer.unref?.()
 
   try {
+    await announcement
     // Sequential dispatch and the bounded frame reader apply backpressure
     // without retaining arbitrary incomplete lines in readline's buffer.
     for await (const frame of boundedBridgeLines(input)) {
@@ -556,12 +552,12 @@ export async function runBridge(deps: BridgeDeps, input: NodeJS.ReadableStream):
         if (!handshakeDone) continue
         const message =
           frame.error === "oversized"
-            ? `request line too large (max ${BRIDGE_MAX_LINE_CHARS} chars)`
-            : "incomplete request line; operation was not executed"
-        deps.error(
-          frame.error === "oversized" ? "bridge: oversized request rejected" : "bridge: incomplete request rejected",
-        )
-        deps.write(JSON.stringify({ id: null, ok: false, code: "invalid_request", message }))
+            ? "request line too large for the native bridge"
+            : frame.error === "utf8"
+              ? "invalid UTF-8 request"
+              : "incomplete request line; operation was not executed"
+        deps.error("bridge: " + frame.error + " request rejected")
+        await deps.write(JSON.stringify({ id: null, ok: false, code: "invalid_request", message }))
         continue
       }
       const line = frame.line
@@ -569,13 +565,13 @@ export async function runBridge(deps: BridgeDeps, input: NodeJS.ReadableStream):
         // The sidecar ignores stdin until the host has acknowledged the
         // handshake (the Rust side sends `{"hello_ok":true}` as the ack).
         // Anything else pre-ack is dropped WITHOUT execution.
-        let ack: unknown = null
+        let ack: Record<string, unknown> | null
         try {
-          ack = JSON.parse(line)
+          ack = parseFrameObject(line)
         } catch {
           continue
         }
-        if (ack !== null && typeof ack === "object" && (ack as Record<string, unknown>)["hello_ok"] === true) {
+        if (ack?.hello_ok === true) {
           handshakeDone = true
           clearTimeout(handshakeTimer)
         }
@@ -583,18 +579,19 @@ export async function runBridge(deps: BridgeDeps, input: NodeJS.ReadableStream):
       }
       const req = parseBridgeRequest(line)
       if ("error" in req) {
-        deps.write(JSON.stringify({ id: null, ok: false, message: req.error }))
+        await deps.write(JSON.stringify({ id: null, ok: false, code: "invalid_request", message: req.error }))
         continue
       }
+      let result: ApiResult
       try {
-        const result = await dispatchBridgeCommand(deps, req)
-        respond(deps, req, result)
+        result = await dispatchBridgeCommand(deps, req)
       } catch {
-        // Exception messages can contain request bodies or credentials.
-        // Log the bounded allowlisted operation and correlation id only.
-        deps.error(`bridge dispatch failed for ${req.cmd}`)
-        respond(deps, req, { ok: false, message: "Operation failed. Use the request identifier in diagnostics." })
+        deps.error("bridge dispatch failed for " + (COMMAND_SET.has(req.cmd) ? req.cmd : "unknown operation"))
+        result = { ok: false, message: "Operation failed. Use the request identifier in diagnostics." }
       }
+      // A broken pipe can have accepted a prefix. Stop here rather than
+      // writing a second reply or dispatching a later mutation.
+      await deps.write(boundedResponse(req, result))
     }
   } finally {
     clearTimeout(handshakeTimer)

@@ -1,3 +1,4 @@
+import { boundedJsonFrames, parseFrameObject } from "../core/json-frames.js"
 import { writeFrame } from "../core/transport.js"
 
 /**
@@ -56,41 +57,19 @@ export class McpStdioServer {
   /** Consume one request at a time. Backpressure covers dispatch, the pipe
    * write and its durable receipt. EOF never cancels a complete frame. */
   async serve(input: AsyncIterable<Uint8Array | string>, output: NodeJS.WritableStream): Promise<void> {
-    const frame = Buffer.allocUnsafe(MAX_LINE_BYTES)
-    let used = 0,
-      dropping = false
-    const decoder = new TextDecoder("utf-8", { fatal: true })
-    for await (const raw of input) {
-      const bytes = typeof raw === "string" ? Buffer.from(raw) : raw
-      let start = 0
-      while (start < bytes.length) {
-        const lf = bytes.indexOf(10, start)
-        const end = lf === -1 ? bytes.length : lf
-        const size = end - start
-        if (!dropping && used + size > MAX_LINE_BYTES) {
-          dropping = true
-          await this.error(output, null, -32700, "Oversized message (maximum 1048576 bytes per frame)")
-        }
-        if (!dropping) {
-          frame.set(bytes.subarray(start, end), used)
-          used += size
-        }
-        if (lf === -1) break
-        if (!dropping && used) {
-          let line: string | undefined
-          try {
-            line = decoder.decode(frame.subarray(0, used)).trim()
-          } catch {
-            await this.error(output, null, -32700, "Invalid UTF-8")
-          }
-          if (line) await this.handleLine(output, line)
-        }
-        used = 0
-        dropping = false
-        start = end + 1
+    for await (const frame of boundedJsonFrames(input, { maxBytes: MAX_LINE_BYTES })) {
+      if ("error" in frame) {
+        const message =
+          frame.error === "oversized"
+            ? "Oversized message (maximum 1048576 bytes per frame)"
+            : frame.error === "utf8"
+              ? "Invalid UTF-8"
+              : "Incomplete message"
+        await this.error(output, null, -32700, message)
+      } else if (!/^[ \t\r]*$/.test(frame.line)) {
+        await this.handleLine(output, frame.line)
       }
     }
-    if (used && !dropping) await this.error(output, null, -32700, "Incomplete message")
   }
 
   private error(output: NodeJS.WritableStream, id: Id | null, code: number, message: string, data?: unknown) {
@@ -100,7 +79,7 @@ export class McpStdioServer {
   private async handleLine(output: NodeJS.WritableStream, line: string): Promise<void> {
     let req: unknown
     try {
-      req = JSON.parse(line)
+      req = parseFrameObject(line)
     } catch {
       return this.error(output, null, -32700, "Parse error")
     }

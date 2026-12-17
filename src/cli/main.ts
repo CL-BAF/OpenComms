@@ -614,6 +614,7 @@ function startGui(projectDir: string | undefined, portFlag: string | undefined, 
 async function startBridge(projectDir: string, bootstrap = false): Promise<void> {
   const { startGuiServer } = await import("../gui/server.js")
   const { runBridge } = await import("../orchestrator/bridge.js")
+  const { writeFrame } = await import("../core/transport.js")
   const handle = await startGuiServer({
     listen: false,
     projectDir: bootstrap ? undefined : projectDir,
@@ -628,7 +629,7 @@ async function startBridge(projectDir: string, bootstrap = false): Promise<void>
       {
         ...coreDeps,
         getCoreDeps: handle.bridgeDeps,
-        write: (line) => process.stdout.write(line + "\n"),
+        write: (line) => writeFrame(process.stdout, line + "\n"),
         error: (message) => process.stderr.write(message + "\n"),
       },
       process.stdin,
