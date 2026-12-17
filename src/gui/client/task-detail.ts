@@ -88,15 +88,26 @@ function taskHistory(t, data) {
         " · " +
         plural(r.evidence_count, "evidence item"),
     })
-  for (const h of t.reassignments || [])
+  for (const h of t.reassignments || []) {
+    if (h.resolution)
+      records.push({
+        at: h.resolution.at,
+        label:
+          h.resolution.decision === "restore_previous" ? "Previous owner restored" : "Queued replacement confirmed",
+        by: "Operator · revision " + h.resolution.revision,
+        copy: "Handoff request " + h.request_id + " · " + h.from_message_id + " → " + h.message_id,
+      })
     records.push({
       at: h.at,
       label: "Handoff · " + words(h.dispatch_state),
       copy: h.reason,
       by: (h.from_owner || "Unknown") + " → " + h.to_owner + " · #" + h.to_channel,
     })
+  }
   for (const e of data.events || []) {
     if (
+      (e.type === "task_handoff_recovered" &&
+        t.reassignments?.some((r) => r.resolution && Math.abs(e.at - r.resolution.at) < 1000)) ||
       (e.type === "task_execution_changed" && t.history?.some((r) => Math.abs(e.at - r.at) < 1000)) ||
       (e.type === "task_reassigned" && t.reassignments?.some((r) => Math.abs(e.at - r.at) < 1000))
     )
@@ -168,7 +179,8 @@ async function readTaskDetail(id, token) {
   let offset = 0,
     total = 0,
     snapshot = "",
-    parts = []
+    buffer,
+    fragments = 0
   while (true) {
     const result = await api("/api/orchestrator/tasks/" + encodeURIComponent(id) + "?" + params)
     if (token !== viewToken || !result.ok) return result
@@ -177,6 +189,7 @@ async function readTaskDetail(id, token) {
     if (
       typeof page?.fragment !== "string" ||
       !page.fragment.length ||
+      ++fragments > 32 ||
       page.fragment.length > 3000000 ||
       !Number.isSafeInteger(page.total) ||
       page.total < 1 ||
@@ -191,13 +204,22 @@ async function readTaskDetail(id, token) {
     total = page.total
     try {
       const binary = atob(page.fragment)
-      const bytes = new Uint8Array(binary.length)
-      for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i)
-      offset += bytes.length
-      if (!bytes.length || offset > total || page.next_offset !== (offset === total ? null : offset)) return invalid
-      parts.push(decoder.decode(bytes, { stream: offset !== total }))
+      if (!binary.length || btoa(binary) !== page.fragment || offset + binary.length > total) return invalid
+      if (!buffer) buffer = new Uint8Array(total)
+      for (let i = 0; i < binary.length; i++) buffer[offset + i] = binary.charCodeAt(i)
+      offset += binary.length
+      if (page.next_offset !== (offset === total ? null : offset)) return invalid
       if (offset === total) {
-        const data = JSON.parse(parts.join(""))
+        if (!globalThis.crypto?.subtle)
+          return {
+            ok: false,
+            message:
+              "This browser cannot verify large task records. Use an up-to-date local browser or the terminal reader.",
+          }
+        const bytes = new Uint8Array(await crypto.subtle.digest("SHA-256", buffer))
+        const digest = Array.from(bytes, (n) => n.toString(16).padStart(2, "0")).join("")
+        if (digest !== snapshot) return invalid
+        const data = JSON.parse(decoder.decode(buffer))
         return data?.task?.task_id === id ? { ok: true, data } : invalid
       }
     } catch {
@@ -206,6 +228,67 @@ async function readTaskDetail(id, token) {
     params.set("offset", String(offset))
     params.set("snapshot", snapshot)
   }
+}
+function recoveryFacts(view) {
+  return (
+    '<div class="tech-grid handoff-facts">' +
+    view.fields.map((field) => kv(field.label, field.value)).join("") +
+    "</div>"
+  )
+}
+function taskRecoveryAlert(view) {
+  if (!view) return ""
+  const action = view.choice && allowed("task_recover")
+  return (
+    '<section class="task-recovery" aria-label="Interrupted handoff"><div><h3>Interrupted handoff</h3><p>' +
+    esc(view.reason) +
+    "</p>" +
+    (!view.choice
+      ? "<p>" + esc(view.warning) + "</p>"
+      : !action
+        ? "<p>" + esc(capabilityReason("task_recover")) + "</p>"
+        : "") +
+    '<details id="recoveryFacts"><summary>Owners and delivery IDs</summary>' +
+    recoveryFacts(view) +
+    "</details></div>" +
+    (action ? '<button id="taskRecover">Review recovery</button>' : "") +
+    "</section>"
+  )
+}
+function recoverHandoff(view) {
+  if (!view.choice || !allowed("task_recover")) return
+  const { label, task_id, ...selection } = view.choice
+  const dialog = modal(
+    label,
+    "<p>" +
+      esc(view.reason) +
+      "</p>" +
+      recoveryFacts(view) +
+      "<p>" +
+      esc(view.warning) +
+      "</p>" +
+      '<label class="check"><input id="reviewRecovery" name="confirm" type="checkbox" required> I checked both owners and the original and proposed deliveries.</label>',
+    label,
+    async (fd) => {
+      if (!fd.has("confirm")) return formError("Review both deliveries before confirming.")
+      const result = await postJson("/api/orchestrator/tasks/" + encodeURIComponent(task_id) + "/recover", {
+        ...selection,
+        actor_id: "operator",
+        confirm: true,
+      })
+      if (!dialog.form.isConnected) return
+      if (!result.ok) return formError(result.message)
+      if (
+        result.data?.task_id !== task_id ||
+        (result.data?.reassignment?.request_id ?? result.data?.handoff_request_id) !== selection.handoff_request_id ||
+        result.data?.resolution !== (selection.decision === "restore_previous" ? "restored" : "confirmed_queued")
+      )
+        return formError("Recovery could not be confirmed. Inspect the original task before repeating this decision.")
+      closeModal()
+      toast(result.message)
+      await openTaskDetail(task_id)
+    },
+  )
 }
 async function openTaskDetail(id) {
   taskDetailId = id
@@ -222,6 +305,7 @@ async function openTaskDetail(id) {
   const data = result.data,
     t = data.task
   if (Number.isInteger(data.active_count)) updateCounter("tasks", data.active_count)
+  const recovery = handoffView(data, cleanDisplayLine)
   const controls =
     '<button type="button" id="taskContext">' +
     icon("context") +
@@ -250,8 +334,9 @@ async function openTaskDetail(id) {
     '</div></div><div class="detail-actions">' +
     controls +
     "</div></div>" +
-    (t.blocker ? '<div class="notice warning">' + icon("warn") + esc(t.blocker) + "</div>" : "")
-  if (!terminalTask(t) && !data.transitions?.length)
+    taskRecoveryAlert(recovery) +
+    (!recovery && t.blocker ? '<div class="notice warning">' + icon("warn") + esc(t.blocker) + "</div>" : "")
+  if (!recovery && !terminalTask(t) && !data.transitions?.length)
     h +=
       '<div class="notice warning">Execution controls are unavailable. Check delivery, dependencies and project coordination before updating.</div>'
   h +=
@@ -330,6 +415,7 @@ async function openTaskDetail(id) {
   if ($("#taskUpdate")) $("#taskUpdate").onclick = () => openTaskTransition(t, data.transitions)
   $("#taskContext").onclick = () => openTaskContext(id)
   if ($("#taskReassign")) $("#taskReassign").onclick = () => openTaskReassign(t)
+  if ($("#taskRecover")) $("#taskRecover").onclick = () => recoverHandoff(recovery)
   if ($("#taskOwner")) $("#taskOwner").onclick = () => visitAgent(t.agent_id)
   bindAll("[data-copy-ref]", (el) => copyText(el.previousElementSibling.textContent, "Reference copied"))
   $("#taskGraph").onclick = () => {

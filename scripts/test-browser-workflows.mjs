@@ -6,7 +6,7 @@ import { join } from "node:path"
 import { pathToFileURL } from "node:url"
 import { startGuiServer } from "../dist/gui/server.js"
 import { OrchestratorStore, newAgentId, pushEvent } from "../dist/orchestrator/state.js"
-import { newTaskId } from "../dist/orchestrator/api.js"
+import { OrchestratorApi, newTaskId } from "../dist/orchestrator/api.js"
 import { logDiagnostic } from "../dist/core/diagnostics.js"
 import { StateStore } from "../dist/core/store.js"
 import { joinChannel, sendMessage } from "../dist/core/engine.js"
@@ -755,6 +755,90 @@ async function planningBoardWorkflow(page, store, orchestrator, channel, prefix,
   await submit("Apply policy")
   assert.equal(orchestrator.load().scheduler.enabled, false)
 }
+
+/** Stop on either side of the real queue write. Neither the failed handoff
+ * nor the recovery uses a provider process or changes a user-owned project. */
+async function recoveryWorkflow(page, store, orchestrator, channel, second, source, target, prefix) {
+  const api = server.bridgeDeps().api
+  for (const phase of ["original", "published"]) {
+    const id = prefix + "-recover-" + phase
+    const created = await api.assignTask({
+      agent_id: source.id,
+      request_id: id,
+      task: {
+        title: "Interrupted handoff · " + phase,
+        body: "Confirm the persisted owner without sending an additional message.",
+        channel,
+      },
+    })
+    assert.ok(created.ok, created.message)
+    const task = created.data.task_id
+    const state = () => orchestrator.load().tasks.find((t) => t.task_id === task)
+    const old = state()
+    const fault = new OrchestratorApi({
+      ...api.deps,
+      saveChannelEngineState(s) {
+        if (phase === "published") api.deps.saveChannelEngineState(s)
+        throw new Error("Fixture interruption at channel publication")
+      },
+    })
+    const interrupted = await fault.reassignTask(task, {
+      actor_id: "operator",
+      agent_id: target.id,
+      channel: second,
+      channel_id: store.load().channels[second].id,
+      request_id: id + "-transfer",
+      reason: "Review the handoff.",
+      expected_revision: old.revision,
+    })
+    assert.equal(interrupted.ok, false)
+    const staged = state()
+    const handoff = staged.reassignments.at(-1)
+    assert.ok(handoff.checkpoint, interrupted.message)
+    const before = store.load()
+    await page.locator("#taskBack").click()
+    await page.locator('[data-task-detail="' + task + '"]').click()
+    await page.locator("#taskRecover").click()
+    const modal = page.locator("#modalForm")
+    const confirmation = modal.locator("#reviewRecovery")
+    assert.equal(await confirmation.isChecked(), false)
+    const details = await modal.innerText()
+    for (const text of [source.id, target.id, old.message_id, handoff.message_id, handoff.request_id])
+      assert.ok(details.includes(text), "Missing inspected recovery value")
+    const label = phase === "published" ? "Confirm queued replacement" : "Restore previous owner"
+    const confirm = modal.getByRole("button", { name: label, exact: true })
+    await confirm.click()
+    assert.ok(await modal.isVisible())
+    assert.equal(state().revision, staged.revision)
+    await page.locator("#modalCancel").click()
+    assert.deepEqual(state(), staged)
+    await page.locator("#taskRecover").click()
+    if (phase === "original") {
+      await page.setViewportSize({ width: 375, height: 800 })
+      await noPageOverflow(page, "handoff resolution on mobile")
+      await page.screenshot({ path: ".verification/" + prefix + "-recovery-mobile.png" })
+      await page.setViewportSize({ width: 1400, height: 900 })
+    } else await page.screenshot({ path: ".verification/" + prefix + "-recovery.png" })
+    await confirmation.check()
+    await confirm.click()
+    await modal.waitFor({ state: "detached" })
+    await page
+      .getByText(phase === "original" ? "Previous owner restored" : "Queued replacement confirmed", { exact: true })
+      .waitFor()
+    assert.equal(await page.locator("#taskRecover").count(), 0)
+    const resolved = state()
+    assert.equal(resolved.owner, phase === "original" ? source.id : target.id)
+    assert.equal(resolved.revision, staged.revision + 1)
+    assert.equal(resolved.message_id, phase === "original" ? old.message_id : handoff.message_id)
+    assert.deepEqual(store.load(), before)
+    assert.equal(
+      orchestrator.load().events.filter((e) => e.type === "task_handoff_recovered" && e.task_id === task).length,
+      1,
+    )
+    await transitionTask(page, "cancelled", (form) => form.locator("#operatorDecision").check())
+  }
+}
+
 async function handoffWorkflow(page, store, orchestrator, channel, prefix, fixture, completed) {
   const second = prefix + "-plan"
   const target = await seedWorker(store, orchestrator, second, prefix + "-replacement")
@@ -792,6 +876,7 @@ async function handoffWorkflow(page, store, orchestrator, channel, prefix, fixtu
   assert.equal(store.load().queues[target.sessions[1]].filter((id) => id === current.message_id).length, 1)
   await transitionTask(page, "cancelled", (form) => form.locator("#operatorDecision").check())
 
+  await recoveryWorkflow(page, store, orchestrator, channel, second, fixture, target, prefix)
   // A retained evidence record larger than the desktop response limit.
   // The same client reader must reassemble every UTF-8 fragment.
   const largeId = newTaskId()
@@ -829,6 +914,24 @@ async function handoffWorkflow(page, store, orchestrator, channel, prefix, fixtu
       data.evidence.at(-1).summary,
     )
     await noPageOverflow(page, "multilingual evidence")
+    const corrupt = await page.evaluate(async () => {
+      const original = api
+      const originalWire = JSON.stringify({ task: { task_id: "fixture", revision: 1 } })
+      const hash = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(originalWire))
+      const snapshot = Array.from(new Uint8Array(hash), (x) => x.toString(16).padStart(2, "0")).join("")
+      try {
+        const fragment = btoa(originalWire.replace("1", "2"))
+        api = async () => ({
+          ok: true,
+          data: { offset: 0, total: originalWire.length, fragment, next_offset: null, snapshot },
+        })
+        return await readTaskDetail("fixture", viewToken)
+      } finally {
+        api = original
+      }
+    })
+    assert.equal(corrupt.ok, false)
+    assert.match(corrupt.message, /incomplete/)
     await page.locator("#taskBack").click()
     await page.locator("#taskSearch").waitFor()
   } finally {
@@ -1323,7 +1426,11 @@ try {
         "request changes and retain multiple proofs across review rounds",
         "old artifact and failed proof visible in execution history",
         "explicit handoff validates the selected agent, workspace and destination channel",
+        "restore original assignment after interruption without publishing a second message",
+        "confirm an exact queued replacement while preserving delivery state",
+        "recovery preview, required confirmation, cancellation and narrow layout",
         "paginated multi-megabyte multilingual evidence read",
+        "digest mismatch in a valid task fragment fails closed",
         "enable paused scheduling without dispatch",
         "create and persist customized workflow stages",
         "navigate task dependencies with the keyboard",

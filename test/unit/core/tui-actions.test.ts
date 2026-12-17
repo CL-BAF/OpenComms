@@ -184,6 +184,76 @@ test("TUI actions respect unavailable capability states and integration stages",
   assert.equal(requests("integration_action").length, 0)
 })
 
+test("TUI requires a complete handoff preview and a dedicated operator confirmation", async (t) => {
+  const detail = {
+    from_owner: "agt_prior",
+    to_owner: "agt_proposed",
+    from_message_id: "msg_prior",
+    message_id: "msg_proposed",
+    handoff_request_id: "handoff_1",
+    expected_revision: review.revision,
+    restore_previous: { allowed: true, reason: "Original queued once." },
+    confirm_queued: { allowed: false, reason: "Original queued once." },
+  }
+  const setup = (recovery: Fields) =>
+    keyboard(t, {
+      task_get: { task: review, transitions: [], handoff: false, recovery },
+      capabilities: { coordination_stopped: true, actions: {} },
+    })
+  const { press, action, requests, show } = setup(detail)
+  await press("4", "i", "tab")
+  assert.match(show(), /Interrupted handoff/)
+  assert.match(show(), /handoff_1/)
+  await press("escape")
+  await action("restore previous owner")
+  assert.match(show(), /msg_prior/)
+  assert.match(show(), /msg_proposed/)
+  assert.match(show(), /Original queued once/)
+  await press("escape")
+  assert.equal(requests("task_recover").length, 0)
+  await action("restore previous owner")
+  await press("@yes", "return")
+  assert.equal(requests("task_recover").length, 0)
+  await press("@recover", "return")
+  assert.deepEqual(requests("task_recover"), [
+    {
+      actor_id: "operator",
+      task_id: review.task_id,
+      handoff_request_id: "handoff_1",
+      expected_revision: review.revision,
+      decision: "restore_previous",
+      confirm: true,
+    },
+  ])
+  const replacement = setup({
+    ...detail,
+    restore_previous: { allowed: false, reason: "Replacement queued once." },
+    confirm_queued: { allowed: true, reason: "Replacement queued once." },
+  })
+  await replacement.press("4")
+  await replacement.action("confirm queued replacement")
+  await replacement.press("@recover", "return")
+  assert.equal(replacement.requests("task_recover")[0]?.decision, "confirm_queued")
+  for (const extra of [
+    { expected_revision: review.revision + 1 },
+    { handoff_request_id: "sk-privateFixture" },
+    { message_id: "[REDACTED]" },
+    { message_id: detail.from_message_id },
+    { restore_previous: { allowed: false, reason: "No receipt" } },
+    { confirm_queued: detail.restore_previous },
+    { to_owner: detail.from_owner },
+    { restore_previous: { allowed: true, reason: "[REDACTED]" } },
+  ]) {
+    const blocked = setup({ ...detail, ...extra })
+    await blocked.press("4")
+    assert.equal(
+      blocked.model.palette.some((a) => a.command === "task_recover"),
+      false,
+    )
+    assert.doesNotMatch(blocked.show(), /privateFixture/)
+  }
+})
+
 test("TUI review forms carry the selected revision, keep changes separate from operator acceptance, and preserve handoff choices", async (t) => {
   const { model, press, requests, show, action } = keyboard(t)
   await press("4")

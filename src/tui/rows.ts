@@ -231,6 +231,7 @@ function taskRows(data: Snapshot) {
           "Owner · " + text(current.owner, "unassigned"),
           "Member · " + text(current.recipient_session_id),
           "Dispatch · " + text(current.dispatch_state),
+          ...(detail.recovery ? ["Interrupted handoff · I then Tab for recovery evidence"] : []),
           ...(current.schedule
             ? [
                 "Priority · " + text(object(current.schedule).priority),

@@ -1,4 +1,6 @@
 /** Declarative operator forms. There is no shell or free-form bridge dispatch in the palette. */
+import { handoffView } from "../gui/handoff-view.js"
+import { cleanDisplayLine } from "../core/display.js"
 import type { BridgeCommand } from "../orchestrator/bridge.js"
 import type { Fields, Preferences } from "./backend.js"
 import { entries, object, strings, stateOf, text, views, type Selection, type Snapshot, type View } from "./data.js"
@@ -24,7 +26,7 @@ export interface Action {
   fields?: Field[]
   warning?: string
   review?: string[]
-  confirm?: "yes" | "delete" | "authorize" | "accept" | "retry"
+  confirm?: "yes" | "delete" | "authorize" | "accept" | "retry" | "recover"
   args?: (values: Fields) => Fields
 }
 const input = (name: string, label: string, optional = false, initial = ""): Field => ({
@@ -394,6 +396,18 @@ function taskActions(scope: Scope, channel?: Field): Action[] {
   const task = object(scope.detail.task)
   if (!task.task_id || task.task_id !== scope.row?.value.task_id) return actions
   actions.unshift({ title: "Inspect task records", key: "i", local: "inspect" })
+  const preview = handoffView(scope.detail, cleanDisplayLine)
+  if (preview?.choice) {
+    const { label, ...target } = preview.choice
+    actions.push({
+      title: label,
+      command: "task_recover",
+      confirm: "recover",
+      warning: preview.warning,
+      review: [...preview.fields.map((f) => f.label + " · " + f.value), preview.reason],
+      args: () => ({ ...target, actor_id: "operator", confirm: true }),
+    })
+  }
   const id = { task_id: task.task_id, expected_revision: task.revision }
   const status = text(task.execution_state)
   const transitions = strings(scope.detail.transitions)

@@ -1,6 +1,7 @@
 /** One offline document for the authenticated loopback tab and the isolated native webview.
  * The scripts below run in the same lexical scope. Each view delegates to the shared commands.
  * Keep script source static. Untrusted project data is always fetched after startup. */
+import { handoffView } from "./handoff-view.js"
 import { permissionView } from "./permission-view.js"
 import { cleanDisplayLine } from "../core/display.js"
 import { ACTION_ROUTES, resolveAction } from "./contracts.js"
@@ -94,6 +95,7 @@ const client = [
   "var ACTION_ROUTES=" + JSON.stringify(ACTION_ROUTES),
   "var resolveAction=" + resolveAction.toString(),
   "var permissionView=" + permissionView.toString(),
+  "var handoffView=" + handoffView.toString(),
   "var cleanDisplayLine=" + cleanDisplayLine.toString(),
   "var iconPaths=" + JSON.stringify(paths) + ", drawIcon=" + drawIcon.toString(),
   "var icon=function(key){return drawIcon(key,iconPaths)}",

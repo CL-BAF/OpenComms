@@ -1,5 +1,7 @@
 /** A frozen detail view stays usable for large reports. Lay out only the selected
  * item. References and peer content are inert text, including in history. */
+import { handoffView } from "../gui/handoff-view.js"
+import { cleanDisplayLine } from "../core/display.js"
 import type { Fields } from "./backend.js"
 import { date, entries, object, strings, text } from "./data.js"
 import { messageDetails } from "./rows.js"
@@ -56,6 +58,17 @@ function records(detail: Fields) {
       text(t.body),
     ],
   ])
+  const recovery = handoffView(detail, cleanDisplayLine)
+  if (recovery)
+    add("Recovery", [
+      () => [
+        "Interrupted handoff",
+        ...recovery.fields.map((f) => f.label + " · " + f.value),
+        recovery.reason,
+        recovery.warning,
+        ...(recovery.choice ? ["A · " + recovery.choice.label] : []),
+      ],
+    ])
   add(
     "Evidence",
     entries(t.evidence).map((e) => () => proof(e)),
@@ -95,6 +108,12 @@ function records(detail: Fields) {
       text(h.from_owner) + " → " + text(h.to_owner),
       text(h.from_channel) + " → " + text(h.to_channel),
       "Reason · " + text(h.reason),
+      ...(h.resolution
+        ? [
+            "Resolved · " + text(object(h.resolution).decision) + " at revision " + text(object(h.resolution).revision),
+            "Handoff request · " + text(h.request_id),
+          ]
+        : []),
       ...(h.blocker ? ["Blocker · " + text(h.blocker)] : []),
       ...feedback(h.from_review),
     ]),

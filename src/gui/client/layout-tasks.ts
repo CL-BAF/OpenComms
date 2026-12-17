@@ -415,4 +415,57 @@ export const TASK_STYLES = String.raw`
     grid-template-columns: minmax(0, 1fr);
   }
 }
+
+.task-recovery {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 14px;
+  margin: var(--gap) 0;
+  padding: 14px 16px;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-left: 3px solid var(--warn);
+  border-radius: 6px;
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+.task-recovery h3 {
+  color: var(--warn);
+  font-size: 14px;
+  margin: 0;
+}
+.task-recovery p {
+  margin: 6px 0;
+}
+.task-recovery > div {
+  flex: 1 1 330px;
+  min-width: 0;
+}
+.task-recovery summary {
+  cursor: pointer;
+  color: var(--accent);
+}
+.handoff-facts {
+  margin: 12px 0;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  align-items: start;
+}
+.handoff-facts > div {
+  min-width: 0;
+}
+.handoff-facts .kv-value {
+  font-size: 12px;
+  overflow-wrap: anywhere;
+  font-family: var(--mono);
+}
+.handoff-facts > div:nth-child(3) {
+  grid-column: 1/-1;
+}
+@media (max-width: 580px) {
+  .handoff-facts {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
 `

@@ -91,6 +91,8 @@ If delivery is uncertain, check the exact receiving host and work already comple
 
 A planned task can specify a priority from 0 to 100, dependencies, paths, acceptance criteria, capabilities, role, model and preferred agents. Higher numbers have higher priority. The scheduler must be explicitly enabled and unpaused to dispatch plans. Its controls include concurrency and optional fallback. A scheduling pass can dispatch eligible work immediately. A workflow groups dependent stages using the implement, research, audit or plan template. Custom stages replace the template stages.
 
+If an assignment transfer is interrupted, inspect **Recovery** in the task reader before acting. Check the prior and proposed owners, request ID, message IDs and revision. Press Esc, then `a` and select **Restore previous owner** or **Confirm queued replacement** if offered. Type `recover` to confirm. An unverified transfer stays on hold. Do not make a second assignment or attempt a delivery retry to clear it. See [handoff recovery](engineering/v1.6.0/TASK_RECOVERY.md).
+
 Check unresolved delivery and the previous worker before reassignment. Review the evidence against each criterion. The independent reviewer provides findings. The local operator alone records acceptance after verifying them. The backend checks task revisions, ownership, dependency and evidence gates. Refresh and review a changed task before retrying.
 
 ### Refresh and troubleshooting
