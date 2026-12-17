@@ -1,124 +1,17 @@
 export const SETTINGS = String.raw`
-var renderIntegrations = async function () {
-  var token = viewToken
-  renderShell()
-  var r = await api("/api/integrations")
-  if (token !== viewToken || (app.route !== "settings-integrations" && app.route !== "settings") || app.detail) return
-  if (!r.ok) {
-    if (refreshQueued) {
-      toast(r.message)
-      return
-    }
-    $("#view").innerHTML = '<div class="empty">' + esc(r.message) + "</div>"
-    return
-  }
-  var data = r.data || {}
-  var hosts = data.hosts || []
-  var h =
-    '<div class="tabbar"><button data-tab="main">General</button><button class="active" data-tab="integrations">Integrations</button><button data-tab="diagnostics">Diagnostics</button></div><div class="toolbar"><div><h2>Integrations</h2><p>Project integrations for ' +
-    esc(data.project || "the selected project") +
-    ' — honest lifecycle status (detect / install / update / repair / verify / uninstall).</p></div></div><div class="panel"><div class="integration-list">'
-  var statusMeta = { installed: ["✓", "ok"], absent: ["–", "dim"], outdated: ["△", "warn"], broken: ["✗", "bad"] }
-  hosts.forEach(function (x) {
-    var m = statusMeta[x.status] || ["?", "dim"]
-    var stage = x.onboarding || {}
-    var stages =
-      '<p class="muted">Application: ' +
-      esc(stage.application || "unknown") +
-      " · Configuration: " +
-      esc(stage.configuration || "unknown") +
-      " · Connection: " +
-      esc(stage.connection || "unknown") +
-      " · Round trip: " +
-      esc(stage.round_trip || "unverified") +
-      '</p><p class="field-help">' +
-      esc(stage.detail || "") +
-      "</p>"
-    var badges =
-      stages +
-      (x.issues || [])
-        .map(function (i) {
-          return '<div class="muted" style="font-size:11px">' + esc(i) + "</div>"
-        })
-        .join("")
-    var buttons = ""
-    ;["install", "update", "repair", "verify", "uninstall"].forEach(function (act) {
-      if (!(x.actions && x.actions[act])) return
-      buttons +=
-        '<button class="small" data-iact="' +
-        act +
-        '" data-ihost="' +
-        esc(x.id) +
-        '">' +
-        esc(act === "verify" ? "Check configuration" : act.charAt(0).toUpperCase() + act.slice(1)) +
-        "</button> "
-    })
-    h +=
-      '<div class="integration-row"><div><div class="integration-name"><span style="color:var(--' +
-      m[1] +
-      ';margin-right:6px)">' +
-      m[0] +
-      "</span>" +
-      esc(x.name) +
-      '</div><div class="muted">' +
-      esc(x.status) +
-      (x.installedVersion ? " · v" + esc(x.installedVersion) : "") +
-      " · current v" +
-      esc(data.currentVersion || "?") +
-      "</div>" +
-      badges +
-      '</div><div class="integration-detail">' +
-      buttons +
-      "</div></div>"
-  })
-  h +=
-    '</div></div><div class="notice">Actions run through the backend integration manager only (read → validate → merge → atomic write). Uninstall removes only OpenComms-owned entries; project state and member pins are never removed. Absent integrations are never installed automatically.</div>'
-  $("#view").innerHTML = h
-  wireSettingsTabs()
-  document.querySelectorAll("[data-iact]").forEach(function (el) {
-    el.onclick = async function () {
-      var host = el.getAttribute("data-ihost"),
-        act = el.getAttribute("data-iact")
-      if (!host || !act) return
-      el.disabled = true
-      var x = await api("/api/integrations/" + encodeURIComponent(host) + "/" + encodeURIComponent(act), {
-        method: "POST",
-        body: "{}",
-      })
-      toast(
-        x.ok
-          ? x.actions && x.actions[0]
-            ? x.actions[0]
-            : x.message || act + " completed"
-          : x.message || (x.warnings && x.warnings[0]) || act + " failed",
-      )
-      renderIntegrations()
-    }
-  })
-}
-
 function settingsTabs(current) {
+  const state = (key) => ' aria-pressed="' + (key === current) + '" class="' + (key === current ? "active" : "") + '"'
   return (
     '<div class="tabbar" aria-label="Settings">' +
-    [
-      ["main", "General"],
-      ["integrations", "Integrations"],
-      ["diagnostics", "Diagnostics"],
-    ]
-      .map(
-        ([key, label]) =>
-          '<button type="button" data-tab="' +
-          key +
-          '" aria-pressed="' +
-          (key === current) +
-          '" class="' +
-          (key === current ? "active" : "") +
-          '">' +
-          label +
-          "</button>",
-      )
-      .join("") +
-    "</div>"
+    '<button type="button" data-tab="main"' +
+    state("main") +
+    ">General</button>" +
+    '<button type="button" data-tab="integrations"' +
+    state("integrations") +
+    ">Integrations</button>" +
+    '<button type="button" data-tab="diagnostics"' +
+    state("diagnostics") +
+    ">Diagnostics</button></div>"
   )
 }
 function wireSettingsTabs() {

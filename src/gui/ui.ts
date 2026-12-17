@@ -17,6 +17,7 @@ import { TASK_STYLES } from "./client/layout-tasks.js"
 import { APPROVAL_STYLES } from "./client/layout-approvals.js"
 import { CONTEXT_STYLES } from "./client/layout-context.js"
 import { ACTIVITY_STYLES } from "./client/layout-activity.js"
+import { INTEGRATION_STYLES } from "./client/layout-integrations.js"
 import { THEME } from "./client/theme.js"
 import { REQUESTS } from "./client/requests.js"
 import { DIALOGS } from "./client/dialogs.js"
@@ -36,6 +37,7 @@ import { APPROVALS } from "./client/approvals.js"
 import { CONTEXT } from "./client/context.js"
 import { CONTEXT_EDIT } from "./client/context-edit.js"
 import { DIAGNOSTICS } from "./client/diagnostics.js"
+import { INTEGRATIONS } from "./client/integrations.js"
 import { SHELL } from "./client/shell.js"
 import { PLANNING } from "./client/planning.js"
 import { WORKSPACE } from "./client/workspace.js"
@@ -118,6 +120,7 @@ const client = [
   CONTEXT,
   CONTEXT_EDIT,
   DIAGNOSTICS,
+  INTEGRATIONS,
   SHELL,
   "consoleLink.connect()",
 ].join(";\n")
@@ -130,7 +133,7 @@ export const GUI_HTML = String.raw`<!doctype html>
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <meta name="color-scheme" content="dark">
 <title>OpenComms</title>
-<style>${THEME}${FORMS}${CHANNEL_STYLES}${OVERVIEW_STYLES}${AGENT_STYLES}${TASK_STYLES}${APPROVAL_STYLES}${CONTEXT_STYLES}${ACTIVITY_STYLES}${RESPONSIVE}</style>
+<style>${THEME}${FORMS}${CHANNEL_STYLES}${OVERVIEW_STYLES}${AGENT_STYLES}${TASK_STYLES}${APPROVAL_STYLES}${CONTEXT_STYLES}${ACTIVITY_STYLES}${INTEGRATION_STYLES}${RESPONSIVE}</style>
 </head>
 <body>
 <a href="#view" class="skip-link">Skip to content</a>

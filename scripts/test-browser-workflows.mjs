@@ -1,6 +1,6 @@
 /** Real Chrome + real persisted backend. Native mode emulates Tauri transport, not a packaged WebView. */
 import assert from "node:assert/strict"
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs"
+import { existsSync, readFileSync, mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { pathToFileURL } from "node:url"
@@ -11,6 +11,7 @@ import { logDiagnostic } from "../dist/core/diagnostics.js"
 import { StateStore } from "../dist/core/store.js"
 import { joinChannel, sendMessage } from "../dist/core/engine.js"
 import { dispatchBridgeCommand } from "../dist/orchestrator/bridge.js"
+import { registerProjectMember } from "../dist/integrations/member-registration.js"
 import { VERSION } from "../dist/version.js"
 
 const packagePath = process.env.OPENCOMMS_PLAYWRIGHT_PATH
@@ -99,6 +100,101 @@ async function refresh(page) {
     while (refreshQueued) await new Promise((resolve) => setTimeout(resolve, 20))
     await refreshCurrent()
   })
+}
+
+async function integrationWorkflow(page, prefix) {
+  const config = join(project, ".codex", "config.toml")
+  const existing = '# operator preference\nmodel = "fixture-only"\n'
+  mkdirSync(join(project, ".codex"), { recursive: true })
+  writeFileSync(config, existing)
+  const file = () => readFileSync(config, "utf8")
+  const member = prefix + "-operator-fixture"
+  const choose = async (id) => page.locator('[data-connector="' + id + '"]').click()
+  const action = async (id) => page.locator('[data-iact="' + id + '"]').click()
+  const apply = async () => page.locator('#modalForm [type="submit"]').click()
+  const close = async () => page.locator("#modalForm").waitFor({ state: "detached" })
+  await choose("claude-code")
+  assert.match(await page.locator("#setupGuide").innerText(), /SessionStart/)
+  await choose("codex")
+  assert.equal(await page.locator(".setup-evidence dd").count(), 6)
+  await action("install")
+  assert.ok((await page.locator("#modalForm").innerText()).includes(project))
+  await page.locator("#modalCancel").click()
+  assert.equal(file(), existing)
+  await action("install")
+  await apply()
+  await close()
+  await page.locator("#memberExample").waitFor()
+  assert.match(file(), /mcp_servers\.opencomms/)
+  assert.ok(file().includes(existing.trim()))
+  await page.locator("#memberExample").fill("operator")
+  assert.ok(await page.locator("#copySetup").isDisabled())
+  await page.locator("#memberExample").fill(member)
+  assert.equal(
+    await page.locator("#preparedCommand").innerText(),
+    "opencomms install-member --host codex --id " + member,
+  )
+  await page.screenshot({ path: ".verification/" + prefix + "-integration-pin.png" })
+  // Simulate another legitimate project operator registering the member while removal is being reviewed.
+  await action("uninstall")
+  const registered = registerProjectMember(project, { host: "codex", memberId: member })
+  assert.ok(registered.ok, registered.reason)
+  assert.equal(registered.binding, "unbound")
+  await apply()
+  await page
+    .locator("#modalForm .form-error")
+    .filter({ hasText: /integration changed/i })
+    .waitFor()
+  assert.ok(file().includes(member))
+  await page.locator("#modalCancel").click()
+  await page.locator("#recheckIntegrations").click()
+  await page.locator('[data-iact="verify"]').waitFor()
+  assert.equal(await page.locator('[data-iact="verify"]').innerText(), "Check configuration")
+  await action("verify")
+  await apply()
+  await close()
+  await page.locator("#setupChange").filter({ hasText: "checks passed" }).waitFor()
+  assert.deepEqual(await page.locator(".setup-evidence dd").allInnerTexts(), [
+    "Detected",
+    "Passed",
+    "Unknown",
+    "Unknown",
+    "Unknown",
+    "Unknown",
+  ])
+  await page.screenshot({ path: ".verification/" + prefix + "-integration-checked.png" })
+  await action("uninstall")
+  assert.ok(await page.locator("#modalCancel").evaluate((el) => document.activeElement === el))
+  await apply()
+  await close()
+  await page.locator('[data-iact="install"]').waitFor()
+  assert.doesNotMatch(file(), /mcp_servers\.opencomms/)
+  assert.ok(file().includes(existing.trim()))
+  assert.ok(existsSync(registered.pinFile))
+  await page.locator('[data-setup-mode="managed"]').click()
+  await choose("codex-managed")
+  assert.equal(await page.locator("[data-iact]").count(), 0)
+  assert.match(await page.locator("#setupGuide").innerText(), /App Server/i)
+  await page.locator('[data-setup-mode="profile"]').click()
+  await choose("cursor")
+  await page.locator("#memberExample").fill("reviewer")
+  const profile = await page.locator("#preparedCommand").innerText()
+  assert.match(profile, /install-member --host cursor --id reviewer --with-mcp/)
+  assert.match(profile, /mcp-profile cursor --id reviewer/)
+  assert.equal(await page.locator("[data-iact]").count(), 0)
+  await page.setViewportSize({ width: 375, height: 800 })
+  await choose("cursor")
+  await noPageOverflow(page, "mobile setup")
+  assert.ok(
+    await page.locator("#pick-cursor").evaluate((el) => {
+      const rect = el.getBoundingClientRect()
+      return rect.left >= 0 && rect.right <= innerWidth
+    }),
+  )
+  assert.equal(await page.locator("#memberExample").inputValue(), "reviewer")
+  await page.screenshot({ path: ".verification/" + prefix + "-profile.png" })
+  await page.setViewportSize({ width: 1400, height: 900 })
+  await page.locator('[data-setup-mode="files"]').click()
 }
 
 async function noPageOverflow(page, label) {
@@ -905,6 +1001,7 @@ try {
       "Configuration checks use a scoped label",
     )
     await page.screenshot({ path: `.verification/${prefix}-integrations.png`, fullPage: true })
+    await integrationWorkflow(page, prefix)
     await page.locator('[data-tab="diagnostics"]').click()
     await page.locator("#copyDiag").waitFor()
     await page.locator('[data-nav="team"]').click()
@@ -1196,6 +1293,10 @@ try {
         "diagnostics navigation",
         "unsupported GUI Updates visibly provides CLI recovery",
         "integration onboarding stages and unverified round trip",
+        "reviewed install cancellation and project configuration preservation",
+        "member registration rejects stale removal and verifies local files only",
+        "uninstall keeps member pin and unrelated settings",
+        "managed and manual setup modes remain separate on mobile",
         "missing-catalog disabled",
         "team template save and refresh without launch",
         "linked preparation with persisted budgets",
