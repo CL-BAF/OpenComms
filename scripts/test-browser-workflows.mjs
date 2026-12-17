@@ -1306,6 +1306,98 @@ async function recoveryWorkflow(page, store, orchestrator, channel, second, sour
   await dispatchRecoveryWorkflow(page, store, orchestrator, channel, source, prefix)
 }
 
+// A different client can record CRLF, leading newlines and multiline list
+// entries that do not round-trip through HTML text controls by default.
+async function proofPreservationWorkflow(page, orchestrator, channel, source, prefix) {
+  const api = server.bridgeDeps().api
+  // Ordinary phrases deliberately exercise the transport's Basic auth mask.
+  // No credentials or actual provider messages are used in this fixture.
+  const criteria = ["\nVerify the result\r\non Windows  ", "  Preserve the log  ", "Basic coverage"]
+  const artifacts = ["  first\r\nattachment  ", "second.txt", "Basic results.txt"]
+  const proofs = criteria.map((criterion, i) => ({
+    criterion,
+    kind: "check",
+    reference: "\nCheck " + i + "\r\nwith <arguments>  ",
+    summary: "  Result " + i + "\rObserved\r\non Windows  ",
+    passed: true,
+  }))
+  proofs[0].summary += "Basic behavior verified."
+  const created = await api.assignTask({
+    agent_id: source.id,
+    request_id: prefix + "-cross-client",
+    task: {
+      title: "Cross-client verification",
+      body: "Preserve untouched evidence when recording a decision.",
+      acceptance_criteria: criteria,
+      channel,
+    },
+  })
+  assert.ok(created.ok, created.message)
+  const id = created.data.task_id
+  const read = () => orchestrator.load().tasks.find((t) => t.task_id === id)
+  const blocked = await api.transitionTask(id, {
+    actor_id: "operator",
+    expected_revision: read().revision,
+    state: "blocked",
+    blocker: "Basic tests need a recorded outcome.",
+    evidence: proofs,
+    artifacts,
+  })
+  assert.ok(blocked.ok, blocked.message)
+  await page.locator("#taskBack").click()
+  await page.locator('[data-task-detail="' + id + '"]').click()
+  await transitionTask(page, "running", async (form) => {
+    const status = form.locator("#nextState")
+    await status.selectOption("failed")
+    assert.equal(await form.locator('[name="blocker"]').inputValue(), "Basic [REDACTED] need a recorded outcome.")
+    assert.equal(await form.locator('[name="blocker"]').isEditable(), false)
+    await status.selectOption("running")
+  })
+  const updatedSummary = "\nCorrected observation\non Windows  "
+  await transitionTask(page, "review", async (form) => {
+    await form.getByText(/Masked records are read-only/).waitFor()
+    assert.equal(await form.locator('[name="criteria_0"]').isVisible(), false)
+    assert.equal(await form.locator('[name="criteria_0"]').inputValue(), criteria[0].replaceAll("\r\n", "\n"))
+    assert.equal(await form.locator('[name="criteria_2"]').isEditable(), false)
+    assert.equal(await form.locator("#moreCriterion option").count(), 2)
+    assert.match(await form.locator('[name="summary_0"]').inputValue(), /Basic \[REDACTED\] verified\./)
+    for (const name of ["summary_0", "reference_0", "summary_2", "artifacts_2"])
+      assert.equal(await form.locator('[name="' + name + '"]').isEditable(), false)
+    for (const name of ["kind_0", "passed_0"]) assert.ok(await form.locator('[name="' + name + '"]').isDisabled())
+    for (const [i, proof] of proofs.entries()) {
+      const control = form.locator('textarea[name="reference_' + i + '"]')
+      assert.equal(await control.inputValue(), proof.reference.replaceAll("\r\n", "\n"))
+    }
+    await form.locator('[name="summary_1"]').fill(updatedSummary)
+    await form.locator('[name="artifacts_1"]').clear()
+    const revision = read().revision
+    await form.getByRole("button", { name: "Record outcome", exact: true }).click()
+    await form
+      .locator(".form-error")
+      .filter({ hasText: /before masked records/ })
+      .waitFor()
+    assert.equal(read().revision, revision)
+    await form.locator('[name="artifacts_1"]').fill("revised.txt")
+  })
+  const inReview = read()
+  assert.deepEqual(inReview.acceptance_criteria, criteria)
+  assert.deepEqual(inReview.evidence, [proofs[0], { ...proofs[1], summary: updatedSummary }, proofs[2]])
+  assert.deepEqual(inReview.artifacts, [artifacts[0], "revised.txt", artifacts[2]])
+  assert.deepEqual(inReview.history.at(-1).superseded_evidence, [proofs[1]])
+  assert.deepEqual(inReview.history.at(-1).superseded_artifacts, [artifacts[1]])
+  await transitionTask(page, "verified_complete", async (form) => {
+    assert.equal(await form.locator('[name="criteria_0"]').isEditable(), false)
+    await form.locator('[name="reviewer"]').fill(prefix + " independent reviewer")
+    await form.locator('[name="review_summary"]').fill("Checked the persisted fixture records.")
+    await form.locator("#operatorDecision").check()
+  })
+  const accepted = read()
+  assert.equal(accepted.execution_state, "verified_complete")
+  for (const field of ["acceptance_criteria", "evidence", "artifacts"])
+    assert.deepEqual(accepted[field], inReview[field])
+  assert.ok(!Object.keys(accepted.history.at(-1)).some((key) => key.startsWith("superseded_")))
+}
+
 async function handoffWorkflow(page, store, orchestrator, channel, prefix, fixture, completed) {
   const second = prefix + "-plan"
   const target = await seedWorker(store, orchestrator, second, prefix + "-replacement")
@@ -1344,6 +1436,7 @@ async function handoffWorkflow(page, store, orchestrator, channel, prefix, fixtu
   await transitionTask(page, "cancelled", (form) => form.locator("#operatorDecision").check())
 
   await recoveryWorkflow(page, store, orchestrator, channel, second, fixture, target, prefix)
+  await proofPreservationWorkflow(page, orchestrator, channel, fixture, prefix)
   // A retained evidence record larger than the desktop response limit.
   // The same client reader must reassemble every UTF-8 fragment.
   const largeId = newTaskId()
@@ -1939,6 +2032,8 @@ try {
         "redacted or incomplete permission requests cannot be allowed",
         "permission decision checks original revision and supports explicit deny and one-time allow",
         "request changes and retain multiple proofs across review rounds",
+        "preserve multiline API evidence through selective edits and untouched acceptance",
+        "protect masked proofs, block index shifts and retain editable siblings",
         "old artifact and failed proof visible in execution history",
         "explicit handoff validates the selected agent, workspace and destination channel",
         "restore original assignment after interruption without publishing a second message",

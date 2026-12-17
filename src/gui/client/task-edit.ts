@@ -1,10 +1,11 @@
 /** Review outcomes are independent of delivery. Keep every existing evidence row, including supplemental and failing checks. */
 export const TASK_EDIT = String.raw`
-function evidenceEditor(criterion, evidence, i) {
+function evidenceEditor(criterion, evidence, i, locked = false) {
   const e = evidence || { kind: "check", reference: "", summary: "", passed: false }
   return (
     '<fieldset class="proof"><legend>' +
     esc(criterion) +
+    (locked ? " · Masked evidence (read-only)" : "") +
     "</legend>" +
     '<label class="field">Evidence type<select name="kind_' +
     i +
@@ -20,16 +21,12 @@ function evidenceEditor(criterion, evidence, i) {
       )
       .join("") +
     "</select></label>" +
-    '<label class="field">Reference<input name="reference_' +
+    '<label class="field">Reference<textarea name="reference_' +
     i +
-    '" value="' +
-    esc(e.reference) +
-    '" maxlength="4000" placeholder="Test command, log or artifact"></label>' +
+    '" rows="2" maxlength="4000" placeholder="Test command, log or artifact"></textarea></label>' +
     '<label class="field">What the evidence demonstrates<textarea name="summary_' +
     i +
-    '" maxlength="4000">' +
-    esc(e.summary) +
-    "</textarea></label>" +
+    '" maxlength="4000"></textarea></label>' +
     '<label class="check"><input type="checkbox" name="passed_' +
     i +
     '" ' +
@@ -48,9 +45,36 @@ function openTaskTransition(t, options) {
     review: "Request review",
     verified_complete: "Accept verified completion",
   }
-  const fields = t.evidence.map((e) => ({ criterion: e.criterion, evidence: e }))
-  for (const criterion of t.acceptance_criteria)
-    if (!fields.some((f) => f.criterion === criterion)) fields.push({ criterion })
+  // The backend preserves the original for an unchanged masked record at
+  // its existing index. Never submit a reconstruction of a partial preview.
+  const masked = (s) => typeof s === "string" && s.includes("[REDACTED]")
+  const fields = t.evidence.map((e) => ({
+    criterion: e.criterion,
+    evidence: e,
+    locked: [e.criterion, e.reference, e.summary].some(masked),
+  }))
+  const addable = t.acceptance_criteria.filter((criterion) => !masked(criterion))
+  for (const criterion of addable) if (!fields.some((f) => f.criterion === criterion)) fields.push({ criterion })
+  // One per line is reversible only for simple lists. Give each existing
+  // multiline or padded record its own control so editing a sibling is safe.
+  const lists = { criteria: t.acceptance_criteria, artifacts: t.artifacts }
+  const separate = (items) => items.some((s) => masked(s) || s !== s.trim() || /[\r\n]/.test(s))
+  const listEditor = (key, title) => {
+    const items = lists[key]
+    const row = (name, label) => '<label class="field">' + label + '<textarea name="' + name + '"></textarea></label>'
+    if (!separate(items)) return row(key, title + " (one per line)")
+    return (
+      "<p>" +
+      title +
+      (items.some(masked)
+        ? ". Keep masked entries in their original positions.</p>"
+        : ". Clear an entry to remove it.</p>") +
+      items.map((_, i) => row(key + "_" + i, title + " " + (i + 1))).join("") +
+      row(key, "Additional " + title.toLowerCase() + " (one per line)")
+    )
+  }
+  const protectedData =
+    fields.some((f) => f.locked) || masked(t.blocker) || Object.values(lists).some((items) => items.some(masked))
   const editingReview = t.execution_state === "review"
   const h =
     "<p>" +
@@ -58,50 +82,81 @@ function openTaskTransition(t, options) {
     " · Revision " +
     t.revision +
     "</p>" +
+    (protectedData
+      ? '<p class="field-help">Masked records are read-only. Inspect their original evidence separately before deciding. Edit only the intended unmasked entries.</p>'
+      : "") +
     '<label class="field">Next execution state<select id="nextState" name="state">' +
     options.map((s) => '<option value="' + esc(s) + '">' + esc(choices[s]) + "</option>").join("") +
     "</select></label>" +
-    '<label id="blockerField" class="field">Blocker and recovery<textarea name="blocker" maxlength="4000">' +
-    esc(t.blocker || "") +
-    "</textarea></label>" +
-    '<details class="form-extra"><summary>Acceptance criteria</summary><label class="field">One per line<textarea name="criteria">' +
-    esc(t.acceptance_criteria.join("\n")) +
-    '</textarea></label><p class="field-help">To change the scope, update the criteria before requesting a new review.</p></details>' +
+    '<label id="blockerField" class="field">Blocker and recovery<textarea name="blocker" maxlength="4000"></textarea></label>' +
+    '<details class="form-extra"><summary>Acceptance criteria</summary>' +
+    listEditor("criteria", "Acceptance criteria") +
+    '<p class="field-help">To change the scope, update the criteria before requesting a new review.</p></details>' +
     '<h3>Evidence</h3><p class="field-help">A passing check, behavior observation or review is required for every criterion. An artifact alone is insufficient.</p>' +
     '<div id="proofs">' +
-    fields.map((p, i) => evidenceEditor(p.criterion, p.evidence, i)).join("") +
+    fields.map((p, i) => evidenceEditor(p.criterion, p.evidence, i, p.locked)).join("") +
     "</div>" +
-    (t.acceptance_criteria.length
+    (addable.length
       ? '<div class="inline-fields"><label class="field">Criterion<select id="moreCriterion">' +
-        t.acceptance_criteria.map((c, i) => '<option value="' + i + '">' + esc(c) + "</option>").join("") +
+        addable.map((c, i) => '<option value="' + i + '">' + esc(c) + "</option>").join("") +
         '</select></label><button id="moreProof" class="small" type="button">Add evidence</button></div>'
       : "") +
-    '<label class="field">Artifact references (one per line)<textarea name="artifacts">' +
-    esc(t.artifacts.join("\n")) +
-    "</textarea></label>" +
+    listEditor("artifacts", "Artifact references") +
     (editingReview
       ? '<div id="reviewFields"><h3>Independent review</h3><p class="field-help">Record the actual reviewer and their findings. The operator decides whether to accept the work.</p><label class="field">Reviewer<input name="reviewer" maxlength="200"></label><label class="field">Feedback<textarea name="review_summary" maxlength="4000"></textarea></label></div>'
       : "") +
     '<label class="check" id="decisionField"><input type="checkbox" id="operatorDecision"><span></span></label><p class="form-error" role="alert"></p>'
   modal("Update task", h, "Record outcome", async (fd) => {
+    const value = (name) => {
+      const current = String(fd.get(name) ?? "")
+      const original = normalized.get(name)
+      return original?.display === current ? original.raw : current
+    }
+    const readList = (key) => {
+      const items = lists[key]
+      const added = lines(value(key))
+      if (!separate(items)) return added
+      const retained = []
+      for (const [i, original] of items.entries()) {
+        if (masked(original) && retained.length !== i) return null
+        const item = masked(original) ? original : value(key + "_" + i)
+        if (item.trim()) retained.push(item)
+      }
+      return retained.concat(added)
+    }
     const state = String(fd.get("state")),
       final = state === "verified_complete"
     const body = { state, actor_id: "operator", expected_revision: t.revision }
-    if (["blocked", "failed"].includes(state)) body.blocker = String(fd.get("blocker") || "").trim()
-    if (String(fd.get("criteria")) !== t.acceptance_criteria.join("\n")) {
+    if (["blocked", "failed"].includes(state)) body.blocker = masked(t.blocker) ? t.blocker : value("blocker")
+    const criteria = readList("criteria"),
+      artifacts = readList("artifacts")
+    if (!criteria || !artifacts)
+      return formError("Keep entries before masked records in place. Restore the cleared entry.")
+    if (JSON.stringify(criteria) !== JSON.stringify(lists.criteria)) {
       if (final) return formError("Revisit scope before accepting this review.")
-      body.acceptance_criteria = lines(fd.get("criteria"))
+      body.acceptance_criteria = criteria
     }
-    if (String(fd.get("artifacts")) !== t.artifacts.join("\n")) body.artifacts = lines(fd.get("artifacts"))
+    if (JSON.stringify(artifacts) !== JSON.stringify(lists.artifacts)) body.artifacts = artifacts
     const evidence = []
     for (const [i, field] of fields.entries()) {
-      const ref = String(fd.get("reference_" + i) || ""),
-        summary = String(fd.get("summary_" + i) || ""),
+      if (field.locked) {
+        evidence.push(field.evidence)
+        continue
+      }
+      const ref = value("reference_" + i),
+        summary = value("summary_" + i),
         passed = fd.has("passed_" + i)
       if (!ref.trim() && !summary.trim() && !passed && !field.evidence) continue
       if (!ref.trim() || !summary.trim())
         return formError("Provide a reference and summary for each evidence entry. Existing entries must be retained.")
-      evidence.push({ criterion: field.criterion, kind: fd.get("kind_" + i), reference: ref, summary, passed })
+      evidence.push({
+        ...field.evidence,
+        criterion: field.criterion,
+        kind: fd.get("kind_" + i),
+        reference: ref,
+        summary,
+        passed,
+      })
     }
     if (evidence.length > 128) return formError("Use at most 128 evidence entries.")
     if (JSON.stringify(evidence) !== JSON.stringify(t.evidence)) body.evidence = evidence
@@ -116,10 +171,36 @@ function openTaskTransition(t, options) {
     toast(result.message)
     await openTaskDetail(t.task_id)
   })
+  // Parsing textarea contents as HTML loses a leading newline. Set values
+  // directly, and restore exact CR/CRLF for untouched fields on submission.
+  const normalized = new Map()
+  const populate = (name, raw, locked = masked(raw)) => {
+    const control = $("#modalForm").elements.namedItem(name)
+    control.value = raw
+    if (locked) {
+      control.readOnly = true
+      control.dataset.masked = "true"
+    }
+    if (control.value !== raw) normalized.set(name, { display: control.value, raw })
+  }
+  populate("blocker", t.blocker || "")
+  for (const [key, items] of Object.entries(lists)) {
+    if (separate(items)) items.forEach((item, i) => populate(key + "_" + i, item))
+    else populate(key, items.join("\n"))
+  }
+  t.evidence.forEach((e, i) => {
+    const locked = fields[i].locked
+    populate("reference_" + i, e.reference, locked)
+    populate("summary_" + i, e.summary, locked)
+    if (locked) {
+      $("#modalForm").elements.namedItem("kind_" + i).disabled = true
+      $("#modalForm").elements.namedItem("passed_" + i).disabled = true
+    }
+  })
   if ($("#moreProof"))
     $("#moreProof").onclick = () => {
       if (fields.length >= 128) return formError("Up to 128 evidence records are supported.")
-      const criterion = t.acceptance_criteria[Number($("#moreCriterion").value)]
+      const criterion = addable[Number($("#moreCriterion").value)]
       const i = fields.push({ criterion }) - 1
       $("#proofs").insertAdjacentHTML("beforeend", evidenceEditor(criterion, null, i))
       $("#proofs").lastElementChild.querySelector("select").focus()
@@ -140,7 +221,9 @@ function openTaskTransition(t, options) {
         : "Mark this task failed. A failed task cannot unlock dependent work."
     if ($("#reviewFields")) $("#reviewFields").hidden = !final && state !== "running"
     $("#blockerField").hidden = !failed && state !== "blocked"
-    $("#modalForm [name=criteria]").readOnly = final
+    $("#modalForm")
+      .querySelectorAll('textarea[name^="criteria"]')
+      .forEach((el) => (el.readOnly = final || el.dataset.masked === "true"))
   }
   $("#nextState").onchange = updateState
   updateState()

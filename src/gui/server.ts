@@ -151,6 +151,13 @@ export function startGuiServer(deps: GuiDeps): Promise<GuiServerHandle> {
     serveAuthHeader?.startsWith("Basic ")
       ? Buffer.from(serveAuthHeader.slice(6), "base64").toString("utf8").split(":").slice(1).join(":")
       : servePassword()
+  const displaySecrets = (ownerToken: string) => [
+    token,
+    servePassword(),
+    serveAuthHeader ?? "",
+    ownerToken,
+    resolvedServePassword(),
+  ]
   const ensureServeRunning = async (): Promise<{ ok: boolean; message: string }> => {
     if (!projectDir) return { ok: false, message: "Select a project before spawning agents." }
     if (serveStartup) return serveStartup
@@ -222,6 +229,10 @@ export function startGuiServer(deps: GuiDeps): Promise<GuiServerHandle> {
           if (agent.runtime === "opencode" && !ownedServe()) return "unavailable"
           return deliveryController?.availability(agent, engine as State) ?? "unknown"
         },
+      },
+      displayTaskText: (ownerToken) => {
+        const secrets = displaySecrets(ownerToken)
+        return (value) => redactDiagnostic(value, secrets)
       },
       servePassword: resolvedServePassword,
       serveModel,
@@ -372,14 +383,7 @@ export function startGuiServer(deps: GuiDeps): Promise<GuiServerHandle> {
   }
 
   const json = (res: ServerResponse, code: number, payload: unknown): void => {
-    const secrets = [
-      token,
-      servePassword(),
-      serveAuthHeader ?? "",
-      orchestratorStore?.inspect()?.trust.owner_confirm_token ?? "",
-    ]
-    if (serveAuthHeader?.startsWith("Basic "))
-      secrets.push(Buffer.from(serveAuthHeader.slice(6), "base64").toString("utf8").split(":").slice(1).join(":"))
+    const secrets = displaySecrets(orchestratorStore?.inspect()?.trust.owner_confirm_token ?? "")
     let envelope = payload as Record<string, unknown>
     if (envelope && envelope["ok"] === false) {
       const message = String(envelope["message"] ?? "Request failed")
@@ -957,14 +961,7 @@ export function startGuiServer(deps: GuiDeps): Promise<GuiServerHandle> {
         }
       },
       normalizeResult: (result) => {
-        const secrets = [
-          token,
-          servePassword(),
-          serveAuthHeader ?? "",
-          boundOrchestration.inspect()?.trust.owner_confirm_token ?? "",
-        ]
-        if (serveAuthHeader?.startsWith("Basic "))
-          secrets.push(Buffer.from(serveAuthHeader.slice(6), "base64").toString("utf8").split(":").slice(1).join(":"))
+        const secrets = displaySecrets(boundOrchestration.inspect()?.trust.owner_confirm_token ?? "")
         const envelope = result as ApiResult & { error?: { state: string }; code?: string }
         const normalized =
           result.ok || envelope.error

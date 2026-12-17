@@ -7,6 +7,7 @@
 import { randomBytes, createHash, createPublicKey } from "node:crypto"
 import { removeMember, handoverRecipient } from "../core/engine.js"
 import type { State } from "../core/types.js"
+import { operatorSubmission } from "./task-submission.js"
 import { withdrawnReason } from "../core/task-receipts.js"
 import {
   newAgentId,
@@ -85,6 +86,8 @@ export interface OrchestratorApiDeps {
   projectDir: string
   /** In-memory authority of the active project controller. Never supplied by an API caller. */
   schedulerController?: SchedulerController
+  /** Present when a transport masks task strings before display. */
+  displayTaskText?: (ownerToken: string) => (value: string) => string
   /** In-memory ONLY: never persisted, never returned, never logged. */
   servePassword: () => string
   serveModel: () => string | undefined
@@ -2074,7 +2077,10 @@ export class OrchestratorApi {
             "Completion requires an independent reviewer. Current and previous contributors cannot review their own work under a name or session alias.",
           )
       }
-      const error = transitionTaskRecord(task, body, state.tasks)
+      const display = this.deps.displayTaskText
+      const submitted = display ? operatorSubmission(task, body, display(state.trust.owner_confirm_token)) : body
+      if (typeof submitted === "string") return fail(submitted)
+      const error = transitionTaskRecord(task, submitted, state.tasks)
       if (error) return fail(`${error} (task ${taskId})`)
       // Commit queue revocation first. An interruption cannot leave a task
       // marked terminal while its pending envelope can still execute.
