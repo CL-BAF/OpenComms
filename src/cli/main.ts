@@ -12,7 +12,12 @@ import { buildDesktopBundle, DESKTOP_CAPABILITIES } from "../adapters/claude-des
 import { scaffoldChatGptIntegration, detectChatGptDesktop } from "../adapters/chatgpt/install.js"
 import { StateStore } from "../core/store.js"
 import { status } from "../core/engine.js"
-import { buildSessionArchive, commitSessionSave, deleteSession, resumeSession } from "../core/engine.js"
+import { channelOperations } from "../orchestrator/channels.js"
+import { OrchestratorStore } from "../orchestrator/state.js"
+import { withProjectLockSync } from "../core/project-lock.js"
+import { prepareIntegrationMarker } from "../integrations/versioning.js"
+import { supportsOperation, runOperation } from "./operations.js"
+import { projectArguments, invalidArguments } from "./arguments.js"
 import { ArchiveStore } from "../core/archive.js"
 import { startGuiServer } from "../gui/server.js"
 import { initialWorkspaceProject, workspaceConfigDir } from "../gui/workspace.js"
@@ -22,18 +27,13 @@ import { joinCommandFor } from "./join-command.js"
 import { launchWindowsWizard } from "./wizard.js"
 import { updateCommand } from "./update.js"
 import { runAgentCommand } from "./agent.js"
-import {
-  taskList,
-  taskAssign,
-  taskShow,
-  taskTransition,
-  taskReassign,
-  taskContext,
-  membersRemove,
-  sessionCreate,
-} from "./tasks.js"
+import { taskList, taskAssign, taskShow, taskTransition, taskReassign, taskContext, membersRemove } from "./tasks.js"
 import { VERSION } from "../version.js"
-import { doctorReport } from "./doctor.js"
+import { runTui } from "../tui/index.js"
+import { onboardingCommand } from "./onboarding.js"
+import { consoleLaunchUrl, exposeConsoleKey } from "../gui/access.js"
+import { inspectProjectDocuments } from "../core/diagnostics.js"
+export { doctorCommand } from "./diagnostic-command.js"
 import { runBridge } from "../orchestrator/bridge.js"
 import { createDefaultManager } from "../integrations/registry.js"
 import { uninstallClaudeCode } from "../integrations/adapters/claude-code.js"
@@ -162,15 +162,15 @@ function fmtDoctor(projectDir: string): CliResult {
   lines.push(`OpenComms doctor (v${VERSION})`)
   lines.push("")
 
-  const store = new StateStore(resolve(projectDir))
-  const state = store.load()
-  lines.push(`State: .opencomms/state.json (schema v${state.schema_version})`)
-  if (!existsSync(join(resolve(projectDir), ".opencomms", "state.json"))) {
-    lines.push("  no state yet (fresh project)")
-  }
-  const migrationError = state.errors.find((e) => e.message.includes("Migrated") || e.message.includes("Legacy"))
-  if (migrationError) lines.push(`  ${migrationError.message.slice(0, 120)}`)
-
+  const docs = inspectProjectDocuments(projectDir)
+  const state = docs?.state.value
+  lines.push(`State: .opencomms/state.json (schema v${state?.schema_version ?? SCHEMA_VERSION})`)
+  if (!state)
+    lines.push(
+      existsSync(join(resolve(projectDir), ".opencomms", "state.json"))
+        ? "  unavailable, run opencomms doctor --json for details"
+        : "  no state yet (fresh project)",
+    )
   lines.push("")
   lines.push("Hosts:")
   const claudeCode = existsSync(join(resolve(projectDir), ".mcp.json"))
@@ -178,11 +178,11 @@ function fmtDoctor(projectDir: string): CliResult {
     `  OpenCode: plugin path ${existsSync(join(resolve(projectDir), ".opencode", "plugins", "plugin.js")) ? "installed" : "not installed"} | delivery: PUSH | role injection: system-prompt`,
   )
   lines.push(
-    `  Claude Code: .mcp.json ${claudeCode ? "registered" : "not registered"} | delivery: hook-boundary (PARTIAL) | push: UNSUPPORTED (documented)`,
+    `  Claude Code: .mcp.json ${claudeCode ? "present, registration unverified" : "absent"} | delivery: hook-boundary (PARTIAL) | push: UNSUPPORTED (documented)`,
   )
   const codex = detectCodex()
   lines.push(
-    `  Codex CLI: ${codex.detected ? `detected (${codex.version ?? "?"})` : "not detected"} | config.toml MCP: ${existsSync(join(resolve(projectDir), ".codex", "config.toml")) ? "registered" : "not registered"} | delivery: PULL`,
+    `  Codex CLI: ${codex.detected ? `detected (${codex.version ?? "?"})` : "not detected"} | config.toml MCP: ${existsSync(join(resolve(projectDir), ".codex", "config.toml")) ? "present, registration unverified" : "absent"} | delivery: PULL`,
   )
   lines.push(
     `  Claude Desktop: extension bundle ${existsSync(join(resolve(projectDir), "opencomms-claude-desktop")) ? "built" : "not built"} | delivery: PULL ONLY | push: UNSUPPORTED`,
@@ -195,12 +195,12 @@ function fmtDoctor(projectDir: string): CliResult {
   lines.push("")
   const pins = listMemberPins(resolve(projectDir))
   if (pins.length > 0) {
-    lines.push(`Member pins: ${pins.length} (${pins.map((p) => p.member_id.slice(0, 12) + "...").join(", ")})`)
+    lines.push(`Member pins: ${pins.length}`)
   } else {
     const legacy = loadProjectPin(resolve(projectDir))
     lines.push(
       legacy
-        ? `Member pin: legacy single-member file (${legacy.member_id.slice(0, 12)}...) - re-register members to migrate to per-member pins`
+        ? `Member pin: legacy single-member file - re-register members to migrate to per-member pins`
         : "Member pins: none - run install-member inside a host session",
     )
   }
@@ -228,29 +228,6 @@ function fmtDoctor(projectDir: string): CliResult {
     `  Daemon mode: systemd user unit ${existsSync(join(workspaceConfigDir(), "systemd", "user", "opencomms.service")) ? "installed" : "not installed"} (Type=notify + watchdog available on systemd >= 249; Debian 11 = v247 runs Type=simple)`,
   )
   return ok(lines.join("\n"))
-}
-
-export async function doctorCommand(projectDir: string, fix: boolean): Promise<CliResult> {
-  const report = await doctorReport(projectDir, { fix })
-  const lines: string[] = []
-  lines.push(`OpenComms doctor (v${VERSION})${fix ? " --fix" : ""}`)
-  for (const check of report.checks) {
-    const mark = check.status === "ok" ? "OK  " : check.status === "warn" ? "WARN" : "FAIL"
-    lines.push(`  [${mark}] ${check.label}: ${check.detail}`)
-  }
-  if (report.fixed.length > 0) {
-    lines.push("")
-    lines.push("Fixed:")
-    for (const f of report.fixed) lines.push(`  + ${f}`)
-  }
-  if (report.unfixable.length > 0) {
-    lines.push("")
-    lines.push("Needs manual attention:")
-    for (const u of report.unfixable) lines.push(`  ! ${u}`)
-  }
-  lines.push("")
-  lines.push(report.ok ? "Doctor: no failures." : "Doctor: failures present (see [FAIL] rows above).")
-  return report.ok ? ok(lines.join("\n")) : fail(lines.join("\n"))
 }
 
 /** Flag version-manager shims that will not appear on a systemd unit's PATH. */
@@ -295,6 +272,19 @@ function detectWsl(): { available: boolean; detail: string } {
   }
 }
 
+function guardedInstall(host: string | undefined, projectDir: string, install: boolean): CliResult {
+  if (!host || !createDefaultManager().get(host.toLowerCase()))
+    return fail("Choose a supported integration. See opencomms help.")
+  try {
+    const store = new StateStore(projectDir)
+    return withProjectLockSync(store.dir, () =>
+      install ? runInstall(host, store.projectDir) : runUninstall(host, store.projectDir),
+    )
+  } catch (error) {
+    return fail((error as Error).message)
+  }
+}
+
 function runInstall(host: string | undefined, projectDir: string): CliResult {
   switch ((host ?? "").toLowerCase()) {
     case "gemini-cli": {
@@ -332,7 +322,8 @@ function runInstall(host: string | undefined, projectDir: string): CliResult {
       return bundle.ok ? ok(out) : fail(out)
     }
     case "codex": {
-      const report = installCodex(projectDir)
+      const marker = prepareIntegrationMarker(projectDir, "codex", { version: VERSION, host_meta: { via: "install" } })
+      const report = installCodex(projectDir, {}, marker.changes)
       const out = [
         `Codex: detected=${report.codexDetected}`,
         ...report.patches.map((p) => `  ${p}`),
@@ -424,28 +415,52 @@ function runInstallMember(projectDir: string, tokens: string[]): CliResult {
   )
 }
 
-function runSession(tokens: string[], projectDir: string): Promise<CliResult> {
-  const sub = (tokens[0] ?? "list").toLowerCase()
+async function runSession(tokens: string[], projectDir: string): Promise<CliResult> {
+  const sub = tokens[0] && tokens[0] !== "--project" ? tokens[0] : "list"
   const rest = tokens.slice(1)
-  let name: string | undefined
-  for (let i = 0; i < rest.length; i++) {
-    const t = rest[i]!
-    if (t === "--project" || t === "--summary" || t === "--as" || t === "--host") {
-      i++
-      continue
+  const options = new Set([
+    "--project",
+    "--summary",
+    "--as",
+    "--channel",
+    "--name",
+    "--max-members",
+    "--rate-limit",
+    "--max-hops",
+  ])
+  const name =
+    flagValue(rest, "--channel") ??
+    flagValue(rest, "--name") ??
+    rest.find((t, i) => !t.startsWith("--") && !options.has(rest[i - 1] ?? ""))
+  try {
+    const store = new StateStore(resolve(projectDir))
+    const archives = new ArchiveStore(store.projectDir)
+    if (sub !== "list" && sub !== "get") {
+      if (!name) return fail("Choose a session name.")
+      const channels = channelOperations(store, archives, new OrchestratorStore(store.projectDir, store))
+      const numeric = (key: string) => (rest.includes(key) ? Number(flagValue(rest, key)) : undefined)
+      const result =
+        sub === "create"
+          ? await channels.sessionCreate({
+              name,
+              max_members: numeric("--max-members"),
+              max_hops: numeric("--max-hops"),
+              rate_limit: numeric("--rate-limit"),
+            })
+          : sub === "save"
+            ? await channels.sessionSave({ name, summary: flagValue(rest, "--summary") })
+            : sub === "resume"
+              ? await channels.sessionResume({ name, new_name: flagValue(rest, "--as") })
+              : sub === "delete"
+                ? await channels.sessionDelete({ name, confirm: rest.includes("--confirm") })
+                : sub === "pause" || sub === "unpause"
+                  ? await channels.setSessionPaused({ name }, sub === "pause")
+                  : { ok: false, message: "Choose a valid session command." }
+      return (result.ok ? ok : fail)(rest.includes("--json") ? JSON.stringify(result) : result.message)
     }
-    if (t.startsWith("--")) continue
-    if (name === undefined) name = t
-  }
-  const store = new StateStore(resolve(projectDir))
-  const archives = new ArchiveStore(resolve(projectDir))
-  const summary = flagValue(rest, "--summary") ?? null
-  const newName = flagValue(rest, "--as") ?? null
-  const confirmed = rest.includes("--confirm")
-
-  const run = async (): Promise<CliResult> =>
-    store.withLock(() => {
+    return await store.withLock(() => {
       const state = store.load()
+      if (state.recovery_required) return fail("Repair project state before inspecting channels.")
       switch (sub) {
         case "list": {
           const live = Object.values(state.channels).map((c) => ({
@@ -498,85 +513,11 @@ function runSession(tokens: string[], projectDir: string): Promise<CliResult> {
             ].join("\n"),
           )
         }
-        case "save": {
-          if (!name) return fail('Usage: opencomms session save <name> [--summary "..."]')
-          const built = buildSessionArchive(state, { channel: name, session_id: null, summary })
-          if (!built.ok) return fail(built.message)
-          const inputs = (built.data as { archive_inputs: Record<string, unknown> }).archive_inputs
-          const archive = archives.fromChannel(
-            inputs as never,
-            inputs["messages"] as never,
-            null,
-            null,
-            (inputs["summary"] as string | null) ?? null,
-          )
-          if (!archive.summary)
-            archive.summary = `Session "${archive.name}" archived. ${archive.description ?? "No description recorded."}`
-          archives.save(archive)
-          commitSessionSave(state, archive.channel_id)
-          store.save(state)
-          return ok(
-            `Session "${archive.name}" SAVED (${archive.message_count} messages archived). Resume with: opencomms session resume ${archive.name}`,
-          )
-        }
-        case "delete": {
-          if (!name) return fail("Usage: opencomms session delete <name> --confirm")
-          const decided = deleteSession(state, { channel: name, session_id: null, confirm: confirmed, operator: true })
-          if (!decided.ok) return fail(decided.message)
-          const { phase, channel_id: channelId } = decided.data as { phase: string; channel_id: string }
-          if (phase === "live") {
-            // Collect THIS channel's doomed ids BEFORE deleting anything
-            // (a post-delete snapshot would contain other channels' ids).
-            const doomed = new Set(
-              Object.values(state.messages)
-                .filter((mm) => mm.channel_id === channelId)
-                .map((mm) => mm.message_id),
-            )
-            for (const id of doomed) {
-              delete state.messages[id]
-              delete state.delivered_to[id]
-            }
-            for (const key of Object.keys(state.queues)) {
-              const ids = state.queues[key] ?? []
-              const filtered = ids.filter((id) => !doomed.has(id))
-              if (filtered.length !== ids.length) state.queues[key] = filtered
-            }
-            for (const key of Object.keys(state.channels)) {
-              if (state.channels[key]!.id === channelId) delete state.channels[key]
-            }
-            store.save(state)
-            return ok(`Session ${channelId} DELETED (live state purged).`)
-          }
-          const byId = archives.get(channelId)
-          const removed = archives.delete(channelId)
-          return ok(
-            removed ? `Archived session "${byId?.name ?? channelId}" DELETED.` : `No archive found for ${channelId}.`,
-          )
-        }
-        case "resume": {
-          if (!name) return fail("Usage: opencomms session resume <name> [--as <new-name>]")
-          const archive = archives.findByName(name) ?? archives.get(name)
-          if (!archive) return fail(`No archived session matches "${name}".`)
-          const resumed = resumeSession(state, {
-            archive,
-            new_name: newName,
-            project_id: "cli-local-project",
-            worktree: resolve(projectDir),
-          })
-          if (!resumed.ok) return fail(resumed.message)
-          store.save(state)
-          const data = resumed.data as { name: string }
-          return ok(
-            `Resumed "${archive.name}" as NEW active session "${data.name}". Agents join it normally; joiners receive the compact archived context.`,
-          )
-        }
-        default:
-          return fail(
-            "Usage: opencomms session <list|get|save|delete|resume> [name] [--summary ...] [--as name] [--confirm]",
-          )
       }
     })
-  return run().catch((error: Error) => fail(`Session command failed: ${error.message}`))
+  } catch (error) {
+    return fail("Session command failed. " + (error as Error).message)
+  }
 }
 
 function runJoinCommand(sessionName: string | undefined, host: string | undefined): CliResult {
@@ -598,36 +539,57 @@ function appendInstallerLog(message: string): void {
 }
 
 function openGuiUrl(url: string): void {
-  const command = process.platform === "win32" ? "rundll32.exe" : process.platform === "darwin" ? "open" : "xdg-open"
+  const root = process.env.SystemRoot
+  if (process.platform === "win32" && (!root || !/^[A-Za-z]:[\\/]/.test(root))) return
+  const command =
+    process.platform === "win32"
+      ? join(root!, "System32", "rundll32.exe")
+      : process.platform === "darwin"
+        ? "/usr/bin/open"
+        : "/usr/bin/xdg-open"
   const args = process.platform === "win32" ? ["url.dll,FileProtocolHandler", url] : [url]
   try {
-    const child = spawn(command, args, { detached: true, stdio: "ignore", windowsHide: true })
-    child.on("error", (error) => appendInstallerLog(`Could not open GUI URL ${url}: ${error.message}`))
+    const child = spawn(command, args, { cwd: dirname(command), detached: true, stdio: "ignore", windowsHide: true })
+    child.on("error", () => appendInstallerLog("Could not launch the browser. Open the local console URL manually."))
     child.unref()
-  } catch (error) {
-    appendInstallerLog(`Could not open GUI URL ${url}: ${(error as Error).message}`)
+  } catch {
+    appendInstallerLog("Could not launch the browser. Open the local console URL manually.")
   }
 }
 
 function startGui(projectDir: string | undefined, portFlag: string | undefined, openBrowser = true): CliResult {
   const port = portFlag ? Number(portFlag) : 4919
-  if (!Number.isFinite(port) || port < 1 || port > 65_535) return fail(`Invalid --port "${portFlag}".`)
+  if (!Number.isInteger(port) || port < 1 || port > 65_535) return fail(`Invalid --port "${portFlag}".`)
   void (async () => {
     const selectedProject = initialWorkspaceProject(projectDir)
+    if (projectDir && !selectedProject) throw new Error("Choose an existing project outside the install directory.")
     const handle = await startGuiServer({ projectDir: selectedProject ?? undefined, port, hostname: "127.0.0.1" })
     const url = `http://127.0.0.1:${handle.port}`
-    process.stdout.write(
-      `OpenComms console: ${url}\n${selectedProject ? `Project: ${selectedProject}\n` : "No project selected yet.\n"}Loopback-only (no network exposure). Ctrl+C to stop.\n`,
-    )
-    if (openBrowser) openGuiUrl(url)
-    const shutdown = (): void => {
-      void handle.close().then(() => process.exit(0))
+    let key: ReturnType<typeof exposeConsoleKey>
+    try {
+      key = exposeConsoleKey(handle.port, handle.token)
+    } catch (error) {
+      await handle.close()
+      throw error
     }
-    process.on("SIGINT", shutdown)
-    process.on("SIGTERM", shutdown)
-    // Keep the event loop alive for the server + SSE timers.
-    setInterval(() => {}, 60_000).unref?.()
-  })().catch((error: Error) => process.stderr.write(`GUI failed: ${error.message}\n`))
+    process.once("exit", key.close)
+    process.stdout.write(
+      `OpenComms console: ${url}\n${selectedProject ? `Project: ${selectedProject}\n` : "No project selected yet.\n"}Private access key file: ${key.path}\nLoopback only. Ctrl+C to stop.\n`,
+    )
+    if (openBrowser) openGuiUrl(consoleLaunchUrl(handle.port, handle.issueTicket()))
+    const shutdown = (): void => {
+      key.close()
+      void handle.close().then(
+        () => process.exit(0),
+        () => process.exit(1),
+      )
+    }
+    process.once("SIGINT", shutdown)
+    process.once("SIGTERM", shutdown)
+  })().catch((error: Error) => {
+    process.exitCode = 1
+    process.stderr.write(`GUI failed: ${error.message}\n`)
+  })
   return ok("Starting OpenComms console...")
 }
 
@@ -698,7 +660,9 @@ export function runCli(argv: string[]): CliResult {
   // Find the subcommand's positional arguments and --project wherever they
   // appear ("opencomms members <ch> --project <dir>" AND
   // "opencomms --project <dir> members <ch>" both work).
-  const tokens = argv.filter(Boolean) as string[]
+  const tokens = projectArguments(argv)
+  const invalid = invalidArguments(tokens)
+  if (invalid) return fail(invalid)
   const cmd = tokens[0]
   const explicitProjectDir = projectDirFromFlag(tokens, "--project")
   const projectDir = explicitProjectDir ?? process.cwd()
@@ -729,7 +693,7 @@ export function runCli(argv: string[]): CliResult {
     case "update":
       return fail("Update commands are async: await updateCommand(...) (CLI main handles this).")
     case "install":
-      return runInstall(positional, projectDir)
+      return guardedInstall(positional, projectDir, true)
     case "mcp-profile": {
       const memberId = flagValue(tokens, "--id")
       if (!memberId)
@@ -754,6 +718,16 @@ export function runCli(argv: string[]): CliResult {
       }
     }
     case "gui":
+      if (
+        ["--project", "--port"].some(
+          (name) =>
+            tokens.includes(name) &&
+            (!flagValue(tokens, name) ||
+              flagValue(tokens, name)?.startsWith("--") ||
+              tokens.indexOf(name) !== tokens.lastIndexOf(name)),
+        )
+      )
+        return fail("Provide one value per --project and --port option.")
       return startGui(
         explicitProjectDir,
         flagValue(tokens, "--port"),
@@ -778,7 +752,7 @@ export function runCli(argv: string[]): CliResult {
     case "install-member":
       return runInstallMember(projectDir, tokens)
     case "uninstall":
-      return runUninstall(positional, projectDir)
+      return guardedInstall(positional, projectDir, false)
     case "help":
     case undefined:
       return ok(
@@ -788,11 +762,26 @@ export function runCli(argv: string[]): CliResult {
           "  opencomms status [--project <dir>]",
           "  opencomms channels [--project <dir>]",
           "  opencomms members <channel> [--project <dir>]",
-          "  opencomms doctor [--project <dir>] [--fix]   # --fix repairs safe, understood problems",
+          "  opencomms init [--project <dir>] [--host <host>] [--status|--install] [--json]",
+          "  opencomms tui [--project <dir>] [--refresh-ms <500..60000>] [--no-color]",
+          "  opencomms doctor [--project <dir>] [--fix] [--port <number>] [--json]",
+          "  opencomms diagnostics [--project <dir>] [--limit <count>] [--json]",
+          "  opencomms backup [--store state|orchestrator|both] [--project <dir>] [--json]",
+          "  opencomms restore --store state|orchestrator --file <backup-name> --confirm [--project <dir>] [--json]",
           "  opencomms install <opencode|claude-code|claude-desktop|codex|chatgpt|gemini-cli> [--project <dir>]",
           "  opencomms install-member [--host <id>] [--id <memberId>] [--role <label>] [--bind-current | --session <nativeId>] [--project <dir>]",
           `  opencomms mcp-profile <${MCP_PROFILE_HOSTS.join("|")}> --id <member> [--project <dir>] [--server <bundle>] [--node <executable>]  # read-only config export`,
-          "  opencomms session <list|get|save|delete|resume> [name] [--summary ...] [--as name] [--confirm]",
+          "  opencomms session create <name> [--max-members <n>] [--rate-limit <n>] [--max-hops <n>] [--project <dir>]",
+          "  opencomms session <list|get|save|delete|resume|pause|unpause> [name] [--summary ...] [--as name] [--confirm]",
+          "  opencomms task <list|show|assign|transition|reassign|context> [...] [--project <dir>] [--json]",
+          "  opencomms task plan --record-file <plan.json> [--request-id <id>]",
+          "  opencomms workflow list | workflow create --record-file <workflow.json>",
+          "  opencomms scheduler <status|enable|pause|resume|disable|run> [--json]",
+          "  opencomms workspace changes [--project <dir>] [--json]",
+          "  opencomms message list --channel <name> [--search <text>] [--limit <n>]",
+          "  opencomms message send --channel <name> (--to <member> | --broadcast) (--text <message> | --file <file>)",
+          "  opencomms message resolve --id <message> --decision accepted|retry|reject --confirm",
+          "  opencomms members remove <channel> <member> --confirm [--project <dir>] [--json]",
           "  opencomms gui [--project <dir>] [--port <port>] [--server]  # embedded HTML console",
           "  opencomms bridge [--project <dir>]  # native GUI stdio sidecar",
           "  opencomms install-wizard             # Windows setup wizard (also launched by double-clicking the exe)",
@@ -825,17 +814,19 @@ if (isCliEntry) {
     if (result.output) process.stdout.write(result.output + "\n")
     process.exitCode = result.code
   }
-  const argv = process.argv.slice(2)
-  if (shouldLaunchWizard(argv)) {
+  const argv = projectArguments(process.argv.slice(2))
+  const invalid = invalidArguments(argv)
+  if (invalid)
+    emit({ code: 2, output: argv.includes("--json") ? JSON.stringify({ ok: false, message: invalid }) : invalid })
+  else if (shouldLaunchWizard(argv)) {
     emit(launchWizard())
-  } else if ((argv[0] === "install" || argv[0] === "uninstall") && argv[1] === "gemini-cli") {
+  } else if (argv[0] === "install" || argv[0] === "uninstall") {
     const manager = createDefaultManager()
     const context = {
       projectDir: resolve(projectDirFromFlag(argv, "--project") ?? process.cwd()),
       currentVersion: VERSION,
     }
-    const operation =
-      argv[0] === "install" ? manager.install(context, "gemini-cli") : manager.uninstall(context, "gemini-cli")
+    const operation = argv[0] === "install" ? manager.install(context, argv[1]!) : manager.uninstall(context, argv[1]!)
     void operation
       .then((report) =>
         emit({
@@ -843,11 +834,34 @@ if (isCliEntry) {
           output: [...report.actions, ...report.warnings.map((warning) => `! ${warning}`)].join("\n"),
         }),
       )
-      .catch((error: Error) => emit({ code: 1, output: `Gemini integration failed: ${error.message}` }))
+      .catch((error: Error) => emit({ code: 1, output: `Integration operation failed: ${error.message}` }))
   } else if (argv[0] === "gui") {
-    // The GUI server blocks; never take the sync exit path.
-    const guiResult = runCli(argv)
-    if (guiResult.output) process.stdout.write(guiResult.output + "\n")
+    emit(runCli(argv))
+  } else if (argv[0] === "tui") {
+    const refresh = flagValue(argv, "--refresh-ms")
+    const valid = () => {
+      const seen = new Set<string>()
+      for (let i = 1; i < argv.length; i++) {
+        const flag = argv[i]!
+        if (seen.has(flag)) return false
+        seen.add(flag)
+        if (flag === "--no-color") continue
+        if (!["--refresh-ms", "--project"].includes(flag) || !argv[++i]?.trim() || argv[i]!.startsWith("--"))
+          return false
+      }
+      return refresh === undefined || (/^\d+$/.test(refresh) && Number(refresh) >= 500 && Number(refresh) <= 60000)
+    }
+    if (!valid()) emit({ code: 2, output: "opencomms tui [--project <dir>] [--refresh-ms <500..60000>] [--no-color]" })
+    else
+      void runTui({
+        projectDir: projectDirFromFlag(argv, "--project") ?? process.cwd(),
+        ...(refresh ? { refreshMs: Number(refresh) } : {}),
+        ...(argv.includes("--no-color") ? { color: false } : {}),
+      })
+        .then((code) => {
+          process.exitCode = code
+        })
+        .catch(() => emit(fail("TUI startup failed. Inspect opencomms doctor --json.")))
   } else if (argv[0] === "bridge") {
     void startBridge(projectDirFromFlag(argv, "--project") ?? process.cwd(), argv.includes("--bootstrap")).catch(
       (error: unknown) => {
@@ -855,8 +869,16 @@ if (isCliEntry) {
         process.exitCode = 1
       },
     )
-  } else if (argv[0] === "doctor") {
-    void doctorCommand(projectDirFromFlag(argv, "--project") ?? process.cwd(), argv.includes("--fix")).then(emit)
+  } else if (
+    argv[0] === "doctor" ||
+    argv[0] === "diagnostics" ||
+    argv[0] === "init" ||
+    argv[0] === "backup" ||
+    argv[0] === "restore"
+  ) {
+    void onboardingCommand(argv[0], argv.slice(1), projectDirFromFlag(argv, "--project") ?? process.cwd())
+      .then(emit)
+      .catch(() => emit(fail("Project operation failed. Check the selected project and permissions.")))
   } else if (argv[0] === "session") {
     void runSession(argv.slice(1), projectDirFromFlag(argv, "--project") ?? process.cwd()).then(emit)
   } else if (argv[0] === "update") {
@@ -865,6 +887,10 @@ if (isCliEntry) {
       execPath: process.execPath,
       packaged: runningAsPackagedExe(),
     }).then(emit)
+  } else if (supportsOperation(argv)) {
+    void runOperation(argv)
+      .then(emit)
+      .catch(() => emit(fail("Console command failed. Inspect the operation before retrying.")))
   } else if (argv[0] === "agent") {
     void runAgentCommand(argv.slice(1), projectDirFromFlag(argv, "--project")).then(emit)
   } else if (argv[0] === "task") {
@@ -886,12 +912,9 @@ if (isCliEntry) {
     }
   } else if (argv[0] === "members" && argv[1] === "remove") {
     void membersRemove(argv.slice(2)).then(emit)
-  } else if (argv[0] === "session" && argv[1] === "create") {
-    void sessionCreate(argv.slice(2)).then(emit)
   } else if (argv[0] === "serve") {
     argv[0] = "gui"
-    const guiResult = runCli(argv)
-    if (guiResult.output) process.stdout.write(guiResult.output + "\n")
+    emit(runCli(argv))
   } else {
     emit(runCli(argv))
   }

@@ -1,0 +1,520 @@
+import type { Fields, Preferences } from "./backend.js"
+import { date, entries, linkedRows, object, strings, taskSummary, text, type Snapshot, type Selection } from "./data.js"
+import { clean } from "./text.js"
+
+export interface Row {
+  id: string
+  title: string
+  subtitle: string
+  badge: string
+  value: Fields
+  details: (detail: Fields) => string[]
+  jump?: string
+}
+const join = (input: unknown, fallback = "none") => strings(input).map(clean).join(", ") || fallback
+const key = (obj: Fields, name: string) => text(obj[name], "")
+const on = (value: unknown) => (value === true ? "yes" : value === false ? "no" : "unknown")
+
+function row(
+  id: string,
+  title: string,
+  subtitle: string,
+  badge: string,
+  value: Fields,
+  details: Row["details"],
+  jump?: string,
+): Row {
+  return { id, title: clean(title), subtitle: clean(subtitle), badge: clean(badge), value, details, jump }
+}
+
+const messageOrigin = (m: Fields) =>
+  m.operator_origin === true ? "Local operator" : m.message_type === "system" ? "System notice" : "Untrusted peer"
+function messageDetails(m: Fields) {
+  return [
+    m.operator_origin === true
+      ? "Origin · local operator"
+      : m.message_type === "system"
+        ? "Origin · system notice"
+        : "UNTRUSTED PEER MESSAGE",
+    "From · " + text(m.sender_role) + " / " + text(m.sender_session_id),
+    "To · " + text(m.recipient_role) + " / " + text(m.recipient_session_id),
+    "At · " + date(m.timestamp),
+    "Delivery · " + text(m.delivery_status) + "   attempts " + text(m.attempts),
+    "Method · " + text(m.delivery_method) + "   hop " + text(m.hop_count),
+    ...(m.delivery_error ? ["Error · " + text(m.delivery_error)] : []),
+    "Message · " + text(m.message_id),
+    "Correlation · " + text(m.correlation_id),
+    ...(m.reply_to ? ["Reply to · " + text(m.reply_to)] : []),
+    "",
+    text(m.content),
+  ]
+}
+
+function runtimeDetails(agent: Fields) {
+  const health = object(agent.health)
+  const usage = object(health.usage)
+  const supported = Object.entries(object(agent.capabilities))
+    .filter(([, state]) => state === "supported")
+    .map(([key]) => key)
+  return [
+    "Capabilities · " + (supported.join(", ") || "unknown"),
+    ...(Object.keys(health).length
+      ? [
+          "Runtime reachable · " + on(health.runtime_reachable),
+          "Authentication verified · " + on(health.authentication_verified),
+          "Model communication verified · " + on(health.model_communication_verified),
+          "Active turn · " + text(health.active_turn_id, "none reported"),
+          text(health.detail, ""),
+        ]
+      : []),
+    usage.total_tokens != null
+      ? "Tokens · " +
+        text(usage.total_tokens) +
+        " total / " +
+        text(usage.input_tokens) +
+        " input / " +
+        text(usage.output_tokens) +
+        " output"
+      : "Usage · unknown",
+  ]
+}
+
+function agentRows(data: Snapshot) {
+  const tasks = entries(data.tasks_list?.tasks)
+  const assignments = (agent: Fields) =>
+    tasks
+      .filter(
+        (task) =>
+          agent.id &&
+          task.agent_id === agent.id &&
+          !["cancelled", "failed", "verified_complete"].includes(key(task, "execution_state")),
+      )
+      .map((task) => "Task · " + text(task.title) + " / " + text(task.execution_state))
+  const managed = entries(data.agents_list?.agents).map((agent) =>
+    row(
+      "runtime/" + key(agent, "id"),
+      text(agent.name),
+      [text(agent.host), text(agent.role), "managed"].join(" · "),
+      text(agent.status),
+      agent,
+      () => [
+        "MANAGED · " + text(agent.host) + " / " + text(agent.runtime),
+        "Recorded status · " + text(agent.status),
+        "Last heartbeat · " + date(agent.last_heartbeat),
+        ...(agent.status_detail ? ["Host report · " + text(agent.status_detail)] : []),
+        "Model · " + text(object(agent.health).model, text(agent.model)),
+        "Role · " + text(agent.role),
+        "Agent · " + text(agent.id),
+        "Member · " + text(agent.member_id),
+        "Native session · " + text(agent.host_session_id),
+        "Worktree · " + text(agent.worktree),
+        "Channels · " + join(agent.channel_ids),
+        "Permissions · " + text(object(agent.permission_capability).state),
+        "Required capabilities · " + join(agent.required_capabilities),
+        ...(agent.lifecycle_operation
+          ? ["Unresolved lifecycle operation · " + text(object(agent.lifecycle_operation).kind)]
+          : []),
+        ...runtimeDetails(agent),
+        ...assignments(agent),
+      ],
+    ),
+  )
+  const linked = linkedRows(data).map((member) =>
+    row(
+      "member/" + key(member, "channel") + "/" + key(member, "session_id"),
+      text(member.role),
+      [text(member.host), text(member.channel), "linked"].join(" · "),
+      text(member.state),
+      member,
+      (detail) => {
+        const entry = entries(detail.agents).find((agent) => agent.session_id === member.session_id) ?? member
+        const caps = Object.entries(object(entry.endpoint_capabilities))
+          .filter(([, v]) => v === true)
+          .map(([k]) => k)
+        return [
+          "LINKED · user-owned " + text(member.host) + " session",
+          "Channel · " + text(member.channel),
+          "Member · " + text(member.session_id),
+          "Native session · " + text(entry.host_session_id),
+          "Model · " + text(entry.model),
+          "Worktree · " + text(detail.worktree),
+          "Delivery · " + text(member.delivery_mode) + "   queued " + text(entry.queued_messages),
+          "Endpoint · " + (caps.join(", ") || "unknown"),
+          "Presence · " + text(entry.state),
+          "A linked member may be waiting for a hook or an explicit pull.",
+          ...(entry.role_prompt ? ["Role instructions · untrusted", text(entry.role_prompt)] : []),
+        ]
+      },
+    ),
+  )
+  return [...managed, ...linked]
+}
+
+function channelRows(data: Snapshot) {
+  const channels: Fields[] = [
+    ...entries(data.sessions_list?.live),
+    ...entries(data.sessions_list?.archived).map((s) => ({ ...s, archived: true })),
+  ]
+  return channels.map((channel) => {
+    const agents = entries(channel.agents)
+    return row(
+      channel.archived ? "archive/" + key(channel, "channel_id") : "live/" + key(channel, "name"),
+      text(channel.name),
+      channel.archived
+        ? date(channel.saved_at)
+        : `${agents.length}/${text(channel.max_members)} members · ${text(channel.description)}`,
+      channel.archived ? "saved" : channel.paused ? "paused" : "active",
+      channel,
+      (detail) =>
+        channel.archived
+          ? [
+              "Archived channel · " + text(channel.name),
+              "Saved · " + date(channel.saved_at),
+              "Messages · " + text(channel.message_count) + "  ·  H opens history",
+              "Archive ID · " + text(channel.channel_id),
+              "Untrusted summary",
+              text(channel.summary, "No summary"),
+              "Restore into a fresh channel with an empty roster.",
+            ]
+          : [
+              "Channel ID · " + text(detail.id),
+              "Worktree · " + text(detail.worktree),
+              "Last message · " + date(channel.last_activity, "none"),
+              "Limit · " + text(detail.rate_limit) + "/min  ·  " + text(detail.max_hops) + " hops",
+              "Runtime budget · " +
+                (object(detail.budgets).max_runtime_ms == null
+                  ? "none"
+                  : text(object(detail.budgets).max_runtime_ms) + " ms"),
+              "Delivery budget · " + text(object(detail.budgets).max_delivered_messages, "none"),
+              "",
+              "Members · " + agents.length,
+              ...agents.map((a) => [text(a.role), text(a.host), text(a.session_id), text(a.state)].join(" / ")),
+              ...(!agents.length
+                ? ["Use U for join instructions inside an existing host."]
+                : ["H opens message history. M sends a direct message."]),
+            ],
+    )
+  })
+}
+
+function taskRows(data: Snapshot) {
+  return entries(data.tasks_list?.tasks).map((task) =>
+    row(
+      key(task, "task_id"),
+      text(task.title),
+      `${text(task.channel)} · ${text(task.owner, "unassigned")} · priority ${text(object(task.schedule).priority)}`,
+      text(task.execution_state),
+      task,
+      (detail) => {
+        const current = Object.keys(object(detail.task)).length ? object(detail.task) : task
+        const review = object(current.review)
+        return [
+          "Task · " + text(current.task_id) + "   revision " + text(current.revision),
+          "Execution · " + text(current.execution_state) + "   delivery · " + text(current.delivery_state),
+          "Owner · " + text(current.owner, "unassigned"),
+          "Member · " + text(current.recipient_session_id),
+          "Dispatch · " + text(current.dispatch_state),
+          ...(current.schedule
+            ? [
+                "Priority · " + text(object(current.schedule).priority),
+                "Required capabilities · " + join(object(current.schedule).required_capabilities),
+                "Required role · " + text(object(current.schedule).required_role, "any"),
+                "Required model · " + text(object(current.schedule).required_model, "any"),
+                "Preferred agents · " + join(object(current.schedule).preferred_agents),
+                "Retry at · " + date(object(current.schedule).retry_at, "none"),
+              ]
+            : []),
+          "Channel · " + text(current.channel),
+          "Dependencies · " + join(current.dependencies),
+          "Blocked by · " + join(current.dependency_blockers),
+          ...(current.blocker ? ["Blocker · " + text(current.blocker)] : []),
+          "Ownership · " + join(current.ownership),
+          "Conflicts · " + join(current.ownership_conflicts),
+          "Acceptance · " + join(current.acceptance_criteria),
+          "Artifacts · " + join(current.artifacts),
+          "Review · " +
+            text(review.outcome, "none") +
+            "   " +
+            text(current.review_rounds) +
+            "/" +
+            text(current.max_review_rounds),
+          ...(review.summary ? [text(review.reviewer) + " · " + text(review.summary)] : []),
+          "",
+          "Evidence · " + entries(current.evidence).length,
+          ...entries(current.evidence).flatMap((e) => [
+            (e.passed ? "PASS" : "FAIL") + " · " + text(e.kind) + " · " + text(e.criterion),
+            text(e.reference) + " · " + text(e.summary),
+          ]),
+          "",
+          "Task content · untrusted",
+          text(current.body),
+          ...entries(current.reassignments).map(
+            (h) => "Handoff · " + text(h.from_owner) + " to " + text(h.to_owner) + " · " + text(h.reason),
+          ),
+          ...entries(detail.messages).flatMap((m) => ["", ...messageDetails(m)]),
+        ]
+      },
+    ),
+  )
+}
+
+function workflowRows(data: Snapshot) {
+  const scheduler = data.scheduler_status ?? {}
+  const ready = entries(scheduler.ready)
+  const blocked = entries(scheduler.blocked)
+  return [
+    row(
+      "scheduler",
+      "Scheduler",
+      `${ready.length} ready · ${blocked.length} blocked`,
+      scheduler.enabled === false ? "off" : scheduler.paused ? "paused" : scheduler.enabled ? "enabled" : "unknown",
+      scheduler,
+      () => [
+        "Enabled · " + on(scheduler.enabled) + "   paused · " + on(scheduler.paused),
+        "Active · " + text(scheduler.active) + " / " + text(scheduler.concurrency),
+        "Fallback · " + on(scheduler.fallback),
+        "Emergency stop · " + on(scheduler.emergency_stopped),
+        "Dependency cycles · " + join(scheduler.cycle_blocked),
+        "A scheduling pass can dispatch work to eligible agents.",
+        ...[...ready, ...blocked].map(
+          (job) => text(job.title) + " · " + text(job.reason, join(job.eligible_agents, "no eligible worker")),
+        ),
+      ],
+    ),
+    ...entries(data.workflows_list?.workflows).map((w) =>
+      row(key(w, "workflow_id"), text(w.description), text(w.channel), text(w.template), w, () => [
+        "Workflow · " + text(w.workflow_id),
+        "Channel · " + text(w.channel),
+        ...entries(w.stages).flatMap((s) => [
+          "",
+          text(s.name) + " · " + text(s.execution_state),
+          text(s.task_id) + " / " + text(s.owner, "unassigned"),
+        ]),
+      ]),
+    ),
+  ]
+}
+
+function integrationRows(data: Snapshot) {
+  return entries(data.integrations_overview?.hosts).map((host) => {
+    const onboarding = object(host.onboarding)
+    return row(
+      key(host, "id"),
+      text(host.name),
+      text(onboarding.application) + " · " + text(onboarding.connection),
+      text(host.status),
+      host,
+      () => [
+        "Application · " + text(onboarding.application),
+        "Configuration · " + text(onboarding.configuration),
+        "Files · " + text(host.status) + "   version · " + text(host.installedVersion),
+        "Runtime · " + text(onboarding.connection),
+        "Authentication · " + text(onboarding.authentication),
+        "Model round trip · " + text(onboarding.round_trip, "unverified"),
+        "",
+        ...strings(host.issues),
+        ...strings(host.details),
+        text(onboarding.detail, "Review project trust inside the provider before checking a targeted reply."),
+        "Use A for available setup and verification actions.",
+      ],
+    )
+  })
+}
+
+function eventRows(data: Snapshot) {
+  const report = data.diagnostic_export
+  const live = entries(data.events_list?.events)
+  const snapshots = entries(report?.events).filter((e) => e.source !== "orchestration" || !live.length)
+  return [...live, ...snapshots]
+    .sort((a, b) => Number(b.at) - Number(a.at))
+    .slice(0, 1000)
+    .map((event, index) => {
+      const type = text(event.type, text(event.code, "event"))
+      const severity = text(
+        event.level,
+        /failed|rejected|unreadable/.test(type) ? "error" : /stale|blocked/.test(type) ? "warn" : "info",
+      )
+      const component = text(event.component, text(event.kind, "coordinator"))
+      return row(
+        [event.seq ?? index, event.at, type].join("/"),
+        text(event.message, type),
+        date(event.at) + " · " + component,
+        severity,
+        { ...event, component, level: severity },
+        () => [
+          date(event.at),
+          "Severity · " + severity,
+          "Component · " + component,
+          "Event · " + type,
+          ...[
+            "agent_id",
+            "member_id",
+            "session_id",
+            "task_id",
+            "correlation_id",
+            "message_id",
+            "channel_id",
+            "duration_ms",
+          ].flatMap((k) => (event[k] === undefined || event[k] === null ? [] : [k + " · " + text(event[k])])),
+          "",
+          "Event · untrusted",
+          text(event.message, type),
+        ],
+      )
+    })
+}
+
+export function healthLines(data: Snapshot) {
+  const health = object(data.diagnostic_export?.health)
+  const queues =
+    object(data.diagnostic_export?.queues).available === false ? {} : object(data.diagnostic_export?.queues)
+  return [
+    "State · " + text(health.state) + "   orchestrator · " + text(health.orchestrator),
+    "Log · " + text(health.log),
+    "Pending · " + text(queues.pending) + "   in flight · " + text(queues.in_flight),
+    "Uncertain · " + text(queues.uncertain) + "   failed · " + text(queues.failed),
+    "Delivered · " + text(queues.delivered) + "   rejected · " + text(queues.rejected),
+    "Oldest pending · " +
+      (queues.oldest_pending_ms === null
+        ? "none"
+        : queues.oldest_pending_ms === undefined
+          ? "unknown"
+          : text(queues.oldest_pending_ms) + " ms"),
+  ]
+}
+
+export function buildRows(selection: Selection, data: Snapshot, prefs: Preferences, project: string): Row[] {
+  if (selection.timeline)
+    return entries(data.messages_list?.messages)
+      .reverse()
+      .map((m) =>
+        row(
+          key(m, "message_id"),
+          text(m.sender_role) + " → " + text(m.recipient_role),
+          messageOrigin(m) + " · " + text(m.content).slice(0, 160),
+          text(m.delivery_status),
+          m,
+          () => messageDetails(m),
+        ),
+      )
+  const live = entries(data.sessions_list?.live)
+  const tasks = entries(data.tasks_list?.tasks)
+  switch (selection.view) {
+    case "Overview": {
+      const managed = entries(data.agents_list?.agents),
+        linked = linkedRows(data)
+      const stopped = data.capabilities?.coordination_stopped
+      return [
+        row(
+          "health",
+          "Coordination",
+          object(data.diagnostic_export?.queues).available === false
+            ? "Queue unavailable"
+            : text(object(data.diagnostic_export?.queues).pending) + " pending messages",
+          stopped === true ? "STOPPED" : stopped === false ? "active" : "unknown",
+          {},
+          () => [
+            project,
+            "",
+            ...healthLines(data),
+            "",
+            "Views 1–9   A actions   / search   ? help",
+            "Use Channels for join instructions and message history.",
+            "Check provider trust and actual communication in Integrations.",
+            ...data.issues,
+          ],
+          "Settings",
+        ),
+        row(
+          "agents",
+          "Agents",
+          managed.length + " managed · " + linked.length + " linked memberships",
+          managed.filter((a) => a.status === "running").length + " running",
+          {},
+          () => [
+            ...[...managed, ...linked].map((a) =>
+              [text(a.name, text(a.role)), text(a.host), text(a.model), text(a.status, text(a.state))].join(" · "),
+            ),
+            "Usage · unknown unless reported by a provider",
+          ],
+          "Agents",
+        ),
+        row(
+          "channels",
+          "Channels",
+          live.length + " live",
+          live.filter((c) => c.paused).length + " paused",
+          {},
+          () =>
+            live.map(
+              (c) =>
+                text(c.name) + " · " + entries(c.agents).length + " members · " + date(c.last_activity, "no messages"),
+            ),
+          "Channels",
+        ),
+        row(
+          "tasks",
+          "Task board",
+          taskSummary(tasks),
+          String(tasks.length),
+          {},
+          () => [taskSummary(tasks), ...tasks.slice(-30).map((t) => text(t.title) + " · " + text(t.execution_state))],
+          "Tasks",
+        ),
+        row(
+          "activity",
+          "Recent activity",
+          "Coordinator and delivery events",
+          "",
+          {},
+          () =>
+            eventRows(data)
+              .slice(0, 12)
+              .map((e) => e.subtitle + " · " + e.title),
+          "Activity",
+        ),
+      ]
+    }
+    case "Agents":
+      return agentRows(data)
+    case "Channels":
+      return channelRows(data)
+    case "Tasks":
+      return taskRows(data)
+    case "Workflows":
+      return workflowRows(data)
+    case "Context":
+      return entries(data.context_list?.records)
+        .reverse()
+        .map((r) =>
+          row(key(r, "id"), text(r.title), text(r.kind), text(r.status), r, () => [
+            "Project context · untrusted",
+            date(r.created_at),
+            text(r.body),
+            "References · " + join(r.references),
+            text(r.id),
+          ]),
+        )
+    case "Integrations":
+      return integrationRows(data)
+    case "Activity":
+      return eventRows(data)
+    case "Settings":
+      return [
+        row("project", "Project", project, "local", {}, () => [
+          project,
+          "Use A to select an existing project. Project switches clear the previous view.",
+        ]),
+        row("display", "Display and refresh", prefs.refreshMs + " ms", prefs.color ? "color" : "plain", {}, () => [
+          "Refresh · " + prefs.refreshMs + " ms",
+          "Split panes · " + on(prefs.split),
+          "Color · " + on(prefs.color),
+          "Display preferences are saved only in .opencomms/tui.json.",
+        ]),
+        row("diagnostics", "Diagnostics", "Local health and queues", "", {}, () => healthLines(data)),
+        ...entries(data.workspace_state?.recent_projects)
+          .filter((p) => p.path !== project && p.exists)
+          .map((p) => row("recent/" + key(p, "path"), text(p.path), "Recent project", "", p, () => [text(p.path)])),
+      ]
+  }
+}

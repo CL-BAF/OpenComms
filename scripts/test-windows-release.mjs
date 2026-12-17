@@ -14,6 +14,7 @@ import {
 import { tmpdir } from "node:os"
 import { basename, dirname, join, resolve } from "node:path"
 import { fileURLToPath } from "node:url"
+import { smokeConsoleHeaders } from "./console-access.mjs"
 import { createHash } from "node:crypto"
 
 if (process.platform !== "win32") {
@@ -103,12 +104,12 @@ function findFile(rootDir, wantedName) {
   return null
 }
 
-async function waitForGui(url, timeoutMs = 30_000) {
+async function waitForGui(url, headers, timeoutMs = 30_000) {
   const end = Date.now() + timeoutMs
   let lastError = "unknown error"
   while (Date.now() < end) {
     try {
-      const response = await fetch(url)
+      const response = await fetch(url, { headers, redirect: "error" })
       if (response.ok) return response
       lastError = `HTTP ${response.status}`
     } catch (error) {
@@ -194,9 +195,12 @@ try {
     },
   )
   gui.unref()
-  const workspace = await (await waitForGui(`http://127.0.0.1:${port}/api/workspace`)).json()
+  const headers = await smokeConsoleHeaders(configDir, port)
+  const workspace = await (await waitForGui(`http://127.0.0.1:${port}/api/workspace`, headers)).json()
   check(workspace.ok === true, "Installed GUI workspace endpoint failed.")
-  const capabilities = await (await fetch(`http://127.0.0.1:${port}/api/capabilities`)).json()
+  const capabilities = await (
+    await fetch(`http://127.0.0.1:${port}/api/capabilities`, { headers, redirect: "error" })
+  ).json()
   check(
     capabilities.ok === true && capabilities.data?.version === packageVersion,
     "Installed GUI backend does not report the current release version.",

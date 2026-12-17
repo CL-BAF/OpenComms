@@ -1,0 +1,155 @@
+/** Check command syntax before resolving a project or taking a write lock.
+ * A missing value must never turn an explicit target into process.cwd(). */
+import { statSync } from "node:fs"
+
+interface Options {
+  values?: string
+  switches?: string
+  arguments?: number
+  repeated?: string
+  minArguments?: number
+}
+
+const sessionOptions: Record<string, Options> = {
+  list: {},
+  get: { arguments: 1 },
+  create: { arguments: 1, minArguments: 0, values: "channel name max-members max-hops rate-limit", switches: "json" },
+  save: { arguments: 1, values: "summary" },
+  delete: { arguments: 1, switches: "confirm" },
+  resume: { arguments: 1, values: "as" },
+  pause: { arguments: 1 },
+  unpause: { arguments: 1 },
+}
+const agentOptions: Record<string, Options> = {
+  list: {},
+  status: { arguments: 1 },
+  stop: { arguments: 1, switches: "force" },
+  restart: { arguments: 1 },
+  create: { values: "name host role prompt model node request-id", switches: "isolated-worktree" },
+}
+const taskOptions: Record<string, Options> = {
+  list: {},
+  plan: { values: "record-file request-id" },
+  show: { arguments: 1, minArguments: 0, values: "id" },
+  assign: { values: "agent title body channel request-id scope", repeated: "criterion dependency owns" },
+  transition: {
+    arguments: 1,
+    minArguments: 0,
+    values: "id state revision blocker evidence-file review-file criteria-file artifacts-file",
+  },
+  reassign: {
+    arguments: 1,
+    minArguments: 0,
+    values: "id agent revision reason request-id channel",
+    switches: "allow-ownership-conflict handoff-confirmed",
+  },
+  context: { arguments: 1, minArguments: 0, values: "search record-file" },
+}
+const baseOptions: Record<string, Options> = {
+  "install-member": { values: "host id name role session previous-session", switches: "bind-current confirm" },
+  install: { arguments: 1 },
+  uninstall: { arguments: 1 },
+  gui: { values: "port", switches: "server no-open" },
+  serve: { values: "port", switches: "server no-open" },
+  bridge: { switches: "bootstrap" },
+}
+
+export function projectArguments(original: string[]): string[] {
+  const argv = original.slice()
+  const first = argv.indexOf("--project")
+  if (
+    first >= 0 &&
+    first === argv.lastIndexOf("--project") &&
+    first + 1 < argv.length &&
+    argv[first + 1]?.trim() &&
+    !argv[first + 1]!.startsWith("-")
+  ) {
+    const project = argv.splice(first, 2)
+    argv.push(...project)
+  }
+  return argv
+}
+
+const wordSet = (list?: string) => new Set((list ?? "").split(" ").filter(Boolean))
+export function invalidArguments(argv: string[]): string | undefined {
+  const [command = "", sub = ""] = argv
+  // These commands have their own validated argument schemas and JSON errors.
+  if (["init", "backup", "restore", "diagnostics", "doctor"].includes(command)) return
+  const index = argv.indexOf("--project")
+  if (index !== -1) {
+    const target = argv[index + 1]
+    if (index !== argv.lastIndexOf("--project") || !target?.trim() || target.startsWith("-"))
+      return "Specify --project exactly once with an existing directory."
+    try {
+      if (!statSync(target).isDirectory()) return "Choose an existing project directory."
+    } catch {
+      return "Choose an existing project directory."
+    }
+  }
+  let offset = 1
+  let options: Options | undefined = Object.hasOwn(baseOptions, command) ? baseOptions[command] : undefined
+  if (command === "session" || command === "task" || command === "agent") {
+    const table = command === "session" ? sessionOptions : command === "task" ? taskOptions : agentOptions
+    const action = command === "session" && (!sub || sub === "--project") ? "list" : sub
+    if (!Object.hasOwn(table, action)) return "Choose a supported " + command + " operation. See opencomms help."
+    offset = sub === action ? 2 : 1
+    options = table[action]!
+    if (command !== "session") options = { ...options, switches: "json " + (options.switches ?? "") }
+    if (
+      command === "session" &&
+      action === "create" &&
+      argv.some((t) => ["--as", "--prompt", "--role-prompt"].includes(t))
+    )
+      return "Channel creation is operator-only. Use install-member and then join from your existing host session."
+  }
+  if (command === "members" && sub === "remove") {
+    offset = 2
+    options = { arguments: 2, switches: "json confirm" }
+  }
+  if (!options) return
+  const switches = wordSet(options.switches),
+    values = wordSet(options.values),
+    repeats = wordSet(options.repeated)
+  values.add("project")
+  const seen = new Set<string>()
+  const positional: string[] = []
+  for (let i = offset; i < argv.length; i++) {
+    const token = argv[i]!
+    if (!token.startsWith("-")) {
+      if (!token.trim()) return "Blank command argument."
+      positional.push(token)
+      continue
+    }
+    const key = token.slice(2)
+    if (!token.startsWith("--") || !(values.has(key) || switches.has(key) || repeats.has(key)))
+      return "Unknown option. See opencomms help for the supported flags."
+    if (seen.has(key) && !repeats.has(key)) return "Only one --" + key + " is allowed."
+    seen.add(key)
+    if (!switches.has(key)) {
+      const value = argv[++i]
+      if (!value?.trim() || value.startsWith("--")) return "--" + key + " requires a value."
+    }
+  }
+  const max = options.arguments ?? 0
+  if (positional.length > max || positional.length < (options.minArguments ?? max))
+    return "Unexpected or missing argument for " + command + ". See opencomms help."
+  if (command === "install-member") {
+    if (seen.has("id") && seen.has("name")) return "Choose either --id or --name."
+    if (seen.has("session") && seen.has("bind-current")) return "Choose either --session or --bind-current."
+    if (seen.has("previous-session") !== seen.has("confirm"))
+      return "A rebind requires --previous-session and --confirm together."
+  }
+  if (
+    command === "session" &&
+    sub === "create" &&
+    positional.length + Number(seen.has("channel")) + Number(seen.has("name")) !== 1
+  )
+    return "Choose one channel name. Use opencomms session create <name>."
+  if (
+    command === "task" &&
+    ["show", "transition", "reassign"].includes(sub) &&
+    positional.length + Number(seen.has("id")) !== 1
+  )
+    return "Specify one task ID."
+  return
+}

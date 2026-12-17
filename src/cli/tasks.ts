@@ -1,5 +1,6 @@
 /** Loopback clients for task, member and session operations. */
 
+import { consoleRequest } from "./console-client.js"
 import { readFileSync } from "node:fs"
 import { randomUUID } from "node:crypto"
 
@@ -29,14 +30,6 @@ function exitCodeForStatus(status: number): number {
   return 1
 }
 
-interface ApiResponse {
-  ok: boolean
-  data?: unknown
-  message?: string
-}
-
-const BASE = `http://127.0.0.1:${process.env["OPENCOMMS_ORCH_API_PORT"] ?? 4919}`
-
 export interface TaskDeps {
   fetch?: typeof globalThis.fetch
   base?: string
@@ -48,40 +41,13 @@ export function setTaskDeps(deps: TaskDeps | null): void {
   injectedDeps = deps
 }
 
-async function fetchJson(
-  path: string,
-  init?: { method?: string; body?: unknown },
-): Promise<{ status: number; payload: ApiResponse }> {
-  const base = injectedDeps?.base ?? BASE
-  const fetchFn = injectedDeps?.fetch ?? globalThis.fetch.bind(globalThis)
-  try {
-    const response = await fetchFn(`${base}${path}`, {
-      method: init?.method ?? "GET",
-      headers: { "content-type": "application/json" },
-      body: init?.body === undefined ? undefined : JSON.stringify(init.body),
-      signal: AbortSignal.timeout(30_000),
-    })
-    let payload: ApiResponse
-    try {
-      payload = (await response.json()) as ApiResponse
-    } catch {
-      payload = { ok: false, message: `console returned non-JSON (HTTP ${response.status})` }
-    }
-    return { status: response.status, payload }
-  } catch (error) {
-    return {
-      status: 0,
-      payload: {
-        ok: false,
-        message: `cannot reach the OpenComms console at ${base} (${(error as Error).message}). Is \`opencomms gui --server\` running?`,
-      },
-    }
-  }
+function fetchJson(argv: string[], path: string, init?: { method?: string; body?: unknown }) {
+  return consoleRequest(path, init, flagValue(argv, "--project"), injectedDeps)
 }
 
 export async function taskList(argv: string[]): Promise<TaskCliResult> {
   const asJson = argv.includes("--json")
-  const { status, payload } = await fetchJson("/api/orchestrator/tasks")
+  const { status, payload } = await fetchJson(argv, "/api/orchestrator/tasks")
   if (asJson)
     return { code: status === 200 && payload.ok ? 0 : exitCodeForStatus(status), output: JSON.stringify(payload) }
   if (!payload.ok || status !== 200) {
@@ -116,7 +82,7 @@ export async function taskAssign(argv: string[]): Promise<TaskCliResult> {
   const requestId = flagValue(argv, "--request-id") ?? randomUUID()
   const repeated = (flag: string): string[] =>
     argv.flatMap((token, i) => (token === flag && argv[i + 1] ? [argv[i + 1]!] : []))
-  const { status, payload } = await fetchJson("/api/orchestrator/tasks/assign", {
+  const { status, payload } = await fetchJson(argv, "/api/orchestrator/tasks/assign", {
     method: "POST",
     body: {
       agent_id: agentId,
@@ -148,7 +114,7 @@ export async function taskAssign(argv: string[]): Promise<TaskCliResult> {
 export async function taskShow(argv: string[]): Promise<TaskCliResult> {
   const id = flagValue(argv, "--id") ?? argv.find((t) => t.startsWith("tsk_"))
   if (!id) return fail(2, "Usage: opencomms task show <task_id> [--json]")
-  const { status, payload } = await fetchJson(`/api/orchestrator/tasks/${encodeURIComponent(id)}`)
+  const { status, payload } = await fetchJson(argv, `/api/orchestrator/tasks/${encodeURIComponent(id)}`)
   return {
     code: payload.ok && status === 200 ? 0 : exitCodeForStatus(status),
     output: JSON.stringify(payload, null, argv.includes("--json") ? undefined : 2),
@@ -184,7 +150,7 @@ export async function taskTransition(argv: string[]): Promise<TaskCliResult> {
   } catch (error) {
     return fail(2, `Cannot read transition JSON: ${(error as Error).message}`)
   }
-  const { status, payload } = await fetchJson(`/api/orchestrator/tasks/${encodeURIComponent(id)}/transition`, {
+  const { status, payload } = await fetchJson(argv, `/api/orchestrator/tasks/${encodeURIComponent(id)}/transition`, {
     method: "POST",
     body,
   })
@@ -207,7 +173,7 @@ export async function taskReassign(argv: string[]): Promise<TaskCliResult> {
       "Usage: opencomms task reassign <task_id> --agent <id> --reason <context> --revision <n> [--channel <existing>] [--handoff-confirmed] [--allow-ownership-conflict] [--request-id <id>] [--json]",
     )
   const requestId = flagValue(argv, "--request-id") ?? randomUUID()
-  const { status, payload } = await fetchJson(`/api/orchestrator/tasks/${encodeURIComponent(id)}/reassign`, {
+  const { status, payload } = await fetchJson(argv, `/api/orchestrator/tasks/${encodeURIComponent(id)}/reassign`, {
     method: "POST",
     body: {
       actor_id: "operator",
@@ -244,7 +210,7 @@ export async function taskContext(argv: string[]): Promise<TaskCliResult> {
     }
   } else
     return fail(2, "Usage: opencomms task context <list|add|handoff> [--search <text>] [--record-file <json>] [--json]")
-  const { status, payload } = await fetchJson(path, init)
+  const { status, payload } = await fetchJson(argv, path, init)
   return {
     code: payload.ok && status === 200 ? 0 : exitCodeForStatus(status),
     output: JSON.stringify(payload, null, argv.includes("--json") ? undefined : 2),
@@ -252,34 +218,19 @@ export async function taskContext(argv: string[]): Promise<TaskCliResult> {
 }
 
 export async function membersRemove(argv: string[]): Promise<TaskCliResult> {
-  const positional = argv.filter((t) => !t.startsWith("--"))
+  const positional = argv.filter((t, i) => !t.startsWith("--") && argv[i - 1] !== "--project")
   const channel = positional[0]
   const sessionId = positional[1]
-  if (!channel || !sessionId) {
-    return fail(2, "Usage: opencomms members remove <channel> <session_id> [--json]")
+  if (!channel || !sessionId || !argv.includes("--confirm")) {
+    return fail(2, "Usage: opencomms members remove <channel> <session_id> --confirm [--json]")
   }
   const asJson = argv.includes("--json")
-  const { status, payload } = await fetchJson(`/api/sessions/${encodeURIComponent(channel)}/members/remove`, {
+  const { status, payload } = await fetchJson(argv, `/api/sessions/${encodeURIComponent(channel)}/members/remove`, {
     method: "POST",
-    body: { target_session_id: sessionId },
+    body: { target_session_id: sessionId, confirm: true },
   })
   if (asJson)
     return { code: status === 200 && payload.ok ? 0 : exitCodeForStatus(status), output: JSON.stringify(payload) }
   if (!payload.ok) return fail(exitCodeForStatus(status), payload.message ?? `member remove failed (HTTP ${status})`)
   return ok(String(payload.message ?? `Member ${sessionId} removed from ${channel}.`))
-}
-
-/** Channel creation has no loopback route; report the API-only limitation explicitly. */
-export async function sessionCreate(argv: string[]): Promise<TaskCliResult> {
-  const name = flagValue(argv, "--channel") ?? flagValue(argv, "--name")
-  const as = flagValue(argv, "--as")
-  const rolePrompt = flagValue(argv, "--role-prompt") ?? flagValue(argv, "--prompt")
-  if (!name || !as || !rolePrompt) {
-    return fail(2, 'Usage: opencomms session create --channel <name> --as <role> --prompt "..." [--json]')
-  }
-  return fail(
-    5,
-    "session create has no loopback HTTP route (the engine's create flow is API-only in M4). " +
-      "Use the GUI (Sessions → New session) or the API directly; the CLI verb lands when the server route exists.",
-  )
 }

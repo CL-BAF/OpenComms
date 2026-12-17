@@ -43,7 +43,7 @@ var consoleLink=(function(){
   async function authorize(value) {
     try {
       if (/^[A-Za-z0-9_-]{43}$/.test(value)){
-        const reply=await fetch("/api/workspace",{headers:{Authorization:"Bearer "+value},cache:"no-store"});
+        const reply=await fetch("/api/workspace",{headers:{Authorization:"Bearer "+value},cache:"no-store",redirect:"error"});
         if(reply.ok){save(value);return true;}
       }
     } catch { /* Give the same safe recovery instruction. */ }

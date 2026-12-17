@@ -1,0 +1,391 @@
+/** Pure keyboard and rendering fixtures. No vendor processes, credentials or real operator decisions. */
+import { test, type TestContext } from "node:test"
+import assert from "node:assert/strict"
+import { mkdtempSync, rmSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
+import { ACTION_ROUTES } from "../../../src/gui/contracts.js"
+import { TuiController } from "../../../src/tui/controller.js"
+import { render } from "../../../src/tui/screen.js"
+import { clean, fit, width, wrap } from "../../../src/tui/text.js"
+import type { Snapshot } from "../../../src/tui/data.js"
+import type { Fields } from "../../../src/tui/backend.js"
+import type { BridgeCommand } from "../../../src/orchestrator/bridge.js"
+
+const managed = {
+  id: "agt_worker",
+  name: "Builder",
+  role: "Engineer",
+  host: "codex",
+  runtime: "codex",
+  status: "idle",
+  host_session_id: "native",
+  member_id: "member",
+  channel_ids: ["dev"],
+  capabilities: { push: "supported", resume: "supported", structured_events: "supported" },
+  permission_capability: { state: "supported" },
+  health: {
+    runtime_reachable: true,
+    authentication_verified: false,
+    model_communication_verified: false,
+    usage: { total_tokens: 52, input_tokens: 50, output_tokens: 2 },
+  },
+}
+const channel = { name: "dev", id: "chn_dev", agents: [{ host: "codex", session_id: "member", role: "Engineer" }] }
+const review = {
+  task_id: "task_1",
+  revision: 5,
+  title: "Release notes",
+  execution_state: "review",
+  dispatch_state: "sent",
+  channel: "dev",
+  owner: "agt_old",
+  agent_id: "agt_old",
+  dependencies: ["task_2"],
+  ownership: ["notes.md"],
+  evidence: [{ kind: "check", summary: "Examples work", criterion: "Examples", reference: "fixture#1", passed: true }],
+}
+function keyboard(t: TestContext, overrides: Partial<Snapshot> = {}) {
+  const supported = Object.fromEntries(ACTION_ROUTES.map(({ command }) => [command, { state: "supported" }]))
+  const data: Snapshot = {
+    issues: [],
+    capabilities: {
+      version: "test",
+      actions: supported,
+      coordination_stopped: false,
+      managed_runtimes: ["codex", "acp", "disallowed"],
+    },
+    agents_list: { agents: [managed] },
+    sessions_list: { live: [channel] },
+    session_detail: channel,
+    tasks_list: { tasks: [review] },
+    task_get: { task: review },
+    permissions_list: { pending: [{ permission_id: "test-id", request: { tool: "check" } }] },
+    scheduler_status: { enabled: false, paused: false, concurrency: 2 },
+    ...overrides,
+  }
+  if (overrides.capabilities?.actions)
+    data.capabilities!.actions = { ...supported, ...(overrides.capabilities.actions as Fields) }
+  const project = mkdtempSync(join(tmpdir(), "oc-tui-keys-"))
+  t.after(() => rmSync(project, { recursive: true, force: true }))
+  const calls: Array<{ cmd: BridgeCommand; args: Fields }> = []
+  const model = new TuiController({
+    project,
+    call: async (cmd, args = {}) => {
+      calls.push({ cmd, args })
+      return { ok: true, message: "ok", data: data[cmd] ?? {} }
+    },
+    async close() {},
+  })
+  const press = async (...keys: string[]) => {
+    for (const key of keys) {
+      if (key.startsWith("@")) await model.key({ character: key.slice(1) })
+      else if (key.startsWith("^")) await model.key({ name: key.slice(1), ctrl: true })
+      else await model.key({ name: key, character: key.length === 1 ? key : undefined })
+    }
+  }
+  const requests = (cmd: BridgeCommand) => calls.filter((c) => c.cmd === cmd).map((c) => c.args)
+  const show = (w = 134, h = 36) => render(model, w, h, false).join("\n")
+  const action = (name: string) => press("a", "@" + name, "return")
+  return { model, press, requests, show, action }
+}
+
+test("TUI displays actual managed capabilities and usage and gates lifecycle and permission commands", async (t) => {
+  const { model, press, requests, show, action } = keyboard(t)
+  await press("2")
+  assert.equal(model.rows.length, 1, "do not count the managed member twice")
+  assert.match(show(), /52 total \/ 50 input \/ 2 output/)
+  assert.match(show(), /structured_events/)
+  assert.equal(
+    model.palette.some((a) => a.title.includes("disallowed")),
+    false,
+  )
+  assert.equal(
+    model.palette.find((a) => a.title === "Start managed acp")?.fields?.some((f) => f.name === "model"),
+    false,
+  )
+  await action("start managed codex")
+  await press("@test", "tab", "@Builder", "tab", "@Build tests", "^s")
+  assert.match(show(), /Provider charges/)
+  await press("@yes", "return")
+  assert.equal(requests("agent_create").length, 0)
+  await model.key({ character: "authorize", paste: true })
+  await press("return")
+  assert.equal(requests("agent_create").length, 0)
+  await press("@authorize", "return")
+  assert.deepEqual(requests("agent_create"), [
+    { host: "codex", name: "test", role: "Builder", role_prompt: "Build tests" },
+  ])
+  assert.equal(
+    model.palette.some((a) => a.command === "permission_respond"),
+    false,
+  )
+  await action("inspect host permission")
+  assert.match(show(), /test-id/)
+  await press("escape")
+  await action("answer host permission")
+  await press("^s", "@authorize", "return")
+  assert.deepEqual(requests("permission_respond"), [
+    { agent_id: managed.id, permission_id: "test-id", response: "deny" },
+  ])
+  await action("resume existing")
+  await press("@authorize", "return")
+  assert.deepEqual(requests("agent_restart"), [{ agent_id: managed.id, allow_replacement: false }])
+})
+
+test("TUI actions respect unavailable capability states and integration stages", async (t) => {
+  const { model, press, requests, show } = keyboard(t, {
+    capabilities: {
+      actions: { agent_create: { state: "not_configured" }, agent_stop: { state: "temporarily_unavailable" } },
+      managed_runtimes: ["opencode"],
+    },
+    integrations_overview: {
+      hosts: [
+        {
+          id: "test",
+          name: "Fixture",
+          status: "broken",
+          onboarding: { application: "detected", connection: "unknown", round_trip: "unverified" },
+          actions: { verify: false, repair: true },
+          issues: ["Fix settings"],
+        },
+      ],
+    },
+  })
+  await press("2")
+  assert.ok(!model.palette.some((a) => a.command === "agent_create" || a.command === "agent_stop"))
+  await press("7")
+  assert.match(show(), /Runtime · unknown/)
+  assert.match(show(), /Model round trip · unverified/)
+  assert.deepEqual(
+    model.palette.filter((a) => a.command === "integration_action").map((a) => a.title),
+    ["Repair Fixture"],
+  )
+  await press("a", "@repair", "return", "escape")
+  assert.equal(requests("integration_action").length, 0)
+})
+
+test("TUI review forms carry the selected revision, keep changes separate from operator acceptance, and preserve handoff choices", async (t) => {
+  const { model, press, requests, show, action } = keyboard(t)
+  await press("4")
+  assert.match(show(), /PASS · check · Examples/)
+  assert.match(show(), /notes.md/)
+  await action("request changes")
+  await press("@Review engineer", "tab", "@Please fix examples", "return", "@yes", "return")
+  assert.deepEqual(requests("task_transition"), [
+    {
+      task_id: review.task_id,
+      expected_revision: 5,
+      state: "running",
+      actor_id: "operator",
+      review: { outcome: "changes_requested", reviewer: "Review engineer", summary: "Please fix examples" },
+    },
+  ])
+  await action("accept verified")
+  await press("@Review engineer", "tab", "@Verified report", "return", "@yes", "return")
+  assert.equal(requests("task_transition").length, 1)
+  assert.equal(model.modal?.kind, "confirm")
+  await press("@accept", "return")
+  assert.deepEqual(requests("task_transition")[1], {
+    task_id: review.task_id,
+    expected_revision: 5,
+    state: "verified_complete",
+    actor_id: "operator",
+    review: { outcome: "accepted", reviewer: "Review engineer", summary: "Verified report" },
+  })
+  await action("reassign task")
+  await press("tab", "tab", "@Original agent offline", "^s", "@yes", "return")
+  assert.deepEqual(requests("task_reassign"), [
+    {
+      agent_id: managed.id,
+      channel: "dev",
+      task_id: review.task_id,
+      expected_revision: 5,
+      reason: "Original agent offline",
+      handoff_confirmed: false,
+    },
+  ])
+})
+
+test("TUI plans preserve dependencies, explicit scheduler consent and workflow stage order", async (t) => {
+  const { model, press, requests, action } = keyboard(t)
+  await press("4", "n", "tab", "@Verify", "tab", "^u", "@101", "^s")
+  assert.match(model.notice, /0–100/)
+  await press(
+    "^u",
+    "@89",
+    "tab",
+    "@Passing checks, Review",
+    "tab",
+    "@pre1, pre2",
+    "tab",
+    "@src/file",
+    "^s",
+    "@yes",
+    "return",
+  )
+  assert.deepEqual(requests("task_plan"), [
+    {
+      channel: "dev",
+      description: "Verify",
+      priority: 89,
+      acceptance_criteria: ["Passing checks", "Review"],
+      dependencies: ["pre1", "pre2"],
+      ownership: ["src/file"],
+    },
+  ])
+  await press("5")
+  assert.equal(
+    model.palette.some((a) => a.command === "task_schedule"),
+    false,
+  )
+  await press("e", "right", "^s", "escape")
+  assert.equal(requests("scheduler_configure").length, 0)
+  await press("n", "tab", "@Audit", "tab", "right", "right", "tab", "@Gather, Check, Record", "^s", "@yes", "return")
+  assert.deepEqual(requests("workflow_create"), [
+    { channel: "dev", description: "Audit", template: "audit", stages: ["Gather", "Check", "Record"] },
+  ])
+  await action("configure scheduler")
+  await press("right", "^s", "@yes", "return")
+  assert.deepEqual(requests("scheduler_configure"), [{ enabled: true, paused: false, concurrency: 2, fallback: false }])
+  assert.equal(requests("task_schedule").length, 0)
+})
+
+test("TUI shows origin and transport uncertainty and requires explicit risk acceptance to retry", async (t) => {
+  const { model, press, requests, show, action } = keyboard(t, {
+    messages_list: {
+      messages: [
+        { message_id: "msg1", operator_origin: true, delivery_status: "delivered", content: "Hello" },
+        {
+          message_id: "msg2",
+          sender_role: "Operator",
+          delivery_status: "uncertain",
+          content: "Please wait",
+          correlation_id: "correlation_1",
+        },
+      ],
+    },
+  })
+  await press("3", "h")
+  assert.match(show(), /UNTRUSTED PEER MESSAGE/)
+  assert.match(show(), /correlation_1/)
+  await action("retry uncertain")
+  assert.match(show(), /duplicate work/)
+  await press("@yes", "return")
+  assert.equal(requests("delivery_resolve").length, 0)
+  await press("@retry", "return")
+  assert.deepEqual(requests("delivery_resolve"), [{ message_id: "msg2", decision: "retry", confirm: true }])
+  await press("down")
+  assert.match(show(), /Origin · local operator/)
+  assert.equal(
+    model.palette.some((a) => a.command === "delivery_resolve"),
+    false,
+  )
+})
+
+test("TUI redacts known credential formats and hostile sequences in rows, log details and forms", async (t) => {
+  const bad = [
+    "\x1b[31mRed\x1b[0m\x1b]52;c;QUJD\x07\u009b\u202e",
+    "Bearer bearer-data",
+    'owner_confirm_token="not public"',
+    '{"api_key":"do not print"}',
+    'password="incomplete secret',
+    "https://user:pass@local.example:80/api?access_token=fixture-token",
+    "sk-test_01234567",
+    "github_pat_fixture",
+    "ghp_fixture000",
+    "eyJx.y.z",
+    "cookie: private",
+    "-----BEGIN PRIVATE KEY-----fixture-key",
+  ]
+  const forbidden =
+    /[\x00-\x1f\x7f-\x9f\u202e]|QUJD|bearer-data|not public|do not print|incomplete secret|user:pass|fixture|test_01234567|eyJx|private/i
+  for (const message of bad) assert.doesNotMatch(clean(message), forbidden)
+  const events = bad.map((message, i) => ({ at: i + 1, seq: i, message, level: "info", kind: "runtime" }))
+  const { model, press, show, requests } = keyboard(t, {
+    events_list: { events },
+    messages_list: { messages: events.map((e) => ({ message_id: String(e.seq), content: e.message })) },
+  })
+  for (const view of [["8"], ["3", "h"]]) {
+    await press(...view)
+    for (let n = 0; n < bad.length; n++) {
+      assert.doesNotMatch(show().replaceAll("\n", ""), forbidden)
+      await press("down")
+    }
+  }
+  await press("b", "@token=fixture", "return")
+  assert.match(model.notice, /credentials/)
+  assert.equal(requests("message_send").length, 0)
+})
+
+test("TUI filters live events by severity, component and agent, scrolls details and supports narrow search", async (t) => {
+  const { model, press, show } = keyboard(t, {
+    diagnostic_export: {
+      events: [
+        {
+          at: 123,
+          level: "warn",
+          component: "transport",
+          agent_id: "agent1",
+          message: "Link down",
+          correlation_id: "cor123",
+        },
+        { at: 124, level: "info", component: "transport", agent_id: "agent1", message: "Waiting" },
+        { at: 125, level: "warn", component: "runtime", agent_id: "agent2", message: "Retry" },
+      ],
+    },
+  })
+  await press("8", "f", "right", "right", "right", "tab", "@transport", "tab", "@agent1", "return")
+  assert.equal(model.rows.length, 1)
+  assert.equal(model.row?.title, "Link down")
+  await press("escape", "/", "@cor123", "return", "return", "end")
+  assert.match(show(41, 10), /cor123/)
+  assert.ok(model.scroll > 0)
+  await press("left", "escape", "end")
+  assert.equal(model.index, 2)
+  await press("home")
+  assert.equal(model.index, 0)
+})
+
+test("TUI edits Unicode text by grapheme and keeps the cursor visible at small widths", async (t) => {
+  const { model, press, requests, show } = keyboard(t)
+  await press("3", "m", "tab", "@Hi 👩‍💻there", "home", "right", "right", "right", "delete", "@team, ")
+  assert.match(show(52, 14), /team, ▏there/)
+  await press("end", "@!🍇", "backspace", "^s", "@yes", "return")
+  assert.equal(model.error, false, model.notice)
+  assert.deepEqual(requests("message_send"), [
+    { channel: "dev", channel_id: "chn_dev", to: "member", content: "Hi team, there!" },
+  ])
+})
+
+test("TUI refuses unsupported commands and skips uncertain and running handoffs", async (t) => {
+  const { model, press } = keyboard(t, {
+    tasks_list: {
+      tasks: [
+        { ...review, task_id: "task_a", delivery_state: "uncertain" },
+        { ...review, task_id: "task_b", execution_state: "running" },
+        { ...review, task_id: "task_c", dispatch_state: "dispatching" },
+      ],
+    },
+  })
+  await press("4")
+  for (let i = 0; i < 3; i++) {
+    assert.ok(!model.palette.some((a) => a.command === "task_reassign"))
+    await press("down")
+  }
+  assert.ok(!model.palette.some((a) => a.command === "task_transition"))
+  model.data.capabilities = { actions: {} }
+  assert.ok(!model.palette.some((a) => a.command))
+})
+
+test("TUI fits Unicode grapheme clusters, wraps long data, and bounds output", () => {
+  const text = "e\u0301👩‍💻世界"
+  assert.equal(width(text), 7)
+  assert.equal(fit(text, 4), "e\u0301👩‍💻…")
+  assert.equal(wrap([text], 3).join(""), text)
+  assert.ok(wrap([" a界"], 2).every((line) => width(line) <= 2))
+  assert.deepEqual(wrap(["word wrap"], 7), ["word ", "wrap"])
+  const bounded = wrap(["A".repeat(20000)], 38, 8)
+  assert.equal(bounded.length, 9)
+  assert.match(bounded.at(-1)!, /limit/)
+})

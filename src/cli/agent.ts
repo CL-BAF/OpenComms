@@ -3,8 +3,7 @@
  * 1 connection/failure, 2 validation, 3 conflict, 4 denied, 5 missing, 6 internal.
  */
 
-const DEFAULT_PORT = 4919
-const BASE = `http://127.0.0.1:${process.env["OPENCOMMS_ORCH_API_PORT"] ?? DEFAULT_PORT}`
+import { consoleRequest } from "./console-client.js"
 
 export interface AgentCliResult {
   code: number
@@ -56,41 +55,6 @@ export function setAgentCommandDeps(deps: AgentCommandDeps | null): void {
   injectedDeps = deps
 }
 
-function effectiveDeps(): Required<Pick<AgentCommandDeps, "fetch" | "base">> {
-  return { fetch: injectedDeps?.fetch ?? globalThis.fetch.bind(globalThis), base: injectedDeps?.base ?? BASE }
-}
-
-async function callApi(
-  path: string,
-  init?: { method?: string; body?: unknown },
-): Promise<{ status: number; payload: ApiResponse }> {
-  const deps = effectiveDeps()
-  let response: globalThis.Response
-  try {
-    response = await deps.fetch(`${deps.base}${path}`, {
-      method: init?.method ?? "GET",
-      headers: { "content-type": "application/json" },
-      body: init?.body === undefined ? undefined : JSON.stringify(init.body),
-      signal: AbortSignal.timeout(30_000),
-    })
-  } catch (error) {
-    return {
-      status: 0,
-      payload: {
-        ok: false,
-        message: `cannot reach the OpenComms console at ${deps.base} (${(error as Error).message}). Is \`opencomms gui --server\` running?`,
-      },
-    }
-  }
-  let payload: ApiResponse
-  try {
-    payload = (await response.json()) as ApiResponse
-  } catch {
-    payload = { ok: false, message: `console returned non-JSON (HTTP ${response.status})` }
-  }
-  return { status: response.status, payload }
-}
-
 function jsonEnvelope(payload: ApiResponse): string {
   return JSON.stringify(payload)
 }
@@ -136,12 +100,13 @@ function preValidate(sub: string, tokens: string[]): { ok: true; positional?: st
     case "create": {
       const missing: string[] = []
       if (!flagValue(tokens, "--name")) missing.push("--name <n>")
-      if (!flagValue(tokens, "--host")) missing.push("--host <opencode>")
+      if (!flagValue(tokens, "--host")) missing.push("--host <opencode|acp|codex>")
       if (!flagValue(tokens, "--role")) missing.push("--role <r>")
+      if (!flagValue(tokens, "--prompt")) missing.push("--prompt <instructions>")
       if (missing.length > 0) {
         return {
           ok: false,
-          usage: `agent create requires: ${missing.join(", ")}\nUsage: opencomms agent create --name <n> --host <h> --role <r> [--prompt "..."] [--model provider/model] [--node <id>] [--json]`,
+          usage: `agent create requires: ${missing.join(", ")}\nUsage: opencomms agent create --name <n> --host <h> --role <r> --prompt "..." [--model provider/model] [--node <id>] [--json]`,
         }
       }
       return { ok: true }
@@ -165,10 +130,11 @@ function preValidate(sub: string, tokens: string[]): { ok: true; positional?: st
   }
 }
 
-/** The GUI server owns project selection; --project is accepted for CLI symmetry. */
+/** Project selection remains with the console. An explicit CLI project must match. */
 export async function runAgentCommand(tokens: string[], projectDirFlag?: string): Promise<AgentCliResult> {
   const sub = (tokens[0] ?? "").toLowerCase()
-  void projectDirFlag // the loopback API resolves the project server-side
+  const callApi = (path: string, init?: { method?: string; body?: unknown }) =>
+    consoleRequest(path, init, projectDirFlag ?? flagValue(tokens, "--project"), injectedDeps)
   const pre = preValidate(sub, tokens)
   if (!pre.ok) return fail(2, pre.usage)
 
@@ -191,6 +157,9 @@ export async function runAgentCommand(tokens: string[], projectDirFlag?: string)
         role: flagValue(tokens, "--role"),
         role_prompt: flagValue(tokens, "--prompt") ?? "",
       }
+      if (tokens.includes("--isolated-worktree")) body.isolated_worktree = true
+      const operation = flagValue(tokens, "--request-id")
+      if (operation) body.operation_id = operation
       const model = flagValue(tokens, "--model")
       if (model) body["model"] = model
       const nodeId = flagValue(tokens, "--node")

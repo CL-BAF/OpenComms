@@ -1,0 +1,532 @@
+import { actions, formValues, type Action } from "./actions.js"
+import {
+  defaults,
+  existingProject,
+  preferences,
+  revision,
+  validatePreferences,
+  type Coordinator,
+  type Fields,
+  type Preferences,
+} from "./backend.js"
+import {
+  entries,
+  object,
+  selectedDetail,
+  snapshot,
+  strings,
+  text,
+  views,
+  type Selection,
+  type Snapshot,
+  type View,
+} from "./data.js"
+import { buildRows, healthLines, type Row } from "./rows.js"
+import { clean } from "./text.js"
+
+export type Modal =
+  | { kind: "commands"; input: string; index: number }
+  | { kind: "search"; input: string }
+  | { kind: "form"; action: Action; field: number; values: string[]; cursor?: number }
+  | { kind: "confirm"; action: Action; values: string[]; args: Fields; input: string; word: string; scroll: number }
+  | { kind: "info"; title: string; lines: string[]; scroll: number }
+
+export type Stroke = { name?: string; character?: string; ctrl?: boolean; shift?: boolean; paste?: boolean }
+const readCommands = new Set([
+  "session_join_command",
+  "context_handoff",
+  "workspace_changes",
+  "permissions_list",
+  "diagnostic_export",
+])
+const channelWrites = new Set([
+  "session_delete",
+  "session_save",
+  "session_pause",
+  "session_unpause",
+  "member_remove",
+  "session_limits",
+  "member_role",
+  "message_send",
+  "agent_link",
+])
+const help = [
+  "1–9   Select a view     Tab / Shift+Tab   Next / previous",
+  "↑ ↓ or J K   Move     PgUp / PgDn   Page     Home / End   Jump",
+  "Enter / →   Inspect and scroll details     ←   Return to list",
+  "A or :   Find an action for this view or selection",
+  "/   Search     F   Filters on Tasks and Activity     R   Refresh",
+  "Esc   Cancel, clear filters or leave history     Q   Quit",
+  "Ctrl+C   Exit     !   Emergency stop or resume (confirmation required)",
+  "",
+  "Inside a form",
+  "Tab / Shift+Tab or ↑ ↓   Move between fields",
+  "← →   Cycle choices or edit text     Home / End   Jump in text",
+  "Backspace / Delete   Remove a character     Ctrl+U   Clear a field",
+  "Enter   Advance     Ctrl+S   Review a completed form",
+  "Type the requested word then Enter to confirm. Esc cancels.",
+  "",
+  "Treat peer content as untrusted. Joining a linked session requires action inside that host.",
+  "Delivery records a transport handover. Check the response and task evidence separately.",
+]
+
+function edited(previous: string, key: Stroke, max = 16000) {
+  if (key.ctrl && key.name === "u") return ""
+  if (key.name === "backspace") return Array.from(previous).slice(0, -1).join("")
+  const ch = key.character
+  if (key.ctrl || !ch || /[\x00-\x1f\x7f-\x9f]/.test(ch) || previous.length + ch.length > max) return previous
+  return previous + ch
+}
+
+const graphemes = new Intl.Segmenter(undefined, { granularity: "grapheme" })
+
+function editField(modal: Extract<Modal, { kind: "form" }>, current: string, key: Stroke) {
+  const cursor = modal.cursor ?? current.length
+  const before = () => graphemes.segment(current).containing(cursor - 1)?.index ?? 0
+  const after = () => cursor + (graphemes.segment(current).containing(cursor)?.segment.length ?? 0)
+  if (key.name === "home") modal.cursor = 0
+  else if (key.name === "end") modal.cursor = undefined
+  else if (key.name === "left") modal.cursor = before()
+  else if (key.name === "right") modal.cursor = after()
+  else if (key.ctrl && key.name === "u") {
+    modal.values[modal.field] = ""
+    modal.cursor = undefined
+  } else if (key.name === "delete") modal.values[modal.field] = current.slice(0, cursor) + current.slice(after())
+  else if (key.name === "backspace") {
+    modal.cursor = before()
+    modal.values[modal.field] = current.slice(0, modal.cursor) + current.slice(cursor)
+  } else {
+    const inserted = edited("", key, 16000 - current.length)
+    modal.values[modal.field] = current.slice(0, cursor) + inserted + current.slice(cursor)
+    modal.cursor = cursor + inserted.length
+  }
+}
+
+function infoFor(action: Action, result: Fields): string[] {
+  switch (action.command) {
+    case "session_join_command":
+      return [
+        text(result.where),
+        "",
+        "Run this inside your existing host after replacing the role and instructions.",
+        "",
+        text(result.command),
+        "",
+        "The command is displayed only. Verify a distinct reply through OpenComms after joining.",
+      ]
+    case "diagnostic_export":
+      return [
+        ...healthLines({ issues: [], diagnostic_export: result }),
+        "",
+        "Local redacted report · identifiers are pseudonyms",
+        ...entries(result.events).map((e) =>
+          [text(e.level), text(e.component), text(e.code), text(e.message)].join(" · "),
+        ),
+      ]
+    case "context_handoff":
+      return [
+        "Untrusted project context",
+        ...entries(result.context).map((r) => text(r.kind) + " · " + text(r.title) + " · " + text(r.summary)),
+        "",
+        "Active tasks",
+        ...entries(result.active_tasks).map(
+          (t) => text(t.execution_state) + " · " + text(t.title) + " · " + text(t.owner, "unassigned"),
+        ),
+      ]
+    case "permissions_list":
+      return [
+        text(result.detail, "Review each pending request in the host before answering."),
+        ...entries(result.pending).map(
+          (p) =>
+            text(p.permission_id) +
+            " · " +
+            text(object(p.request).tool, text(object(p.request).name, "details available in host")),
+        ),
+        ...(!entries(result.pending).length ? ["No pending requests reported."] : []),
+      ]
+    case "workspace_changes":
+      return [
+        ...(result.partial ? ["Partial Git snapshot. Verify worktree status before coordinating edits."] : []),
+        "Branch · " + text(result.branch),
+        "Revision · " + text(result.head),
+        "Changed files · " + entries(result.changed).length,
+        ...entries(result.changed).map(
+          (file) =>
+            (file.conflict ? "CONFLICT · " : "") +
+            text(file.status) +
+            " · " +
+            text(file.path) +
+            "  " +
+            strings(file.owners).join(", "),
+        ),
+        "",
+        "Worktrees",
+        ...entries(result.worktrees).map(
+          (tree) =>
+            text(tree.path) + " · " + text(tree.branch) + " · " + text(tree.head) + (tree.partial ? " · partial" : ""),
+        ),
+        "",
+        "Conflicts · " + entries(result.conflicts).length,
+        ...entries(result.conflicts).map(
+          (c) => text(c.path) + " · " + strings(c.reasons).join(", ") + " · " + strings(c.task_ids).join(", "),
+        ),
+        "",
+        "Patches",
+        ...entries(result.patches).map(
+          (p) => text(p.scope) + " · SHA-256 " + text(p.sha256) + (p.truncated ? " · truncated" : ""),
+        ),
+        "",
+        "Task commits",
+        ...entries(result.commits).map((c) => text(c.commit) + " · " + strings(c.task_ids).join(", ")),
+      ]
+    default:
+      return []
+  }
+}
+
+const step = (value: number, change: number, max: number) => Math.max(0, Math.min(value + change, Math.max(0, max - 1)))
+
+/** Serialized by the terminal driver. A modal freezes the selected item and its revision until resolved. */
+export class TuiController {
+  project: string
+  prefs: Preferences
+  selection: Selection = { view: "Overview", search: "" }
+  data: Snapshot = { issues: [] }
+  rows: Row[] = []
+  index = 0
+  detail: Fields = {}
+  filters: Fields = {}
+  focus: "list" | "details" = "list"
+  scroll = 0
+  modal?: Modal
+  notice = ""
+  error = false
+  private permissionIds?: string[]
+  private lastRevision?: string
+  private settings?: ReturnType<typeof preferences>
+  private preferenceError = ""
+  constructor(
+    private backend: Coordinator,
+    options: Partial<Preferences> = {},
+  ) {
+    this.project = backend.project
+    this.prefs = this.readSettings(options)
+  }
+
+  private readSettings(options: Partial<Preferences> = {}) {
+    this.settings = undefined
+    this.preferenceError = ""
+    try {
+      this.settings = preferences(this.project)
+    } catch (error) {
+      this.preferenceError = clean((error as Error).message)
+    }
+    return validatePreferences({ ...(this.settings?.settings ?? defaults), ...options })
+  }
+  get row() {
+    return this.rows[this.index]
+  }
+  get palette(): Action[] {
+    const query = this.modal?.kind === "commands" ? this.modal.input.toLowerCase() : ""
+    return actions({
+      selection: this.selection,
+      data: this.data,
+      row: this.row,
+      filters: this.filters,
+      prefs: this.prefs,
+      permissions: this.permissionIds,
+    }).filter((action) => action.title.toLowerCase().includes(query))
+  }
+  get heading() {
+    return this.selection.timeline
+      ? "#" + this.selection.timeline + (this.selection.archived ? " · archive" : " · history")
+      : this.selection.view
+  }
+  get details() {
+    return this.row?.details(this.detail) ?? []
+  }
+
+  private inform(message: string, error = false) {
+    this.notice = clean(message)
+    this.error = error
+  }
+  private info(title: string, lines: string[]) {
+    this.modal = { kind: "info", title, lines, scroll: 0 }
+  }
+
+  async refresh(force = true) {
+    if (this.modal) return false
+    const signature = revision(this.project, this.selection.view === "Integrations")
+    if (!force && signature === this.lastRevision) return false
+    this.lastRevision = signature
+    const follow =
+      this.focus === "list" && this.index === 0 && (this.selection.view === "Activity" || this.selection.timeline)
+    const previous = follow ? undefined : this.row?.id
+    this.data = await snapshot(this.backend.call, this.selection)
+    const query = this.selection.search.toLowerCase()
+    this.rows = buildRows(this.selection, this.data, this.prefs, this.project).filter((row) => {
+      for (const [key, value] of Object.entries(this.filters)) {
+        if (!value || value === "all") continue
+        if (!text(row.value[key], "").toLowerCase().includes(String(value).toLowerCase())) return false
+      }
+      if (!query) return true
+      return [row.title, row.subtitle, row.badge, row.id, ...row.details({})].some((v) =>
+        clean(v).toLowerCase().includes(query),
+      )
+    })
+    const found = this.rows.findIndex((row) => row.id === previous)
+    this.index = found < 0 ? 0 : found
+    if (found < 0) this.scroll = 0
+    if (!this.rows.length) this.focus = "list"
+    this.inform(this.preferenceError || this.data.issues[0] || "", !!(this.preferenceError || this.data.issues.length))
+    await this.fetchDetail()
+    return true
+  }
+
+  private async fetchDetail() {
+    this.detail = {}
+    this.permissionIds = undefined
+    if (!this.row || this.selection.timeline) return
+    const request = selectedDetail(this.selection.view, this.row.value, this.data)
+    if (!request) return
+    const response = await this.backend.call(request.cmd, request.args)
+    if (response.ok) this.detail = object(response.data)
+    else this.inform(response.message, true)
+  }
+
+  private async go(view: View, timeline?: string) {
+    this.selection = {
+      view,
+      search: "",
+      timeline,
+      ...(timeline
+        ? {
+            channelId: text(this.row?.value.id, text(this.row?.value.channel_id, text(this.detail.id, ""))),
+            archived: this.row?.value.archived === true,
+          }
+        : {}),
+    }
+    this.modal = undefined
+    this.filters = {}
+    this.focus = "list"
+    this.scroll = this.index = 0
+    this.rows = []
+    this.detail = {}
+    await this.refresh()
+  }
+
+  private async show(action: Action) {
+    this.modal = undefined
+    this.inform("")
+    if (action.target) return this.go(action.target)
+    if (action.local === "help") return this.info("Keyboard help", help)
+    if (action.local === "refresh") {
+      await this.refresh()
+      return
+    }
+    if (action.local === "history") return this.go("Channels", text(this.row?.value.name))
+    if (action.fields?.length) {
+      this.modal = { kind: "form", action, field: 0, values: action.fields.map((field) => field.initial ?? "") }
+      return
+    }
+    await this.prepare(action, [])
+  }
+
+  private async prepare(action: Action, values: string[]) {
+    const args = formValues(action, values)
+    if (action.local === "filter") {
+      this.filters = args
+      this.modal = undefined
+      await this.refresh()
+      return
+    }
+    if (action.command === "workspace_select") args.path = existingProject(String(args.path))
+    if (action.command && channelWrites.has(action.command)) {
+      const name = args.channel ?? args.name
+      const live = entries(this.data.sessions_list?.live).find((c) => c.name === name)
+      const id =
+        this.selection.channelId ||
+        live?.id ||
+        live?.channel_id ||
+        (this.detail.name === name ? this.detail.id : undefined)
+      if (!live || !id) throw new Error("Channel identity unavailable. Refresh before continuing.")
+      args.channel_id = id
+    }
+    if (action.command && readCommands.has(action.command)) {
+      this.modal = undefined
+      const result = await this.backend.call(action.command, args)
+      if (!result.ok) return this.inform(result.message, true)
+      const data = object(result.data)
+      if (action.command === "permissions_list")
+        this.permissionIds = entries(data.pending)
+          .map((p) => text(p.permission_id, ""))
+          .filter(Boolean)
+      return this.info(action.title, infoFor(action, data))
+    }
+    this.modal = { kind: "confirm", action, values, args, input: "", word: action.confirm ?? "yes", scroll: 0 }
+    this.inform("")
+  }
+
+  private async execute(modal: Extract<Modal, { kind: "confirm" }>) {
+    const { action, args } = modal
+    this.modal = undefined
+    if (action.local === "preferences") {
+      if (!this.settings) throw new Error(this.preferenceError || "Check the project display settings.")
+      this.settings.save(validatePreferences(args))
+      this.prefs = this.readSettings()
+      await this.refresh()
+      this.inform("Display preferences saved.")
+      return
+    }
+    if (!action.command) throw new Error("Action unavailable.")
+    if (args.channel_id && channelWrites.has(action.command)) {
+      const latest = await this.backend.call("session_detail", { name: args.channel ?? args.name })
+      if (!latest.ok || object(latest.data).id !== args.channel_id)
+        throw new Error("Channel changed. Refresh before continuing.")
+    }
+    const response = await this.backend.call(action.command, args)
+    if (response.ok && action.command === "workspace_select") {
+      this.project = String(args.path)
+      this.prefs = this.readSettings()
+      await this.go("Overview")
+    } else await this.refresh()
+    if (!response.ok || response.message.length > 120)
+      this.info(response.ok ? action.title : "Operation failed", [response.message])
+    this.inform(response.message, !response.ok)
+  }
+
+  private async modalKey(key: Stroke, page: number) {
+    const modal = this.modal!
+    const name = key.name
+    if (name === "escape") {
+      this.modal = undefined
+      this.inform("")
+      return
+    }
+    if (modal.kind === "info" || modal.kind === "confirm") {
+      if (["up", "down", "pageup", "pagedown", "home", "end"].includes(name ?? "")) {
+        const delta =
+          name === "up"
+            ? -1
+            : name === "down"
+              ? 1
+              : name === "pageup"
+                ? -page
+                : name === "pagedown"
+                  ? page
+                  : name === "home"
+                    ? -2000
+                    : 2000
+        modal.scroll = step(modal.scroll, delta, 2001)
+        return
+      }
+    }
+    if (modal.kind === "info") {
+      if (name === "return" || name === "q") this.modal = undefined
+    } else if (modal.kind === "commands") {
+      if (name === "return") {
+        const action = this.palette[modal.index]
+        if (action) await this.show(action)
+      } else if (name === "up" || name === "down" || name === "pageup" || name === "pagedown")
+        modal.index = step(
+          modal.index,
+          name === "up" ? -1 : name === "down" ? 1 : name === "pageup" ? -page : page,
+          this.palette.length,
+        )
+      else {
+        modal.input = edited(modal.input, key, 80)
+        modal.index = 0
+      }
+    } else if (modal.kind === "search") {
+      if (name === "return") {
+        this.selection.search = modal.input.trim()
+        this.modal = undefined
+        await this.refresh()
+      } else modal.input = edited(modal.input, key, 200)
+    } else if (modal.kind === "confirm") {
+      if (key.paste) return
+      if (name === "return") {
+        if (modal.input === modal.word) await this.execute(modal)
+        else {
+          modal.input = ""
+          this.inform("Type " + modal.word + " then Enter, or Esc to cancel.", true)
+        }
+      } else modal.input = edited(modal.input, key, 20)
+    } else {
+      const fields = modal.action.fields!
+      const field = fields[modal.field]!
+      const current = modal.values[modal.field]!
+      if ((key.ctrl && name === "s") || (name === "return" && modal.field === fields.length - 1)) {
+        await this.prepare(modal.action, modal.values)
+      } else if (name === "up" || name === "down" || name === "tab" || name === "return") {
+        modal.cursor = undefined
+        modal.field = step(modal.field, name === "up" || (name === "tab" && key.shift) ? -1 : 1, fields.length)
+        this.inform("")
+      } else if (field.options && (name === "left" || name === "right")) {
+        const list = field.options
+        modal.values[modal.field] =
+          list[(list.indexOf(current) + (name === "left" ? -1 : 1) + list.length) % list.length]!
+      } else if (!field.options) editField(modal, current, key)
+    }
+  }
+
+  async key(key: Stroke, page = 10): Promise<boolean> {
+    const name = key.name
+    if (key.ctrl && name === "c") return true
+    try {
+      if (this.modal) {
+        await this.modalKey(key, page)
+        return false
+      }
+      if (key.paste) return false
+      if (name === "q") return true
+      const char = (key.character ?? "").toLowerCase()
+      if (/^[1-9]$/.test(char)) await this.go(views[Number(char) - 1]!)
+      else if (name === "tab")
+        await this.go(views[(views.indexOf(this.selection.view) + (key.shift ? -1 : 1) + views.length) % views.length]!)
+      else if (name === "escape") {
+        if (this.focus === "details") this.focus = "list"
+        else if (this.selection.search || Object.keys(this.filters).length) {
+          this.selection.search = ""
+          this.filters = {}
+          await this.refresh()
+        } else if (this.selection.timeline) await this.go("Channels")
+      } else if (name === "left") this.focus = "list"
+      else if (name === "return" || name === "right") {
+        if (this.row && (name === "right" || this.focus === "list")) this.focus = "details"
+        else this.focus = "list"
+      } else if (name === "a" || char === ":" || (key.ctrl && name === "p"))
+        this.modal = { kind: "commands", index: 0, input: "" }
+      else if (char === "/") this.modal = { kind: "search", input: this.selection.search }
+      else if (["up", "down", "j", "k", "pageup", "pagedown", "home", "end"].includes(name ?? "")) {
+        const delta =
+          name === "up" || name === "k"
+            ? -1
+            : name === "down" || name === "j"
+              ? 1
+              : name === "pageup"
+                ? -page
+                : name === "pagedown"
+                  ? page
+                  : name === "home"
+                    ? -10000
+                    : 10000
+        if (this.focus === "details") this.scroll = step(this.scroll, delta, 2001)
+        else {
+          const next = step(this.index, delta, this.rows.length)
+          if (next !== this.index) {
+            this.index = next
+            this.scroll = 0
+            await this.fetchDetail()
+          }
+        }
+      } else {
+        const action = this.palette.find((a) => a.key === char && a.key)
+        if (action) await this.show(action)
+      }
+    } catch (error) {
+      this.inform(error instanceof Error ? error.message : "Request failed. Check the outcome before retrying.", true)
+    }
+    return false
+  }
+}

@@ -55,7 +55,8 @@ async function seedWorker(store, orchestrator, channel, prefix) {
         project_id: "gui-local-project",
         worktree: project,
         host: "opencode",
-        surface: "cli",
+        surface: index === 1 ? "api" : "cli",
+        host_session_id: "host_" + session_id,
         delivery_mode: "pull",
         stale_policy: { mode: "none", window_ms: null },
       })
@@ -76,7 +77,8 @@ async function seedWorker(store, orchestrator, channel, prefix) {
       node_id: state.local_node_id,
       worktree: project,
       status: "idle",
-      host_session_id: sessions[1],
+      member_id: sessions[1],
+      host_session_id: "host_" + sessions[1],
       spawn_cmd_redacted: "persisted test fixture; no host launched",
       designated: null,
       channel_ids: [channel],
@@ -131,7 +133,7 @@ try {
       })
     }
     const prefix = native ? "native-contract" : "browser"
-    await page.goto(base)
+    await page.goto(native ? base : base + "/#ticket=" + server.issueTicket())
     await page.locator("#teamStrip").waitFor()
     // Simulate an unsupported HTTP picker capability; the native picker is independently available.
     const browseCapability = await page.evaluate(() => capabilityData.folder_browse)
@@ -384,7 +386,13 @@ try {
     await page.locator("#view").getByText("Execution: verified_complete", { exact: false }).waitFor()
     const completed = orchestrator.load().tasks.find((task) => task.task_id === assigned.task_id)
     assert.equal(completed.execution_state, "verified_complete")
-    assert.equal(completed.delivery_state, "queued", "Task evidence does not fabricate host acceptance")
+    assert.equal(completed.delivery_state, "failed", "A terminal task revokes an undelivered assignment")
+    assert.equal(completed.acknowledged_at, null, "Task evidence does not fabricate host acceptance")
+    assert.notEqual(
+      store.load().messages[completed.message_id]?.delivery_status,
+      "queued",
+      "Closed task cannot dispatch later",
+    )
     assert.equal(completed.evidence[0].criterion, criterion)
     assert.equal(completed.evidence[0].passed, true)
     assert.equal(completed.review.outcome, "accepted")
@@ -408,8 +416,22 @@ try {
     await page.locator('[data-nav="activity"]').click()
     await page.locator("#olderBtn").waitFor()
     const first = await page.evaluate(() => activityCursor)
+    // A filesystem refresh can already have loaded a second page. Insert
+    // another event so checking for updates always has a newer sequence.
+    const lastVisible = orchestrator.load().events.at(-1).seq
+    assert.ok(first > 0 && first <= lastVisible)
+    await appendEvent(orchestrator, prefix + " check next page")
     await page.locator("#olderBtn").click()
     await page.waitForFunction((old) => activityCursor > old, first)
+    for (let pages = 0; pages < 12 && (await page.evaluate(() => activityCursor)) <= lastVisible; pages++) {
+      await page.locator("#olderBtn").click()
+      await page.waitForTimeout(100)
+    }
+    assert.ok((await page.evaluate(() => activityCursor)) > lastVisible)
+    assert.equal(
+      (await page.evaluate(() => activityRows.filter((e) => e.message.startsWith("pagination ")).length)) >= 130,
+      true,
+    )
     assert.equal(await page.evaluate(() => new Set(activityRows.map((e) => e.seq)).size === activityRows.length), true)
     const cursor = await page.evaluate(() => activityCursor)
     const count = await page.evaluate(() => activityRows.length)
@@ -475,7 +497,7 @@ try {
     if (native === false)
       await fetch(base + "/api/emergency-stop", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: { "Content-Type": "application/json", Authorization: "Bearer " + server.token },
         body: JSON.stringify({ resume: true }),
       })
   }

@@ -16,6 +16,7 @@ import {
 import { tmpdir } from "node:os"
 import { basename, dirname, join, resolve } from "node:path"
 import { fileURLToPath } from "node:url"
+import { smokeConsoleHeaders } from "./console-access.mjs"
 import { createHash } from "node:crypto"
 
 if (process.platform !== "linux") {
@@ -337,10 +338,11 @@ try {
   })
   smokeProcess = gui
   gui.unref()
+  const headers = await smokeConsoleHeaders(smokeEnv.OPENCOMMS_CONFIG_DIR, port)
   let workspaceOk = false
   for (let i = 0; i < 120 && !workspaceOk; i++) {
     try {
-      const response = await fetch(`http://127.0.0.1:${port}/api/workspace`)
+      const response = await fetch(`http://127.0.0.1:${port}/api/workspace`, { headers, redirect: "error" })
       if (response.ok) {
         const workspace = await response.json()
         check(workspace.ok === true, "GUI workspace endpoint failed.")
@@ -351,7 +353,9 @@ try {
     }
   }
   check(workspaceOk, `GUI did not answer at http://127.0.0.1:${port}/api/workspace within 30s.`)
-  const capabilities = await (await fetch(`http://127.0.0.1:${port}/api/capabilities`)).json()
+  const capabilities = await (
+    await fetch(`http://127.0.0.1:${port}/api/capabilities`, { headers, redirect: "error" })
+  ).json()
   check(
     capabilities.ok === true && capabilities.data?.version === packageVersion,
     "Installed Linux GUI backend does not report the current release version.",

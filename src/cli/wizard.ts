@@ -154,13 +154,15 @@ function Set-UserPath([string]$newValue) {
   [OpenCommsNative.Win32]::SendMessageTimeout([IntPtr]0xffff, 0x1A, [UIntPtr]::Zero, "Environment", 2, 5000, [ref]$result) | Out-Null
 }
 
-function Add-ToUserPath([string]$dir) {
+function Add-ToUserPath([string]$dir, $ownership) {
   $current = Get-UserPathRaw
   foreach ($part in ($current -split ";")) {
     if ($part.Trim().TrimEnd("\") -eq $dir) { return $false }
   }
+  $ownership.pathBefore = $current
   if ($current -ne "") { $current += ";" }
-  Set-UserPath ($current + $dir)
+  $ownership.pathAfter = $current + $dir
+  Set-UserPath $ownership.pathAfter
   return $true
 }
 
@@ -243,16 +245,22 @@ function Get-Ownership([string]$dir, [bool]$menu, [bool]$desktop, [bool]$removin
     $files.uninstall = Join-Path (Get-StartMenuDir) "OpenComms Uninstall.lnk"
   }
   if ($desktop -or $record.hashes.desktop) { $files.desktop = Join-Path (Get-DesktopDir) "OpenComms.lnk" }
+  $original = @{}
   foreach ($key in $files.Keys) {
     $existing = Get-FileDigest $files[$key]
     if ($existing -and $existing -ne $record.hashes[$key]) {
       throw "Untracked or modified file, leaving it untouched: $($files[$key]). Use a different location or inspect the file first."
     }
+    $original[$key] = $existing
   }
-  return @{ files = $files; record = $record; manifest = $manifest; digest = $digest }
+  return @{
+    files = $files; record = $record; manifest = $manifest; digest = $digest
+    original = $original; changes = [Collections.Generic.List[object]]::new()
+  }
 }
 
-function Set-CheckedFile([string]$destination, [string]$expected, [scriptblock]$writer) {
+# Keep replacement backups on each destination volume until the final receipt commits.
+function Set-CheckedFile($ownership, [string]$destination, [string]$expected, [scriptblock]$writer) {
   $parent = [IO.Path]::GetDirectoryName((Get-SafePath $destination))
   [IO.Directory]::CreateDirectory($parent) | Out-Null
   $stage = Join-Path $parent (([guid]::NewGuid()).ToString("N") + [IO.Path]::GetExtension($destination))
@@ -261,33 +269,79 @@ function Set-CheckedFile([string]$destination, [string]$expected, [scriptblock]$
     $next = Get-FileDigest $stage
     if (-not $next) { throw "Setup did not create $destination" }
     $actual = Get-FileDigest $destination
+    if ($expected -ne $actual) { throw "File ownership changed: $destination" }
+    if ($next -eq $actual) { return $next }
+    $entry = @{ file = $destination; before = $actual; after = $next; backup = "$stage.bak" }
     if ($actual) {
-      if ($expected -ne $actual) { throw "File ownership changed: $destination" }
-      $backup = "$stage.bak"
-      [IO.File]::Replace($stage, $destination, $backup)
-      [IO.File]::Delete($backup)
+      [IO.File]::Replace($stage, $destination, $entry.backup)
     } else {
       [IO.File]::Move($stage, $destination)
     }
+    $ownership.changes.Add($entry)
     return $next
   } finally {
     if ([IO.File]::Exists($stage)) { [IO.File]::Delete($stage) }
   }
 }
 
-function Save-Ownership($ownership) {
-  $json = ConvertTo-Json -InputObject $ownership.record -Compress
-  $ownership.digest = Set-CheckedFile $ownership.manifest $ownership.digest { param($file) [IO.File]::WriteAllText($file, $json) }
+function Undo-InstallChanges($ownership) {
+  $failed = [Collections.Generic.List[string]]::new()
+  if ($ownership.pathAfter) {
+    try {
+      $current = Get-UserPathRaw
+      if ($current -ceq $ownership.pathAfter) { Set-UserPath $ownership.pathBefore }
+      elseif ($current -cne $ownership.pathBefore) { $failed.Add("user PATH changed") }
+    } catch { $failed.Add("user PATH") }
+  }
+  for ($i = $ownership.changes.Count - 1; $i -ge 0; $i--) {
+    $entry = $ownership.changes[$i]
+    try {
+      if ((Get-FileDigest $entry.file) -ne $entry.after) { throw "Installed file changed." }
+      if ($entry.before) {
+        if ((Get-FileDigest $entry.backup) -ne $entry.before) { throw "Backup changed." }
+        [IO.File]::Replace($entry.backup, $entry.file, [NullString]::Value)
+      } else {
+        [IO.File]::Delete($entry.file)
+      }
+    } catch {
+      $failed.Add($entry.file)
+      if ($entry.before) { $failed.Add($entry.backup) }
+    }
+  }
+  if ($failed.Count) { throw ("Rollback incomplete. Inspect these locations before retrying: " + ($failed -join ", ")) }
 }
 
 function Install-OwnedFile($ownership, [string]$key, [scriptblock]$writer) {
-  $ownership.record.hashes[$key] = Set-CheckedFile $ownership.files[$key] $ownership.record.hashes[$key] $writer
-  Save-Ownership $ownership
+  $ownership.record.hashes[$key] = Set-CheckedFile $ownership $ownership.files[$key] $ownership.original[$key] $writer
 }
 
 function Invoke-InstallCore([string]$srcExe, [string]$dir, [bool]$path, [bool]$menu, [bool]$desktop) {
   $dir = Get-SafePath $dir
   $ownership = Get-Ownership $dir $menu $desktop $false
+  try {
+    $log = Publish-OwnedFiles $ownership $srcExe $dir $path $menu $desktop
+    foreach ($entry in $ownership.changes) {
+      if ((Get-FileDigest $entry.file) -ne $entry.after) { throw ("File changed during setup: " + $entry.file) }
+    }
+    $json = ConvertTo-Json -InputObject $ownership.record -Compress
+    $null = Set-CheckedFile $ownership $ownership.manifest $ownership.digest { param($file) [IO.File]::WriteAllText($file, $json) }
+  } catch {
+    $detail = $_.Exception.Message
+    try { Undo-InstallChanges $ownership } catch { throw ($detail + " " + $_.Exception.Message) }
+    throw $detail
+  }
+  foreach ($entry in $ownership.changes) {
+    if (-not $entry.before) { continue }
+    try {
+      if ((Get-FileDigest $entry.backup) -ne $entry.before) { throw "Backup changed." }
+      [IO.File]::Delete($entry.backup)
+    } catch { Write-InstallLog ("Inspect retained setup backup: " + $entry.backup) }
+  }
+  Write-InstallLog "Installed tracked files in $dir."
+  return $log
+}
+
+function Publish-OwnedFiles($ownership, [string]$srcExe, [string]$dir, [bool]$path, [bool]$menu, [bool]$desktop) {
   $target = $ownership.files.exe
   if (-not [IO.File]::Exists($srcExe)) { throw "Source executable missing: $srcExe" }
   if ([IO.Path]::GetFullPath($srcExe) -eq $target) { throw "Run the installer from a separate location." }
@@ -329,12 +383,10 @@ shell.Run Chr(34) & exe & Chr(34) & args, 0, False
     Install-OwnedFile $ownership "desktop" $makeShortcut
     $log += "Created a desktop shortcut."
   }
-  if ($path -and (Add-ToUserPath $dir)) {
+  if ($path -and (Add-ToUserPath $dir $ownership)) {
     $ownership.record.addedPath = $true
-    Save-Ownership $ownership
     $log += "Added to the user PATH."
   }
-  Write-InstallLog "Installed tracked files in $dir."
   return $log
 }
 

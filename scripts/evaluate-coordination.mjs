@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 /** Read-only, opt-in comparison of real task outcomes; never launches agents. */
 import { readFileSync, writeFileSync } from "node:fs"
+import { consoleHeaders } from "./console-access.mjs"
 import { resolve } from "node:path"
 import { fileURLToPath } from "node:url"
 
@@ -172,7 +173,7 @@ async function main(argv) {
   }
   if (argv.includes("--help") || !argv.includes("--allow-evaluation")) {
     console.log(
-      "Usage: node scripts/evaluate-coordination.mjs --allow-evaluation --manifest <runs.json> --output <report.json> [--base http://127.0.0.1:4919]\nReads real recorded tasks; does not launch agents, create tasks or fabricate live verification. See docs/TASK_EXECUTION.md.",
+      "Usage: node scripts/evaluate-coordination.mjs --allow-evaluation --key-file <console key path> --manifest <runs.json> --output <report.json> [--base http://127.0.0.1:4919]\nReads real recorded tasks; does not launch agents, create tasks or fabricate live verification. See docs/TASK_EXECUTION.md.",
     )
     return argv.includes("--help") ? 0 : 2
   }
@@ -187,9 +188,13 @@ async function main(argv) {
     throw new Error(
       "Evaluation reads the authenticated local coordinator only; a public or credential-bearing URL is refused.",
     )
+  if (!arg("--key-file")) throw new Error("Supply --key-file with the private path printed by the running GUI.")
+  const headers = consoleHeaders(resolve(arg("--key-file")), base.port || 80)
   const manifest = JSON.parse(readFileSync(resolve(arg("--manifest")), "utf8"))
   const result = await evaluateCoordination(manifest, async (taskId) => {
     const response = await fetch(new URL(`/api/orchestrator/tasks/${taskId}`, base), {
+      headers,
+      redirect: "error",
       signal: AbortSignal.timeout(10_000),
     })
     const payload = await response.json()

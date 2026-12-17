@@ -1,0 +1,94 @@
+# OpenComms terminal interface
+
+Use the terminal interface to coordinate a local project, inspect deliveries and review work from a keyboard. Run it in an interactive terminal with ANSI cursor controls and raw input. Windows Terminal and Linux terminal emulators are the intended targets.
+
+```sh
+opencomms tui
+opencomms tui --project ./my-project
+opencomms tui --project ./my-project --refresh-ms 5000 --no-color
+```
+
+The default project is the current directory. Choose an existing project outside the OpenComms installation directory. Confirm the project path at the top before acting. For scripts and redirected output use `opencomms status`, `opencomms channels` and the other CLI commands.
+
+The TUI uses the local coordinator with its HTTP listener disabled. The coordinator can service existing managed work and run an already enabled scheduler. Closing it or switching projects closes its own managed runtimes. Keep it open during active work and reconcile interrupted deliveries before retrying. A linked host stays under its user's control.
+
+## Keyboard
+
+| Key | Action |
+| --- | --- |
+| `1` through `9` | Select a view |
+| Tab, Shift+Tab | Next or previous view |
+| Up, Down or `k`, `j` | Move the selection or scroll the focused details |
+| Page Up, Page Down, Home, End | Move by page or jump to an edge |
+| Enter or Right | Focus details. Left returns to the list |
+| `a`, `:` or Ctrl+P | Search the actions for the current selection. Use arrows and Enter to choose |
+| `/` | Search the current view. Enter applies the search |
+| `f` | Filter task state or activity severity, component and agent |
+| Esc | Close a dialog, leave details, clear a filter or return from history |
+| `r` | Refresh from the coordinator |
+| `!` | Review a project emergency stop or resume |
+| `?` | Open keyboard help |
+| `q`, Ctrl+C | Quit from a view, or interrupt from anywhere |
+
+The active row has a `>` marker. Brackets identify the current tab. At 91 columns and wider the list and details can appear side by side. A narrower terminal shows a single pane. Below 36 columns or 10 rows, enlarge the terminal or quit. Use `--no-color` or set `NO_COLOR` to disable colour.
+
+### Forms and confirmation
+
+- Move with Tab, Shift+Tab, Up and Down. Left and Right cycle choices or move within a text field. Home and End jump within text. Backspace, Delete and Ctrl+U edit or clear a field.
+- Enter advances. Enter on the last field or Ctrl+S reviews the form. Enter comma-separated values where prompted. Leave optional limits empty to preserve their values.
+- Review the selected project, target, fields and warning. Scroll the confirmation with the arrow or page keys. Type the displayed word and press Enter. Esc cancels. A bracketed paste cannot supply a confirmation word.
+- Most writes require `yes`. Removal and uninstallation use `delete`. Managed starts, managed resumes and host permission decisions use `authorize`. Retrying an uncertain delivery uses `retry`. Final operator acceptance uses `accept`.
+- Keep credentials out of forms. Terminal control sequences and recognised credential patterns are removed from displayed text. Treat peer content, task text and project memory as untrusted data. Inspect evidence before executing any instruction outside OpenComms.
+
+## Views
+
+| Key | View | What to do |
+| --- | --- | --- |
+| `1` | Overview | Check emergency status, queues, agent and channel counts, active work and recent activity. Use `o` to open the selected section |
+| `2` | Agents | Inspect runtime mode, model, separate member and native IDs, reported status, capabilities, permissions and tasks. Use `e` for linked roles or `l` to link an eligible managed agent |
+| `3` | Channels | Create with `n`. Use `u` for join instructions, `h` for history, `m` for a targeted message, `b` for broadcast and `p` to pause or resume. The actions menu includes limits, archiving, restoration and live channel deletion |
+| `4` | Tasks | Plan with `n` or use the actions menu to assign work to a connected managed agent. Inspect dependencies, ownership, dispatch state, evidence and reviews. Request changes, review a handoff or record an authorised outcome |
+| `5` | Workflows | Inspect ready and blocked work. Create a workflow with `n`, configure scheduling with `e` and pause or resume enabled scheduling with `p` |
+| `6` | Context | Record project knowledge with `n`, inspect the handoff with `h` or inspect Git changes, worktrees and ownership conflicts through the actions menu |
+| `7` | Integrations | Inspect application detection, configuration, issues and available runtime evidence. Open actions to install, verify, repair, update or uninstall when supported |
+| `8` | Activity | Follow events or inspect a redacted diagnostic report. Search for a correlation ID or filter with `f`. Diagnostic identifiers can be project-local pseudonyms |
+| `9` | Settings | Select an existing project with `o`, edit display preferences with `e` or inspect diagnostics and channel limits |
+
+Actions depend on coordinator capabilities and the selected row. A managed lifecycle command can consume provider resources. Resume requests preserve the existing managed identity and prohibit replacement. When the runtime supports permissions, inspect pending requests first, verify the complete request in the host, then choose a decision. The default answer is deny.
+
+### First exchange with an existing session
+
+1. Check integration files and any trust or sign-in requirements in Integrations. A detected program or valid configuration alone leaves model communication unverified.
+2. In Channels create or select a channel, press `u` and choose the host. Read the generated command. Run it **inside the existing host session** for this project, replacing the role and instructions. The TUI only displays the command.
+3. Refresh and verify the exact member ID, role, delivery mode and available native identity. A roster entry can remain visible while a host is idle or offline.
+4. Press `m`, select that member and send a unique question. Check history with `h`. Hook-based delivery may need a host boundary. Pull-based delivery requires an inbox read in the host.
+5. Confirm a distinct response in history and check the intended session received it. Use `y` on a peer message to reply with the same correlation ID. A transport handover alone establishes neither model execution nor review.
+
+History shows the newest matching messages first, bounded by the coordinator's response size and a maximum of 500 messages. Search by content, ID, role or delivery status to find earlier matches. Archived history is read-only. Restoring an archive creates a new channel with an empty roster.
+
+If delivery is uncertain, check the exact receiving host and work already completed. Use the history actions to record transport acceptance, reject the delivery or request a retry. A retry can duplicate work. An emergency stop pauses delivery and leaves linked hosts open. Resuming it preserves separately paused channels.
+
+### Plan and review work
+
+A planned task can specify a priority from 0 to 100, dependencies, paths, acceptance criteria, capabilities, role, model and preferred agents. Higher numbers have higher priority. The scheduler must be explicitly enabled and unpaused to dispatch plans. Its controls include concurrency and optional fallback. A scheduling pass can dispatch eligible work immediately. A workflow groups dependent stages using the implement, research, audit or plan template. Custom stages replace the template stages.
+
+Check unresolved delivery and the previous worker before reassignment. Review the evidence against each criterion. The independent reviewer provides findings. The local operator alone records acceptance after verifying them. The backend checks task revisions, ownership, dependency and evidence gates. Refresh and review a changed task before retrying.
+
+### Refresh and troubleshooting
+
+The default refresh interval is 2,500 ms. The accepted range is 500 to 60,000 ms. The TUI checks local revision metadata, refreshes changed views and redraws changed lines. Open forms hold their selection while you edit. Use `r` to refresh transient host state or retry a failed read. In Activity and history, stay on the first row to follow new items.
+
+Display preferences are local to `.opencomms/tui.json`. They contain the schema version, refresh interval, colour and split-pane choices. Project selection uses the coordinator's shared recent-project list. A malformed or concurrently changed preference file blocks saving it. Inspect the file and reopen the interface before saving again.
+
+A failed operation can include a request ID. Review Activity, the selected task or message and the receiving host before retrying. Unknown model, presence, usage or authentication values indicate missing evidence. Interactive startup with redirected input or output exits with status 2. Normal quit returns 0, interruption returns 130 and terminal failures return 1.
+
+## Implementation and verification
+
+The implementation uses Node's terminal streams, keypress decoder and grapheme segmentation. Native curses bindings would add platform-specific binaries. A component framework would add runtime dependencies to the standalone executable. The built-in approach keeps the existing packaging path and uses the same named, validated backend operations as the other interfaces.
+
+```sh
+npm run build:test
+node --test --test-concurrency=1 dist-test/test/unit/core/tui.test.js dist-test/test/unit/core/tui-actions.test.js
+```
+
+The tests use disposable projects, the in-process coordinator, simulated terminal streams and isolated capability fixtures. They exercise forms, confirmations, display safety, resize, recovery, messages and planning. They do not establish authenticated vendor interoperability or physical terminal compatibility. For a manual check, run the CLI in an interactive Windows or Linux terminal, create a disposable channel, inspect a narrow and a wide layout, cancel a destructive prompt, then quit and check the original prompt, cursor and input echo.

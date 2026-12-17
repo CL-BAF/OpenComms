@@ -7,6 +7,7 @@
 import { StateStore } from "../core/store.js"
 import {
   failureReport,
+  PLACEHOLDER_ISSUE,
   type HostIntegration,
   type IntegrationContext,
   type IntegrationDetection,
@@ -186,6 +187,30 @@ export class IntegrationManager {
     const adapter = this.adapters.get(id)
     if (!adapter) return failureReport(`Unknown integration "${id}".`)
     return this.runGuarded(ctx, id, "Repair", () => adapter.repair(ctx))
+  }
+
+  /** Doctor can only repair the installation it inspected. Re-check under the
+   * same lease as the mutation, including after waiting on another installer.
+   * The ordinary update path may install absent integrations by design. */
+  async repairIfPresent(
+    ctx: IntegrationContext,
+    id: string,
+    expected: "broken" | "outdated",
+  ): Promise<IntegrationReport> {
+    const adapter = this.adapters.get(id)
+    if (!adapter || adapter.scope !== "project") return failureReport("Select a project integration.")
+    return this.runGuarded(ctx, id, "Doctor", async () => {
+      const current = await adapter.detect(ctx)
+      if (
+        (expected !== "broken" && expected !== "outdated") ||
+        current.status !== expected ||
+        current.issues.includes(PLACEHOLDER_ISSUE) ||
+        [...current.issues, ...current.details].some((s) => /placeholder/i.test(s)) ||
+        (current.installedVersion && compareVersions(current.installedVersion, ctx.currentVersion) > 0)
+      )
+        return failureReport("The integration changed or requires manual setup. Inspect it before retrying.")
+      return expected === "outdated" ? adapter.update(ctx) : adapter.repair(ctx)
+    })
   }
 
   async verify(ctx: IntegrationContext, id: string): Promise<IntegrationReport> {

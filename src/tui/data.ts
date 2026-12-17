@@ -1,0 +1,117 @@
+import type { BridgeCommand } from "../orchestrator/bridge.js"
+import { MAX_ORCHESTRATOR_EVENTS } from "../orchestrator/state.js"
+import type { Call, Fields } from "./backend.js"
+import { clean } from "./text.js"
+
+export const views = [
+  "Overview",
+  "Agents",
+  "Channels",
+  "Tasks",
+  "Workflows",
+  "Context",
+  "Integrations",
+  "Activity",
+  "Settings",
+] as const
+export type View = (typeof views)[number]
+export type Selection = { view: View; timeline?: string; channelId?: string; archived?: boolean; search: string }
+export type Snapshot = Partial<Record<BridgeCommand, Fields>> & { issues: string[] }
+
+export function object(value: unknown): Fields {
+  return value && typeof value === "object" && !Array.isArray(value) ? (value as Fields) : {}
+}
+export function entries(value: unknown): Fields[] {
+  return Array.isArray(value) ? value.filter((row) => row && typeof row === "object" && !Array.isArray(row)) : []
+}
+export function strings(value: unknown): string[] {
+  return Array.isArray(value) ? value.filter((s): s is string => typeof s === "string") : []
+}
+export function text(value: unknown, fallback = "unknown"): string {
+  return clean(value).trim() || fallback
+}
+export function date(value: unknown, fallback = "unknown"): string {
+  if (typeof value !== "number" || !Number.isFinite(value) || Math.abs(value) > 8.64e15) return fallback
+  return new Date(value).toISOString().slice(0, 19).replace("T", " ") + " UTC"
+}
+export function stateOf(data: Snapshot, cmd: BridgeCommand) {
+  return object(object(data.capabilities?.actions)[cmd])
+}
+
+/** Bound the amount of work per refresh. Request details and transcripts only for the active view. */
+export async function snapshot(call: Call, selection: Selection) {
+  const { view, timeline, search } = selection
+  const result: Snapshot = { issues: [] }
+  const read = async (cmd: BridgeCommand, args: Fields = {}) => {
+    const response = await call(cmd, args)
+    if (!response.ok) {
+      result.issues.push(cmd + " · " + clean(response.message))
+      return {}
+    }
+    return object(response.data)
+  }
+  result.capabilities = await read("capabilities")
+  const wanted = (...list: View[]) => list.includes(view)
+  if (wanted("Overview", "Agents", "Channels", "Tasks", "Settings", "Workflows"))
+    result.sessions_list = await read("sessions_list")
+  if (wanted("Overview", "Agents", "Tasks")) result.agents_list = await read("agents_list")
+  if (wanted("Overview", "Agents", "Tasks", "Workflows")) result.tasks_list = await read("tasks_list")
+  if (wanted("Overview", "Settings", "Activity")) result.diagnostic_export = await read("diagnostic_export")
+  if (wanted("Overview", "Activity")) {
+    const events: Fields[] = []
+    let since = 0
+    for (let i = 0; i < Math.ceil(MAX_ORCHESTRATOR_EVENTS / 100); i++) {
+      const page = await read("events_list", { since })
+      const items = entries(page.events)
+      events.push(...items)
+      if (items.length < 100 || typeof page.cursor !== "number" || page.cursor <= since) break
+      since = page.cursor
+    }
+    result.events_list = { events }
+  }
+  if (wanted("Workflows", "Tasks", "Overview")) result.scheduler_status = await read("scheduler_status")
+  if (wanted("Workflows")) result.workflows_list = await read("workflows_list")
+  if (wanted("Integrations")) result.integrations_overview = await read("integrations_overview")
+  if (wanted("Settings")) result.workspace_state = await read("workspace_state")
+  if (wanted("Context")) result.context_list = await read("context_list")
+  if (timeline)
+    result.messages_list = await read("messages_list", {
+      channel: selection.archived ? selection.channelId : timeline,
+      ...(selection.channelId ? { channel_id: selection.channelId } : {}),
+      limit: 500,
+      ...(search ? { search } : {}),
+    })
+  return result
+}
+
+export function selectedDetail(view: View, record: Fields, data: Snapshot) {
+  if (view === "Tasks" && record.task_id) return { cmd: "task_get" as const, args: { task_id: record.task_id } }
+  if (view === "Channels" && record.name && !record.archived)
+    return { cmd: "session_detail" as const, args: { name: record.name } }
+  if (view === "Agents" && record.channel && record.session_id) {
+    const selected = entries(data.sessions_list?.live).some((c) => c.name === record.channel)
+    if (selected) return { cmd: "session_detail" as const, args: { name: record.channel } }
+  }
+  return null
+}
+
+export function linkedRows(data: Snapshot) {
+  const managed = entries(data.agents_list?.agents)
+  return entries(data.sessions_list?.live).flatMap((channel) =>
+    entries(channel.agents)
+      .filter(
+        (member) =>
+          member.operating_mode !== "managed" &&
+          !managed.some(
+            (agent) => agent.member_id && member.session_id === agent.member_id && member.host === agent.host,
+          ),
+      )
+      .map((member): Fields => ({ ...member, channel: channel.name })),
+  )
+}
+
+/** Track host status as recorded. A roster row by itself is not proof of contact. */
+export function taskSummary(tasks: Fields[]) {
+  const count = (status: string) => tasks.filter((task) => task.execution_state === status).length
+  return `${count("running")} running  ${count("ready")} ready  ${count("blocked")} blocked  ${count("review")} in review`
+}

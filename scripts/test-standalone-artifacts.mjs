@@ -15,6 +15,7 @@ import { tmpdir } from "node:os"
 import { createServer } from "node:net"
 import { join, resolve } from "node:path"
 import { fileURLToPath } from "node:url"
+import { smokeConsoleHeaders } from "./console-access.mjs"
 import { createHash } from "node:crypto"
 
 const packageRoot = resolve(fileURLToPath(new URL("..", import.meta.url)))
@@ -143,13 +144,15 @@ try {
     if (!address) await new Promise((done) => setTimeout(done, 100))
   }
   assert.ok(address, "Copied executable GUI must report its bound address: " + output + errors)
-  const capabilities = await (await fetch(address + "/api/capabilities")).json()
+  assert.equal(address, "http://127.0.0.1:" + port)
+  const headers = await smokeConsoleHeaders(env.OPENCOMMS_CONFIG_DIR, port)
+  const capabilities = await (await fetch(address + "/api/capabilities", { headers, redirect: "error" })).json()
   assert.equal(capabilities.ok, true)
   assert.equal(capabilities.data?.version, packageVersion)
   const created = await (
     await fetch(address + "/api/sessions", {
       method: "POST",
-      headers: { "Content-Type": "application/json", Origin: address },
+      headers: { ...headers, "Content-Type": "application/json", Origin: address },
       body: JSON.stringify({ name: "standalone-smoke" }),
     })
   ).json()

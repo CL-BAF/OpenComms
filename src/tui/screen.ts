@@ -1,0 +1,228 @@
+import type { TuiController } from "./controller.js"
+import { text, views } from "./data.js"
+import { clean, fit, width, wrap } from "./text.js"
+
+export const minColumns = 36
+export const minRows = 10
+export const tooSmall = (columns: number, rows: number) => columns < minColumns || rows < minRows
+type Tone = "normal" | "accent" | "muted" | "error" | "focus" | "warn"
+const codes: Record<Tone, string> = {
+  normal: "",
+  accent: "1;36",
+  muted: "37",
+  error: "1;31",
+  focus: "1;30;46",
+  warn: "1;33",
+}
+const offset = (index: number, count: number, space: number) =>
+  Math.max(0, Math.min(index - Math.floor(space / 2), count - space))
+
+function inputLine(value: string, columns: number, cursor = value.length) {
+  const safe = clean(value)
+  // Redact the entire value before clipping to the viewport, even mid-edit.
+  const at = value === safe ? cursor : safe.length
+  const before = safe.slice(0, at)
+  const after = safe.slice(at)
+  const budget = columns - 1 - Math.min(width(after.slice(0, columns)), Math.floor(columns / 3))
+  let left = before
+  if (width(left) > budget) {
+    const tail = Array.from(left).slice(-Math.max(1, budget - 1))
+    while (tail.length && width(tail.join("")) >= budget) tail.shift()
+    left = "…" + tail.join("")
+  }
+  return left + "▏" + fit(after, columns - width(left) - 1)
+}
+
+/** All control sequences originate in this renderer or the terminal lifecycle. */
+export function render(model: TuiController, columns: number, rows: number, color = true): string[] {
+  const w = Math.max(1, Math.min(500, columns) - 1),
+    h = Math.max(1, Math.min(180, rows))
+  const tint = (s: string, tone: Tone = "normal") =>
+    color && model.prefs.color && codes[tone] ? `\x1b[${codes[tone]}m${s}\x1b[0m` : s
+  const cell = (s: string, n: number, tone: Tone = "normal") => tint(fit(clean(s), n, true), tone)
+  const line = (s: string, tone: Tone = "normal") => cell(s, w, tone)
+  if (tooSmall(columns, rows))
+    return [line("OpenComms · enlarge terminal"), line("36 × 10 minimum · Q quit")].slice(0, h)
+  const screen: string[] = []
+  const stop = model.data.capabilities?.coordination_stopped
+  const state = stop === true ? "STOPPED" : stop === false ? "LOCAL" : "UNKNOWN"
+  const title = " OPENCOMMS " + text(model.data.capabilities?.version, "")
+  const brand = Math.min(width(title) + 1, 22)
+  screen.push(
+    cell(title, brand, "accent") +
+      cell(" " + model.project, w - brand - state.length - 2) +
+      cell(" " + state, state.length + 2, stop ? "error" : "accent"),
+  )
+  const tabs = views.map(
+    (view, i) =>
+      (model.selection.view === view ? "[" : " ") + (i + 1) + " " + view + (model.selection.view === view ? "]" : " "),
+  )
+  if (tabs.join("").length <= w)
+    screen.push(
+      tabs.map((tab, i) => cell(tab, tab.length, views[i] === model.selection.view ? "focus" : "muted")).join(""),
+    )
+  else {
+    const compact = views
+      .map((view, i) => (view === model.selection.view ? "[" + (i + 1) + " " + view + "]" : " " + (i + 1) + " "))
+      .join("")
+    screen.push(
+      line(
+        compact.length <= w
+          ? compact
+          : " " + (views.indexOf(model.selection.view) + 1) + " " + model.selection.view + "   ·   1–9 views",
+        "accent",
+      ),
+    )
+  }
+
+  const modal = model.modal
+  const room = h - 5
+  let footer = " A actions   / search   ↵ inspect   R refresh   ? help   Q quit"
+  const scrim = (title: string, tone: Tone = "accent") => screen.push(line(" " + title, tone))
+  const body = (lines: string[], scroll: number) => {
+    for (let i = 0; i < room; i++) screen.push(line(" " + (lines[scroll + i] ?? "")))
+  }
+  if (modal?.kind === "commands") {
+    const matches = model.palette
+    const start = offset(modal.index, matches.length, room)
+    scrim("Actions  /  " + inputLine(modal.input, w - 14))
+    for (let i = 0; i < room; i++) {
+      const n = i + start,
+        item = matches[n]
+      const prefix = (n === modal.index ? "> " : "  ") + (item?.key?.toUpperCase() ?? "") + "  "
+      screen.push(
+        line(
+          item ? prefix + item.title : !matches.length && !i ? " No matching action" : "",
+          item && n === modal.index ? "focus" : "normal",
+        ),
+      )
+    }
+    footer = " ↑↓ select   Enter open   Esc cancel"
+  } else if (modal?.kind === "search") {
+    scrim("Search " + model.heading)
+    body([inputLine(modal.input, w - 2), "", "Enter applies the filter. Esc keeps the previous search."], 0)
+    footer = " Enter apply   Ctrl+U clear   Esc cancel"
+  } else if (modal?.kind === "form") {
+    const fields = modal.action.fields!
+    const active = fields[modal.field]!
+    const start = offset(modal.field, fields.length, room - 2)
+    scrim(modal.action.title + "  ·  " + (modal.field + 1) + " / " + fields.length)
+    const labelWidth = Math.min(Math.floor(w * 0.45), 34)
+    for (let i = 0; i < room - 2; i++) {
+      const idx = i + start,
+        field = fields[idx],
+        focus = idx === modal.field
+      if (!field) {
+        screen.push(line(""))
+        continue
+      }
+      const value = modal.values[idx] ?? ""
+      const display =
+        focus && !field.options
+          ? inputLine(value, w - labelWidth - 2, modal.cursor)
+          : value || (field.optional ? "optional" : "required")
+      screen.push(
+        cell((focus ? "> " : "  ") + field.label, labelWidth, focus ? "accent" : "normal") +
+          cell(" " + display, w - labelWidth, focus ? "focus" : "normal"),
+      )
+    }
+    screen.push(line(" " + active.label + (active.optional ? " · optional" : " · required"), "accent"))
+    screen.push(
+      line(
+        active.options
+          ? " ← → choose  ·  " + active.options.join(" / ")
+          : active.list
+            ? " Enter comma-separated values"
+            : active.integer
+              ? " Whole number  ·  " + active.integer.join("–")
+              : " Enter plain text. Keep credentials out of this form.",
+        "muted",
+      ),
+    )
+    footer = " Tab next   Ctrl+U clear   Ctrl+S review   Esc cancel"
+  } else if (modal?.kind === "confirm" || modal?.kind === "info") {
+    const confirm = modal.kind === "confirm"
+    const lines = wrap(
+      confirm
+        ? [
+            modal.action.warning ?? "Review this operator action before applying it.",
+            "Project · " + model.project,
+            ...(model.row ? ["Selection · " + model.row.title + " / " + model.row.id] : []),
+            ...(modal.action.fields ?? []).flatMap((field, i) =>
+              modal.values[i] ? [field.label + " · " + modal.values[i]] : [],
+            ),
+          ]
+        : modal.lines,
+      w - 2,
+    )
+    modal.scroll = Math.min(modal.scroll, Math.max(0, lines.length - room))
+    const count = lines.length > room ? `  ·  ${modal.scroll + 1}–${modal.scroll + room}/${lines.length}` : ""
+    scrim((confirm ? "Confirm · " + modal.action.title : modal.title) + count, confirm ? "warn" : "accent")
+    body(lines, modal.scroll)
+    footer = confirm
+      ? " Type " + modal.word + " and Enter  > " + inputLine(modal.input, Math.max(8, w - modal.word.length - 23))
+      : " ↑↓ scroll   PgUp / PgDn   Esc close"
+  } else {
+    const split = w >= 90 && model.prefs.split && !!model.row
+    const onlyDetail = !split && model.focus === "details" && !!model.row
+    const left = split ? Math.max(34, Math.floor(w * 0.42)) : onlyDetail ? 0 : w
+    const right = onlyDetail ? w : w - left - 3
+    const rowHeight = room >= 8 ? 2 : 1
+    const count = Math.max(1, Math.floor(room / rowHeight))
+    const start = offset(model.index, model.rows.length, count)
+    const details = split || onlyDetail ? wrap(model.details, right - 1) : []
+    model.scroll = Math.min(model.scroll, Math.max(0, details.length - room))
+    const filter = model.selection.search
+      ? "  / " + model.selection.search
+      : Object.keys(model.filters).length
+        ? " · filtered"
+        : ""
+    const listHeader = ` ${model.heading}  ${model.rows.length ? model.index + 1 : 0}/${model.rows.length}${filter}`
+    const detailHeader = (model.focus === "details" ? "> " : "  ") + (model.row?.title ?? "Details")
+    const scrollLabel = details.length > room ? ` ${model.scroll + 1}/${details.length} ` : ""
+    const detailCell = () =>
+      cell(detailHeader, right - scrollLabel.length, model.focus === "details" ? "focus" : "accent") +
+      cell(scrollLabel, scrollLabel.length, "accent")
+    screen.push(
+      onlyDetail
+        ? detailCell()
+        : cell(listHeader, left, model.focus === "list" ? "focus" : "accent") + (split ? "   " + detailCell() : ""),
+    )
+    for (let i = 0; i < room; i++) {
+      const idx = start + Math.floor(i / rowHeight)
+      const item = idx < start + count ? model.rows[idx] : undefined
+      const selected = idx === model.index
+      const tone = selected && model.focus === "list" ? "focus" : selected ? "accent" : "normal"
+      let list = ""
+      if (!onlyDetail) {
+        if (!item) list = cell(!i ? " No matching items. A opens actions." : "", left)
+        else if (i % rowHeight === 0) {
+          const badge = fit(item.badge, Math.min(18, Math.floor(left * 0.42)))
+          list =
+            cell((selected ? "> " : "  ") + item.title, left - width(badge) - 2, tone) +
+            cell(" " + badge + " ", width(badge) + 2, tone)
+        } else list = cell("  " + item.subtitle, left, selected ? "accent" : "muted")
+      }
+      screen.push(
+        list +
+          (split ? cell(" │ ", 3, "muted") : "") +
+          (split || onlyDetail ? cell(" " + (details[model.scroll + i] ?? ""), right) : ""),
+      )
+    }
+    const quick = model.palette
+      .filter((a) => a.key && !a.local?.match(/help|refresh/) && a.key !== "!")
+      .slice(0, 2)
+      .map((a) => a.key!.toUpperCase() + " " + a.title)
+      .join("   ")
+    if (model.focus === "details") footer = " ↑↓ scroll   ← list   A actions   Esc back   Q quit"
+    else if (quick) footer = " A actions   / search   " + quick + "   ? help"
+    if (model.selection.timeline) footer = " Esc back   A actions   / search   " + quick
+  }
+  const status =
+    model.notice ||
+    (modal
+      ? " Esc cancels without applying changes"
+      : " Tab next view   ↑↓ move   R refresh   ! stop / resume   Q quit")
+  screen.push(line(footer, "accent"), line(" " + status, model.error ? "error" : "muted"))
+  return screen
+}

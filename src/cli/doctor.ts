@@ -4,21 +4,37 @@
  * The manager owns locking.
  */
 
-import { existsSync, mkdirSync, unlinkSync, writeFileSync } from "node:fs"
+import { accessSync, constants, existsSync, lstatSync, readdirSync } from "node:fs"
+import { createServer } from "node:net"
 import { join, resolve } from "node:path"
-import { randomBytes } from "node:crypto"
-import { StateStore } from "../core/store.js"
-import { listMemberPins, type PinnedMember } from "../mcp/identity.js"
-import { detectCodex } from "../adapters/codex/install.js"
+import { checkPrivateDirectory } from "../core/atomic-file.js"
+import { diagnosticVersion, inspectProjectDocuments } from "../core/diagnostics.js"
+import { LEGACY_STATE_DIR, MIGRATION_MARKER, STATE_DIR, STATE_FILE, type State } from "../core/types.js"
+import {
+  LEGACY_MEMBER_PIN_FILE,
+  MEMBER_PINS_DIR,
+  loadProjectPin,
+  loadMemberPin,
+  type PinnedMember,
+} from "../mcp/identity.js"
+import { codexConfiguration, detectCodex } from "../adapters/codex/install.js"
 import { detectClaudeCode } from "../adapters/claude-code/install.js"
+import { serverConfiguration } from "../adapters/claude-code/config.js"
 import { detectChatGptDesktop } from "../adapters/chatgpt/install.js"
 import { VERSION } from "../version.js"
 import { createDefaultManager } from "../integrations/registry.js"
+import { compareVersions, integrationFilePath, readIntegrationMarkers } from "../integrations/versioning.js"
+import { executableOnPath, MEMBER_PLACEHOLDER } from "../integrations/shared-artifacts.js"
 import { PLACEHOLDER_ISSUE } from "../integrations/types.js"
 import type { IntegrationManager } from "../integrations/manager.js"
 import type { IntegrationContext, IntegrationDetection } from "../integrations/types.js"
 
 export type DoctorCheckStatus = "ok" | "warn" | "fail"
+export interface DoctorOptions {
+  fix: boolean
+  /** Only an explicit port is tested. No client traffic or vendor process is involved. */
+  port?: number
+}
 
 export interface DoctorCheck {
   id: string
@@ -47,16 +63,27 @@ function failOf(id: string, label: string, detail: string, fixable: boolean): Do
   return { id, label, status: "fail", detail, fixable }
 }
 
+function check(id: string, label: string, status: DoctorCheckStatus, detail: string): DoctorCheck {
+  return { id, label, status, detail, fixable: false }
+}
+
 function hostCheck(id: string, label: string, detection: IntegrationDetection, currentVersion: string): DoctorCheck {
+  const row = "host:" + id
+  const version = diagnosticVersion(detection.installedVersion)
+  if (detection.installedVersion && !version)
+    return failOf(row, label, "Invalid integration version. Inspect the project marker before repair.", false)
+  if (version && compareVersions(version, currentVersion) > 0)
+    return check(row, label, "warn", "Newer integration detected. Use a matching OpenComms build to avoid downgrading.")
   switch (detection.status) {
     case "installed":
-      return {
-        id: `host:${id}`,
+      return check(
+        row,
         label,
-        status: "ok",
-        detail: `installed${detection.installedVersion ? ` (${detection.installedVersion})` : ""}`,
-        fixable: false,
-      }
+        "ok",
+        "Configuration present" +
+          (version ? " (" + version + ")" : "") +
+          ". Host trust, authentication and model communication remain unverified.",
+      )
     case "absent":
       return {
         id: `host:${id}`,
@@ -66,22 +93,40 @@ function hostCheck(id: string, label: string, detection: IntegrationDetection, c
         fixable: false,
       }
     case "outdated": {
-      const have = detection.installedVersion ?? "unknown"
       return {
         id: `host:${id}`,
         label,
         status: "warn",
-        detail: `installed ${have} < current ${currentVersion} (update available via \`opencomms doctor --fix\`)`,
+        detail: "Configuration or bundle differs from this build. Review and run opencomms doctor --fix.",
         fixable: true,
       }
     }
-    case "broken":
+    case "broken": {
+      if (isPlaceholderBroken(detection))
+        return failOf(
+          row,
+          label,
+          "Replace the member placeholder using opencomms install-member --host " + id + " --id <member>.",
+          false,
+        )
+      // Adapter text can contain configuration fragments, paths and credentials.
+      const issues = detection.issues.join(" ")
+      if (/custom|edited|modified|foreign|mismatched|unsafe|unrecognized|parse|invalid|duplicate JSON/i.test(issues))
+        return failOf(
+          row,
+          label,
+          "Review custom, malformed or unsafe files before reinstalling. Preserve your changes.",
+          false,
+        )
+      if (/bundle.*missing.*build|built .* missing|adapter asset/i.test(issues))
+        return failOf(row, label, "The packaged adapter is missing. Rebuild or reinstall OpenComms first.", false)
       return failOf(
-        `host:${id}`,
+        row,
         label,
-        [...detection.issues, ...detection.details].join("; ") || "broken (no details reported)",
-        !isPlaceholderBroken(detection),
+        "Incomplete configuration or missing files. Inspect the project before running opencomms doctor --fix.",
+        true,
       )
+    }
   }
 }
 
@@ -98,177 +143,381 @@ function machineCheck(
         id,
         label,
         status: "ok",
-        detail: `detected${found.version ? ` (${found.version})` : ""}`,
+        detail: "Executable on PATH. Version and runtime permissions unverified.",
         fixable: false,
       }
     }
     return { id, label, status: "warn", detail: missingDetail, fixable: false }
-  } catch (error) {
-    const detail = error instanceof Error ? error.message : String(error)
-    return { id, label, status: "warn", detail: `detection failed (treated as missing): ${detail}`, fixable: false }
+  } catch {
+    return check(id, label, "warn", "Detection failed. Check PATH and local permissions.")
   }
 }
 
-function stateCheck(projectDir: string): DoctorCheck {
+function documentCheck(id: string, label: string, status: string): DoctorCheck {
+  switch (status) {
+    case "absent":
+      return check(id, label, "ok", "No document yet. This is normal in a fresh project.")
+    case "ok":
+      return check(id, label, "ok", "Document format and project identity checked.")
+    case "busy":
+      return check(id, label, "warn", "The document changed during inspection. Retry after updates settle.")
+    case "wrong_project":
+      return failOf(id, label, "Project identity differs. Reopen the original project and preserve both copies.", false)
+    case "invalid":
+      return failOf(
+        id,
+        label,
+        "Malformed data or unsupported schema. Preserve the file and restore a verified backup with its matching build.",
+        false,
+      )
+    default:
+      return failOf(id, label, "Check access, file size and links. Use the original project directory.", false)
+  }
+}
+
+function pinsCheck(projectDir: string, state?: State): DoctorCheck {
+  const label = "Member pins"
+  const id = "pins"
+  const invalid = () =>
+    failOf(id, label, "Invalid pin or project binding. Inspect .opencomms/pins before re-registering.", false)
+  const mismatch = () =>
+    failOf(
+      id,
+      label,
+      "Host, member or native session IDs conflict. Verify the current session and previous binding before changing it.",
+      false,
+    )
   try {
-    const store = new StateStore(projectDir)
-    const fresh = !existsSync(store.file)
-    const state = store.load()
-    return {
-      id: "state",
-      label: "Project state",
-      status: "ok",
-      detail: fresh
-        ? "fresh project (no .opencomms/state.json yet)"
-        : `.opencomms/state.json present (schema v${state.schema_version})`,
-      fixable: false,
+    const base = join(projectDir, STATE_DIR)
+    const folder = join(base, MEMBER_PINS_DIR)
+    checkPrivateDirectory(folder)
+    const pins = new Map<string, PinnedMember>()
+    if (existsSync(folder)) {
+      for (const entry of readdirSync(folder, { withFileTypes: true })) {
+        if (!entry.name.endsWith(".json")) continue
+        if (!entry.isFile() || lstatSync(join(folder, entry.name)).nlink !== 1) return invalid()
+        const pin = loadMemberPin(projectDir, entry.name.slice(0, -5))
+        if (!pin?.host) return invalid()
+        pins.set(pin.member_id, pin)
+      }
     }
-  } catch (error) {
-    const detail = error instanceof Error ? error.message : String(error)
-    return failOf("state", "Project state", `state unreadable: ${detail}`, false)
+    const legacy = lstatSync(join(base, LEGACY_MEMBER_PIN_FILE), { throwIfNoEntry: false })
+    if (legacy) {
+      if (!legacy.isFile() || legacy.nlink !== 1) return invalid()
+      const pin = loadProjectPin(projectDir)
+      if (!pin) return invalid()
+      const existing = pins.get(pin.member_id)
+      if (!existing) pins.set(pin.member_id, pin)
+      else if (
+        (pin.host && existing.host !== pin.host) ||
+        (existing.host_session_id && pin.host_session_id && pin.host_session_id !== existing.host_session_id)
+      )
+        return mismatch()
+    }
+
+    let unbound = 0,
+      missing = 0,
+      stale = 0
+    const native = new Map<string, string>()
+    const owners = new Map<string, string>()
+    const verify = (id: string, host?: string, session?: string | null) => {
+      if (!host || !session) return true
+      const binding = JSON.stringify([host, session])
+      if ((native.has(binding) && native.get(binding) !== id) || (owners.has(id) && owners.get(id) !== binding))
+        return false
+      native.set(binding, id)
+      owners.set(id, binding)
+      return true
+    }
+    for (const pin of pins.values()) if (!verify(pin.member_id, pin.host, pin.host_session_id)) return mismatch()
+    for (const channel of Object.values(state?.channels ?? {})) {
+      for (const member of channel.members) {
+        if (member.surface !== "mcp") continue
+        const pin = pins.get(member.session_id)
+        if (!pin) missing++
+        if (
+          (pin?.host && pin.host !== member.host) ||
+          (pin?.host_session_id && member.host_session_id && pin.host_session_id !== member.host_session_id) ||
+          !verify(member.session_id, member.host, member.host_session_id)
+        )
+          return mismatch()
+        if (member.stale) stale++
+      }
+    }
+    for (const pin of pins.values()) if (!owners.has(pin.member_id)) unbound++
+    const defaults: [string, () => string | undefined][] = [
+      ["claude-code", () => serverConfiguration(projectDir).member],
+      ["codex", () => codexConfiguration(projectDir).settings?.member],
+    ]
+    for (const [host, read] of defaults) {
+      try {
+        const member = read()
+        if (member && member !== MEMBER_PLACEHOLDER) {
+          const pin = pins.get(member)
+          if (!pin) missing++
+          else if (pin.host && pin.host !== host) return mismatch()
+        }
+      } catch {
+        // Malformed host files are reported in the integration-specific checks.
+      }
+    }
+    if (!pins.size || unbound || missing || stale)
+      return check(
+        id,
+        label,
+        "warn",
+        pins.size +
+          " pins, " +
+          unbound +
+          " unbound, " +
+          missing +
+          " references without pins, " +
+          stale +
+          " stale memberships. Verify host identity before opencomms install-member.",
+      )
+    return check(id, label, "ok", pins.size + " local pin records checked. Runtime identity remains unverified.")
+  } catch {
+    return invalid()
   }
 }
 
-function pinsCheck(projectDir: string): DoctorCheck {
-  let pins: PinnedMember[]
-  try {
-    pins = listMemberPins(projectDir)
-  } catch (error) {
-    const detail = error instanceof Error ? error.message : String(error)
-    return failOf("pins", "Member pins", `pin listing failed: ${detail}`, false)
-  }
-  if (pins.length === 0) {
-    return {
-      id: "pins",
-      label: "Member pins",
-      status: "warn",
-      detail: "none — run `opencomms install-member` inside a host session to pin a member",
-      fixable: false,
-    }
-  }
-  const shown = pins
-    .map((p) => `${p.member_id.slice(0, 12)}...`)
-    .join(", ")
-    .slice(0, 200)
-  return { id: "pins", label: "Member pins", status: "ok", detail: `${pins.length} pinned (${shown})`, fixable: false }
-}
-
+/** No probe file, directory creation or permission changes during a read-only inspection. */
 function permsCheck(projectDir: string): DoctorCheck {
-  const dir = join(projectDir, ".opencomms")
-  const probe = join(dir, `.doctor-probe.${process.pid}.${randomBytes(4).toString("hex")}.tmp`)
+  const dir = join(projectDir, STATE_DIR)
+  const label = "Filesystem permissions"
   try {
-    mkdirSync(dir, { recursive: true })
-    writeFileSync(probe, "doctor write probe", "utf8")
-    return {
-      id: "perms",
-      label: "Filesystem permissions",
-      status: "ok",
-      detail: ".opencomms/ is writable",
-      fixable: false,
-    }
-  } catch (error) {
-    const detail = error instanceof Error ? error.message : String(error)
-    return failOf("perms", "Filesystem permissions", `.opencomms/ is not writable: ${detail}`, false)
-  } finally {
-    try {
-      unlinkSync(probe)
-    } catch {
-      /* probe cleanup is best effort */
-    }
+    const path = existsSync(dir) ? dir : projectDir
+    accessSync(path, constants.R_OK | constants.W_OK | constants.X_OK)
+    if (path === dir && process.platform !== "win32" && lstatSync(path).mode & 0o022)
+      return check("perms", label, "warn", "Other accounts may write .opencomms. Review directory permissions.")
+    return check("perms", label, "ok", "Access check passed. No write attempted.")
+  } catch {
+    return failOf("perms", label, "Check read, write and directory traversal permissions for this project.", false)
   }
 }
 
-export async function doctorReportWithManager(
-  projectDir: string,
-  opts: { fix: boolean },
-  manager: IntegrationManager,
-): Promise<DoctorReport> {
-  const target = resolve(projectDir)
-  const currentVersion = VERSION
-  const ctx: IntegrationContext = { projectDir: target, currentVersion }
-  const checks: DoctorCheck[] = [stateCheck(target)]
-  const hostIds = manager.list().map((a) => ({ id: a.id, name: a.name }))
-
-  for (const host of hostIds) {
-    let detection: IntegrationDetection
+async function portCheck(port: number): Promise<DoctorCheck> {
+  const label = "Loopback port"
+  if (!Number.isInteger(port) || port < 1 || port > 65535)
+    return failOf("port", label, "Choose a TCP port from 1 to 65535.", false)
+  return new Promise((resolveCheck) => {
+    const server = createServer((client) => client.destroy())
+    const failed = (error: NodeJS.ErrnoException) =>
+      resolveCheck(
+        failOf(
+          "port",
+          label,
+          error.code === "EADDRINUSE"
+            ? "127.0.0.1 port " + port + " is in use. Select another port or inspect the existing owner."
+            : "Loopback binding failed. Check port permissions and local firewall rules.",
+          false,
+        ),
+      )
+    server.once("error", failed)
     try {
-      detection = await manager.detect(ctx, host.id)
-    } catch (error) {
-      const detail = error instanceof Error ? error.message : String(error)
-      checks.push(failOf(`host:${host.id}`, host.name, `detection failed: ${detail}`, false))
-      continue
+      server.listen({ host: "127.0.0.1", port, exclusive: true }, () => {
+        server.close((error) =>
+          error
+            ? failed(error)
+            : resolveCheck(check("port", label, "ok", "127.0.0.1 port " + port + " was available at check time.")),
+        )
+      })
+    } catch {
+      failed(new Error("Loopback check failed"))
     }
-    checks.push(hostCheck(host.id, host.name, detection, currentVersion))
-  }
+  })
+}
 
-  checks.push(
+function environmentChecks(): DoctorCheck[] {
+  const nodeVersion = process.versions.node
+  const supported = compareVersions(nodeVersion, "20.12.0") >= 0
+  return [
+    check(
+      "runtime:node",
+      "Node.js",
+      supported ? "ok" : "fail",
+      supported
+        ? "Running " + nodeVersion + ". Standalone builds require Node 22.14.0."
+        : "Upgrade the runtime. The adapter loader requires Node 20.12 or newer for asset access.",
+    ),
+    check(
+      "machine:platform",
+      "Operating system",
+      ["linux", "win32"].includes(process.platform) ? "ok" : "warn",
+      "Running on " + process.platform + ". Desktop and installer verification is platform-specific.",
+    ),
+    machineCheck(
+      "machine:node",
+      "Hook runtime",
+      () => ({ detected: executableOnPath("node"), version: null }),
+      "Node is absent from PATH. Project hooks and stdio integrations need an accessible Node executable.",
+    ),
     machineCheck(
       "machine:codex",
       "Codex CLI",
       detectCodex,
-      "not detected on PATH (project Codex config can still exist)",
+      "Codex absent from PATH. Verify project trust before enabling MCP.",
     ),
     machineCheck(
       "machine:claude-code",
       "Claude Code CLI",
       detectClaudeCode,
-      "not detected on PATH (project hooks/MCP config can still exist)",
+      "Claude Code absent from PATH. Verify hook and MCP permissions in the existing session.",
+    ),
+    machineCheck(
+      "machine:gemini-cli",
+      "Gemini CLI",
+      () => ({ detected: executableOnPath("gemini"), version: null }),
+      "Gemini absent from PATH. Verify project and extension trust before use.",
+    ),
+    machineCheck(
+      "machine:opencode",
+      "OpenCode",
+      () => ({ detected: executableOnPath("opencode"), version: null }),
+      "OpenCode absent from PATH. Linked delivery requires an approved project plugin.",
     ),
     machineCheck(
       "machine:chatgpt",
       "ChatGPT Desktop",
       detectChatGptDesktop,
-      "not directly detectable by design (no documented API); scaffold status is the project signal",
+      "Direct detection unavailable. A remote MCP scaffold does not verify deployment or model access.",
     ),
-    pinsCheck(target),
-    permsCheck(target),
-  )
+  ]
+}
 
+export async function doctorReportWithManager(
+  projectDir: string,
+  opts: DoctorOptions,
+  manager: IntegrationManager,
+): Promise<DoctorReport> {
+  const target = resolve(projectDir)
+  const docs = inspectProjectDocuments(projectDir)
   const fixed: string[] = []
   const unfixable: string[] = []
-  if (opts.fix) {
-    for (const check of checks) {
-      if (!check.id.startsWith("host:")) continue
-      const id = check.id.slice("host:".length)
-      const current = await safeDetect(manager, ctx, id)
-      if (!current) continue
-      if (current.status === "absent" || current.status === "installed") continue
-      if (current.status === "broken" && isPlaceholderBroken(current)) {
-        unfixable.push(
-          `${id}: ${PLACEHOLDER_ISSUE} — run \`opencomms install-member --host ${id} --role <label>\` inside a host session to bind a member (never auto-run; repair would only reinstall the placeholder)`,
-        )
-        continue
-      }
-      if (!check.fixable) continue
-      const action = current.status === "outdated" ? "update" : "repair"
-      let report
-      try {
-        report = action === "update" ? await manager.update(ctx, id) : await manager.repair(ctx, id)
-      } catch (error) {
-        const detail = error instanceof Error ? error.message : String(error)
-        unfixable.push(`${id}: ${action} threw: ${detail}`)
-        continue
-      }
-      if (report.ok) fixed.push(`${action === "update" ? "updated" : "repaired"} ${id}: ${report.actions.join("; ")}`)
-      else unfixable.push(`${id}: ${report.warnings.join("; ") || `${action} failed`}`)
+  if (!docs)
+    return {
+      ok: false,
+      checks: [
+        failOf(
+          "project",
+          "Project root",
+          "Select an existing project root without redirects. Check that .opencomms is a directory inside it.",
+          false,
+        ),
+      ],
+      fixed,
+      unfixable,
+    }
+  const state = docs.state.value
+  const checks = [
+    check("project", "Project root", "ok", "Selected an existing project directory."),
+    documentCheck("state", "Project state", docs.state.status),
+    documentCheck("orchestrator", "Orchestration state", docs.orchestration.status),
+    pinsCheck(target, state),
+    permsCheck(target),
+    ...environmentChecks(),
+  ]
+  const currentVersion = diagnosticVersion(VERSION)
+  if (!currentVersion)
+    checks.push(failOf("version", "OpenComms version", "Invalid build stamp. Check the installed build.", false))
+  if (state?.coordination_stopped || docs.orchestration.value?.coordination?.stopped)
+    checks.push(
+      check(
+        "stop",
+        "Emergency stop",
+        "warn",
+        "Coordination is stopped. Inspect queued work before an operator resumes it.",
+      ),
+    )
+  if (state) {
+    const waiting = Object.values(state.messages).filter((m) => m.delivery_status === "uncertain").length
+    if (waiting)
+      checks.push(
+        check(
+          "delivery",
+          "Delivery recovery",
+          "warn",
+          waiting + " uncertain handovers. Inspect receiving hosts before resolving them.",
+        ),
+      )
+  }
+  const legacy = join(target, LEGACY_STATE_DIR)
+  try {
+    checkPrivateDirectory(legacy)
+    if (!existsSync(join(docs.dir, MIGRATION_MARKER)) && existsSync(join(legacy, STATE_FILE)))
+      checks.push(
+        check(
+          "migration",
+          "Legacy state",
+          "warn",
+          "Legacy state found. Back up both versions before opening the coordinator. No migration attempted.",
+        ),
+      )
+  } catch {
+    checks.push(
+      failOf(
+        "migration",
+        "Legacy state",
+        "Inspect the legacy state directory and remove redirects before migration.",
+        false,
+      ),
+    )
+  }
+  if (opts.port !== undefined) checks.push(await portCheck(opts.port))
+  const safeToRepair =
+    !!currentVersion &&
+    [docs.state.status, docs.orchestration.status].every((s) => s === "ok" || s === "absent") &&
+    !checks.some((c) => c.status === "fail" && ["pins", "perms", "migration"].includes(c.id))
+  if (existsSync(integrationFilePath(target)) && !readIntegrationMarkers(target))
+    checks.push(
+      check(
+        "markers",
+        "Integration metadata",
+        "warn",
+        "Unreadable or unsupported integration metadata. Inspect the marker and preserved copies.",
+      ),
+    )
+  const ctx: IntegrationContext = { projectDir: target, currentVersion: currentVersion ?? "0.0.0" }
+  const repairs: { id: string; expected: "broken" | "outdated" }[] = []
+  for (const host of manager.list()) {
+    const id = host.id
+    if (!/^[a-z][a-z0-9-]{0,48}$/.test(id)) {
+      checks.push(
+        failOf("host:unknown", "Integration", "Invalid integration identifier. Review the registered adapter.", false),
+      )
+      continue
+    }
+    try {
+      const detection = await manager.detect(ctx, id)
+      const row = hostCheck(id, host.name, detection, ctx.currentVersion)
+      if (host.scope !== "project" || !safeToRepair) row.fixable = false
+      checks.push(row)
+      if (!opts.fix || detection.status === "absent" || detection.status === "installed") continue
+      if (isPlaceholderBroken(detection))
+        unfixable.push(id + ": run opencomms install-member --host " + id + " --id <member> in the intended project.")
+      else if (!row.fixable) unfixable.push(id + ": review project integrity and configuration before repair.")
+      else repairs.push({ id, expected: detection.status })
+    } catch {
+      checks.push(failOf("host:" + id, host.name, "Detection failed. Inspect project configuration.", false))
     }
   }
-
-  return { ok: checks.every((c) => c.status !== "fail") && unfixable.length === 0, checks, fixed, unfixable }
-}
-
-async function safeDetect(
-  manager: IntegrationManager,
-  ctx: IntegrationContext,
-  id: string,
-): Promise<IntegrationDetection | null> {
-  try {
-    return await manager.detect(ctx, id)
-  } catch {
-    return null
+  for (const { id, expected } of repairs) {
+    const action = expected === "outdated" ? "update" : "repair"
+    try {
+      const report = await manager.repairIfPresent(ctx, id, expected)
+      const after = report.ok ? await manager.detect(ctx, id) : null
+      if (after?.status === "installed") {
+        fixed.push((expected === "outdated" ? "updated " : "repaired ") + id + ": local configuration rechecked.")
+        continue
+      }
+    } catch {
+      // Never echo an adapter exception, command line, or config file into the report.
+    }
+    unfixable.push(id + ": could not " + action + " " + id + ". Inspect the project before retrying.")
   }
+  return { ok: checks.every((c) => c.status !== "fail") && !unfixable.length, checks, fixed, unfixable }
 }
 
-export async function doctorReport(projectDir: string, opts: { fix: boolean }): Promise<DoctorReport> {
+export async function doctorReport(projectDir: string, opts: DoctorOptions): Promise<DoctorReport> {
   return doctorReportWithManager(projectDir, opts, createDefaultManager())
 }
