@@ -41,7 +41,7 @@ type Recovery = { task: TaskRecord; reassignment: TaskReassignment; resolution: 
 async function interrupted(
   t: TestContext,
   step: "before" | "published" | "reserved",
-  mode: "direct" | "history" | "scheduled" | "cross-channel" = "direct",
+  mode: "direct" | "history" | "scheduled" | "cross-channel" | "received" = "direct",
 ) {
   const projectDir = mkdtempSync(join(tmpdir(), "oc-recover-task-"))
   t.after(() => rmSync(projectDir, { recursive: true, force: true }))
@@ -152,6 +152,22 @@ async function interrupted(
         request_id: "initial",
       }),
     )
+    if (mode === "received") {
+      // The original worker already received its assignment.
+      const delivered = channels.load()
+      const id = read().message_id!
+      const envelope = delivered.messages[id]!
+      envelope.delivery_status = "delivered"
+      envelope.attempts = 1
+      envelope.delivered_at = Date.now()
+      for (const queue of Object.keys(delivered.queues))
+        delivered.queues[queue] = delivered.queues[queue]!.filter((m) => m !== id)
+      delivered.delivered_to[id] = [envelope.recipient_session_id]
+      channels.save(delivered)
+      await journal.update((s) => {
+        s.tasks[0]!.delivery_state = "delivered"
+      })
+    }
     if (mode === "history") {
       ok(
         await api.transitionTask(read().task_id, {
@@ -196,14 +212,14 @@ async function interrupted(
     reason: "Verify.",
     request_id: "transfer",
     expected_revision: original.revision,
-    handoff_confirmed: mode === "history",
+    handoff_confirmed: mode === "history" || mode === "received",
   }
   const attempt = mode === "scheduled" ? await fault.scheduler.schedule() : await fault.reassignTask(id, transfer)
   assert.equal(attempt.ok, false, attempt.message)
   const staged = read()
   const receipt = staged.reassignments!.at(-1)!
   assert.equal(receipt.dispatch_state, "dispatching", attempt.message)
-  assert.equal(receipt.message_id === null, step === "reserved")
+  assert.equal(receipt.message_id === null, step === "reserved" || mode === "received")
   const decision = step === "published" ? "confirm_queued" : "restore_previous"
   const body = {
     actor_id: "operator",
@@ -1121,4 +1137,58 @@ test("fresh evidence under the lock must still prove the selected queue and exac
     assert.equal(f.counts.journalWrites, f.before.journalWrites)
     f.unchanged()
   }
+})
+
+test("a confirmed handoff of received work interrupted before publication restores the previous assignment", async (t) => {
+  const f = await interrupted(t, "before", "received")
+  assert.equal(f.receipt.checkpoint, undefined, "received work cannot have a recovery checkpoint")
+  assert.equal(f.receipt.message_id, null, "without a checkpoint the journal keeps its reserved form")
+  const descriptor = f.inspect()!
+  assert.equal(descriptor.restore_previous.allowed, true, descriptor.restore_previous.reason)
+  assert.equal(descriptor.confirm_queued.allowed, false)
+  const recovered = ok<Recovery>(await f.api.recoverTask(f.id, f.body))
+  assert.equal(recovered.resolution, "restored")
+  const { updated_at, revision, reassignments, ...remaining } = f.read()
+  const { updated_at: _u, revision: _r, reassignments: _s, ...original } = f.original
+  assert.deepEqual(remaining, original, "the received assignment and its delivery state are kept")
+  assert.equal(revision, f.staged.revision + 1)
+  assert.ok(updated_at >= f.staged.updated_at)
+  assert.equal(reassignments!.at(-1)!.dispatch_state, "failed")
+  assert.equal(f.inspect(), null)
+  f.unchanged()
+})
+
+test("a confirmed handoff of received work interrupted after publication confirms its one replacement", async (t) => {
+  const f = await interrupted(t, "published", "received")
+  assert.equal(f.receipt.checkpoint, undefined)
+  assert.equal(f.receipt.message_id, null, "the journal keeps its reserved form until publication is final")
+  const marker = "[task " + f.id + "]"
+  const published = Object.values(f.channels.load().messages).filter(
+    (m) => m.content.trimEnd().endsWith(marker) && !f.original.related_message_ids.includes(m.message_id),
+  )
+  assert.equal(published.length, 1)
+  const replacement = published[0]!
+  const descriptor = f.inspect()!
+  assert.equal(descriptor.confirm_queued.allowed, true, descriptor.confirm_queued.reason)
+  assert.equal(descriptor.restore_previous.allowed, false)
+  assert.equal((await f.api.recoverTask(f.id, { ...f.body, decision: "restore_previous" })).ok, false)
+  const recovered = ok<Recovery>(await f.api.recoverTask(f.id, f.body))
+  assert.equal(recovered.resolution, "confirmed_queued")
+  const task = f.read()
+  assert.equal(task.owner, f.target.id)
+  assert.equal(task.agent_id, f.target.id)
+  assert.equal(task.message_id, replacement.message_id)
+  assert.equal(task.recipient_session_id, f.receipt.to_recipient_session_id)
+  assert.equal(task.channel_id, replacement.channel_id)
+  assert.ok(task.related_message_ids.includes(replacement.message_id))
+  assert.equal(task.execution_state, "assigned")
+  assert.equal(task.delivery_state, "queued")
+  assert.equal(task.dispatch_state, "sent")
+  const receipt = task.reassignments!.at(-1)!
+  assert.equal(receipt.dispatch_state, "sent")
+  assert.equal(receipt.message_id, replacement.message_id)
+  assert.equal(receipt.resolution?.decision, "confirm_queued")
+  assert.equal(f.inspect(), null)
+  assert.equal(ok<Recovery>(await f.api.recoverTask(f.id, f.body)).replayed, true)
+  f.unchanged()
 })

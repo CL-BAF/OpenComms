@@ -96,7 +96,7 @@ The default task journal holds 2,000 tasks and 500 context records. A [verified 
 
 ## Scheduling and workflows
 
-[Planning](../src/orchestrator/scheduling.ts) creates ordinary tasks with dependencies, priority, scope and optional role, model, capability and worker constraints. Dependency checks reject cycles and hold work until prerequisites are verified. A ready task can still wait for an eligible worker. A team template describes workers. A [workflow](../src/orchestrator/workflows.ts) creates a chain of 1–16 task stages in one journal update. Review, Validate, Retest and Verify stages require a different worker from their direct predecessor.
+[Planning](../src/orchestrator/scheduling.ts) creates ordinary tasks with dependencies, priority, scope and optional role, model, capability and worker constraints. Dependency checks reject cycles and hold work until prerequisites are verified. A ready task can still wait for an eligible worker. A team template describes workers. A [workflow](../src/orchestrator/workflows.ts) creates a chain of 1–16 task stages in one journal update. Stages named exactly Review, Validate, Retest or Verify, in any letter case, require an agent that did not contribute to any of their dependencies.
 
 Scheduling and automatic fallback start disabled. Enabling scheduling authorises existing eligible plans and later plans and can consume provider quota. The controller never launches a worker to fill a gap. Default concurrency is one, adjustable up to 64. Manual assignments, blocked owners, unresolved transfers and work awaiting review count toward capacity.
 

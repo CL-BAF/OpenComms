@@ -1090,11 +1090,14 @@ export function commitTaskHandoff(
     task.review = null
     task.revision++
     task.updated_at = handoff.at
+    // Persist the staged transfer only with a checkpoint that recovery can
+    // prove. Without one, keep the journal in its reserved form until the
+    // channel journal is written, so an interruption stays recoverable.
     if (checkpoint) {
       handoff.checkpoint = checkpoint
       checkpoint.staged_digest = stagedTaskDigest(task)
+      deps.saveOrchestrator(state)
     }
-    deps.saveOrchestrator(state)
     // Cancel only the exact previous pending envelope. Its history remains
     // visible, and publication of the two queue changes is atomic.
     const old = handoff.from_message_id ? engine.messages[handoff.from_message_id] : undefined

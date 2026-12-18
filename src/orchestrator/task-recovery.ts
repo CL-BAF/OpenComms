@@ -86,13 +86,56 @@ function ownershipIssue({ projectDir, state, engine, task, handoff: h }: Evidenc
   return assignmentIssue(task, previous, projectDir, byId) ?? assignmentIssue(task, target, projectDir, byId)
 }
 
-/** A handoff interrupted after its receipt was journaled but before a
- * replacement ID or checkpoint existed. The channel journal is written only
- * after the checkpoint, so no replacement can have been published by this
- * operation. A missing envelope alone is still insufficient: also require
- * the unchanged previous assignment and no envelope for this task outside
- * its recorded references. */
-function unpublished(e: Evidence): { decision: RecoveryDecision } | { reason: string } {
+/** Messages for this task outside its recorded references: either none, or
+ * exactly one unattempted operator assignment carrying this handoff's own
+ * operation ID, queued once at its destination. Anything else needs review. */
+function replacement({ engine, task, handoff: h }: Evidence): { id: string | null } | { reason: string } {
+  const related = new Set(task.related_message_ids)
+  const marker = "[task " + task.task_id + "]"
+  const destination = engine.channels?.[h.to_channel]
+  const candidates: string[] = []
+  for (const [id, m] of Object.entries(engine.messages)) {
+    if (related.has(id)) continue
+    if (m.content.trimEnd().endsWith(marker)) candidates.push(id)
+    else if (
+      m.recipient_session_id === h.to_recipient_session_id &&
+      ["in_flight", "uncertain"].includes(m.delivery_status)
+    )
+      return { reason: "A delivery to the destination is unsettled. Check the destination host before recovery." }
+  }
+  if (!candidates.length) return { id: null }
+  const id = candidates[0]!
+  const m = engine.messages[id]!
+  if (
+    candidates.length !== 1 ||
+    m.message_id !== id ||
+    m.operator_origin !== true ||
+    m.message_type !== "review_request" ||
+    !m.content.includes("\nOperation: " + h.request_id + "\n") ||
+    m.recipient_session_id !== h.to_recipient_session_id ||
+    !destination ||
+    m.channel_id !== destination.id ||
+    (h.request_target !== undefined && h.request_target.channel_id !== destination.id) ||
+    m.timestamp < h.at ||
+    !unattemptedAssignment(m, task.task_id) ||
+    !queueHasExactly(engine, id, h.to_recipient_session_id) ||
+    hasDeliveryDecision(engine, id) ||
+    !engine.delivered_to ||
+    Object.hasOwn(engine.delivered_to, id)
+  )
+    return {
+      reason:
+        "An envelope for this task exists that does not prove one replacement for this handoff. Check the destination queue and host before recovery.",
+    }
+  return { id }
+}
+
+/** A handoff journaled only in its reserved form, with no replacement ID and
+ * no checkpoint. The channel journal is written after this record, so either
+ * nothing was published or exactly one replacement for this operation was.
+ * Absence alone is never sufficient: the previous assignment must also be
+ * exactly as it was. */
+function reserved(e: Evidence): { decision: RecoveryDecision } | { reason: string } {
   const { state, engine, task, handoff: h } = e
   const previous = h.from_message_id ? engine.messages[h.from_message_id] : undefined
   if (
@@ -110,25 +153,12 @@ function unpublished(e: Evidence): { decision: RecoveryDecision } | { reason: st
     task.message_id !== h.from_message_id ||
     task.execution_state !== h.from_execution_state ||
     task.blocker !== h.from_blocker ||
-    (h.from_message_id !== null && (!previous || previous.delivery_status === "rejected"))
+    (h.from_message_id !== null && !previous)
   )
     return {
       reason:
         "The interrupted handoff no longer matches the previous assignment. Review the journal before proceeding.",
     }
-  const related = new Set(task.related_message_ids)
-  const marker = "[task " + task.task_id + "]"
-  for (const [id, m] of Object.entries(engine.messages)) {
-    if (related.has(id)) continue
-    if (
-      m.content.trimEnd().endsWith(marker) ||
-      (m.recipient_session_id === h.to_recipient_session_id && ["in_flight", "uncertain"].includes(m.delivery_status))
-    )
-      return {
-        reason:
-          "An envelope for this task or an unsettled delivery to its destination exists. Check the destination queue and host before recovery.",
-      }
-  }
   if (
     state.tasks.some(
       (other) =>
@@ -141,7 +171,22 @@ function unpublished(e: Evidence): { decision: RecoveryDecision } | { reason: st
     )
   )
     return { reason: "Another unresolved handoff involves the same destination." }
-  return { decision: "restore_previous" }
+  const found = replacement(e)
+  if ("reason" in found) return found
+  if (found.id === null) {
+    // Nothing was published, so the original cannot have been withdrawn.
+    if (previous?.delivery_status === "rejected")
+      return {
+        reason: "The original assignment was withdrawn but no replacement exists. Check both hosts before recovery.",
+      }
+    return { decision: "restore_previous" }
+  }
+  // The same channel write that published the replacement withdraws a pending original.
+  if (previous && (previous.delivery_status === "pending" || !queueHasExactly(engine, previous.message_id, null)))
+    return {
+      reason: "The original assignment is still queued beside its replacement. Check both queues before recovery.",
+    }
+  return { decision: "confirm_queued" }
 }
 
 const isUnpublished = (h: TaskReassignment) => h.message_id === null && !h.checkpoint
@@ -157,7 +202,7 @@ function inspect(e: Evidence): { decision: RecoveryDecision } | { reason: string
     return { reason: "Recover both project journals before inspecting this handoff." }
   if (!!state.coordination?.stopped !== !!engine.coordination_stopped)
     return { reason: "The project journals disagree about the emergency stop. Check both journals before recovery." }
-  if (isUnpublished(h)) return unpublished(e)
+  if (isUnpublished(h)) return reserved(e)
   if (!oldId || !newId || !point || !h.request_target)
     return { reason: "The recorded transfer lacks a complete checkpoint. Inspect both owners and queues." }
   if (
@@ -290,7 +335,9 @@ export function handoffRecovery(
     return {
       allowed: decision === proof.decision,
       reason: isUnpublished(handoff)
-        ? "The handoff stopped before any replacement was published. The previous assignment is unchanged. Confirm the destination host never received it."
+        ? proof.decision === "restore_previous"
+          ? "The handoff stopped before any replacement was published. The previous assignment is unchanged. Confirm the destination host never received it."
+          : "The handoff published exactly one replacement for this operation before its record was finalised. Confirm it is queued at the destination."
         : proof.decision === "restore_previous"
           ? "Only the original unattempted assignment is still queued."
           : "The original assignment was withdrawn and the exact replacement is queued.",
@@ -395,6 +442,7 @@ export function reconcileTask(
   const handoff = task.reassignments!.at(-1)!
   // Nothing was staged on the task itself. Keep its real delivery state.
   const closingUnpublished = restoring && isUnpublished(handoff)
+  const confirmingReserved = !restoring && isUnpublished(handoff)
   if (closingUnpublished) {
     handoff.dispatch_state = "failed"
     handoff.blocker = "Operator closed a handoff interrupted before publication. No replacement exists."
@@ -415,6 +463,27 @@ export function reconcileTask(
     else delete task.schedule
     handoff.dispatch_state = "failed"
     handoff.blocker = "Operator restored the previous queued assignment. No replacement was published."
+  } else if (confirmingReserved) {
+    // Record exactly what the interrupted transfer published. No queue is changed.
+    const found = replacement({ projectDir, state, engine, task: prior, handoff: receipt })
+    if ("reason" in found || !found.id)
+      return refuse("The published replacement can no longer be verified. Inspect both owners again.")
+    const proposed = engine.messages[found.id]!
+    task.owner = task.agent_id = handoff.to_owner
+    task.recipient_session_id = handoff.to_recipient_session_id
+    task.channel = handoff.to_channel
+    task.channel_id = proposed.channel_id
+    task.message_id = found.id
+    task.assignment_digest = assignmentDigest(proposed)
+    if (proposed.delivery_recipient) task.recipient_endpoint = proposed.delivery_recipient
+    else delete task.recipient_endpoint
+    task.related_message_ids = [...new Set([...task.related_message_ids, found.id])].slice(-256)
+    task.execution_state = "assigned"
+    task.review = null
+    task.blocker = null
+    handoff.message_id = found.id
+    handoff.dispatch_state = "sent"
+    handoff.blocker = null
   } else {
     task.execution_state = "assigned"
     task.blocker = null
