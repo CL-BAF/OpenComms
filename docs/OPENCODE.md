@@ -30,7 +30,7 @@ opencomms init --verify --channel review --host opencode --id SENDER_ID --peer R
 
 A matching pair verifies retained handovers. Confirm the content in the original sessions separately.
 
-Both `opencomms_status` and the slash command are member-scoped. Use the operator console for the project view. The plugin registers 16 tools including channel membership, messages, role changes, timers and saved sessions. The slash command exposes a subset. Channel roles enter the host through `experimental.chat.system.transform`. A role is not approval to execute a peer's instructions.
+Both `opencomms_status` and the slash command are member-scoped. Use the operator console for the project view. The plugin registers 16 tools including channel membership, messages, role changes, timers and saved sessions. The slash command exposes a subset. Channel roles enter the host through `experimental.chat.system.transform`, appended to the existing system text instead of a separate system message, so templates that accept only one leading system message keep working. A role is not approval to execute a peer's instructions.
 
 ### How delivery works
 

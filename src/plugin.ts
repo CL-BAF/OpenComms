@@ -747,8 +747,13 @@ export const OpenCommsPlugin: Plugin = async ({ client, project, directory, work
       const routes = visibleRoutes(load(), input.sessionID)
       if (!routes.length) return
       delivery.markBusy(input.sessionID)
-      for (const { channel, member } of routes) {
-        output.system.push(buildRolePrompt(member.role, member.role_prompt, channel.name))
+      const roleBlock = routes
+        .map(({ channel, member }) => buildRolePrompt(member.role, member.role_prompt, channel.name))
+        .join("\n\n")
+      if (output.system.length) {
+        output.system[output.system.length - 1] += `\n\n${roleBlock}`
+      } else {
+        output.system.push(roleBlock)
       }
     },
 

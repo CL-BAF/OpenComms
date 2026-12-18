@@ -1,4 +1,4 @@
-/** The OpenCode plugin registers the /OpenComms command and never overrides user commands. */
+/** The OpenCode plugin registers the /OpenComms command and keeps role instructions in one system entry. */
 import { test, type TestContext } from "node:test"
 import assert from "node:assert/strict"
 import { mkdtempSync, rmSync } from "node:fs"
@@ -6,6 +6,8 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { type Config } from "@opencode-ai/plugin"
 import { OpenCommsPlugin } from "../../../src/plugin.js"
+import { StateStore } from "../../../src/core/store.js"
+import { createChannel, joinChannel } from "../../../src/core/engine.js"
 
 async function plugin(t: TestContext) {
   const dir = mkdtempSync(join(tmpdir(), "oc-opencode-command-"))
@@ -52,4 +54,91 @@ test("calling config twice yields the same result", async (t) => {
   const once = JSON.parse(JSON.stringify(input))
   await hooks.config!(input)
   assert.deepEqual(input, once)
+})
+
+async function joinedFixture(t: TestContext) {
+  const dir = mkdtempSync(join(tmpdir(), "oc-opencode-command-"))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const store = new StateStore(dir)
+  const shared = { channel: "work", project_id: "p", worktree: dir, role_prompt: "fixture" }
+  const linked = {
+    ...shared,
+    session_id: "linked",
+    role: "Worker",
+    host: "opencode",
+    surface: "cli",
+    delivery_mode: "push",
+    host_session_id: "linked",
+  } as const
+  const initial = store.load()
+  assert.ok(createChannel(initial, { ...shared, session_id: "lead", role: "Lead" }).ok)
+  assert.ok(joinChannel(initial, linked).ok)
+  store.save(initial)
+  const hooks = await OpenCommsPlugin({
+    client: { session: {} },
+    project: { id: "p" },
+    directory: dir,
+    worktree: dir,
+  } as never)
+  const system = async (sessionID: string, entries: string[] = []) => {
+    const output = { system: entries }
+    await hooks["experimental.chat.system.transform"]!({ sessionID } as never, output)
+    return output.system
+  }
+  return { system, store, shared }
+}
+
+test("system transform appends the role to the last system entry", async (t) => {
+  const f = await joinedFixture(t)
+  const system = await f.system("linked", ["base"])
+  assert.equal(system.length, 1)
+  assert.ok(system[0]!.startsWith("base"), "the existing entry stays the beginning of the text")
+  assert.ok(system[0]!.includes("## OpenComms role instructions"))
+})
+
+test("system transform pushes the role as one entry when system is empty", async (t) => {
+  const f = await joinedFixture(t)
+  const system = await f.system("linked")
+  assert.equal(system.length, 1)
+  assert.ok(system[0]!.includes("## OpenComms role instructions"))
+})
+
+test("system transform keeps two existing entries with the role in the second", async (t) => {
+  const f = await joinedFixture(t)
+  const system = await f.system("linked", ["one", "two"])
+  assert.equal(system.length, 2)
+  assert.equal(system[0]!, "one")
+  assert.ok(system[1]!.startsWith("two"))
+  assert.ok(system[1]!.includes("## OpenComms role instructions"))
+})
+
+test("system transform leaves output.system unchanged for a non-member", async (t) => {
+  const f = await joinedFixture(t)
+  const system = await f.system("stranger", ["base"])
+  assert.deepEqual(system, ["base"])
+})
+
+test("system transform joins role blocks for all visible routes into one entry", async (t) => {
+  const f = await joinedFixture(t)
+  const state = f.store.load()
+  assert.ok(createChannel(state, { ...f.shared, channel: "two", session_id: "lead", role: "Lead" }).ok)
+  assert.ok(
+    joinChannel(state, {
+      ...f.shared,
+      channel: "two",
+      session_id: "linked",
+      role: "Reviewer",
+      host: "opencode",
+      surface: "cli",
+      delivery_mode: "push",
+      host_session_id: "linked",
+    }).ok,
+  )
+  f.store.save(state)
+  const system = await f.system("linked", ["base"])
+  assert.equal(system.length, 1)
+  assert.ok(system[0]!.startsWith("base"))
+  assert.equal(system[0]!.split("## OpenComms role instructions").length - 1, 2)
+  assert.ok(system[0]!.includes('You are the Worker on OpenComms channel "work"'))
+  assert.ok(system[0]!.includes('You are the Reviewer on OpenComms channel "two"'))
 })
