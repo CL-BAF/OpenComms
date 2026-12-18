@@ -234,3 +234,15 @@ Before `cc4c891` the first three archive cases failed. A fourth isolated the bri
 The isolated Windows npm installation test passed with the changes in `cc4c891` and `b7f5102`. Its intermediate tarball contained 194 files, 924,982 bytes. It ran the public command, imported the installed package and verified the archive made by the installed command. The exact inventory selection tests include the two new artifact types. These results do not certify later artifacts or a vendor client.
 
 The local Graphify AST refresh at `b7f5102` recorded 5,707 nodes, 17,625 edges and 274 communities. Eleven files produced no extracted symbols, including re-exports and top-level tests. Review their source directly.
+
+## Orchestrator handover baseline and stage roles through 4ea5fe4
+
+Windows 11 and Node 22.14.0. The first baseline used `771e077` with the uncommitted stage-role work. The build, typecheck and 67 focused tests passed. The unit suite passed 1654 of 1665 tests with one platform skip. All ten failures were Claude Code hook fixtures, which passed 17/17 once `CLAUDE_CODE_SESSION_ID` was removed from the environment. The test process had inherited the contributor's own session ID, and the hook runner correctly refused fixture input that contradicted it. `4ea5fe4` removes host identity variables in those files. From inside Claude Code the unit suite then passed 1664 tests with one skip (packaged Windows sidecar absent) and no failures. Contract tests passed 2/2. `npm audit --omit=dev` reported no vulnerabilities.
+
+The format check first reported 28 unchanged TypeScript files. Their working copies still had CRLF endings from before `.gitattributes` required LF. Normalising them changed no blob.
+
+The browser workflow suite timed out once after 12 seconds, waiting for an agent panel, while a local model held the GPU at 94 percent. The immediate rerun passed. Treat the first result as load-related unless it recurs. Each run regenerates local screenshots in the ignored `.verification` folder.
+
+Version identity: the package, fallback constant, Tauri configuration, Cargo manifest, desktop package and Claude Desktop manifest report 1.6.0. The Inno script reads the package version. The unshipped Claude Code plugin manifest keeps its original 2.0.0 value.
+
+The four HOST-16 tests and the existing plugin and linked-review suites passed 40/40 in the builder's run and again independently. In disposable Git projects, OpenCode 1.19.6 reported no registered commands with the v1.5.0 plugin bundle (`opencode debug config`) and reported `OpenComms` with the `6849223` bundle. This proves registration only. No model turn ran the command.
