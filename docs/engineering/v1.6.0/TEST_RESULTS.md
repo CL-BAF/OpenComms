@@ -264,3 +264,7 @@ The same gate passed again from a clean build after HOST-17 and LOCK-03: build, 
 ## Gate after the DeepSeek fixes at c469640
 
 After H1, M2, M3 and the manifest alignment, the gate passed again from a clean build: build, typecheck, format check and production audit (0 vulnerabilities); 1697 of 1698 unit tests with one skip (packaged Windows sidecar absent), the 4 additional tests being the unpublished-handoff, C1 and archive framing cases; contract 2/2; the installed npm tarball `opencomms-1.6.0.tgz` (194 files, 932,059 bytes, SHA-256 `542c1189cd6ac018d9517495d0146f3040babecd597ec90368c70e404300b432`); four browser suites; and native selectors. The working tree was unchanged before and after.
+
+## Gate after the NEW-1 fix at dcb4aec
+
+The gate passed again from a clean build: build, typecheck, format check and production audit (0 vulnerabilities); 1699 of 1700 unit tests with one skip (packaged Windows sidecar absent), the 2 additional tests covering a confirmed handoff of received work interrupted before and after publication; contract 2/2; the installed npm tarball `opencomms-1.6.0.tgz` (194 files, 933,485 bytes, SHA-256 `785c08baaf46c4e2655fb9b3225fe8f9c48981342d188ed935ddee432b4c9a0d`); four browser suites; and native selectors. The working tree was unchanged before and after.
