@@ -142,3 +142,57 @@ test("system transform joins role blocks for all visible routes into one entry",
   assert.ok(system[0]!.includes('You are the Worker on OpenComms channel "work"'))
   assert.ok(system[0]!.includes('You are the Reviewer on OpenComms channel "two"'))
 })
+
+async function commandFixture(t: TestContext) {
+  const dir = mkdtempSync(join(tmpdir(), "oc-opencode-command-"))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const store = new StateStore(dir)
+  const hooks = await OpenCommsPlugin({
+    client: {
+      session: {
+        async get() {
+          return { data: { id: "linked", directory: dir, projectID: "p" } }
+        },
+      },
+    },
+    project: { id: "p" },
+    directory: dir,
+    worktree: dir,
+  } as never)
+  const command = async (args: string) => {
+    const result = { parts: [] }
+    await hooks["command.execute.before"]!(
+      { command: "OpenComms", arguments: args, sessionID: "linked" } as never,
+      result,
+    )
+    return result.parts as Array<Record<string, unknown>>
+  }
+  return { store, command }
+}
+
+test("(1) command result parts carry no id, sessionID or messageID after a successful Create", async (t) => {
+  const f = await commandFixture(t)
+  const parts = await f.command("Create Channel=probe As=Builder RolePrompt=Hello")
+  assert.ok(f.store.load().channels.probe, "the channel must be created")
+  assert.equal(parts.length, 1, "exactly one part must be pushed")
+  for (const part of parts) {
+    assert.equal(part.id, undefined, "part must have no id property")
+    assert.equal(part.sessionID, undefined, "part must have no sessionID property")
+    assert.equal(part.messageID, undefined, "part must have no messageID property")
+  }
+  assert.ok((parts[0]!.text as string).startsWith("OpenComms: "), "the text must start with 'OpenComms: '")
+})
+
+test("(2) arguments wrapped in one outer pair of quotes still create the channel", async (t) => {
+  const f = await commandFixture(t)
+  const parts = await f.command('"Create Channel=probe As=Builder RolePrompt=Hello"')
+  assert.ok(f.store.load().channels.probe, "the channel must be created")
+  assert.ok((parts[0]!.text as string).startsWith("OpenComms: "), "a result must be pushed")
+})
+
+test("(3) RolePrompt with inner quotes is stored verbatim when arguments are unquoted", async (t) => {
+  const f = await commandFixture(t)
+  await f.command('Create Channel=probe As=Builder RolePrompt="two words"')
+  const member = f.store.load().channels.probe!.members.find((m) => m.session_id === "linked")
+  assert.equal(member?.role_prompt, "two words", "inner quotes must be parsed, not stripped by the outer-quote rule")
+})

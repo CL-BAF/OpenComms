@@ -848,8 +848,13 @@ export const OpenCommsPlugin: Plugin = async ({ client, project, directory, work
 
     "command.execute.before": async (input, output) => {
       if (input.command !== "OpenComms") return
-      const sub = slashSub(input.arguments)
-      const { params, rest } = extractSlashArgs(input.arguments)
+      const trimmedArgs = input.arguments.trim()
+      const commandArgs =
+        trimmedArgs.length >= 2 && trimmedArgs.startsWith('"') && trimmedArgs.endsWith('"')
+          ? trimmedArgs.slice(1, -1)
+          : trimmedArgs
+      const sub = slashSub(commandArgs)
+      const { params, rest } = extractSlashArgs(commandArgs)
       const channel = params["channel"]
       const snapshot = load()
       if (!["create", "join"].includes(sub) && !matchesHost(snapshot, input.sessionID, channel)) {
@@ -989,13 +994,7 @@ export const OpenCommsPlugin: Plugin = async ({ client, project, directory, work
           }
       }
 
-      output.parts.push({
-        type: "text",
-        text: `OpenComms: ${result.message}`,
-        id: `ocm_${Date.now()}`,
-        sessionID: input.sessionID,
-        messageID: input.sessionID,
-      } as never)
+      output.parts.push({ type: "text", text: `OpenComms: ${result.message}` } as never)
     },
   }
 }
