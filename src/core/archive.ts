@@ -10,7 +10,7 @@ import { checkPrivateDirectory, documentRevision, ensurePrivateDirectory, writeP
 import { projectBinding } from "./document.js"
 import { isValidMember, isValidEnvelope } from "./store.js"
 import { MAX_PERSISTED_MESSAGES } from "./engine.js"
-import { boundedPage, messageView, UNTRUSTED_NOTE } from "./message-view.js"
+import { boundedPage, messageView, neutralizeFraming, UNTRUSTED_NOTE } from "./message-view.js"
 import type { Member, MessageEnvelope, SessionLifecycle, ToolResult } from "./types.js"
 
 export const ARCHIVES_DIR = "archives"
@@ -329,14 +329,12 @@ export function buildArchiveContext(archive: SessionArchive, forChannelName: str
     archive.description ? `Purpose: ${archive.description}` : "Purpose: (no description was recorded)",
     archive.summary ? `Summary of prior work:\n${archive.summary}` : "Summary: (none recorded)",
     `Final roster: ${roles}`,
-  ]
-    .join("\n")
-    .replace(/<<<(END_)?UNTRUSTED_(ARCHIVE_CONTEXT|PEER_MESSAGE)>>>/gi, (v) => v.replaceAll("<", "\\u003c"))
-    .replace(/[\x00-\x08\x0b-\x1f\x7f]/g, "\ufffd")
+  ].join("\n")
+  const scrubbed = neutralizeFraming(details, /<<<(END_)?UNTRUSTED_(ARCHIVE_CONTEXT|PEER_MESSAGE)>>>/gi)
   return [
     ARCHIVE_NOTE,
     "<<<UNTRUSTED_ARCHIVE_CONTEXT>>>",
-    details,
+    scrubbed,
     "<<<END_UNTRUSTED_ARCHIVE_CONTEXT>>>",
     `FULL ARCHIVED HISTORY is NOT included here. Archived members may request retained messages with opencomms_archive (mode="messages", channel="${archive.channel_id}").`,
   ].join("\n")
