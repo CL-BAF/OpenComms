@@ -1,400 +1,368 @@
 #!/bin/sh
-# Linux x86_64 installer: verify and validate before atomic replacement.
-# Preserve project state and roll back failed updates.
-# Installation is per-user; service enable/start and linger actions are printed only.
-# Replacing an existing unit may run unprivileged systemctl --user daemon-reload.
+# Linux x86_64 per-user installer. Verify before replacing. Never start services.
 set -eu
-
+umask 077
+export LC_ALL=C
+unset OPENCOMMS_VERSION TAR_OPTIONS GZIP
 REPO="CL-BAF/OpenComms"
-RELEASES_BASE="https://github.com/${REPO}/releases/download"
+RELEASES_BASE="https://github.com/$REPO/releases/download"
 
 usage() {
   cat <<'EOF'
-Usage: install.sh [--version vX.Y.Z] [--bin-dir <dir>] [--exe <path>] [--project <dir>] [--service] [--node-daemon <wss-base>] [--uninstall] [--no-path-edit]
+Usage: install.sh [--version vX.Y.Z] [--bin-dir <dir>] [--exe <path>] [--project <dir>] [--service] [--uninstall] [--no-path-edit]
 
-  (no flags)          Download the LATEST release, verify, and install to ~/.local/bin
-  --version vX.Y.Z    Install a specific release instead of latest
-  --bin-dir <dir>     Install directory (default: $OPENCOMMS_INSTALL_DIR or ~/.local/bin)
-  --exe <path>        Install an ALREADY-BUILT binary (skips download; repo/dev mode)
-  --project <dir>     Project directory for the systemd unit (required with --service)
-  --service           Also install the systemd user unit (binary-only default)
-  --node-daemon <wss-base>
-                      Also install the node daemon unit (opencomms-node.service;
-                      requires systemd >= 249 — version-detected, refuses with
-                      the Type=simple fallback instructions otherwise).
-                      <wss-base> is the coordinator's wss:// URL — the
-                      `opencomms daemon enroll` output prints it.
-  --uninstall         Remove the binary and unit (prints systemctl instructions first)
-  --no-path-edit      Do not offer/perform the ~/.profile PATH line
+  (no flags)          Download and verify the latest release, install to ~/.local/bin
+  --version vX.Y.Z    Pin the requested release and check the executable version
+  --bin-dir <dir>     Absolute directory (default $OPENCOMMS_INSTALL_DIR or ~/.local/bin)
+  --exe <path>        Use a trusted local executable instead of downloading
+  --project <dir>     Existing project directory required with --service
+  --service           Write the OpenComms console systemd user unit, without enabling it
+  --uninstall         Remove only unchanged files listed by this installer's receipt
+  --no-path-edit      Leave ~/.profile unchanged
 
-Environment:
-  OPENCOMMS_INSTALL_DIR   default bin dir override
-  OPENCOMMS_ALLOW_DOWNGRADE=1  permit installing an older version than installed
+Set OPENCOMMS_ALLOW_DOWNGRADE=1 to explicitly permit an older release.
+The remote node daemon is unavailable in this build.
 EOF
 }
 
-fail() {
-  printf 'install.sh: %s\n' "$1" >&2
-  exit 1
-}
-
-info() {
-  printf '[opencomms-install] %s\n' "$1"
-}
-
-require_cmd() {
-  command -v "$1" >/dev/null 2>&1 || fail "required command '$1' is not available. Install it (e.g. via your distro package manager) and re-run."
-}
-
-require_cmd uname
-require_cmd mktemp
-require_cmd sha256sum
-require_cmd tar
-# curl or wget: use whichever exists (curl preferred for -f semantics).
-if command -v curl >/dev/null 2>&1; then
-  FETCH="curl"
-elif command -v wget >/dev/null 2>&1; then
-  FETCH="wget"
-else
-  fail "neither curl nor wget is available. Install one and re-run."
-fi
-
-fetch() {
-  # fetch <url> <outfile> — 3 attempts with 2s/8s/30s backoff, fail-closed.
-  url=$1
-  out=$2
-  attempt=1
-  while [ "$attempt" -le 3 ]; do
-    case "$FETCH" in
-      curl)
-        # -f: HTTP errors fail (never parse an HTML error page as an artifact).
-        # --max-filesize: hostile-origin disk-fill defense.
-        if curl -fsSL --connect-timeout 15 --retry 0 --max-filesize 209715200 -o "$out" "$url"; then return 0; fi
-        ;;
-      wget)
-        if wget -q --max-filesize=209715200 -O "$out" "$url"; then return 0; fi
-        ;;
-    esac
-    if [ "$attempt" -lt 3 ]; then
-      case "$attempt" in
-        1) delay=2 ;;
-        2) delay=8 ;;
-      esac
-      info "download attempt $attempt failed; retrying in ${delay}s"
-      sleep "$delay"
-    fi
-    attempt=$((attempt + 1))
-  done
-  fail "could not download $url after 3 attempts (2s/8s/30s backoff). Check network/proxy access to github.com and api.github.com."
-}
-
-api_get() {
-  # api_get <path> <outfile> — same retry policy for the API endpoint.
-  fetch "https://api.github.com${1}" "$2"
-}
+fail() { printf 'install.sh: %s\n' "$1" >&2; exit 1; }
+info() { printf '[opencomms-install] %s\n' "$1"; }
+warn() { printf 'install.sh: %s\n' "$1" >&2; }
+require_cmd() { command -v "$1" >/dev/null 2>&1 || fail "required command '$1' is unavailable."; }
 
 version_arg=""
-bin_dir_override=""
+bin_dir=${OPENCOMMS_INSTALL_DIR:-"${HOME:-}/.local/bin"}
 exe_override=""
-project_dir_arg=""
-do_service=0
-node_wss_base=""
-do_node_daemon=0
-do_uninstall=0
-no_path_edit=0
-
-while [ $# -gt 0 ]; do
+project_arg=""
+service=0
+uninstall=0
+edit_path=1
+seen_options=" "
+while [ "$#" -gt 0 ]; do
   case "$1" in
-    --version) version_arg="${2:-}"; shift 2 ;;
-    --bin-dir) bin_dir_override="${2:-}"; shift 2 ;;
-    --exe) exe_override="${2:-}"; shift 2 ;;
-    --project) project_dir_arg="${2:-}"; shift 2 ;;
-    --service) do_service=1; shift ;;
-    --node-daemon) node_wss_base="${2:-}"; do_node_daemon=1; shift 2 ;;
-    --uninstall) do_uninstall=1; shift ;;
-    --no-path-edit) no_path_edit=1; shift ;;
+    --version|--bin-dir|--exe|--project)
+      case "$seen_options" in *" $1 "*) fail "Specify $1 only once." ;; esac
+      seen_options="$seen_options$1 "
+      [ "$#" -ge 2 ] && [ -n "$2" ] || fail "$1 requires a value."
+      case "$2" in --*) fail "$1 requires a value." ;; esac
+      case "$1" in
+        --version) version_arg=$2 ;;
+        --bin-dir) bin_dir=$2 ;;
+        --exe) exe_override=$2 ;;
+        --project) project_arg=$2 ;;
+      esac
+      shift 2 ;;
+    --service) service=1; shift ;;
+    --node-daemon) fail "--node-daemon is unsupported. No daemon runtime is shipped. Use --service --project <dir> for the local console." ;;
+    --uninstall) uninstall=1; shift ;;
+    --no-path-edit) edit_path=0; shift ;;
     -h|--help) usage; exit 0 ;;
-    *) usage >&2; fail "unknown argument: $1" ;;
+    *) fail "unknown argument: $1. Run install.sh --help." ;;
   esac
 done
 
-case "$(uname -s)" in
-  Linux*) ;;
-  *) fail "this installer supports Linux only. Windows: download OpenComms-Setup-<version>.exe from GitHub Releases. macOS: build on the target OS." ;;
-esac
-case "$(uname -m)" in
-  x86_64) tar_arch="x86_64" ;;
-  *) fail "unsupported architecture '$(uname -m)' (v1 ships x86_64 only; arm64 is planned once proven clean)" ;;
-esac
+[ "$(uname -s)" = Linux ] || fail "Linux only. On Windows use the matching OpenComms installer."
+[ "$(uname -m)" = x86_64 ] || fail "Only Linux x86_64 is supported."
+[ -n "${HOME:-}" ] || fail "Set HOME to the user's home directory."
+if [ "$(id -u)" = 0 ] && [ -n "${SUDO_USER:-}" ]; then fail "Run this per-user installer without elevation."; fi
+if [ "$uninstall" = 1 ] && { [ "$service" = 1 ] || [ -n "$version_arg$exe_override$project_arg" ]; }; then
+  fail "Do not combine --uninstall with install options."
+fi
+for tool in realpath sha256sum awk stat; do require_cmd "$tool"; done
 
-# Invoking-user home resolution: as root,
-# resolve the REAL invoking user's home when available so we never silently
-# install into /root/.local/bin while claiming to install "for the user".
-resolve_home() {
-  if [ -n "${SUDO_USER:-}" ] && [ "$(id -u)" = "0" ]; then
-    getent passwd "$SUDO_USER" 2>/dev/null | cut -d: -f6
-  else
-    printf '%s' "${HOME:-}"
+valid_version() {
+  case "$1" in ''|*[!0-9.]*) return 1 ;; esac
+  printf '%s\n' "$1" | grep -Eq '^(0|[1-9][0-9]{0,8})(\.(0|[1-9][0-9]{0,8})){2}$'
+}
+check_tag() {
+  case "$1" in v*) valid_version "${1#v}" && return 0 ;; esac
+  fail "expected a stable vX.Y.Z release tag."
+}
+valid_hash() {
+  case "$1" in *[!a-fA-F0-9]*) return 1 ;; esac
+  [ "${#1}" = 64 ]
+}
+file_hash() {
+  digest=$(sha256sum < "$1") || return 1
+  printf '%s' "${digest%% *}"
+}
+# Values flow into a double-quoted PATH entry and systemd directives. Reject
+# expansions, separators, control characters and any redirected destination.
+safe_dir() {
+  case "$1" in /*) ;; *) fail "Use an absolute path for $2." ;; esac
+  case "$1" in
+    /|*[[:cntrl:]]*|*:*|*'%'*|*'$'*|*'"'*|*'\'*|*"$(printf '\140')"*|*'@PROJECT_DIR@'*|*'@BIN@'*) fail "Unsafe path for $2." ;;
+  esac
+  [ ! -L "$1" ] && [ "$(realpath -m -- "$1")" = "$1" ] || fail "Use a canonical, unlinked path for $2."
+  if [ -e "$1" ] && [ ! -d "$1" ]; then fail "$2 must be a directory."; fi
+}
+regular_or_missing() {
+  [ ! -L "$1" ] || fail "Refusing a linked file: $1"
+  if [ -e "$1" ]; then
+    [ -f "$1" ] && [ "$(stat -c %h -- "$1")" = 1 ] && [ "$(stat -c %u -- "$1")" = "$(id -u)" ] ||
+      fail "Expected a regular file owned only by this user: $1"
   fi
 }
-real_home=$(resolve_home)
-[ -n "$real_home" ] || fail "cannot resolve the invoking user's home directory (no HOME, no SUDO_USER)."
-if [ "$(id -u)" = "0" ] && [ -n "${SUDO_USER:-}" ]; then
-  info "running as root for invoking user ${SUDO_USER}; using their home: ${real_home}"
-fi
 
-if [ "$do_uninstall" -eq 1 ]; then
-  bin_dir=${bin_dir_override:-${OPENCOMMS_INSTALL_DIR:-"$real_home/.local/bin"}}
-  target="$bin_dir/opencomms"
-  unit_file="${XDG_CONFIG_HOME:-"$real_home/.config"}/systemd/user/opencomms.service"
-  node_unit_file="${XDG_CONFIG_HOME:-"$real_home/.config"}/systemd/user/opencomms-node.service"
-  removed=""
-  if [ -f "$target" ]; then rm -f "$target" && removed="$target"; fi
-  if [ -f "$unit_file" ]; then rm -f "$unit_file" && removed="$removed $unit_file"; fi
-  if [ -f "$node_unit_file" ]; then rm -f "$node_unit_file" && removed="$removed $node_unit_file"; fi
-  if [ -n "$removed" ]; then
-    info "Removed:$removed"
+# Recheck ownership after slow downloads or candidate probes. A user can
+# edit the unit or receipt without taking the OpenComms installer lock.
+unchanged_file() {
+  regular_or_missing "$1"
+  if [ "$2" = "-" ]; then
+    [ ! -e "$1" ] || fail "A new file appeared during installation: $1"
   else
-    info "Nothing installed at $target, $unit_file, or $node_unit_file."
+    [ -f "$1" ] && [ "$(file_hash "$1")" = "$2" ] || fail "File changed during installation: $1"
   fi
-  printf 'If the service was enabled, run: systemctl --user daemon-reload && systemctl --user disable --now opencomms\n'
-  printf 'If the node daemon was enabled, run: systemctl --user daemon-reload && systemctl --user disable --now opencomms-node\n'
-  printf 'Optionally (only if no other user services need it): loginctl disable-linger %s\n' "${SUDO_USER:-$(id -un)}"
-  printf 'Project .opencomms state and archives were NOT touched.\n'
+}
+
+[ -z "$version_arg" ] || check_tag "$version_arg"
+bin_dir=${bin_dir%/}
+safe_dir "$bin_dir" "--bin-dir"
+target="$bin_dir/opencomms"
+receipt="$bin_dir/.opencomms-install"
+unit_dir="${XDG_CONFIG_HOME:-"$HOME/.config"}/systemd/user"
+unit="$unit_dir/opencomms.service"
+profile="$HOME/.profile"
+if [ "$service" = 1 ]; then
+  [ -n "$project_arg" ] && [ -d "$project_arg" ] || fail "--project <existing dir> is required with --service."
+  case "$project_arg" in *[[:cntrl:]]*) fail "Unsafe project path." ;; esac
+  # Preserve trailing whitespace through command substitution. systemd strips it
+  # from single-path directives, unlike quoted arguments in ExecStart.
+  case "$project_arg" in /*) ;; *) project_arg="./$project_arg" ;; esac
+  project=$(CDPATH= cd -P -- "$project_arg" && printf '%s/' "$PWD") || fail "Cannot resolve project directory."
+  project=${project%/}
+  case "$project" in *[[:space:]]) fail "The service project path cannot end in whitespace." ;; esac
+  safe_dir "$project" "--project"
+  safe_dir "$unit_dir" "systemd directory"
+  script_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
+  template=""
+  for source in "$script_dir/opencomms.service" "$script_dir/../installer/linux/opencomms.service"; do
+    if [ -f "$source" ] && [ ! -L "$source" ]; then template=$source; break; fi
+  done
+  [ -n "$template" ] || fail "Use --service from a checkout or extracted tarball that includes opencomms.service."
+fi
+if [ "$uninstall" = 0 ]; then
+  for tool in mktemp timeout sort; do require_cmd "$tool"; done
+  if [ -n "$exe_override" ]; then
+    [ -f "$exe_override" ] && [ ! -L "$exe_override" ] || fail "--exe requires a trusted regular file."
+  else
+    require_cmd tar
+    if command -v curl >/dev/null 2>&1; then fetcher=curl
+    elif command -v wget >/dev/null 2>&1; then fetcher=wget
+    else fail "Install curl or wget, or use --exe."; fi
+  fi
+  if [ "$edit_path" = 1 ]; then
+    safe_dir "$HOME" HOME
+    regular_or_missing "$profile"
+  fi
+elif [ ! -d "$bin_dir" ]; then
+  info "Nothing installed at $target."
   exit 0
 fi
 
-script_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
-
-staging=$(mktemp -d) || fail "could not create a staging directory (mktemp)."
-cleanup() { rm -rf -- "$staging"; }
-trap cleanup EXIT INT TERM
-
-if [ -n "$exe_override" ]; then
-  # Dev/repo mode: install an already-built binary; skip download entirely.
-  exe=$exe_override
-  exe=$(CDPATH= cd -- "$(dirname -- "$exe")" && pwd -P)/$(basename -- "$exe")
-  [ -f "$exe" ] || fail "executable not found: $exe (--exe mode)"
-  resolved_version=""
-else
-  if [ -n "$version_arg" ]; then
-    resolved_version=$version_arg
-  else
-    api_file="$staging/latest.json"
-    api_get "/repos/${REPO}/releases/latest" "$api_file" || fail "cannot reach GitHub Releases to determine the latest version."
-    # Parse tag_name from the release JSON without jq (v1): "tag_name": "vX.Y.Z"
-    resolved_version=$(sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$api_file" | head -n 1)
-    [ -n "$resolved_version" ] || fail "could not parse latest release version from api.github.com (unexpected response)."
-  fi
-  case "$resolved_version" in
-    v[0-9]*.[0-9]*.[0-9]*) ;;
-    *) fail "refusing to install unparseable version '$resolved_version' (expected vX.Y.Z)." ;;
-  esac
-  ver=${resolved_version#v}
-  tarball_name="opencomms-linux-${ver}-${tar_arch}.tar.gz"
-  tarball_url="${RELEASES_BASE}/${resolved_version}/${tarball_name}"
-  sums_url="${RELEASES_BASE}/${resolved_version}/SHA256SUMS"
-  info "installing version ${resolved_version} from ${REPO} Releases"
-  fetch "$tarball_url" "$staging/$tarball_name" || fail "could not download $tarball_name after retries."
-  fetch "$sums_url" "$staging/SHA256SUMS" || fail "could not download SHA256SUMS after retries."
-  manifest_hash=$(awk -v wanted="$tarball_name" '$2 == wanted { count++; hash = $1; if (NF != 2) bad = 1 } END { if (count != 1 || bad) exit 1; print hash }' "$staging/SHA256SUMS") || fail "release checksum manifest must contain exactly one entry for $tarball_name. Nothing was installed."
-  case "$manifest_hash" in
-    ''|*[!0-9a-fA-F]*) fail "release checksum entry is malformed. Nothing was installed." ;;
-  esac
-  [ "${#manifest_hash}" -eq 64 ] || fail "release checksum entry is malformed. Nothing was installed."
-  printf '%s  %s\n' "$manifest_hash" "$tarball_name" > "$staging/selected.sha256"
-  ( cd "$staging" && sha256sum -c selected.sha256 >/dev/null 2>&1 ) || fail "checksum verification FAILED for the downloaded artifact. Nothing was installed. This may indicate a corrupted download or a tampered artifact — do not retry blindly; report it."
-  extract_dir="$staging/payload"
-  mkdir -p "$extract_dir"
-  tar -xzf "$staging/$tarball_name" -C "$extract_dir" || fail "tarball extraction failed (downloaded artifact is not a valid gzip tarball)."
-  exe="$extract_dir/opencomms/opencomms"
-  [ -f "$exe" ] || fail "tarball layout unexpected: opencomms/opencomms missing. Artifact may be incomplete — refusing to install."
-  resolved_version_note="downloaded ${resolved_version}"
-fi
-
-chmod 755 -- "$exe"
-if ! "$exe" version >/dev/null 2>&1; then
-  fail "candidate binary failed 'opencomms version' BEFORE install (staging: $exe). Nothing was installed; the artifact is defective."
-fi
-if ! "$exe" doctor >/dev/null 2>&1; then
-  fail "candidate binary failed 'opencomms doctor' BEFORE install (staging: $exe). Nothing was installed — artifact is defective."
-fi
-info "candidate binary passed execute-before-install checks."
-
-bin_dir=${bin_dir_override:-${OPENCOMMS_INSTALL_DIR:-"$real_home/.local/bin"}}
-if [ "$(id -u)" = "0" ] && [ -z "$bin_dir_override" ] && [ -z "${OPENCOMMS_INSTALL_DIR:-}" ]; then
-  info "root without an explicit bin dir: defaulting to ${real_home}/.local/bin (invoking user's home)."
-fi
-mkdir -p "$bin_dir" || fail "could not create $bin_dir"
-target="$bin_dir/opencomms"
-# mktemp creates the staging file exclusively, preventing pre-planted symlink writes.
-new_file=$(mktemp "$bin_dir/.opencomms-new-XXXXXXXX") || fail "could not create the staging file in $bin_dir"
-rm -f -- "$new_file" || true
-if [ -f "$target" ]; then
-  prev_backup=$(mktemp "$bin_dir/.opencomms-prev-XXXXXXXX") || fail "could not create the backup staging file in $bin_dir"
-  rm -f -- "$prev_backup" || true
-else
-  prev_backup=""
-fi
-
-# Back up the existing binary BEFORE replacing (rollback source).
-if [ -n "$prev_backup" ]; then
-  cp -p -- "$target" "$prev_backup" || fail "could not back up the existing binary at $target (aborting without changes)."
-fi
-
-cp -- "$exe" "$new_file" || fail "could not copy the candidate into $bin_dir"
-chmod 755 -- "$new_file" || fail "could not chmod the staged binary"
-# Atomic replace: rename(2) within the same filesystem is atomic.
-if ! mv -f -- "$new_file" "$target" 2>/dev/null; then
-  fail "atomic replace of $target failed. Existing installation is UNCHANGED."
-fi
-
-# Post-install validation with rollback.
-validate() {
-  "$target" version >/dev/null 2>&1
+fetch() {
+  attempt=1
+  while [ "$attempt" -le 3 ]; do
+    if (
+      # Bound even chunked responses. The shell's block unit is platform-specific.
+      ulimit -f 409600
+      case "$fetcher" in
+        curl) curl -q -fsSL --proto '=https' --proto-redir '=https' --connect-timeout 15 --max-time 120 --max-filesize 209715200 -o "$2" "$1" ;;
+        wget) wget -q --https-only --timeout=30 --tries=1 -O "$2" "$1" ;;
+      esac
+    ) && [ "$(wc -c < "$2")" -le "$3" ]; then return 0; fi
+    case "$attempt" in 1) sleep 2 ;; 2) sleep 8 ;; esac
+    attempt=$((attempt+1))
+  done
+  fail "could not download a bounded response from $1 after three attempts."
 }
-if ! validate; then
-  if [ -n "$prev_backup" ] && [ -f "$prev_backup" ]; then
-    mv -f -- "$prev_backup" "$target" 2>/dev/null || true
-    info "post-install validation FAILED; rolled back to the previous binary."
-  else
-    rm -f -- "$target" 2>/dev/null || true
-    info "post-install validation FAILED; no previous binary existed, new binary removed."
-  fi
-  fail "installed binary did not answer 'version' — installation rolled back."
-fi
-if [ -n "$prev_backup" ]; then
-  rm -f -- "$prev_backup" 2>/dev/null || true
-fi
 
-# Downgrade guard (post-validation): refuse silent downgrades.
-if [ -n "$resolved_version" ] && [ "${OPENCOMMS_ALLOW_DOWNGRADE:-0}" != "1" ]; then
-  installed_line=$("$target" version 2>/dev/null | head -n 1)
-  installed_ver=$(printf '%s' "$installed_line" | sed -n 's/^opencomms \([0-9]*\.[0-9]*\.[0-9]*\).*/\1/p')
-  requested_ver=${resolved_version#v}
-  if [ -n "$installed_ver" ]; then
-    older=$(printf '%s\n%s\n' "$requested_ver" "$installed_ver" | sort -V | head -n 1)
-    if [ "$older" = "$requested_ver" ] && [ "$requested_ver" != "$installed_ver" ]; then
-      fail "requested version $resolved_version is OLDER than the installed $installed_ver. Refusing downgrade (set OPENCOMMS_ALLOW_DOWNGRADE=1 to force)."
+restore_file() {
+  if [ ! -L "$1" ] && [ -f "$1" ] && [ "$(file_hash "$1")" = "$2" ]; then
+    if [ -f "$3" ]; then
+      if mv -fT -- "$3" "$1"; then warn "Restored previous $1"; return 0; fi
+    elif rm -f -- "$1"; then warn "Removed failed new file $1"; return 0
     fi
   fi
+  preserve=1
+  warn "Rollback incomplete for $1. Inspect the target and staging files before retrying."
+}
+
+stage=""
+unit_stage=""
+binary_pending=0
+unit_pending=0
+preserve=0
+lock="$bin_dir/.opencomms-install.lock"
+cleanup() {
+  set +e
+  if [ "$unit_pending" = 1 ]; then restore_file "$unit" "$unit_sum" "$unit_stage/previous"; fi
+  if [ "$binary_pending" = 1 ]; then restore_file "$target" "$new_sum" "$stage/previous"; fi
+  if [ "$preserve" = 1 ]; then
+    warn "Recovery files retained in $stage $unit_stage"
+  else
+    if [ -n "$stage" ]; then
+      rm -f -- "$stage/new" "$stage/previous" "$stage/receipt" "$stage/release.json" "$stage/download" "$stage/SHA256SUMS" "$stage/members"
+      rmdir -- "$stage" || warn "Inspect remaining files in $stage"
+    fi
+    if [ -n "$unit_stage" ]; then
+      rm -f -- "$unit_stage/new" "$unit_stage/previous"
+      rmdir -- "$unit_stage" || warn "Inspect remaining files in $unit_stage"
+    fi
+  fi
+  rmdir -- "$lock" || warn "Inspect installer lock at $lock"
+}
+
+mkdir -p -- "$bin_dir" || fail "Cannot create $bin_dir."
+safe_dir "$bin_dir" "--bin-dir"
+mkdir -- "$lock" 2>/dev/null || fail "Cannot acquire $lock. Check permissions and active or interrupted installs."
+trap cleanup EXIT
+trap 'exit 130' INT TERM HUP
+regular_or_missing "$target"
+regular_or_missing "$receipt"
+old_version=""
+old_sum=""
+receipt_before="-"
+unit_before="-"
+target_before="-"
+unit_sum="-"
+if [ -f "$receipt" ]; then
+  receipt_before=$(file_hash "$receipt")
+  [ "$(wc -c < "$receipt")" -le 512 ] && [ "$(wc -l < "$receipt")" -eq 4 ] || fail "Invalid installer receipt: $receipt"
+  {
+    IFS= read -r marker
+    IFS= read -r old_version
+    IFS= read -r old_sum
+    IFS= read -r unit_sum
+  } < "$receipt"
+  [ "$marker" = opencomms-linux-v1 ] && valid_version "$old_version" && valid_hash "$old_sum" || fail "Invalid installer receipt: $receipt"
+  [ "$unit_sum" = "-" ] || valid_hash "$unit_sum" || fail "Invalid service checksum in $receipt"
+fi
+if [ -f "$target" ]; then
+  target_before=$(file_hash "$target")
+  [ -n "$old_sum" ] || fail "Untracked executable at $target. Inspect and move it aside before installing. Use the original installer to remove older versions."
+  [ "$(file_hash "$target")" = "$old_sum" ] || fail "Modified executable at $target. Inspect it before continuing."
+fi
+if [ "$service" = 1 ] || { [ "$uninstall" = 1 ] && [ "$unit_sum" != "-" ]; }; then
+  safe_dir "$unit_dir" "systemd directory"
+  regular_or_missing "$unit"
+  if [ -f "$unit" ]; then
+    unit_before=$(file_hash "$unit")
+    [ "$unit_before" = "$unit_sum" ] || fail "Untracked or modified service file: $unit"
+  fi
+fi
+if [ "$uninstall" = 1 ]; then
+  if [ ! -f "$receipt" ]; then info "No tracked installation at $target."; exit 0; fi
+  unchanged_file "$receipt" "$receipt_before"
+  unchanged_file "$target" "$target_before"
+  if [ "$unit_sum" != "-" ]; then
+    unchanged_file "$unit" "$unit_before"
+    printf 'If enabled, stop the console with: systemctl --user disable --now opencomms\n'
+    rm -f -- "$unit"
+    printf 'Refresh user services with: systemctl --user daemon-reload\n'
+  fi
+  rm -f -- "$target"
+  rm -f -- "$receipt"
+  info "Removed tracked files. Project data and shell profiles are unchanged."
+  exit 0
 fi
 
-path_note=""
-if [ "$no_path_edit" -eq 0 ]; then
+# Stage on the destination filesystem. Never unlink a reserved staging name
+# before use. The shared lock also excludes concurrent CLI self-updates.
+stage=$(mktemp -d "$bin_dir/.opencomms-stage-XXXXXXXX") || fail "Cannot create staging directory."
+candidate="$stage/new"
+if [ -n "$exe_override" ]; then
+  cp -- "$exe_override" "$candidate"
+else
+  if [ -z "$version_arg" ]; then
+    fetch "https://api.github.com/repos/$REPO/releases/latest" "$stage/release.json" 1048576
+    version_arg=$(sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$stage/release.json")
+    check_tag "$version_arg"
+  fi
+  asset="opencomms-linux-${version_arg#v}-x86_64.tar.gz"
+  base="$RELEASES_BASE/$version_arg"
+  fetch "$base/SHA256SUMS" "$stage/SHA256SUMS" 1048576
+  manifest_hash=$(awk -v wanted="$asset" '{sub(/\r$/, "")} $2 == wanted {count++; hash=$1; if (NF != 2) bad=1} END {if (count != 1 || bad) exit 1; print hash}' "$stage/SHA256SUMS") ||
+    fail "release checksum manifest must contain exactly one entry for $asset."
+  valid_hash "$manifest_hash" || fail "release checksum entry is malformed."
+  fetch "$base/$asset" "$stage/download" 209715200
+  [ "$(file_hash "$stage/download")" = "$(printf '%s' "$manifest_hash" | tr A-F a-f)" ] || fail "checksum verification FAILED for $asset. Nothing was installed."
+  tar -tvzf "$stage/download" -- opencomms/opencomms > "$stage/members" || fail "Cannot inspect archive."
+  awk 'NR != 1 || substr($0,1,1) != "-" || $NF != "opencomms/opencomms" {bad=1} END {if (NR != 1 || bad) exit 1}' "$stage/members" ||
+    fail "Archive must contain exactly one regular opencomms/opencomms file."
+  (ulimit -f 409600; tar -xOzf "$stage/download" -- opencomms/opencomms) > "$candidate" || fail "Cannot extract executable."
+fi
+
+[ -s "$candidate" ] && [ "$(wc -c < "$candidate")" -le 209715200 ] || fail "Invalid executable size."
+chmod 755 -- "$candidate"
+new_sum=$(file_hash "$candidate")
+probe() {
+  output=$(timeout 30 "$1" version 2>/dev/null) || return 1
+  case "$output" in "opencomms "*) ;; *) return 1 ;; esac
+  part=${output#opencomms }
+  part=${part%% *}
+  valid_version "$part" || return 1
+  printf '%s' "$part"
+}
+new_version=$(probe "$candidate") || fail "Candidate failed version validation before installation."
+[ -z "$version_arg" ] || [ "$version_arg" = "v$new_version" ] || fail "Candidate version does not match $version_arg."
+if [ -n "$old_version" ] && [ "$new_version" != "$old_version" ] && [ "${OPENCOMMS_ALLOW_DOWNGRADE:-0}" != 1 ]; then
+  first=$(printf '%s\n%s\n' "$new_version" "$old_version" | sort -V | head -n 1)
+  [ "$first" != "$new_version" ] || fail "Refusing downgrade from $old_version to $new_version. Set OPENCOMMS_ALLOW_DOWNGRADE=1 to override."
+fi
+(cd "$stage" && timeout 30 "$candidate" doctor --project "$stage" >/dev/null 2>&1) || fail "Candidate failed doctor before installation."
+[ "$(file_hash "$candidate")" = "$new_sum" ] || fail "Candidate changed during validation."
+
+if [ "$service" = 1 ]; then
+  mkdir -p -- "$unit_dir"
+  safe_dir "$unit_dir" "systemd directory"
+  unit_stage=$(mktemp -d "$unit_dir/.opencomms-unit-XXXXXXXX") || fail "Cannot stage the user service."
+  escape_sed() { printf '%s' "$1" | sed 's/[&|]/\\&/g'; }
+  sed -e "s|@BIN@|$(escape_sed "$target")|g" -e "s|@PROJECT_DIR@|$(escape_sed "$project")|g" -- "$template" > "$unit_stage/new"
+  unchanged_file "$unit" "$unit_before"
+  if [ -f "$unit" ]; then
+    cp -p -- "$unit" "$unit_stage/previous"
+    [ "$(file_hash "$unit_stage/previous")" = "$unit_sum" ] || fail "Service changed during installation."
+  fi
+  unit_sum=$(file_hash "$unit_stage/new")
+fi
+printf 'opencomms-linux-v1\n%s\n%s\n%s\n' "$new_version" "$new_sum" "$unit_sum" > "$stage/receipt"
+regular_or_missing "$target"
+if [ -f "$target" ]; then
+  cp -p -- "$target" "$stage/previous"
+  [ "$(file_hash "$stage/previous")" = "$old_sum" ] || fail "Executable changed during installation."
+fi
+unchanged_file "$target" "$target_before"
+unchanged_file "$receipt" "$receipt_before"
+mv -fT -- "$candidate" "$target" || fail "Atomic replacement failed. Check permissions."
+binary_pending=1
+[ "$(probe "$target")" = "$new_version" ] && [ "$(file_hash "$target")" = "$new_sum" ] || fail "Post-install validation failed."
+if [ "$service" = 1 ]; then
+  unchanged_file "$unit" "$unit_before"
+  mv -fT -- "$unit_stage/new" "$unit" || fail "Cannot install user service."
+  unit_pending=1
+fi
+unchanged_file "$receipt" "$receipt_before"
+mv -fT -- "$stage/receipt" "$receipt" || fail "Cannot save installer receipt."
+binary_pending=0
+unit_pending=0
+
+if [ "$edit_path" = 1 ]; then
   case ":$PATH:" in
     *":$bin_dir:"*) ;;
     *)
-      profile="$real_home/.profile"
-      if grep -qsF -- "$bin_dir" "$profile"; then
-        path_note="$bin_dir is in ~/.profile but not the current PATH; open a new shell or: export PATH=\"\$PATH:$bin_dir\""
-      else
-        printf '\n# OpenComms CLI\nexport PATH="$PATH:%s"\n' "$bin_dir" >> "$profile"
-        path_note="added $bin_dir to $profile (takes effect in new shells; now: export PATH=\"\$PATH:$bin_dir\")"
+      line=$(printf 'export PATH="$PATH:%s"' "$bin_dir")
+      regular_or_missing "$profile"
+      if ! grep -qsFx -- "$line" "$profile"; then
+        printf '\n# OpenComms CLI\n%s\n' "$line" >> "$profile" || warn "Could not update $profile. Add $bin_dir to PATH manually."
       fi
-      ;;
+      info "For this shell run: $line" ;;
   esac
 fi
-
-if [ "$do_service" -eq 1 ]; then
-  if [ -z "$project_dir_arg" ]; then
-    fail "--project <dir> is required with --service (the unit anchors WorkingDirectory there)"
-  fi
-  project_dir=$(CDPATH= cd -- "$project_dir_arg" && pwd -P)
-  template=""
-  for candidate in "$script_dir/opencomms.service" "$script_dir/../installer/linux/opencomms.service"; do
-    if [ -f "$candidate" ]; then
-      template=$candidate
-      break
-    fi
-  done
-  if [ -z "$template" ]; then
-    fail "unit template opencomms.service not found next to install.sh or at ../installer/linux/. Use --service from a checkout or the extracted tarball, not the curl-piped form."
-  fi
-  unit_dir="${XDG_CONFIG_HOME:-"$real_home/.config"}/systemd/user"
-  unit_file="$unit_dir/opencomms.service"
-  if [ -f "$unit_file" ]; then
-    had_unit=1
-  else
-    had_unit=0
-  fi
-  mkdir -p "$unit_dir"
-  esc_sed() {
-    printf '%s' "$1" | sed -e 's/[\\&|]/\\&/g'
-  }
-  bin_esc=$(esc_sed "$target")
-  project_esc=$(esc_sed "$project_dir")
-  sed -e "s|@BIN@|$bin_esc|g" -e "s|@PROJECT_DIR@|$project_esc|g" -- "$template" > "$unit_file"
-  if [ "$had_unit" -eq 1 ]; then
-    systemctl --user daemon-reload 2>/dev/null || true
-  fi
-  info "unit written: $unit_file"
+if [ "$service" = 1 ]; then
+  info "Console unit written to $unit"
   printf 'Enable it with:\n  systemctl --user daemon-reload\n  systemctl --user enable --now opencomms\n'
-  printf 'Pre-login (headless) operation, optional: loginctl enable-linger %s\n' "${SUDO_USER:-$(id -un)}"
 fi
-
-if [ "$do_node_daemon" -eq 1 ]; then
-  if [ -z "$project_dir_arg" ]; then
-    fail "--project <dir> is required with --node-daemon (the unit anchors WorkingDirectory there)"
-  fi
-  if [ -z "$node_wss_base" ]; then
-    fail "--node-daemon requires the coordinator's wss:// URL (the 'opencomms daemon enroll' output prints it; pass it via --node-daemon \"wss://...\")"
-  fi
-  case "$node_wss_base" in
-    wss://*) ;;
-    *) fail "--node-daemon URL must be wss:// (ws:// is refused cross-network)." ;;
-  esac
-  # Version gate: Type=notify + WatchdogSec + NotifyAccess need >= 249
-  # (Debian 11 = v247 rejects them). Honest refusal + fallback, never a
-  # unit the runner would fail to load.
-  if ! command -v systemctl >/dev/null 2>&1; then
-    fail "systemd not found on this system — --node-daemon requires systemd >= 249 (Type=notify + watchdog)."
-  fi
-  systemd_version=$(systemctl --version 2>/dev/null | sed -n 's/^systemd \([0-9]*\).*/\1/p')
-  case "$systemd_version" in
-    ''|*[!0-9]*) fail "could not determine the systemd version (systemctl --version). --node-daemon needs >= 249." ;;
-  esac
-  if [ "$systemd_version" -lt 249 ]; then
-    fail "systemd v$systemd_version is too old for --node-daemon (needs >= 249 for Type=notify + WatchdogSec). Fallback: run the daemon under a Type=simple unit or a terminal: $target daemon run --wss $node_wss_base"
-  fi
-  project_dir=$(CDPATH= cd -- "$project_dir_arg" && pwd -P)
-  template=""
-  for candidate in "$script_dir/opencomms-node.service" "$script_dir/../installer/linux/opencomms-node.service"; do
-    if [ -f "$candidate" ]; then
-      template=$candidate
-      break
-    fi
-  done
-  if [ -z "$template" ]; then
-    fail "node daemon template opencomms-node.service not found next to install.sh or at ../installer/linux/. Use --node-daemon from a checkout or the extracted tarball, not the curl-piped form."
-  fi
-  unit_dir="${XDG_CONFIG_HOME:-"$real_home/.config"}/systemd/user"
-  node_unit_file="$unit_dir/opencomms-node.service"
-  if [ -f "$node_unit_file" ]; then
-    had_node_unit=1
-  else
-    had_node_unit=0
-  fi
-  mkdir -p "$unit_dir"
-  bin_esc=$(esc_sed "$target")
-  project_esc=$(esc_sed "$project_dir")
-  wss_esc=$(esc_sed "$node_wss_base")
-  sed -e "s|@BIN@|$bin_esc|g" -e "s|@PROJECT_DIR@|$project_esc|g" -e "s|@WSS_BASE@|$wss_esc|g" -- "$template" > "$node_unit_file"
-  if [ "$had_node_unit" -eq 1 ]; then
-    systemctl --user daemon-reload 2>/dev/null || true
-  fi
-  info "node daemon unit written: $node_unit_file (systemd v$systemd_version, Type=notify + watchdog)"
-  printf 'Enable it with:\n  systemctl --user daemon-reload\n  systemctl --user enable --now opencomms-node\n'
-  printf 'Pre-login (headless) operation, optional: loginctl enable-linger %s\n' "${SUDO_USER:-$(id -un)}"
-fi
-
-info "installed: $target"
-if [ -n "$resolved_version" ]; then
-  info "$resolved_version"
-fi
-if [ -n "$path_note" ]; then
-  info "$path_note"
-fi
+info "Installed OpenComms $new_version at $target"
 printf 'Try: opencomms version && opencomms doctor\n'
 printf 'Updates: opencomms update (or re-run this installer)\n'
-printf 'Project .opencomms state is never touched by install/update.\n'

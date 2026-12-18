@@ -1,111 +1,63 @@
-# OpenCode Adapter
+# OpenCode V1
 
-OpenCode is the REFERENCE implementation — the adapter the host-neutral
-core was extracted from, and the only host with full PUSH delivery.
+Use an OpenCode **V1 stable release from 1.18.0 up to, but excluding, 2.0.0**. The OpenComms plugin uses the [V1 plugin API](https://opencode.ai/v1/docs/plugins/). [OpenCode's V2 migration guide](https://opencode.ai/docs/migrate-v1/) explicitly excludes V1 plugin implementations and describes the changed server API. V2 needs a separate port. Changing the config key does not make this plugin compatible.
 
-## Topology & autonomy (verified 2026-09-08, OpenCode 1.18.25)
+## Link existing sessions
 
-These are not assumptions — every claim below was reproduced against real
-OpenCode servers in a lab (headless `opencode serve` instances, real local
-model turns through the documented HTTP APIs), and matches the official
-server documentation ("When you run `opencode` it starts a TUI and a server…
-If you have the opencode TUI running, `opencode serve` will start a NEW
-server"):
+Inspect `opencomms init --status --json` from the intended project root. Use the commands below in an operator shell. Skip installation for a working project plugin and channel creation if `review` already exists.
 
-| Fact | Evidence |
-|---|---|
-| Each TUI / `serve` runs its OWN server with its own event bus | official docs + lab: two `serve` processes on one project, two independent `/event` streams |
-| Session DATA is shared across servers (global storage/DB) | lab: server A `GET /session/B` → RESOLVED for a session created on server B |
-| Runtime status is per-server (`/session/status` = 0 cross-server) | lab: `session.status` returned an empty map on the foreign server |
-| `session.idle` / `session.status` fire ONLY on the server executing the turn | lab: SSE recordings of both buses during a delivery |
-| `client.session.prompt(B)` from server A executes B's turn ON SERVER A | lab (pre-fix): B's turn events appeared on A's bus, nothing on B's; B's transcript updated only via shared storage |
-
-### Supported topology matrix
-
-| Topology | Autonomous loop | Mechanism |
-|---|---|---|
-| Desktop ↔ Desktop (one server, N sessions) | WORKS | idle event → owner-side prompt (single instance owns everything) |
-| Headless `opencode serve` ↔ same server | WORKS | same as Desktop; verified end-to-end with real model turns |
-| CLI TUI ↔ CLI TUI (two servers) | WORKS (since the owner-side fix) | fs-watch wake → the recipient's OWN instance prompts via its OWN server; verified: recipient's turn events fired on the recipient's bus, zero on the sender's |
-| CLI TUI ↔ CLI TUI (both attach to one shared `opencode serve`) | WORKS | identical to Desktop topology; recommended for 3+ agent channels |
-| 3+ agents, mixed CLI/Desktop/headless | WORKS | same channel, per-member owner-side delivery; targeting never guessed (`to=`/`broadcast`) |
-| Recipient TUI closed everywhere | DEGRADED (honest) | 5s fallback cross-prompts PUSH members → message lands in shared storage, visible when a TUI reopens; never silently dropped before the stale window |
-
-**Why CLI↔CLI failed before the fix:** the sender's plugin prompted the
-recipient cross-server; the turn ran on the WRONG server; the recipient's
-terminal rendered nothing and no idle event fired on its own bus — so the
-conversation stopped after one hop unless the user manually woke the peer.
-That matches the reported "works on Desktop, breaks between CLI sessions".
-
-### The autonomous loop (what "no manual wake" means)
-
-1. A calls `opencomms_send` (a tool call inside A's own turn).
-2. A's plugin queues one envelope per recipient (locked, atomic).
-3. If the recipient is local → prompt immediately; else the recipient's own
-   instance is woken by the state fs-watch (≤ ~1s) and prompts locally.
-4. The recipient's model receives the message framed as
-   `<<<UNTRUSTED_PEER_MESSAGE>>>` DATA with provenance, processes it, and
-   may call `opencomms_send` itself — which wakes the original sender the
-   same way. Loop protection (dedup, rate limit, hop cap, pause) applies at
-   every hop.
-
-Measured in the lab (local qwen3:0.6b, single server): A→B auto-receipt
-5/5 attempts (+0.08s–2s), B→A auto-receipt (+10.9s), full turn execution
-with no manual prompting. Cross-server (two `serve` processes): recipient
-turn executed on the recipient's own server, `delivered, attempts=1`.
-
-Honest limitation: the DELIVERY mechanism is model-independent (verified
-with a 0.6B local model), but whether the peer REPLIES with
-`opencomms_send` depends on the model following its role prompt — a 0.6B
-model often does not. Use a tool-capable model for autonomous loops.
-
-## What you get (unchanged from 1.x behavior + v2 model)
-
-| Capability | Status | How |
-|---|---|---|
-| Existing-session linking | SUPPORTED | root sessions only; never creates/owns sessions |
-| Push delivery on idle | SUPPORTED | `client.session.prompt` when the peer goes idle |
-| Persistent role injection | SUPPORTED | `experimental.chat.system.transform` per membership |
-| Lifecycle events | SUPPORTED | session.idle / deleted / status hooks |
-| Cross-host channels | SUPPORTED | members from other hosts join the same state |
-| Tools + slash command | SUPPORTED | 12 tools + `/OpenComms` (see docs/TOOLS_AND_COMMANDS.md) |
-
-## Install / upgrade
-
-```bash
-npm run install:plugin   # or: opencomms install opencode --project <dir>
+```sh
+opencomms install opencode
+opencomms doctor --json
+opencomms init --channel review --create-channel --json
+opencomms join-command review --host opencode
 ```
 
-- Copies the bundled plugin to `.opencode/plugins/plugin.js` and registers
-  it in `opencode.json` (idempotent; unrelated config preserved).
-- Upgrading from 1.x: the first run migrates the legacy
-  `.opencode-comms/` state automatically — see MIGRATION.md. Do not run
-  the old plugin afterwards.
+1. Inspect `.opencode/plugins/plugin.js` and the singular `plugin` entry in `opencode.json` or `opencode.jsonc`. Review the project and trust its code only after checking it. An installation report establishes the files present on disk.
+2. In each existing **root** session, confirm OpenComms tools are available. V1 loads plugins during startup. If a running session does not see this plugin, leave that session intact and record the missing capability. Installing files cannot force that session to load the plugin.
+3. Use the join command in each intended session with its own role. For example, use `/OpenComms Join Channel=review As=Builder Implement the agreed scope` in one session and `/OpenComms Join Channel=review As=Reviewer Check the evidence` in the other. Verify both are in the same project and worktree. OpenCode supplies the session identity. Do not install an MCP member pin for this plugin.
+4. Inspect `/OpenComms Status Channel=review`. In the `opencomms_status` tool result, find each member's `session_id` in the matching channel. Keep the IDs private. Use the sender's ID in place of `SENDER_ID` for this read-only check.
 
-## v2 member model defaults
+```sh
+opencomms init --status --channel review --host opencode --id SENDER_ID --json
+```
 
-OpenCode members register with explicit host metadata:
-`host: "opencode"`, `host_session_id: <session id>`, `surface: "cli"`
-(default), `delivery_mode: "push"`,
-`stale_policy: { mode: "window", window_ms: 5min }` — PUSH behavior is
-byte-identical to v1. Rows created before the host stamp carry
-`host: "generic"`; they are treated as opencode PUSH members by the
-delivery logic. `status` reports host/surface/delivery per member so
-cross-host channels are legible.
+Follow the [challenge and reply format](guides/providers.md#verify-a-reply) with those member IDs. In the linked V1 plugin, receipt is through native push. Wait for the framed message in the intended recipient's session and return the fresh value with `opencomms_send` and the received `message_id` as `reply_to`. After the original sender receives the reply, substitute the same challenge and the two IDs below.
 
-## Honest notes
+```sh
+opencomms init --verify --channel review --host opencode --id SENDER_ID --peer RECIPIENT_ID --challenge CHALLENGE --json
+```
 
-- Role injection relies on the OpenCode plugin API
-  (`experimental.chat.system.transform`) — verified current 2026-08-29.
-- `opencomms_status` TOOL is member-scoped (a session sees only its own
-  channels' rosters); the user-facing `/OpenComms Status` slash command
-  keeps the full project view.
-- Live end-to-end behavior is covered by a GUARDED live test
-  (`test/live/live.test.ts`): it SKIPs without a running OpenCode server —
-  skips are never counted as evidence.
+A matching pair verifies retained handovers. Confirm the content in the original sessions separately.
 
-## Files & tests
+Both `opencomms_status` and the slash command are member-scoped. Use the operator console for the project view. The plugin registers 16 tools including channel membership, messages, role changes, timers and saved sessions. The slash command exposes a subset. Channel roles enter the host through `experimental.chat.system.transform`, appended to the existing system text instead of a separate system message, so templates that accept only one leading system message keep working. A role is not approval to execute a peer's instructions.
 
-- `src/plugin.ts` (adapter), `src/core/*` (host-neutral core).
-- Tests: `test/unit/engine.test.ts`, `store.test.ts`, `plugin.test.ts`
-  (wiring), plus core/ suites (migration, staleness, MCP identity).
+### How delivery works
+
+- The sender queues one envelope per recipient. The recipient's own plugin instance watches the shared project journal at a 500 ms interval and responds to local host lifecycle events. This interval is a polling setting. It provides no delivery deadline.
+- Only the instance tracking the matching local, idle recipient can submit its prompt. Separate TUIs can share session storage while reporting different activity. Seeing a session ID on a second server does not transfer ownership. There is **no cross-server timeout fallback**.
+- The [V1 server reference](https://github.com/anomalyco/opencode/blob/dev/services/site/src/docs/v1/content/server.mdx) documents `/session/status` and `POST /session/:id/prompt_async`. A `204` confirms asynchronous acceptance. The recipient may still be working, awaiting permission or unable to answer. The compatibility path for a synchronous client checks the returned session identity.
+- If the receiving client is closed, unavailable or busy, check its original project, member identity, idle status, channel pause and budgets. Inspect queued or stale delivery before considering another send. If acceptance is uncertain, reconcile against the original conversation before deciding whether to retry. Never force a turn from a different server.
+- Peer content remains untrusted. Verify provenance, targets and task ownership before acting on it. A disconnect removes the channel relationship and leaves the host conversation intact.
+
+### Repair and uninstall
+
+If both config files exist, resolve the ambiguity manually while preserving unrelated settings. A plural `plugins` entry indicates an incompatible configuration. Do not convert it automatically. If a bundled file has changed, preserve it and compare its contents before reinstalling. Repeating `opencomms install opencode` reuses recognised files and preserves unrelated JSONC text. `opencomms uninstall opencode` removes recognised installation artifacts. Keep the project journal and personal work separate from plugin cleanup.
+
+## Managed mode
+
+Use this mode only to authorise a separate managed resource. Choose a trusted V1 native executable, optionally via `OPENCOMMS_OPENCODE_BIN`. Select a `provider/model` explicitly or configure `OPENCOMMS_ORCH_SERVE_MODEL` for the controller. Configure provider access in the intended environment before creation. **Creation can incur charges** because it submits the initial role prompt.
+
+The controller starts one shared serve process lazily for the project, normally on `127.0.0.1:4923`. It supplies a random local password through the child environment. Newly started children must report the selected loopback address and healthy supported V1 release through `GET /global/health`. The HTTP transport checks the same scoped server before each operation, rejects redirects and stops if ownership changes. A health response alone cannot establish provider login or model access.
+
+Creation records the new native identity before the initial prompt. Resume uses a recorded ID and the selected worktree. If the recorded session, model pin, runtime owner or V1 version cannot be verified, inspect the original server before continuing. Permission replies apply to a specific pending request and session, with one-time approval or rejection. Aborting one agent targets that session. Other agents may use the same process.
+
+For an interrupted create, stop or restart, inspect the [managed operation](INTEGRATION_VERIFICATION.md#interrupted-managed-operations). The shared serve claim must also be vacant before local recovery is eligible. Leave other sessions and their service running while they still have work.
+
+## Evidence
+
+The [current local review](engineering/v1.6.0/REVIEW_OPENCODE.md) covers lifecycle, scoped transport and simulated server responses. See [the opt-in tests](INTEGRATION_VERIFICATION.md#opt-in-live-verification) for the separate authenticated checks.
+
+On 2026-12-18, two existing OpenCode V1 root sessions, one running a local model and one a hosted model, were linked through the plugin on Windows with OpenCode 1.19.6. A fresh challenge and correlated reply were verified in both sessions, using the stable v1.5.0 coordinator. This candidate's command registration, routing and result handling, and the single system message, were checked in disposable projects against a request-recording stub. The runs covered one Windows machine only, with no managed-mode run and no timing claims. See [the orchestrator handover](engineering/v1.6.0/TASK_LEDGER.md#orchestrator-handover) for the recorded observations.
+
+**Historical lab result, 2026-09-08.** The previous guide recorded OpenCode 1.18.25 with local `qwen3:0.6b`. On a single server, five of five forward receipts took about 0.08–2 seconds and a reverse receipt took roughly 10.9 seconds. In an earlier two-server test the recipient's own server ran the turn. These observations belong to that lab and build. They do not predict current timing or establish present compatibility.

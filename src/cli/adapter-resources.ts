@@ -5,8 +5,10 @@ import { isSea, getAsset } from "node:sea"
 import { fileURLToPath } from "node:url"
 import { resolvePackagedResource } from "./paths.js"
 
-export type AdapterResource = "opencomms-mcp" | "claude-hook" | "gemini-hook" | "claude-desktop-manifest"
+export type AdapterResource =
+  "opencomms-mcp" | "claude-hook" | "gemini-hook" | "claude-desktop-manifest" | "opencomms-license"
 const paths: Record<AdapterResource, string[]> = {
+  "opencomms-license": ["LICENSE"],
   "opencomms-mcp": ["dist", "mcp", "main.js"],
   "claude-hook": ["dist", "adapters", "claude-code", "hook-cli.js"],
   "gemini-hook": ["dist", "adapters", "gemini-cli", "hook-cli.js"],
@@ -20,7 +22,7 @@ export function readAdapterResource(resource: AdapterResource, sourcePath?: stri
     try {
       return getAsset(resource, "utf8")
     } catch {
-      throw new Error(`Standalone OpenComms executable is missing the ${resource} adapter asset; reinstall this build.`)
+      throw new Error(`Standalone OpenComms executable is missing the ${resource} asset; reinstall this build.`)
     }
   }
   let anchorDir: string | null = null
@@ -31,6 +33,6 @@ export function readAdapterResource(resource: AdapterResource, sourcePath?: stri
     // explicit source path are valid there; cwd belongs to the target project.
   }
   const found = resolvePackagedResource(paths[resource], { sea: false, execPath: process.execPath, anchorDir })
-  if (!found.path) throw new Error(`Built ${resource} adapter is missing; run npm run build or reinstall OpenComms.`)
+  if (!found.path) throw new Error(`Built ${resource} resource is missing; run npm run build or reinstall OpenComms.`)
   return readFileSync(found.path, "utf8")
 }

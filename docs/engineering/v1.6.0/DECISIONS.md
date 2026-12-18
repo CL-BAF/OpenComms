@@ -1,0 +1,11 @@
+# Architectural decisions
+
+1. Keep the project-local engine and the validated orchestrator API authoritative. Browser, native, terminal and CLI actions should share validation and operation IDs. Keep explicit user control of provider creation, permissions, replacements, merges, final task acceptance and publication.
+2. Keep existing schema 2 channel state and additive orchestration fields. The baseline 320-envelope load median was about 1 ms. SQLite could provide transactions across tasks and messages, indexes and WAL recovery, especially at higher volume. A migration would involve separately deployed plugin and hook bundles, a pinned standalone runtime, backups and downgrade safety. First remove actual write races, add recovery evidence and measure again. Preserve the current format until advantages outweigh migration risk.
+3. Distinguish assigned OpenComms routing IDs, provider session IDs, runtime ownership, task operation IDs and process liveness. A positive send result means queued. Acknowledgement is separate from acceptance by the operator. A timeout after possible submission is uncertain and cannot be replayed automatically.
+4. Keep a stable coordinator in ignored private state. All experimental tests use disposable roots. Linked delivery is pull or an approved hook. No spawn-push, keystroke automation, replacement Claude instance or cross-worktree substitution is used for development.
+5. Use a review branch following existing v-prefixed tags and numeric package, desktop and release filenames. Stage v1.6.0 locally. No automatic publication on source changes, updater activation or public binary distribution.
+
+## Recover abandoned reservations without acting on the runtime
+
+The initiator can disappear before a host claim exists. A vacant runtime alone cannot prove the coordinator has gone. During creation, stop and restart, store the coordinator PID in the private project document and preserve the current managed binding. Only a confirmed exit and verified absence of a runtime owner permit the operator to resolve the corresponding local record. PID reuse and missing evidence keep it on hold. A decision records failure with unknown host outcome. This lets the operator inspect an interrupted session before choosing whether to resume it. See the [operator protocol](../../orchestrator-api.md#interrupted-managed-operations).

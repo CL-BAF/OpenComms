@@ -1,25 +1,35 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "OpenComms Tauri Desktop GUI",
-  "version": "1.5.0",
+  "version": "1.6.0",
   "identifier": "dev.opencomms.desktop",
   "build": {
     "frontendDist": "../dist-shell",
     "beforeDevCommand": "node ../scripts/build-shell-asset.mjs",
-    "beforeBuildCommand": "node ../scripts/build-shell-asset.mjs"
+    "beforeBuildCommand": "node ../scripts/build-shell-asset.mjs && node ../scripts/build-desktop-sidecar.mjs"
   },
   "app": {
     "withGlobalTauri": true,
     "windows": [
       {
+        "label": "main",
         "title": "OpenComms Tauri Desktop GUI",
         "width": 1280,
-        "height": 800
+        "height": 800,
+        "minWidth": 720,
+        "minHeight": 480,
+        "center": true
       }
     ],
     "security": {
+      "capabilities": ["default-capabilities"],
       "csp": {
         "default-src": "'none'",
+        "base-uri": "'none'",
+        "form-action": "'none'",
+        "object-src": "'none'",
+        "frame-ancestors": "'none'",
+        "frame-src": "'none'",
         "script-src": "'self'",
         "style-src": "'self' 'unsafe-inline'",
         "img-src": "'self' data:",
@@ -30,14 +40,9 @@
   "bundle": {
     "active": true,
     "targets": ["nsis", "deb", "appimage"],
-    "linux": {
-      "deb": {
-        "depends": ["libwebkit2gtk-4.1-0", "libgtk-3-0"]
-      }
-    },
-    "externalBin": [
-      "binaries/opencomms-coordinator"
-    ],
+    "category": "DeveloperTool",
+    "externalBin": ["binaries/opencomms-coordinator"],
+    "resources": { "../../LICENSE": "LICENSE" },
     "createUpdaterArtifacts": false
   }
 }

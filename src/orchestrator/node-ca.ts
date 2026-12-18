@@ -5,14 +5,21 @@
  */
 
 import { createHash, createPrivateKey, generateKeyPairSync, sign, verify, createPublicKey } from "node:crypto"
-import { existsSync, mkdirSync, readFileSync, writeFileSync, renameSync } from "node:fs"
-import { join } from "node:path"
-import { randomBytes } from "node:crypto"
+import { readFileSync } from "node:fs"
+import { dirname, join } from "node:path"
+import {
+  checkPrivateDirectory,
+  createPrivateFile,
+  documentRevision,
+  ensurePrivateDirectory,
+  writePrivateFile,
+} from "../core/atomic-file.js"
+import { assertLease, withProjectLockSync } from "../core/project-lock.js"
 
 export const NODE_CERT_VALIDITY_MS = 12 * 60 * 60_000
 export const EPHEMERAL_NODE_CERT_VALIDITY_MS = 60 * 60_000
 /** Explicit revocation rejects certificates before expiry. */
-export const REVOKED_CERTS_FILE = "revoked-certs.json"
+export const REVOKED_CERTS_FILE = "revoked.json"
 
 export interface NodeCertificate {
   node_id: string
@@ -61,40 +68,42 @@ export class NodeCertificateAuthority {
   private caDir: string
   private caFile: string
   private revokedFile: string
-  private ca: CaKeypair | null = null
 
   constructor(projectDir: string) {
     this.caDir = join(projectDir, ".opencomms", "ca")
     this.caFile = join(this.caDir, "ca-keypair.json")
-    this.revokedFile = join(this.caDir, "revoked.json")
+    this.revokedFile = join(this.caDir, REVOKED_CERTS_FILE)
   }
 
   /** Load or create the internal CA keypair. */
   ensure(): CaKeypair {
-    if (this.ca) return this.ca
-    mkdirSync(this.caDir, { recursive: true })
-    if (existsSync(this.caFile)) {
-      try {
-        const parsed = JSON.parse(readFileSync(this.caFile, "utf8")) as CaKeypair
-        if (typeof parsed.privateKeyPem === "string" && typeof parsed.publicKeyPem === "string") {
-          this.ca = parsed
-          return this.ca
-        }
-      } catch {
-        /* fall through to regeneration */
+    ensurePrivateDirectory(dirname(this.caDir))
+    ensurePrivateDirectory(this.caDir)
+    if (documentRevision(this.caFile, 16384) === null) {
+      const { privateKey, publicKey } = generateKeyPairSync("ed25519")
+      const keypair: CaKeypair = {
+        privateKeyPem: privateKey.export({ type: "pkcs8", format: "pem" }).toString(),
+        publicKeyPem: publicKey.export({ type: "spki", format: "pem" }).toString(),
       }
+      // Concurrent initialisers adopt the keypair that won publication.
+      if (createPrivateFile(this.caFile, JSON.stringify(keypair, null, 2))) return keypair
     }
-
-    const { privateKey, publicKey } = generateKeyPairSync("ed25519")
-    const keypair: CaKeypair = {
-      privateKeyPem: privateKey.export({ type: "pkcs8", format: "pem" }).toString(),
-      publicKeyPem: publicKey.export({ type: "spki", format: "pem" }).toString(),
+    try {
+      const parsed = JSON.parse(readFileSync(this.caFile, "utf8")) as CaKeypair
+      const signingKey = createPrivateKey(parsed.privateKeyPem)
+      const publicKey = createPublicKey(parsed.publicKeyPem)
+      if (
+        !parsed.publicKeyPem.startsWith("-----BEGIN PUBLIC KEY-----") ||
+        signingKey.asymmetricKeyType !== "ed25519" ||
+        !createPublicKey(signingKey).equals(publicKey)
+      )
+        throw new Error()
+      return parsed
+    } catch {
+      throw new Error(
+        "The project CA keypair is invalid. Restore the original keypair or explicitly re-pair all nodes.",
+      )
     }
-    const tmp = join(this.caDir, `.ca.${process.pid}.${randomBytes(4).toString("hex")}.tmp`)
-    writeFileSync(tmp, JSON.stringify(keypair, null, 2), "utf8")
-    renameSync(tmp, this.caFile)
-    this.ca = keypair
-    return this.ca
   }
 
   /** CA public key fingerprint (what the node pins as its trust anchor). */
@@ -109,6 +118,8 @@ export class NodeCertificateAuthority {
     nodePublicKeyPem: string
     trust_tier: "persistent" | "ephemeral"
   }): NodeCertificate {
+    if (this.isRevoked(input.node_id))
+      throw new Error("Cannot issue a certificate. Check revocation state and re-pair this node.")
     const ca = this.ensure()
     const fingerprint = fingerprintForPublicKeyPem(input.nodePublicKeyPem)
     const issued_at = Date.now()
@@ -130,8 +141,16 @@ export class NodeCertificateAuthority {
 
   /** Verify a node-presented certificate against THIS ca (no revocation check). */
   verify(cert: NodeCertificate): { ok: true } | { ok: false; reason: string } {
+    if (
+      !cert ||
+      !Number.isSafeInteger(cert.issued_at) ||
+      !Number.isSafeInteger(cert.expires_at) ||
+      (cert.trust_tier !== "ephemeral" && cert.trust_tier !== "persistent") ||
+      typeof cert.ca_signature !== "string" ||
+      cert.ca_signature.length > 256
+    )
+      return { ok: false, reason: "certificate has invalid fields" }
     if (cert.expires_at <= Date.now()) return { ok: false, reason: "certificate expired" }
-    const ca = this.ensure()
     const tbs = certTbs({
       node_id: cert.node_id,
       fingerprint: cert.fingerprint,
@@ -141,7 +160,12 @@ export class NodeCertificateAuthority {
     })
     let ok: boolean
     try {
-      ok = verify(null, Buffer.from(tbs, "utf8"), this.publicKey(ca), Buffer.from(cert.ca_signature, "base64"))
+      ok = verify(
+        null,
+        Buffer.from(tbs, "utf8"),
+        this.publicKey(this.ensure()),
+        Buffer.from(cert.ca_signature, "base64"),
+      )
     } catch {
       return { ok: false, reason: "certificate signature invalid" }
     }
@@ -149,33 +173,50 @@ export class NodeCertificateAuthority {
     return { ok: true }
   }
 
-  /** Revoke NOW: the cert is dead immediately, before its expiry (binding B). */
+  private revocations(): Array<{ node_id: string; revoked_at: number }> {
+    checkPrivateDirectory(dirname(this.caDir))
+    checkPrivateDirectory(this.caDir)
+    if (documentRevision(this.revokedFile, 4 * 1024 * 1024) === null) return []
+    try {
+      const list: unknown = JSON.parse(readFileSync(this.revokedFile, "utf8"))
+      if (
+        Array.isArray(list) &&
+        list.every(
+          (r) =>
+            r &&
+            typeof r.node_id === "string" &&
+            r.node_id.length &&
+            Number.isSafeInteger(r.revoked_at) &&
+            r.revoked_at > 0,
+        )
+      )
+        return list
+    } catch {
+      // Never overwrite a malformed ledger or expose raw JSON in an error.
+    }
+    throw new Error("Invalid revocation ledger. Remote authentication disabled until the original ledger is restored.")
+  }
+
+  /** Serialize standalone and owner-API revocations under the same project lease. */
   revoke(nodeId: string): void {
-    mkdirSync(this.caDir, { recursive: true })
-    let list: Array<{ node_id: string; revoked_at: number }> = []
-    if (existsSync(this.revokedFile)) {
-      try {
-        list = JSON.parse(readFileSync(this.revokedFile, "utf8")) as Array<{ node_id: string; revoked_at: number }>
-      } catch {
-        list = []
-      }
-    }
-    if (!list.some((r) => r.node_id === nodeId)) {
+    if (!nodeId.trim()) throw new Error("A node ID is required for revocation.")
+    const dir = dirname(this.caDir)
+    withProjectLockSync(dir, () => {
+      ensurePrivateDirectory(this.caDir)
+      const list = this.revocations()
+      if (list.some((r) => r.node_id === nodeId)) return
       list.push({ node_id: nodeId, revoked_at: Date.now() })
-      const tmp = join(this.caDir, `.revoked.${process.pid}.${randomBytes(4).toString("hex")}.tmp`)
-      writeFileSync(tmp, JSON.stringify(list, null, 2), "utf8")
-      renameSync(tmp, this.revokedFile)
-    }
+      assertLease(dir)
+      writePrivateFile(this.revokedFile, JSON.stringify(list, null, 2))
+    })
   }
 
   /** Check explicit revocation on every transport authentication. */
   isRevoked(nodeId: string): boolean {
-    if (!existsSync(this.revokedFile)) return false
     try {
-      const list = JSON.parse(readFileSync(this.revokedFile, "utf8")) as Array<{ node_id: string; revoked_at: number }>
-      return list.some((r) => r.node_id === nodeId)
+      return this.revocations().some((r) => r.node_id === nodeId)
     } catch {
-      return false
+      return true
     }
   }
 

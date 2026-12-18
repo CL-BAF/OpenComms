@@ -1,115 +1,277 @@
-import { copyFileSync, existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs"
-import { dirname, join, resolve } from "node:path"
 import { readAdapterResource } from "../../cli/adapter-resources.js"
-import { replaceStateFile } from "../../core/atomic-file.js"
-import { compareVersions, getInstalledVersion, removeIntegrationMarker, setInstalledVersion } from "../versioning.js"
+import { matchesProjectPin } from "../../mcp/identity.js"
+import { compareVersions, getInstalledVersion, prepareIntegrationMarker } from "../versioning.js"
+import {
+  parseProjectJson,
+  prepareOwnedFiles,
+  projectFile,
+  readProjectFile,
+  type ProjectFileChange,
+} from "../owned-files.js"
+import {
+  checkProjectMcp,
+  MEMBER_PLACEHOLDER,
+  prepareMcpBundle,
+  projectMcpServer,
+  validateMcpPin,
+  type PinConfigPlan,
+} from "../shared-artifacts.js"
 import {
   PLACEHOLDER_ISSUE,
   failureReport,
   type HostIntegration,
   type IntegrationContext,
+  type IntegrationDetection,
   type IntegrationReport,
 } from "../types.js"
 
 const capabilities = {
   mode: "LINKED (existing user-run Gemini CLI session)",
   delivery: "SessionStart / BeforeAgent context and explicit MCP pull",
-  identity: "documented session_id hook field; MCP identity remains pinned",
+  identity: "Documented session_id hook field. MCP identity remains pinned.",
   managedCreation: "UNSUPPORTED by this integration",
   autonomousPush: "UNSUPPORTED by this integration",
-  verification: "configuration and artifact checks; live round-trip is a separate gate",
+  verification: "Local configuration and artifacts only. Check a live round trip separately.",
 }
 const events = ["SessionStart", "BeforeAgent", "SessionEnd"] as const
-const hookName = "opencomms-linked-session"
-const hookFile = "gemini-cli-hooks.mjs"
+const file = ".gemini/settings.json"
+const hookFile = ".opencomms/gemini-cli-hooks.mjs"
+const hook = {
+  name: "opencomms-linked-session",
+  type: "command",
+  // Gemini runs hooks from the project working directory. Keep shell input constant on every platform.
+  command: `node ${hookFile}`,
+  timeout: 15_000,
+}
+const oldCommand = `node $GEMINI_PROJECT_DIR/${hookFile}`
 
 function record(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value)
 }
-function settings(ctx: IntegrationContext): Record<string, unknown> {
-  const path = join(ctx.projectDir, ".gemini/settings.json")
-  if (!existsSync(path)) return {}
-  const parsed: unknown = JSON.parse(readFileSync(path, "utf8"))
-  if (!record(parsed)) throw new Error(".gemini/settings.json must contain an object; no configuration was changed")
-  for (const key of ["hooks", "mcpServers"]) {
-    if (parsed[key] !== undefined && !record(parsed[key]))
-      throw new Error(`.gemini/settings.json ${key} must be an object; no configuration was changed`)
-  }
-  return parsed
+
+// Gemini expands settings at load time. Keep the checked absolute project
+// path and role identical to what the runner will receive.
+function checkLiterals(projectDir: string, role?: string) {
+  const variable = /\$[A-Za-z_{]|%[^%]+%/
+  if (variable.test(projectMcpServer(projectDir, "gemini-cli").cwd) || (role && variable.test(role)))
+    throw new Error("Gemini expands environment variables in settings. Use a literal project path and role label.")
 }
-function saveSettings(ctx: IntegrationContext, value: Record<string, unknown>): void {
-  const path = join(ctx.projectDir, ".gemini/settings.json")
-  mkdirSync(dirname(path), { recursive: true })
-  if (existsSync(path)) {
-    const backup = join(ctx.projectDir, ".opencomms/config-backups")
-    mkdirSync(backup, { recursive: true })
-    copyFileSync(path, join(backup, `gemini-settings-${Date.now()}.json`))
-  }
-  const temp = `${path}.${process.pid}.tmp`
-  replaceStateFile(path, temp, `${JSON.stringify(value, null, 2)}\n`)
-}
-function owned(entry: unknown): boolean {
-  if (!record(entry) || !Array.isArray(entry.hooks)) return false
-  return entry.hooks.some(
-    (hook) =>
-      record(hook) && hook.name === hookName && typeof hook.command === "string" && hook.command.includes(hookFile),
+
+/** Inspect project policy only. Never change a user's allowlist or enable hooks on repair. */
+function checkSettings(
+  projectDir: string,
+  config: Record<string, unknown>,
+  server: ReturnType<typeof checkProjectMcp> | null,
+) {
+  checkLiterals(projectDir, server?.role)
+  if (
+    server &&
+    server.member !== MEMBER_PLACEHOLDER &&
+    !matchesProjectPin(projectDir, server.member, "gemini-cli", null)
   )
+    throw new Error("Mismatched Gemini project pin. Run opencomms doctor and review the member ID before repair.")
+  const mcp = config.mcp === undefined ? {} : config.mcp
+  const hooks = config.hooksConfig === undefined ? {} : config.hooksConfig
+  if (!record(mcp) || !record(hooks) || (hooks.enabled !== undefined && typeof hooks.enabled !== "boolean"))
+    throw new Error("Invalid Gemini mcp or hooksConfig. Review the project policy manually.")
+  function list(value: unknown, name: string): string[] {
+    if (value === undefined) return []
+    if (!Array.isArray(value) || value.some((item) => typeof item !== "string"))
+      throw new Error("Invalid Gemini " + name + ". Expected a list of names.")
+    return value
+  }
+  const allowed = list(mcp.allowed, "mcp.allowed")
+  const excluded = list(mcp.excluded, "mcp.excluded")
+  const disabled = list(hooks.disabled, "hooksConfig.disabled")
+  const restrictions = []
+  if (allowed.length && !allowed.includes("opencomms")) restrictions.push("mcp.allowed omits opencomms")
+  if (excluded.includes("opencomms")) restrictions.push("mcp.excluded blocks opencomms")
+  if (hooks.enabled === false) restrictions.push("hooksConfig.enabled is false")
+  if (disabled.includes(hook.name)) restrictions.push("hooksConfig.disabled includes " + hook.name)
+  if (restrictions.length)
+    throw new Error(
+      "Custom Gemini policy limits this integration. " +
+        restrictions.join(". ") +
+        ". Review the project policy with its owner. OpenComms will not change these settings.",
+    )
 }
+
+/** Operate on individual hook definitions. An operator may have added other hooks to the same group. */
+function editHooks(hooks: Record<string, unknown>, action: "inspect" | "install" | "remove") {
+  let present = 0
+  let legacy = false
+  for (const event of events) {
+    const entries = hooks[event] === undefined ? [] : hooks[event]
+    if (!Array.isArray(entries)) throw new Error(`hooks.${event} must be an array. No settings changed.`)
+    let found = false
+    const groups = []
+    for (const group of entries) {
+      if (!record(group) || !Array.isArray(group.hooks)) throw new Error(`Invalid hook group for ${event}.`)
+      const updated = []
+      for (const candidate of group.hooks) {
+        if (!record(candidate)) throw new Error(`Invalid hook definition for ${event}.`)
+        if (
+          candidate.name !== hook.name &&
+          !(typeof candidate.command === "string" && candidate.command.includes(hookFile))
+        ) {
+          updated.push(candidate)
+          continue
+        }
+        if (
+          (group.matcher !== undefined &&
+            (typeof group.matcher !== "string" || !["", "*"].includes(group.matcher.trim()))) ||
+          found ||
+          candidate.name !== hook.name ||
+          candidate.type !== hook.type ||
+          candidate.timeout !== hook.timeout ||
+          (candidate.command !== hook.command && candidate.command !== oldCommand) ||
+          Object.keys(candidate).some((key) => !Object.hasOwn(hook, key))
+        ) {
+          throw new Error(
+            `Custom or duplicate OpenComms hook in ${event}. Preserve your changes and review it manually.`,
+          )
+        }
+        found = true
+        present++
+        if (candidate.command === oldCommand) legacy = true
+        if (action !== "remove") updated.push(action === "install" ? hook : candidate)
+      }
+      if (updated.length || group.hooks.length === 0 || Object.keys(group).length > 1)
+        groups.push({ ...group, hooks: updated })
+    }
+    if (action === "install" && !found) groups.push({ hooks: [hook] })
+    if (action === "install" || (action === "remove" && found)) hooks[event] = groups
+  }
+  return { present, legacy }
+}
+
+function settings(projectDir: string) {
+  const before = readProjectFile(projectDir, file)
+  const config = parseProjectJson(before ?? "{}", file)
+  const original = JSON.stringify(config)
+  const hooks = config.hooks === undefined ? {} : config.hooks
+  const servers = config.mcpServers === undefined ? {} : config.mcpServers
+  if (!record(hooks) || !record(servers)) throw new Error("Gemini hooks and mcpServers must be objects.")
+  const server = servers.opencomms === undefined ? null : checkProjectMcp(projectDir, "gemini-cli", servers.opencomms)
+  function change(): ProjectFileChange {
+    if (original === JSON.stringify(config)) return { path: file, before, after: before }
+    const after = JSON.stringify(config, null, 2) + "\n"
+    parseProjectJson(after, file)
+    return { path: file, before, after }
+  }
+  return { config, hooks, servers, server, change }
+}
+
+/** Read only the validated project MCP default. Never expose arbitrary host settings to diagnostics. */
+export function geminiDefaultMember(projectDir: string): string | undefined {
+  return settings(projectDir).server?.member
+}
+
+export function prepareGeminiPin(projectDir: string, memberId: string, role?: string): PinConfigPlan {
+  validateMcpPin(memberId, role)
+  const { servers, server, change } = settings(projectDir)
+  if (!server) return { status: "absent" }
+  if (server.member !== MEMBER_PLACEHOLDER)
+    return { status: server.member === memberId ? "already-bound" : "other-member" }
+  checkLiterals(projectDir, role ?? server.role)
+  const config = projectMcpServer(projectDir, "gemini-cli")
+  config.env.OPENCOMMS_MEMBER_ID = memberId
+  config.env.OPENCOMMS_MEMBER_ROLE = role ?? server.role ?? config.env.OPENCOMMS_MEMBER_ROLE
+  servers.opencomms = config
+  return { status: "ready", change: change() }
+}
+
+function hookPlan(projectDir: string) {
+  const runner = readAdapterResource("gemini-hook")
+  if (!runner.trim()) throw new Error("The packaged Gemini hook is empty. Repair the OpenComms installation.")
+  return prepareOwnedFiles(projectDir, "gemini-cli", { [hookFile]: runner })
+}
+
 async function install(ctx: IntegrationContext): Promise<IntegrationReport> {
   try {
-    const config = settings(ctx) // parse before ANY mutation
-    const mcpServer = readAdapterResource("opencomms-mcp")
-    const hookRunner = readAdapterResource("gemini-hook")
-    const opencommsDir = join(resolve(ctx.projectDir), ".opencomms")
-    const servers = record(config.mcpServers) ? config.mcpServers : {}
-    // Preserve host permission and trust settings. MCP trust is never enabled
-    // automatically and the host prompts the user to approve project hooks.
-    if (!servers.opencomms)
-      servers.opencomms = {
-        command: "node",
-        args: [join(opencommsDir, "opencomms-mcp.mjs"), resolve(ctx.projectDir), "--host", "gemini-cli"],
-        cwd: resolve(ctx.projectDir),
-        env: { OPENCOMMS_MEMBER_ID: "<set by: opencomms install-member>", OPENCOMMS_MEMBER_ROLE: "<role label>" },
+    const { projectDir, currentVersion } = ctx
+    const { config, hooks, servers, server, change } = settings(projectDir)
+    checkSettings(projectDir, config, server)
+    if (!server || !server.noSpawn) {
+      const fresh = projectMcpServer(projectDir, "gemini-cli")
+      if (server) {
+        fresh.env.OPENCOMMS_MEMBER_ID = server.member
+        fresh.env.OPENCOMMS_MEMBER_ROLE = server.role ?? fresh.env.OPENCOMMS_MEMBER_ROLE
       }
-    config.mcpServers = servers
-    const hooks = record(config.hooks) ? config.hooks : {}
-    for (const event of events) {
-      if (hooks[event] !== undefined && !Array.isArray(hooks[event]))
-        return failureReport(`hooks.${event} must be an array; nothing was changed.`, capabilities)
-      const entries = (hooks[event] ?? []) as unknown[]
-      if (!entries.some(owned))
-        hooks[event] = [
-          ...entries,
-          {
-            hooks: [
-              {
-                name: hookName,
-                type: "command",
-                command: "node $GEMINI_PROJECT_DIR/.opencomms/gemini-cli-hooks.mjs",
-                timeout: 15_000,
-              },
-            ],
-          },
-        ]
+      servers.opencomms = fresh
     }
+    config.mcpServers = servers
+    editHooks(hooks, "install")
     config.hooks = hooks
-    mkdirSync(opencommsDir, { recursive: true })
-    writeFileSync(join(opencommsDir, "opencomms-mcp.mjs"), mcpServer, "utf8")
-    writeFileSync(join(opencommsDir, hookFile), hookRunner, "utf8")
-    saveSettings(ctx, config)
-    setInstalledVersion(ctx.projectDir, "gemini-cli", ctx.currentVersion)
+    const marker = prepareIntegrationMarker(projectDir, "gemini-cli", { version: currentVersion })
+    const changedFiles = hookPlan(projectDir).install([
+      ...prepareMcpBundle(projectDir).installChanges(),
+      change(),
+      ...marker.changes,
+    ])
     return {
       ok: true,
-      actions: ["Gemini project MCP and SessionStart/BeforeAgent/SessionEnd hooks configured"],
+      actions: [
+        changedFiles.length
+          ? "Gemini MCP and SessionStart/BeforeAgent/SessionEnd hooks configured."
+          : "Gemini files already current.",
+      ],
       warnings: [
-        "Review project hook and MCP trust in Gemini CLI. Register one gemini-cli member pin and replace MCP OPENCOMMS_MEMBER_ID before connecting. Configuration does not prove authentication or a live round-trip.",
+        "Review project hook and MCP trust in Gemini CLI. Authentication and live round trips remain unverified.",
+        ...(!server || server.member === MEMBER_PLACEHOLDER
+          ? ["Register an explicit gemini-cli pin with opencomms install-member before connecting."]
+          : []),
       ],
       capabilities,
-      changedFiles: [".gemini/settings.json", ".opencomms/opencomms-mcp.mjs", `.opencomms/${hookFile}`],
+      changedFiles,
     }
   } catch (error) {
     return failureReport((error as Error).message, capabilities)
   }
+}
+
+async function detect({ projectDir, currentVersion }: IntegrationContext): Promise<IntegrationDetection> {
+  const installedVersion = getInstalledVersion(projectDir, "gemini-cli")
+  const result: IntegrationDetection = {
+    status: "broken",
+    installedVersion,
+    currentVersion,
+    details: ["Local configuration only. Gemini runtime, authentication and model communication are unverified."],
+    issues: [],
+  }
+  try {
+    projectFile(projectDir, ".opencomms/integration.json")
+    const { config, hooks, server } = settings(projectDir)
+    const { present, legacy } = editHooks(hooks, "inspect")
+    const runner = hookPlan(projectDir)
+    if (!installedVersion && !server && !present && runner.missing.length) {
+      result.status = "absent"
+      return result
+    }
+    checkSettings(projectDir, config, server)
+    const bundle = prepareMcpBundle(projectDir)
+    if (!server) result.issues.push("Missing Gemini MCP registration.")
+    if (server?.member === MEMBER_PLACEHOLDER) result.issues.push(PLACEHOLDER_ISSUE)
+    if (legacy || (server && !server.noSpawn))
+      result.issues.push("Repair legacy Gemini settings to update hook commands and disable process launches.")
+    if (present !== events.length) result.issues.push("One or more Gemini hook events are missing.")
+    if (runner.missing.length || bundle.missing.length) result.issues.push("A Gemini hook or MCP artifact is missing.")
+    if (runner.modified.length || bundle.modified.length)
+      result.issues.push("Edited or unrecognized Gemini hook or MCP artifact. Review before starting Gemini.")
+    if (!result.issues.length) {
+      if (
+        runner.outdated.length ||
+        bundle.outdated.length ||
+        (installedVersion && compareVersions(installedVersion, currentVersion) < 0)
+      ) {
+        result.status = "outdated"
+        result.issues.push("Update the Gemini installation to match this build.")
+      } else result.status = "installed"
+    }
+  } catch (error) {
+    result.issues.push((error as Error).message)
+  }
+  return result
 }
 
 export const geminiCliAdapter: HostIntegration = {
@@ -119,86 +281,29 @@ export const geminiCliAdapter: HostIntegration = {
   install,
   update: install,
   repair: install,
-  async detect(ctx) {
-    const installedVersion = getInstalledVersion(ctx.projectDir, "gemini-cli")
-    try {
-      const config = settings(ctx)
-      const server = record(config.mcpServers) ? config.mcpServers.opencomms : undefined
-      const hooks = record(config.hooks) ? config.hooks : {}
-      const present = [
-        existsSync(join(ctx.projectDir, ".opencomms", hookFile)),
-        Boolean(server),
-        ...events.map((event) => Array.isArray(hooks[event]) && (hooks[event] as unknown[]).some(owned)),
-      ]
-      const issues: string[] = []
-      const env = record(server) && record(server.env) ? server.env : {}
-      if (env.OPENCOMMS_MEMBER_ID === "<set by: opencomms install-member>") issues.push(PLACEHOLDER_ISSUE)
-      if (!existsSync(join(ctx.projectDir, ".opencomms/opencomms-mcp.mjs")) && present.some(Boolean))
-        issues.push("MCP artifact missing")
-      let status: "absent" | "broken" | "installed" | "outdated" = present.every((p) => !p)
-        ? "absent"
-        : present.every(Boolean) && issues.length === 0
-          ? "installed"
-          : "broken"
-      if (status === "installed" && installedVersion && compareVersions(installedVersion, ctx.currentVersion) < 0)
-        status = "outdated"
-      return {
-        status,
-        installedVersion,
-        currentVersion: ctx.currentVersion,
-        details: ["Configuration inspection only; Gemini application/authentication/round-trip status is unknown"],
-        issues,
-      }
-    } catch (error) {
-      return {
-        status: "broken",
-        installedVersion,
-        currentVersion: ctx.currentVersion,
-        details: [],
-        issues: [(error as Error).message],
-      }
-    }
-  },
+  detect,
   async verify(ctx) {
-    const detection = await this.detect(ctx)
-    return detection.status === "installed"
+    const result = await detect(ctx)
+    return result.status === "installed"
       ? {
           ok: true,
-          actions: ["Gemini integration configuration verified"],
-          warnings: ["Live Gemini authentication and round-trip remain unverified"],
+          actions: result.details,
+          warnings: ["Live Gemini authentication and round trip remain unverified."],
           capabilities,
           changedFiles: [],
         }
-      : failureReport(
-          `Configuration verification failed (${detection.status}): ${detection.issues.join("; ")}`,
-          capabilities,
-        )
+      : failureReport(`Configuration verification failed (${result.status}). ${result.issues.join(" ")}`, capabilities)
   },
-  async uninstall(ctx) {
+  async uninstall({ projectDir }) {
     try {
-      const config = settings(ctx)
-      const servers = record(config.mcpServers) ? config.mcpServers : {}
-      if (
-        record(servers.opencomms) &&
-        Array.isArray(servers.opencomms.args) &&
-        servers.opencomms.args.includes("gemini-cli")
-      )
-        delete servers.opencomms
-      const hooks = record(config.hooks) ? config.hooks : {}
-      for (const event of events)
-        if (Array.isArray(hooks[event])) hooks[event] = (hooks[event] as unknown[]).filter((entry) => !owned(entry))
-      config.hooks = hooks
-      if (existsSync(join(ctx.projectDir, ".gemini/settings.json"))) saveSettings(ctx, config)
-      const changedFiles = existsSync(join(ctx.projectDir, ".gemini/settings.json")) ? [".gemini/settings.json"] : []
-      const hookPath = join(ctx.projectDir, ".opencomms", hookFile)
-      if (existsSync(hookPath)) {
-        unlinkSync(hookPath)
-        changedFiles.push(`.opencomms/${hookFile}`)
-      }
-      removeIntegrationMarker(ctx.projectDir, "gemini-cli")
+      const { hooks, servers, server, change } = settings(projectDir)
+      if (server) delete servers.opencomms
+      editHooks(hooks, "remove")
+      const marker = prepareIntegrationMarker(projectDir, "gemini-cli", null)
+      const changedFiles = hookPlan(projectDir).uninstall([change(), ...marker.changes])
       return {
         ok: true,
-        actions: ["Removed Gemini OpenComms configuration entries"],
+        actions: [changedFiles.length ? "Removed Gemini OpenComms entries." : "uninstall: nothing to remove"],
         warnings: ["Project state, pins, archives and shared MCP adapter bundle were preserved."],
         capabilities,
         changedFiles,

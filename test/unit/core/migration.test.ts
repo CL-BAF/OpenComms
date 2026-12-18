@@ -1,14 +1,15 @@
 ﻿/** One-time migration preserves legacy data and rejects tampered state. */
 
-import { test } from "node:test"
+import { test, type TestContext } from "node:test"
 import assert from "node:assert/strict"
-import { mkdtempSync, rmSync, existsSync, readFileSync, writeFileSync, mkdirSync } from "node:fs"
+import { spawnSync } from "node:child_process"
+import fs, { mkdtempSync, rmSync, existsSync, readFileSync, writeFileSync, mkdirSync } from "node:fs"
+import { syncBuiltinESMExports } from "node:module"
 import { tmpdir } from "node:os"
-import { join } from "node:path"
-import { StateStore } from "../../../src/core/store.js"
+import { join, resolve } from "node:path"
+import { StateStore, emptyState } from "../../../src/core/store.js"
 import { MIGRATION_MARKER } from "../../../src/core/types.js"
-import { createSessionAsOperator } from "../../../src/core/engine.js"
-import { emptyState } from "../../../src/core/store.js"
+import { createSessionAsOperator, joinChannel } from "../../../src/core/engine.js"
 
 function tmpProject(): string {
   return mkdtempSync(join(tmpdir(), "oc-migrate-"))
@@ -124,6 +125,27 @@ test("v1 state migrates to v2 on first load: members enriched, queues/messages p
   }
 })
 
+test("an interrupted marker write cannot resurrect an imported and later emptied project", () => {
+  const dir = tmpProject()
+  try {
+    mkdirSync(join(dir, ".opencode-comms"))
+    writeFileSync(join(dir, ".opencode-comms", "state.json"), JSON.stringify(v1Fixture()))
+    const store = new StateStore(dir)
+    const live = store.load()
+    assert.equal(live.migrated_from_v1, true)
+    const marker = join(dir, ".opencomms", MIGRATION_MARKER)
+    rmSync(marker)
+    Object.assign(live, emptyState())
+    store.save(live)
+    const reloaded = store.load()
+    assert.deepEqual(reloaded.channels, {})
+    assert.deepEqual(reloaded.messages, {})
+    assert.ok(existsSync(marker))
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
 test("second load does NOT re-migrate (marker discipline)", () => {
   const dir = tmpProject()
   try {
@@ -174,6 +196,118 @@ test("legacy state recovers over an empty GUI placeholder with the same channel 
   }
 })
 
+function retainedLegacy(t: TestContext) {
+  const dir = fs.realpathSync.native(tmpProject())
+  t.after(() => rmSync(dir, { recursive: true, force: true, maxRetries: 3 }))
+  const store = new StateStore(dir)
+  const marker = join(store.dir, MIGRATION_MARKER)
+  const legacy = join(dir, ".opencode-comms", "state.json")
+  const v1 = v1Fixture()
+  v1.channels["feat-x"].worktree = dir
+  const source = JSON.stringify(v1)
+  mkdirSync(join(dir, ".opencode-comms"))
+  writeFileSync(legacy, source)
+  const state = emptyState()
+  const opts = { channel: "review", worktree: dir, project_id: "fixture" }
+  assert.ok(createSessionAsOperator(state, opts).ok)
+  assert.ok(joinChannel(state, { ...opts, role: "Lead", role_prompt: "Fixture", session_id: "lead" }).ok)
+  // v1.5.0 channel state predates project binding.
+  mkdirSync(store.dir)
+  const original = JSON.stringify(state)
+  writeFileSync(store.file, original)
+  const cli = (...args: string[]) => {
+    const child = spawnSync(process.execPath, [resolve("dist/cli/main.js"), ...args, "--project", ".", "--json"], {
+      cwd: dir,
+      windowsHide: true,
+      encoding: "utf8",
+      timeout: 20_000,
+      env: {
+        PATH: process.env.PATH,
+        SystemRoot: process.env.SystemRoot,
+        USERPROFILE: dir,
+        HOME: dir,
+        TEMP: dir,
+        TMP: dir,
+        OPENCOMMS_CONFIG_DIR: join(dir, "config"),
+        OPENCOMMS_NO_SPAWN: "1",
+        OPENCOMMS_NO_WIZARD: "1",
+      },
+    })
+    assert.equal(child.error, undefined)
+    assert.equal(child.status, 0, child.stderr || child.stdout)
+    return JSON.parse(child.stdout)
+  }
+  return { store, legacy, source, original, marker, cli }
+}
+
+for (const bind of [true, false]) {
+  test(`archiving the last ${bind ? "reviewed" : "unbound"} v2 channel cannot activate a dormant v1 queue`, (t) => {
+    const { store, legacy, source, original, marker, cli } = retainedLegacy(t)
+    const preview = cli("init", "--bind-project")
+    assert.equal(preview.status, "review_required")
+    assert.equal(existsSync(marker), false)
+    assert.equal(readFileSync(store.file, "utf8"), original)
+    if (bind) {
+      const applied = cli("init", "--bind-project", "--revision", preview.revision, "--confirm")
+      assert.equal(applied.changed, true)
+      assert.equal(readFileSync(join(store.dir, applied.backup.file), "utf8"), original)
+    }
+    assert.equal(cli("session", "save", "review").ok, true)
+    const archived = readFileSync(store.file, "utf8")
+    const listed = cli("session", "list")
+    assert.deepEqual(listed.data.live, [])
+    assert.equal(listed.data.saved.length, 1)
+    assert.equal(listed.data.saved[0].name, "review")
+    const decision = readFileSync(marker, "utf8")
+    const recorded = JSON.parse(decision)
+    assert.equal(recorded.reason, "existing-v2")
+    assert.ok(Number.isSafeInteger(recorded.skipped_at))
+    assert.equal(recorded.migrated_at, undefined)
+    const next = store.load()
+    assert.deepEqual(next.channels, {})
+    assert.deepEqual(next.messages, {})
+    assert.deepEqual(Object.values(next.queues).flat(), [])
+    assert.equal(next.project_binding !== undefined, bind)
+    assert.equal(next.migrated_from_v1, undefined)
+    assert.equal(readFileSync(store.file, "utf8"), archived)
+    assert.equal(readFileSync(marker, "utf8"), decision)
+    assert.equal(readFileSync(legacy, "utf8"), source)
+    assert.equal(existsSync(join(store.dir, "state.v1.bak.json")), false)
+    assert.equal(existsSync(join(store.dir, "state.v2.empty.bak.json")), false)
+  })
+}
+
+test("a failed decision write blocks the transition to empty v2 and preserves both inputs", async (t) => {
+  const { store, legacy, source, original, marker } = retainedLegacy(t)
+  const link = fs.linkSync
+  let locked = false
+  const failure = t.mock.method(fs, "linkSync", (from: fs.PathLike, to: fs.PathLike) => {
+    if (to === marker) {
+      locked = existsSync(join(store.dir, ".state.lock"))
+      throw new Error("Fixture marker publication refused")
+    }
+    return link(from, to)
+  })
+  syncBuiltinESMExports()
+  try {
+    await assert.rejects(
+      store.update((state) => {
+        state.channels = {}
+      }),
+      /migration decision/i,
+    )
+  } finally {
+    failure.mock.restore()
+    syncBuiltinESMExports()
+  }
+  assert.equal(locked, true)
+  assert.equal(existsSync(marker), false)
+  assert.equal(readFileSync(store.file, "utf8"), original)
+  assert.equal(readFileSync(legacy, "utf8"), source)
+  assert.ok(store.load().channels.review)
+  assert.equal(JSON.parse(readFileSync(marker, "utf8")).reason, "existing-v2")
+})
+
 test("tampered legacy state is never migrated; starts empty with recorded reason", () => {
   const dir = tmpProject()
   try {
@@ -194,10 +328,12 @@ test("tampered legacy state is never migrated; starts empty with recorded reason
 test("no legacy dir: plain empty state, no migration noise", () => {
   const dir = tmpProject()
   try {
-    const state = new StateStore(dir).load()
+    const store = new StateStore(dir)
+    const state = store.load()
     assert.equal(state.schema_version, 2)
     assert.equal(Object.keys(state.channels).length, 0)
     assert.equal(state.errors.filter((e: { message: string }) => e.message.includes("Migrated")).length, 0)
+    assert.equal(existsSync(store.dir), false)
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }

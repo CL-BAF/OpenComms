@@ -2,6 +2,12 @@ name: Windows release artifacts
 
 on:
   workflow_dispatch:
+    inputs:
+      retain_artifacts:
+        description: Upload verified Windows downloads to this workflow run
+        type: boolean
+        required: true
+        default: false
   push:
     tags: ["v*"]
 
@@ -11,28 +17,55 @@ permissions:
 jobs:
   windows:
     runs-on: windows-2022
+    timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v4.2.2
-      - uses: actions/setup-node@v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22.14.0
           cache: npm
       - name: Install dependencies
         run: npm ci
-      - name: Install Inno Setup 6.4.2
-        shell: powershell
+      - name: Check formatting
+        run: npm run format:check
+      - name: Verify npm runtime dependencies
+        run: npm run audit
+      - name: Typecheck source
+        run: npm run typecheck
+      - name: Run unit tests
+        run: npm run test:unit
+      - name: Run contract tests
+        run: npm run test:contract
+      - name: Verify installed npm command and plugin on Windows
+        run: npm run test:package -- --online
+      - name: Locate Inno Setup
+        shell: pwsh
         run: |
-          choco install innosetup --version=6.4.2 --no-progress --yes
-          if ($LASTEXITCODE -ne 0) {
-            Write-Host "pinned 6.4.2 unavailable - falling back to latest 6.x (flaky-infra tolerance)"
-            choco install innosetup --no-progress --yes
-          }
+          $compiler = Join-Path ${env:ProgramFiles(x86)} 'Inno Setup 6\ISCC.exe'
+          if (-not (Test-Path -LiteralPath $compiler)) { throw 'Runner Inno Setup compiler is missing.' }
+          "ISCC_EXE=$compiler" >> $env:GITHUB_ENV
       - name: Build executable and installer
         run: npm run build:release
       - name: Smoke-test installed release
+        env:
+          OPENCOMMS_DISPOSABLE_WINDOWS_PROFILE: "1"
         run: npm run test:windows-release
+      - name: Verify optional PATH integration and restoration
+        env:
+          OPENCOMMS_DISPOSABLE_WINDOWS_PROFILE: "1"
+          OPENCOMMS_TEST_INNO_PATH: "1"
+        run: npm run test:windows-release
+      - name: Exercise copied standalone adapters and console
+        run: node scripts/test-standalone-artifacts.mjs dist-release/opencomms.exe
       - name: Upload release artifacts
-        uses: actions/upload-artifact@v4.6.2
+        if: github.event_name == 'workflow_dispatch' && inputs.retain_artifacts == true
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: opencomms-windows
-          path: dist-release/*
+          if-no-files-found: error
+          path: |
+            dist-release/opencomms.exe
+            dist-release/OpenComms-Setup-*.exe
+            dist-release/SHA256SUMS

@@ -1,8 +1,8 @@
 /** Disposable app preferences; project state remains in each project's .opencomms directory. */
-import { existsSync, mkdirSync, readFileSync, writeFileSync, renameSync, statSync, realpathSync } from "node:fs"
+import { existsSync, readFileSync, statSync, realpathSync } from "node:fs"
 import { homedir } from "node:os"
 import { dirname, join, relative, resolve, sep, isAbsolute } from "node:path"
-import { randomBytes } from "node:crypto"
+import { documentRevision, ensurePrivateDirectory, writePrivateFile } from "../core/atomic-file.js"
 
 export interface WorkspacePreferences {
   schema_version: 1
@@ -37,6 +37,7 @@ export function emptyWorkspacePreferences(): WorkspacePreferences {
 export function loadWorkspacePreferences(): WorkspacePreferences {
   const fallback = emptyWorkspacePreferences()
   try {
+    if (documentRevision(workspaceConfigFile(), 1_048_576) === null) return fallback
     const parsed = JSON.parse(readFileSync(workspaceConfigFile(), "utf8")) as Partial<WorkspacePreferences>
     if (parsed.schema_version !== 1) return fallback
     const clean = (value: unknown): string[] =>
@@ -55,17 +56,15 @@ export function loadWorkspacePreferences(): WorkspacePreferences {
 
 export function saveWorkspacePreferences(preferences: WorkspacePreferences): void {
   const file = workspaceConfigFile()
-  mkdirSync(dirname(file), { recursive: true })
-  const temporary = join(dirname(file), `.preferences.${process.pid}.${randomBytes(4).toString("hex")}.tmp`)
-  writeFileSync(temporary, JSON.stringify(preferences, null, 2) + "\n", "utf8")
-  try {
-    renameSync(temporary, file)
-  } catch {
-    writeFileSync(file, JSON.stringify(preferences, null, 2) + "\n", "utf8")
-  }
+  ensurePrivateDirectory(dirname(file))
+  writePrivateFile(file, JSON.stringify(preferences, null, 2) + "\n")
 }
 
 export function isExistingDirectory(value: string): boolean {
+  // Reject network shares and device paths before stat or realpath. Do not
+  // trigger remote authentication while inspecting an untrusted recent list.
+  if (process.platform === "win32" && (!/^[A-Za-z]:[\\/]/.test(resolve(value)) || /^[\\/]{2}/.test(value.trim())))
+    return false
   try {
     return existsSync(resolve(value)) && statSync(resolve(value)).isDirectory()
   } catch {
@@ -81,7 +80,8 @@ export function normalizeProjectPath(value: string): string | null {
   try {
     // Resolve junctions/symlinks before applying the install-directory
     // boundary, so a friendly alias cannot point the GUI back into the app.
-    return realpathSync(project)
+    const actual = realpathSync(project)
+    return isExistingDirectory(actual) ? actual : null
   } catch {
     return null
   }

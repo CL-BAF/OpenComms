@@ -106,6 +106,7 @@ test("load rejects tampered member rows (bad shape / bad role label)", () => {
     seedValidState(dir)
     const store = new StateStore(dir)
 
+    const knownGood = readFileSync(store.file, "utf8")
     const tamper = (mutate: (raw: any) => void): void => {
       const raw = JSON.parse(readFileSync(store.file, "utf8"))
       mutate(raw)
@@ -113,7 +114,9 @@ test("load rejects tampered member rows (bad shape / bad role label)", () => {
       const state = store.load()
       assert.equal(Object.keys(state.channels).length, 0)
       assert.ok(state.errors.length >= 1)
-      seedValidState(dir)
+      assert.throws(() => store.save(state), /recovery/i)
+      assert.equal(readFileSync(store.file, "utf8"), JSON.stringify(raw))
+      writeFileSync(store.file, knownGood, "utf8")
     }
 
     tamper((raw) => {
@@ -209,7 +212,7 @@ for (let i = 0; i < 25; i++) {
 
     const final = new StateStore(dir).load()
     assert.equal(final.queues["shared"]!.length, 50, "interleaved writes lost updates")
-    assert.ok(!existsSync(join(dir, ".opencode-comms", ".state.lock")), "lock file leaked")
+    assert.ok(!existsSync(join(dir, ".opencomms", ".state.lock")), "lock file leaked")
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }

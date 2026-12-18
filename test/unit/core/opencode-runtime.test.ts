@@ -11,6 +11,7 @@ test("managed OpenCode verifies recorded identity, reads busy/idle and commits a
   let aborts = 0
   const server = createServer((req, res) => {
     res.setHeader("Content-Type", "application/json")
+    if (req.url === "/global/health") return void res.end(JSON.stringify({ healthy: true, version: "1.18.23" }))
     if (req.url === "/session/owned") return void res.end(JSON.stringify({ id: "owned" }))
     if (req.url === "/session/status") return void res.end(JSON.stringify(busy ? { owned: { type: "busy" } } : {}))
     if (req.url === "/session/owned/prompt_async" && req.method === "POST") {
@@ -35,7 +36,7 @@ test("managed OpenCode verifies recorded identity, reads busy/idle and commits a
       env: { OPENCOMMS_ORCH_SERVE_PASSWORD: "test-only-password" },
       transport: createHttpTransport(`http://127.0.0.1:${port}`, "test-only-password"),
     })
-    const record = { host_session_id: "owned" } as AgentRecord
+    const record = { host_session_id: "owned", model: "fixture/recorded" } as AgentRecord
     const resumed = await runtime.resume(record)
     assert.equal(resumed.ok, true)
     assert.equal((await resumed.handle.status()).status, "running")
@@ -51,6 +52,44 @@ test("managed OpenCode verifies recorded identity, reads busy/idle and commits a
   } finally {
     await new Promise<void>((resolve) => server.close(() => resolve()))
   }
+})
+
+test("an unpinned legacy session is inspectable and stoppable without submitting an unpinned prompt", async () => {
+  let prompts = 0,
+    aborts = 0
+  const runtime = createOpencodeRuntime({
+    projectDir: process.cwd(),
+    port: 1,
+    env: { OPENCOMMS_ORCH_SERVE_PASSWORD: "fixture" },
+    transport: {
+      async createSession() {
+        throw new Error("unexpected create")
+      },
+      async messages() {
+        return []
+      },
+      async prompt() {
+        prompts++
+      },
+      async abort() {
+        aborts++
+      },
+      async sessionStatus() {
+        return { type: "idle" }
+      },
+      async permissionsList() {
+        return null
+      },
+      async permissionsRespond() {},
+    },
+  })
+  const resumed = await runtime.resume({ host_session_id: "existing", model: null } as AgentRecord)
+  assert.ok(resumed.ok)
+  assert.equal((await resumed.handle.status()).status, "idle")
+  assert.equal(await resumed.handle.deliver("work"), "failed")
+  assert.equal(prompts, 0)
+  await resumed.handle.abort()
+  assert.equal(aborts, 1)
 })
 
 test("managed OpenCode retains an uncertain delivery after transport loss and distinguishes rejection", async () => {
@@ -75,7 +114,7 @@ test("managed OpenCode retains an uncertain delivery after transport loss and di
       async permissionsRespond() {},
     },
   })
-  const resumed = await runtime.resume({ host_session_id: "owned" } as AgentRecord)
+  const resumed = await runtime.resume({ host_session_id: "owned", model: "fixture/recorded" } as AgentRecord)
   assert.ok(resumed.ok)
   assert.equal(await resumed.handle.deliver("assignment"), "uncertain")
   assert.equal((await resumed.handle.status()).status, "stale", "absence of a status API does not invent running")
@@ -86,6 +125,7 @@ test("managed OpenCode permissions use the official list/reply routes and restri
   const replies: Array<{ path: string; body: unknown }> = []
   const server = createServer((req, res) => {
     res.setHeader("Content-Type", "application/json")
+    if (req.url === "/global/health") return void res.end(JSON.stringify({ healthy: true, version: "1.18.23" }))
     if (req.url === "/session/owned") return void res.end(JSON.stringify({ id: "owned" }))
     if (req.url === "/permission") {
       if (failList) {
@@ -148,14 +188,20 @@ test("managed OpenCode session creation and delivery carry the exact selected wo
   const directories: Array<string | null> = []
   const server = createServer((req, res) => {
     const url = new URL(req.url!, "http://fixture.invalid")
+    if (url.pathname === "/global/health") {
+      assert.equal(url.searchParams.get("directory"), "selected project with spaces/isolated")
+      return void res.end(JSON.stringify({ healthy: true, version: "1.18.23" }))
+    }
     directories.push(url.searchParams.get("directory"))
     res.setHeader("Content-Type", "application/json")
-    if (url.pathname === "/session" && req.method === "POST") return void res.end('{"id":"isolated"}')
+    if (url.pathname === "/session" && req.method === "POST")
+      return void res.end(JSON.stringify({ id: "isolated", directory: url.searchParams.get("directory") }))
     if (url.pathname === "/session/isolated/prompt_async") {
       res.statusCode = 204
       return void res.end()
     }
-    if (url.pathname === "/session/isolated") return void res.end('{"id":"isolated"}')
+    if (url.pathname === "/session/isolated")
+      return void res.end(JSON.stringify({ id: "isolated", directory: url.searchParams.get("directory") }))
     res.statusCode = 404
     res.end("{}")
   })

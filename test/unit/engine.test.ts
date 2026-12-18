@@ -18,6 +18,7 @@ import {
   markStale,
   requeueFailedDelivery,
   commitDelivery,
+  resolveUncertainDelivery,
   sweepInFlight,
   pendingRecipients,
   formatUntrustedMessage,
@@ -481,6 +482,11 @@ test("drainQueue respects delivery cooldown", () => {
   sendMessage(state, { channel: "my-feature", content: "a" }, SESSION_A)
   const now = Date.now()
   const first = drainQueue(state, SESSION_B, { now })
+  commitDelivery(
+    state,
+    SESSION_B,
+    first.map((m) => m.message_id),
+  )
   assert.equal(first.length, 1)
   sendMessage(state, { channel: "my-feature", content: "b" }, SESSION_A)
   const second = drainQueue(state, SESSION_B, { now: now + 10 })
@@ -513,7 +519,7 @@ test("requeueFailedDelivery restores FIFO order and pending status", () => {
   }
 })
 
-test("crash between drain and prompt: startup sweep restores pending and FIFO (no silent loss)", () => {
+test("crash between drain and prompt: startup sweep requires a decision before FIFO replay", () => {
   const state = freshState()
   createPair(state)
   sendMessage(state, { channel: "my-feature", content: "m1" }, SESSION_A)
@@ -523,20 +529,20 @@ test("crash between drain and prompt: startup sweep restores pending and FIFO (n
   assert.equal(drained.length, 2)
   assert.equal(state.queues[SESSION_B]!.length, 0)
 
-  // Fresh process: startup sweep must resurrect both envelopes as pending,
-  // oldest first, and re-queue them for the next wake.
-  const swept = sweepInFlight(state)
+  assert.deepEqual(sweepInFlight(state), [], "a live writer may be about to prompt")
+  const swept = sweepInFlight(state, () => true)
   assert.equal(swept.length, 2)
+  assert.deepEqual(drainQueue(state, SESSION_B, { now: Date.now() + 2000 }), [])
+  for (const id of swept.reverse()) {
+    assert.equal(state.messages[id]!.delivery_status, "uncertain")
+    assert.equal(state.messages[id]!.delivered_at, null)
+    assert.equal(resolveUncertainDelivery(state, { message_id: id, decision: "retry", confirm: false }).ok, false)
+    assert.equal(resolveUncertainDelivery(state, { message_id: id, decision: "retry", confirm: true }).ok, true)
+  }
   assert.deepEqual(
     state.queues[SESSION_B]!.map((id) => state.messages[id]!.content),
     ["m1", "m2"],
   )
-  for (const m of Object.values(state.messages)) {
-    if (m.recipient_session_id === SESSION_B) {
-      assert.equal(m.delivery_status, "pending")
-      assert.equal(m.delivered_at, null)
-    }
-  }
   // And they deliver again on the next drain (cooldown respected: advance
   // past the 1s delivery cooldown the first drain armed).
   const redelivered = drainQueue(state, SESSION_B, { now: Date.now() + 2_000 })
@@ -566,8 +572,10 @@ test("sweepInFlight with mixed in_flight and pending keeps FIFO across both", ()
   const first = drainQueue(state, SESSION_B)
   assert.equal(first.length, 1)
   sendMessage(state, { channel: "my-feature", content: "fresh" }, SESSION_A)
-  const swept = sweepInFlight(state)
+  const swept = sweepInFlight(state, () => true)
   assert.equal(swept.length, 1)
+  assert.deepEqual(drainQueue(state, SESSION_B, { now: Date.now() + 2000 }), [])
+  assert.equal(resolveUncertainDelivery(state, { message_id: swept[0]!, decision: "retry", confirm: true }).ok, true)
   assert.deepEqual(
     state.queues[SESSION_B]!.map((id) => state.messages[id]!.content),
     ["crashed", "fresh"],
@@ -824,8 +832,10 @@ test("pruneMessages caps persisted envelopes and cleans references", () => {
   channel.stale_event_ms = 60 * 60_000
   for (let i = 0; i < MAX_PERSISTED_MESSAGES + 50; i++) {
     const r = sendMessage(state, { channel: "my-feature", content: `bulk ${i}` }, SESSION_A)
-    assert.equal(r.ok, true)
+    assert.equal(r.ok, i < MAX_PERSISTED_MESSAGES)
+    if (!r.ok) assert.match(r.message, /full/)
   }
+  assert.equal(state.messages[state.queues[SESSION_B]![0]!]!.content, "bulk 0")
   assert.equal(Object.keys(state.messages).length, MAX_PERSISTED_MESSAGES)
   const queue = state.queues[SESSION_B]!
   assert.ok(queue.length > 0 && queue.length <= MAX_PERSISTED_MESSAGES)
@@ -841,8 +851,13 @@ test("5k-message churn completes promptly under retention", () => {
   channel.delivery_cooldown_ms = 0
   const started = Date.now()
   for (let i = 0; i < 5_000; i++) {
-    sendMessage(state, { channel: "my-feature", content: `load ${i}` }, SESSION_A)
-    if (i % 7 === 0) drainQueue(state, SESSION_B)
+    assert.equal(sendMessage(state, { channel: "my-feature", content: `load ${i}` }, SESSION_A).ok, true)
+    if (i % 7 === 0)
+      commitDelivery(
+        state,
+        SESSION_B,
+        drainQueue(state, SESSION_B).map((m) => m.message_id),
+      )
   }
   const elapsedMs = Date.now() - started
   assert.equal(Object.keys(state.messages).length <= MAX_PERSISTED_MESSAGES, true)

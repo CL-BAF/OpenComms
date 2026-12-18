@@ -1,15 +1,39 @@
 #!/usr/bin/env node
 /** Linux release smoke: verify payload, installer rollback and state preservation. */
 import { execFileSync, spawn } from "node:child_process"
-import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync, chmodSync } from "node:fs"
+import {
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  mkdtempSync,
+  realpathSync,
+  readFileSync,
+  readdirSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+  chmodSync,
+} from "node:fs"
 import { tmpdir } from "node:os"
-import { join, resolve } from "node:path"
+import { basename, dirname, join, resolve } from "node:path"
 import { fileURLToPath } from "node:url"
+import { smokeConsoleHeaders } from "./console-access.mjs"
 import { createHash } from "node:crypto"
 
-if (process.platform !== "linux") {
+const args = process.argv.slice(2)
+if (args.length) {
+  if (args.length !== 2 || args[0] !== "--check-payload" || !args[1])
+    throw new Error("Usage: node scripts/test-linux-release.mjs [--check-payload <extraction-root>]")
+  console.log(
+    "[opencomms-linux-payload] Read-only structure and checksum check. No Linux execution or publisher verification.",
+  )
+  await verifyPayload(resolve(args[1]))
+  console.log("[opencomms-linux-payload] Extracted files and declared SHA-256 values match.")
+  process.exit(0)
+}
+if (process.platform !== "linux" || process.arch !== "x64") {
   throw new Error(
-    "The Linux release smoke test must run on Linux (scripts/test-windows-release.mjs is its Windows counterpart).",
+    "The full Linux release smoke test requires Linux x86_64. Use --check-payload for static inspection alone.",
   )
 }
 
@@ -27,7 +51,8 @@ if (!existsSync(tarball) || !existsSync(sourceExe))
 const smokeEnv = { ...process.env }
 delete smokeEnv.OPENCOMMS_VERSION
 
-const root = join(tmpdir(), `opencomms-linux-smoke-${process.pid}`)
+const temp = realpathSync(tmpdir())
+const root = mkdtempSync(join(temp, "opencomms-linux-smoke-"))
 const extractDir = join(root, "extract")
 const homeDir = join(root, "home")
 const configDir = join(homeDir, ".config")
@@ -58,6 +83,50 @@ function annotated(error) {
 
 function sha256(file) {
   return createHash("sha256").update(readFileSync(file)).digest("hex")
+}
+
+function plainFile(path) {
+  const entry = lstatSync(path)
+  check(entry.isFile() && entry.nlink === 1 && entry.size > 0, "Expected an unlinked, nonempty " + basename(path))
+}
+
+async function verifyManifest(dir, manifest, expected) {
+  const { digest, releaseDigest } = await import("../dist/cli/update.js")
+  plainFile(manifest)
+  const contents = readFileSync(manifest, "utf8")
+  check(
+    contents.split(/\r?\n/).filter((line) => line.trim()).length === expected.length,
+    "Unexpected checksum entry count in " + basename(manifest),
+  )
+  // Resolve only known paths. Every name must occur exactly once.
+  for (const name of expected) {
+    const file = join(dir, name)
+    plainFile(file)
+    const checksum = releaseDigest(contents, name)
+    check((await digest(file)) === checksum, "SHA256 mismatch for " + name)
+  }
+}
+
+async function verifyPayload(dir) {
+  const payload = join(dir, "opencomms")
+  check(lstatSync(dir).isDirectory() && lstatSync(payload).isDirectory(), "Expected a plain extraction directory.")
+  const names = ["opencomms", "opencomms.service", "install.sh", "README-linux.txt", "LICENSE"]
+  check(
+    readdirSync(dir).length === 1 && readdirSync(payload).length === names.length + 1,
+    "Unexpected payload entries.",
+  )
+  await verifyManifest(
+    dir,
+    join(payload, "SHA256SUMS"),
+    names.map((name) => "opencomms/" + name),
+  )
+  // A Windows checkout can have CRLF where a Linux build had LF. The
+  // manifest above still verifies the exact bytes shipped in the archive.
+  const expected = readFileSync(new URL("../LICENSE", import.meta.url), "utf8").replaceAll("\r\n", "\n")
+  check(
+    readFileSync(join(payload, "LICENSE"), "utf8").replaceAll("\r\n", "\n") === expected,
+    "Payload LICENSE differs from the OpenComms project notice.",
+  )
 }
 
 function verifyDownloadChecksums(installer) {
@@ -135,14 +204,16 @@ fi
   }
 }
 
-async function waitForGui(url, timeoutMs = 30_000) {
+async function readGui(path, headers, timeoutMs = 30_000) {
+  const url = "http://127.0.0.1:" + port + "/api/" + path
   const end = Date.now() + timeoutMs
   let lastError = "unknown error"
   while (Date.now() < end) {
     try {
-      const response = await fetch(url)
-      if (response.ok) return response
+      const response = await fetch(url, { headers, redirect: "error", signal: AbortSignal.timeout(3000) })
+      if (response.ok) return await response.json()
       lastError = `HTTP ${response.status}`
+      await response.body?.cancel()
     } catch (error) {
       lastError = error.message
     }
@@ -151,44 +222,47 @@ async function waitForGui(url, timeoutMs = 30_000) {
   throw annotated(new Error(`GUI did not answer at ${url}: ${lastError}`))
 }
 
-function stopSmokeGui() {
-  if (!smokeProcess?.pid) return
-  try {
-    // SIGTERM = the unit's default KillSignal; the process has graceful
-    // SIGTERM handling (src/cli/main.ts). Escalate to SIGKILL only on hang.
-    process.kill(smokeProcess.pid, "SIGTERM")
-  } catch {
-    // Already exited.
-    return
+async function stopSmokeGui() {
+  const child = smokeProcess
+  if (!child?.pid || child.exitCode !== null || child.signalCode !== null) return
+  child.ref()
+  const wait = (milliseconds) =>
+    new Promise((resolveWait) => {
+      const done = () => {
+        clearTimeout(timer)
+        resolveWait(true)
+      }
+      const timer = setTimeout(() => {
+        child.off("exit", done)
+        resolveWait(false)
+      }, milliseconds)
+      child.once("exit", done)
+    })
+  child.kill("SIGTERM")
+  if (!(await wait(10_000))) {
+    child.kill("SIGKILL")
+    if (!(await wait(5_000))) throw new Error("The smoke GUI did not stop. Inspect the temporary project.")
   }
-  const deadline = Date.now() + 10_000
-  while (Date.now() < deadline) {
-    try {
-      process.kill(smokeProcess.pid, 0)
-      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 250)
-    } catch {
-      return // exited
-    }
-  }
-  try {
-    process.kill(smokeProcess.pid, "SIGKILL")
-  } catch {
-    /* raced exit */
-  }
+  smokeProcess = null
 }
 
 try {
   mkdirSync(extractDir, { recursive: true })
-  execFileSync("tar", ["-xzf", tarball, "-C", extractDir], { stdio: "inherit" })
+  mkdirSync(projectDir, { recursive: true })
+  mkdirSync(configDir, { recursive: true })
+  smokeEnv.HOME = homeDir
+  smokeEnv.XDG_CONFIG_HOME = configDir
+  smokeEnv.OPENCOMMS_CONFIG_DIR = join(root, "settings")
+  delete smokeEnv.OPENCOMMS_INSTALL_DIR
+  delete smokeEnv.SUDO_USER
+  delete smokeEnv.TAR_OPTIONS
+  delete smokeEnv.GZIP
+  await verifyManifest(releaseDir, join(releaseDir, "SHA256SUMS"), ["opencomms", basename(tarball)])
+  await verifyManifest(releaseDir, tarball + ".sha256", [basename(tarball)])
+  execFileSync("tar", ["-xzf", tarball, "-C", extractDir], { env: smokeEnv, stdio: "inherit", timeout: 60000 })
+  await verifyPayload(extractDir)
   const payloadDir = join(extractDir, "opencomms")
 
-  // SHA256SUMS lists payload files and cannot include its own hash.
-  const expected = ["opencomms", "opencomms.service", "install.sh", "README-linux.txt", "SHA256SUMS"]
-  for (const name of expected) {
-    check(existsSync(join(payloadDir, name)), `Tarball payload missing: opencomms/${name}`)
-  }
-  const extra = readdirSync(payloadDir).filter((name) => !expected.includes(name))
-  check(extra.length === 0, `Unexpected tarball payload entries: ${extra.join(", ")}`)
   // Exec-bit assertions (copyFileSync does not preserve modes — the builder
   // must chmod; without this the smoke test's direct exec fails EACCES).
   for (const name of ["opencomms", "install.sh"]) {
@@ -196,37 +270,23 @@ try {
     check((mode & 0o111) === 0o111, `Tarball payload opencomms/${name} is not executable (mode ${mode.toString(8)}).`)
   }
 
-  // Normalize CRLF and trailing whitespace before checking checksum entries.
-  const sums = readFileSync(join(payloadDir, "SHA256SUMS"), "utf8")
-    .split("\n")
-    .map((line) => line.replace(/\r$/, "").trim())
-    .filter((line) => line !== "")
-  const checksummed = expected.filter((name) => name !== "SHA256SUMS")
-  check(sums.length === checksummed.length, `SHA256SUMS has ${sums.length} entries, expected ${checksummed.length}.`)
-  for (const line of sums) {
-    const parts = line.split(/ {2}/).map((part) => part.trim())
-    check(parts.length === 2, `SHA256SUMS entry is malformed (expected "hash  name"): ${line}`)
-    const [hash, name] = parts
-    check(/^[0-9a-f]{64}$/.test(hash), `SHA256SUMS hash is malformed: ${hash}`)
-    check(/^opencomms\//.test(name), `SHA256SUMS entry escapes payload dir: ${name}`)
-    check(existsSync(join(extractDir, name)), `SHA256SUMS references a file the tarball does not contain: ${name}`)
-    const actual = sha256(join(extractDir, name))
-    check(actual === hash, `SHA256 mismatch for ${name}.`)
-  }
-
   const exe = join(payloadDir, "opencomms")
+  check(sha256(exe) === sha256(sourceExe), "Tarball contains a different executable from the current release build.")
   check(
-    execFileSync(exe, ["version"], { encoding: "utf8", env: smokeEnv }).match(/^opencomms ([^\s]+)/)?.[1] ===
-      packageVersion,
+    execFileSync(exe, ["version"], { encoding: "utf8", env: smokeEnv, timeout: 30000 }).match(
+      /^opencomms ([^\s]+)/,
+    )?.[1] === packageVersion,
     "Tarball executable does not report the current package version.",
   )
-  check(sha256(exe) === sha256(sourceExe), "Tarball contains a different executable from the current release build.")
-  const doctor = execFileSync(exe, ["doctor", "--project", projectDir], { encoding: "utf8" })
+  const doctor = execFileSync(exe, ["doctor", "--project", projectDir], {
+    encoding: "utf8",
+    env: smokeEnv,
+    timeout: 30000,
+  })
   check(doctor.includes("OpenComms doctor"), "Exe did not answer to doctor.")
 
-  const spacedProject = join(root, "My Projects", "demo repo")
+  const spacedProject = join(root, "My Projects", "demo repo & lab | #1")
   mkdirSync(join(spacedProject, ".opencomms"), { recursive: true })
-  mkdirSync(configDir, { recursive: true })
   mkdirSync(join(projectDir, ".opencomms"), { recursive: true })
   writeFileSync(projectState, preservedState, "utf8")
   const binDir = join(homeDir, ".local", "bin")
@@ -234,13 +294,17 @@ try {
     join(payloadDir, "install.sh"),
     ["--exe", exe, "--bin-dir", binDir, "--project", spacedProject, "--service"],
     {
-      env: { ...process.env, HOME: homeDir, XDG_CONFIG_HOME: configDir },
+      env: smokeEnv,
       stdio: "inherit",
     },
   )
   const installedExe = join(binDir, "opencomms")
   check(existsSync(installedExe), "install.sh did not install the binary.")
   check(sha256(installedExe) === sha256(sourceExe), "Linux installer did not preserve the release executable bytes.")
+  const receipt = join(binDir, ".opencomms-install")
+  const sentinel = join(binDir, "project-notes.txt")
+  writeFileSync(sentinel, "unrelated data", { flag: "wx" })
+  check(existsSync(receipt), "Linux installer did not record file ownership.")
   check(
     execFileSync(installedExe, ["version"], { encoding: "utf8", env: smokeEnv }).match(/^opencomms ([^\s]+)/)?.[1] ===
       packageVersion,
@@ -249,14 +313,33 @@ try {
   const unitFile = join(configDir, "systemd", "user", "opencomms.service")
   check(existsSync(unitFile), "install.sh did not write the unit.")
   const unit = readFileSync(unitFile, "utf8")
-  check(/^WorkingDirectory="[^"]+"$/m.test(unit), "Unit WorkingDirectory is not quoted (spaced paths would misparse).")
-  check(
-    /^ExecStart="[^"]+" gui --project "[^"]+" --server --no-open$/m.test(unit),
-    "Unit ExecStart is not the exact approved argv with quoted values.",
-  )
-  check(/^AssertPathIsDirectory="[^"]+"$/m.test(unit), "Unit AssertPathIsDirectory is not quoted.")
-  check(unit.includes(spacedProject), "Unit does not reference the spaced project path.")
+  // systemd consumes a raw path in the first two directives. Only ExecStart
+  // parses a list of arguments and removes surrounding quotation marks.
+  const directives = unit.split("\n")
+  for (const [key, expected] of [
+    ["WorkingDirectory", spacedProject],
+    ["AssertPathIsDirectory", spacedProject],
+    ["ExecStart", '"' + installedExe + '" gui --project "' + spacedProject + '" --server --no-open'],
+  ]) {
+    const lines = directives.filter((line) => line.startsWith(key + "="))
+    check(lines.length === 1 && lines[0] === key + "=" + expected, "Unexpected unit directive " + key)
+  }
   check(!/[@]BIN@|[@]PROJECT_DIR@/.test(unit), "Unit still contains unresolved placeholders.")
+  if (process.env.GITHUB_ACTIONS === "true") {
+    // The Linux release jobs use Ubuntu 24.04. Check syntax without registering,
+    // reloading, enabling or launching any service. Keep checks local to this unit.
+    const runtime = join(root, "runtime")
+    mkdirSync(runtime, { mode: 0o700 })
+    execFileSync(
+      "/usr/bin/systemd-analyze",
+      ["--user", "--man=no", "--generators=no", "--recursive-errors=no", "verify", unitFile],
+      {
+        env: { ...smokeEnv, XDG_RUNTIME_DIR: runtime, SYSTEMD_ENVIRONMENT_GENERATOR_PATH: runtime },
+        stdio: "inherit",
+        timeout: 30_000,
+      },
+    )
+  }
   // Only daemon-reload may run; service activation and privilege commands remain instructions.
   // Exclude comments, printed help and heredocs when inspecting executed commands.
   const rawInstaller = readFileSync(join(payloadDir, "install.sh"), "utf8")
@@ -311,25 +394,14 @@ try {
   const gui = spawn(installedExe, ["gui", "--project", spacedProject, "--server", "--no-open", "--port", port], {
     detached: true,
     stdio: "ignore",
-    env: { ...process.env, HOME: homeDir, XDG_CONFIG_HOME: configDir },
+    env: smokeEnv,
   })
   smokeProcess = gui
   gui.unref()
-  let workspaceOk = false
-  for (let i = 0; i < 120 && !workspaceOk; i++) {
-    try {
-      const response = await fetch(`http://127.0.0.1:${port}/api/workspace`)
-      if (response.ok) {
-        const workspace = await response.json()
-        check(workspace.ok === true, "GUI workspace endpoint failed.")
-        workspaceOk = true
-      }
-    } catch {
-      await new Promise((done) => setTimeout(done, 250))
-    }
-  }
-  check(workspaceOk, `GUI did not answer at http://127.0.0.1:${port}/api/workspace within 30s.`)
-  const capabilities = await (await fetch(`http://127.0.0.1:${port}/api/capabilities`)).json()
+  const headers = await smokeConsoleHeaders(smokeEnv.OPENCOMMS_CONFIG_DIR, port)
+  const workspace = await readGui("workspace", headers)
+  check(workspace.ok === true, "GUI workspace endpoint failed.")
+  const capabilities = await readGui("capabilities", headers)
   check(
     capabilities.ok === true && capabilities.data?.version === packageVersion,
     "Installed Linux GUI backend does not report the current release version.",
@@ -337,18 +409,19 @@ try {
   check(!existsSync(join(root, "extract", ".opencomms")), "GUI created state inside the extraction dir.")
   check(!existsSync(join(payloadDir, ".opencomms")), "GUI created state inside the payload dir.")
 
-  stopSmokeGui()
+  await stopSmokeGui()
   check(readFileSync(projectState, "utf8") === preservedState, "GUI smoke modified the project .opencomms state.")
 
   execFileSync(join(payloadDir, "install.sh"), ["--uninstall"], {
-    env: { ...process.env, HOME: homeDir, XDG_CONFIG_HOME: configDir },
+    env: smokeEnv,
     stdio: "pipe",
   })
   check(!existsSync(installedExe), "Uninstall left the binary behind.")
   check(!existsSync(unitFile), "Uninstall left the unit behind.")
+  check(!existsSync(receipt), "Uninstall left a stale installer receipt.")
+  check(readFileSync(sentinel, "utf8") === "unrelated data", "Uninstall modified unrelated files.")
   check(readFileSync(projectState, "utf8") === preservedState, "Uninstall modified project .opencomms state.")
 
-  const regBinDir = join(homeDir, ".local", "bin")
   const regExe = installedExe
 
   const regProject = join(root, "Update Project")
@@ -356,13 +429,13 @@ try {
   const regState = join(regProject, ".opencomms", "state.json")
   writeFileSync(regState, preservedState, "utf8")
   execFileSync(join(payloadDir, "install.sh"), ["--exe", exe, "--bin-dir", binDir, "--no-path-edit"], {
-    env: { ...process.env, HOME: homeDir, XDG_CONFIG_HOME: configDir },
+    env: smokeEnv,
     stdio: "pipe",
   })
   check(existsSync(regExe), "Re-install did not restore the binary (9a precondition).")
 
   execFileSync(join(payloadDir, "install.sh"), ["--exe", exe, "--bin-dir", binDir, "--no-path-edit"], {
-    env: { ...process.env, HOME: homeDir, XDG_CONFIG_HOME: configDir },
+    env: smokeEnv,
     stdio: "pipe",
   })
   const binDirEntries = readdirSync(binDir)
@@ -372,20 +445,20 @@ try {
     `Installer left staging residue in the bin dir: ${binDirEntries.join(", ")}`,
   )
   check(
-    execFileSync(regExe, ["version"], { encoding: "utf8" }).includes("opencomms "),
+    execFileSync(regExe, ["version"], { encoding: "utf8", env: smokeEnv }).includes("opencomms "),
     "Re-installed binary does not answer version (idempotency).",
   )
 
   const profile = join(homeDir, ".profile")
   rmSync(profile, { force: true })
   execFileSync(join(payloadDir, "install.sh"), ["--exe", exe, "--bin-dir", binDir], {
-    env: { ...process.env, HOME: homeDir, XDG_CONFIG_HOME: configDir },
+    env: smokeEnv,
     stdio: "pipe",
   })
   const firstCount = readFileSync(profile, "utf8").split(binDir).length - 1
   check(firstCount === 1, `~/.profile has ${firstCount} PATH entries after first install, expected 1.`)
   execFileSync(join(payloadDir, "install.sh"), ["--exe", exe, "--bin-dir", binDir], {
-    env: { ...process.env, HOME: homeDir, XDG_CONFIG_HOME: configDir },
+    env: smokeEnv,
     stdio: "pipe",
   })
   const secondCount = readFileSync(profile, "utf8").split(binDir).length - 1
@@ -400,7 +473,7 @@ try {
   let rollbackCaught = false
   try {
     execFileSync(join(payloadDir, "install.sh"), ["--exe", defective, "--bin-dir", binDir, "--no-path-edit"], {
-      env: { ...process.env, HOME: homeDir, XDG_CONFIG_HOME: configDir },
+      env: smokeEnv,
       stdio: "pipe",
     })
   } catch {
@@ -413,10 +486,45 @@ try {
   )
   rmSync(defective, { force: true })
 
+  const guarded = join(homeDir, "guarded-candidate")
+  const previousReceipt = readFileSync(receipt, "utf8")
+  for (const [args, version, expectedError] of [
+    [["--node-daemon", "wss://invalid.example"], packageVersion, /unsupported/],
+    [["--service"], packageVersion, /--project/],
+    [["--version", "v1.2.3/other"], packageVersion, /stable vX.Y.Z/],
+    [[], "0.0.1", /Refusing downgrade/],
+    [[], "999.0.0", /Restored previous/],
+  ]) {
+    writeFileSync(guarded, '#!/bin/sh\ncase "$0" in */opencomms) exit 8 ;; esac\necho "opencomms ' + version + '"\n', {
+      mode: 0o600,
+    })
+    let reason = ""
+    try {
+      execFileSync(join(payloadDir, "install.sh"), ["--exe", guarded, "--bin-dir", binDir, "--no-path-edit", ...args], {
+        env: { ...smokeEnv, OPENCOMMS_ALLOW_DOWNGRADE: "0" },
+        stdio: "pipe",
+        timeout: 60_000,
+      })
+    } catch (error) {
+      reason = String(error.stderr ?? error.message)
+    }
+    check(
+      expectedError.test(reason),
+      "Expected installer refusal or rollback: " + expectedError + ". Received: " + reason,
+    )
+    check(sha256(regExe) === sha256(sourceExe), "Installer changed the working executable after a failed upgrade.")
+    check(readFileSync(receipt, "utf8") === previousReceipt, "Failed upgrade changed the previous installer receipt.")
+    check((statSync(guarded).mode & 0o777) === 0o600, "Installer modified the user-supplied candidate's mode.")
+    check(
+      !readdirSync(binDir).some((name) => name.startsWith(".opencomms-stage-") || name.endsWith(".lock")),
+      "Interrupted installer left staging or lock files.",
+    )
+  }
+
   check(readFileSync(regState, "utf8") === preservedState, "Re-install modified project .opencomms state.")
 
   execFileSync(join(payloadDir, "install.sh"), ["--uninstall"], {
-    env: { ...process.env, HOME: homeDir, XDG_CONFIG_HOME: configDir },
+    env: smokeEnv,
     stdio: "pipe",
   })
   check(!existsSync(regExe), "Uninstall (post-regression) left the binary behind.")
@@ -434,10 +542,10 @@ try {
   )
   throw error
 } finally {
-  stopSmokeGui()
-  try {
-    rmSync(root, { recursive: true, force: true })
-  } catch {
-    // Best effort cleanup.
-  }
+  await stopSmokeGui()
+  check(
+    realpathSync(root) === root && dirname(root) === temp && basename(root).startsWith("opencomms-linux-smoke-"),
+    "Unexpected smoke staging directory.",
+  )
+  rmSync(root, { recursive: true, force: true })
 }

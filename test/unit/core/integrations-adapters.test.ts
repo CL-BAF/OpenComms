@@ -15,6 +15,7 @@ import {
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { opencodeAdapter } from "../../../src/integrations/adapters/opencode.js"
+import { stripJsoncComments } from "../../../src/cli/install-opencode.js"
 import { claudeCodeAdapter } from "../../../src/integrations/adapters/claude-code.js"
 import { codexAdapter } from "../../../src/integrations/adapters/codex.js"
 import { claudeDesktopAdapter } from "../../../src/integrations/adapters/claude-desktop.js"
@@ -292,7 +293,8 @@ test("opencode: .jsonc with $schema URL + comments parses identically to install
     assert.equal(installed.ok, true, installed.warnings.join("; "))
     const raw = readFileSync(join(dir, "opencode.jsonc"), "utf8")
     assert.ok(raw.includes("https://opencode.ai/config.json"), "URL value must survive intact (no // truncation)")
-    const cfg = JSON.parse(raw) as { plugin: unknown[]; custom: unknown }
+    assert.ok(raw.includes("// project comment"), "JSONC comments must survive registration")
+    const cfg = JSON.parse(stripJsoncComments(raw)) as { plugin: unknown[]; custom: unknown }
     assert.ok(cfg.plugin.includes(".opencode/plugins/plugin.js"), "plugin entry registered")
     assert.equal(cfg.custom, "keep-me")
     assert.equal((await opencodeAdapter.detect(mkCtx(dir))).status, "installed")

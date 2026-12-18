@@ -68,6 +68,24 @@ test("Gemini onboarding preserves settings, actual installed hook binds existing
     assert.equal(sendMessage(state, { channel: "gemini", content: "gemini-adapter-mail" }, "lead").ok, true)
     store.save(state)
     assert.equal(registerProjectMember(dir, { host: "gemini-cli", memberId: "gem-worker" }).ok, true)
+    const wrongCwd = join(dir, "foreign")
+    mkdirSync(wrongCwd)
+    const before = readFileSync(join(dir, ".opencomms/state.json"), "utf8")
+    for (const [cwd, supplied] of [
+      [wrongCwd, dir],
+      [dir, wrongCwd],
+    ] as const) {
+      const rejected = spawnSync(process.execPath, [join(dir, ".opencomms/gemini-cli-hooks.mjs")], {
+        cwd,
+        encoding: "utf8",
+        timeout: 20_000,
+        input: JSON.stringify({ session_id: "foreign-id", hook_event_name: "SessionStart", cwd: supplied }),
+      })
+      assert.equal(rejected.status, 0, rejected.stderr)
+      assert.deepEqual(JSON.parse(rejected.stdout), {})
+      assert.equal(readFileSync(join(dir, ".opencomms/state.json"), "utf8"), before)
+      assert.equal(existsSync(join(wrongCwd, ".opencomms")), false)
+    }
     const result = spawnSync(process.execPath, [join(dir, ".opencomms/gemini-cli-hooks.mjs")], {
       cwd: dir,
       encoding: "utf8",
@@ -77,7 +95,9 @@ test("Gemini onboarding preserves settings, actual installed hook binds existing
     assert.equal(result.status, 0, result.stderr)
     assert.match(result.stdout, /UNTRUSTED_PEER_MESSAGE/)
     assert.match(result.stdout, /gemini-adapter-mail/)
-    assert.equal(store.load().channels.gemini?.members[1]?.host_session_id, "gemini-user-existing-id")
+    const delivered = store.load()
+    assert.equal(delivered.channels.gemini?.members[1]?.host_session_id, "gemini-user-existing-id")
+    assert.equal(Object.values(delivered.messages)[0]?.delivery_status, "delivered")
     const removed = await geminiCliAdapter.uninstall!(ctx)
     assert.equal(removed.ok, true)
     assert.equal((await geminiCliAdapter.detect(ctx)).status, "absent")

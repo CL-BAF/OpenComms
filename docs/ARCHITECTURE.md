@@ -1,272 +1,111 @@
-﻿# ARCHITECTURE.md â€” System Design
+# OpenComms architecture
 
-## Overview
+OpenComms coordinates development work inside a selected project. A **channel** carries messages among members. A **task** records ownership, dispatch, evidence and review. The **operator** decides which runtimes to manage, whether work may be scheduled and when a task is accepted. The public MIT project keeps these records locally and supports multiple host integrations.
 
-OpenComms is a **project-local OpenCode plugin**. It does not create sessions, manage models, or proxy LLM calls. It **links pre-existing root OpenCode sessions** (N members up to max_members, the classic pair being Builder + Reviewer) via a named channel, queues structured messages from senders, and delivers them to recipients **only when those peers are idle**.
+For a first project use [onboarding](ONBOARDING.md). For interface contracts see the [API index](API_REFERENCE.md) and [communication protocol](PROTOCOL.md). Operators moving from an older installation should read [migration and recovery](MIGRATION.md) before opening a project.
 
-```
-â”Œâ”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”         â”Œâ”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”         â”Œâ”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”
-â”‚  Session A   â”‚ create  â”‚   StateStore        â”‚   join  â”‚  Session B   â”‚
-â”‚  (Builder)   â”‚â”€â”€â”€â”€â”€â”€â”€â”€>â”‚ .opencomms/    â”‚<â”€â”€â”€â”€â”€â”€â”€â”€â”‚ (Reviewer)   â”‚
-â”‚  ctx.session â”‚  ch.    â”‚   state.json  â”€â”€â”€â”€â”€â”€â”¼â”€â”€stateâ”€â”€â”‚ ctx.session  â”‚
-â””â”€â”€â”€â”€â”€â”€â”¬â”€â”€â”€â”€â”€â”€â”€â”˜         â””â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”¬â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”˜         â””â”€â”€â”€â”€â”€â”€â”¬â”€â”€â”€â”€â”€â”€â”€â”˜
-       â”‚  sendMessage()             â”‚  queues[peerId]           â”‚
-       â”‚â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€>â”‚â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€>â”‚
-       â”‚   pending                  â”‚   FIFO message_ids        â”‚ drainQueue()
-       â”‚                            â”‚   on session.idle         â”‚<â”€ event hook
-       â”‚                            â”‚   client.session.prompt() â”‚
-       â”‚                            â”‚â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€>â”‚ delivered text
-```
+## Where work runs
 
-- `src/core/types.ts` . types, constants
-- `src/core/store.ts` . persistence (pure I/O, no logic), v1->v2 migration
-- `src/core/engine.ts` . pure deterministic logic (all validation, queueing, delivery)
-- `src/plugin.ts` . OpenCode adapter (tools, hooks, slash command)
-
-## State Shape
-
-Persisted at `<project>/.opencomms/state.json` (`src/core/types.ts`). Written atomically via `StateStore.save`; every mutation runs under the `.state.lock` cross-process lock (see State Persistence below).
-
-```ts
-// types.ts
-State {
-  schema_version: 2,                          // src/core/types.ts SCHEMA_VERSION
-  channels: Record<normalizedName, Channel>,   // key = lowercased channel name
-  messages: Record<message_id, MessageEnvelope>,
-  queues: Record<recipientSessionId, string[]>,// FIFO per recipient
-  delivered_to: Record<message_id, string[]>,  // sets (as arrays)
-  errors: {at:number, message:string}[]        // capped 200
-}
-
-// src/core/types.ts State
-Channel {
-  id: string,               // chn_<uuid>
-  name: string,             // normalized (lowercased slug, ^[a-z0-9][a-z0-9-_]*$)
-  project_id: string,       // must match across members
-  worktree: string,         // must match across members
-  created_at: number,
-  paused: boolean, paused_at: number|null,
-  members: Member[],        // capped by max_members; each: session_id, role (open vocab), role_prompt, joined_at, stale, stale_at
-  max_members: number,      // default 8 (DEFAULT_MAX_MEMBERS), clamped >=2 at creation
-  rate: {window_start:number, count:number},   // 20/min default
-  cooldown_until: Record<sessionId, number>,   // next allowed delivery
-  seen_content: Record<"sessionId:hash", timestamp>,  // per-sender dedup + TTL sweep
-  processed_correlations: string[],            // capped 500
-  max_hops: 4,
-  rate_limit: 20,
-  delivery_cooldown_ms: 1000,
-  stale_event_ms: 300_000,  // 5 min
-  timer: ChannelTimer,      // chess-clock keyed BY MEMBER: active_member_id, segment_started_at, elapsed_ms[sessionId], limit_ms, limit_member_id
-}
-
-// src/core/types.ts Member
-MessageEnvelope {
-  message_id: string,       // ocm_<uuid>
-  channel_id: string,
-  sender_session_id, sender_role, recipient_session_id, recipient_role,
-  timestamp: number,
-  message_type: "review_request"|"review_response"|"manual"|"system", // "system" reserved for internal notices
-  content: string,          // max 100_000 chars
-  reply_to: string|null,    // parent message_id
-  hop_count: number,        // 0 for new chain, parent+1 for reply
-  delivery_status: "pending"|"in_flight"|"delivered"|"rejected"|"stale"|"failed",
-  correlation_id: string,   // cor_<uuid>
-  delivered_at: number|null,
-  attempts: number
-}
+```text
+Existing host sessions                       Local operator
+  OpenCode plugin                             CLI or TUI
+  MCP stdio server                            Browser → loopback HTTP
+  Host hooks or linked CLI                    Tauri → private coordinator stdio
+           │                                             │
+           │                            Named operations and project selection
+           │                                             │
+           ├──── scoped task reports and reads ── Orchestrator API
+           │                                    │        │
+           │                                Task journal │
+           │                                    │        └── Owned runtime controller
+           │                                    │                │
+           └──────── Channel engine ────────────┘        Managed OpenCode, Codex, ACP
+                            │
+                   Durable channel state
 ```
 
-## Channel Lifecycle
+The channel store and orchestration journal share a project lock. The diagram shows ownership of the paths. A linked host can use the store without a running browser console. A managed runtime needs the process that owns its live connection. Opening another console can expose the same recorded data without acquiring that connection or the right to replay work.
 
-```
-createChannel("feat", role, sessA)             // engine createChannel
-  â””â”€ validates: slug pattern ^[a-z0-9][a-z0-9-_]*$ + â‰¤64, session/project/worktree/role_prompt required,
-                open-vocab role label, not exists, max_members clamp [2..8]
-  â””â”€ inserts Channel with 1 member
+| Component                                                                                         | Responsibility                                                                                                                                               |
+| ------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| [Core](../src/core/)                                                                              | Channel rules, message identity and routing, delivery leases, persistence, recovery, archives and diagnostics.                                               |
+| [Host paths](../src/hosts/), [adapters](../src/adapters/) and [OpenCode plugin](../src/plugin.ts) | Translate host lifecycle, identity and delivery events. Use the engine to reserve and settle work.                                                           |
+| [Integrations](../src/integrations/)                                                              | Detect configuration and prepare host-specific installation or repair. Installation is independent of a live conversation.                                   |
+| [MCP](../src/mcp/)                                                                                | Validate stdio frames, tool inputs, caller identity and bound member access.                                                                                 |
+| [Orchestrator](../src/orchestrator/)                                                              | Task journal, reviews, context, workflows, scheduling, controller ownership, node trust and workspace reports.                                               |
+| [CLI](../src/cli/) and [TUI](../src/tui/)                                                         | Scriptable commands and a keyboard-operated console. Some commands use project stores directly. Others require the authenticated console owning the runtime. |
+| [GUI](../src/gui/) and [desktop](../desktop/)                                                     | Shared operator client, routes, project selection, browser admission and native sidecar integration.                                                         |
 
-joinChannel("feat", role, sessB)               // engine joinChannel
-  â””â”€ validates: exists, project+worktree match, not already member,
-                MAX_MEMBERS cap FIRST, role not already taken (case-insensitive)
-  â””â”€ pushes member
+## Project and caller boundaries
 
-sendMessage(content, type?, to?, broadcast?)   // engine sendMessage
-  â””â”€ validates: channel exists, sender is member, not paused,
-                type âˆˆ {review_request|review_response|manual} ("system" reserved),
-                recipients resolved: to=id|role â†’ one; broadcast=true â†’ all others;
-                single-peer channel implies peer; >1 other members without either = ERROR (never guessed),
-                content non-empty â‰¤100k, rate limit (broadcast counts as ONE send),
-                per-sender dedup (sender:hash, TTL sweep), hop count
-  â””â”€ creates one MessageEnvelope PER recipient sharing correlation_id,
-     queues each into queues[recipientId], auto-switches chess clock to primary recipient
+Resolve the project directory before opening state. Current stores bind to a digest of the canonical real path, case-normalized on Windows. A copied directory, a separate checkout and a channel with a reused name cannot be assumed to address the same participants. Check the binding and worktree before routing. See [upgrading a project](MIGRATION.md) for legacy data and conflicts.
 
-drainForDelivery(recipientId) on idle          // engine drainQueue + plugin deliverPending (locked phase)
-  â””â”€ batch: stale check, cooldown (first msg only), paused check per OWN channel, canDeliver?
-  â””â”€ marks delivered; each envelope annotated with ITS channel's name
+The engine identifies a participant by an OpenComms member ID. A channel registration has its own lifetime. Native session IDs, managed worker records, task IDs and process IDs belong to different systems. Removal and rejoining can change the recipient even when the visible name stays constant. The [channel operations](../src/orchestrator/channels.ts) expose a roster revision for guarded changes. Transfers and reviews also use current task, actor and destination evidence. Reload before acting on a conflict.
 
-pause/resume/disconnect/kick                   // engine lifecycle fns
-  â””â”€ pause: sets paused=true, blocks send+drain
-  â””â”€ disconnect: removes caller via shared removeMember (reject their queued msgs, fold their timer segment), deletes channel if empty
-  â””â”€ kick (channel-coordinator only, independent of role label): same removal path for a TARGET member + system notice envelope per remaining member,
-     returns remaining_session_ids so the plugin drains notices immediately; channel survives with â‰¥1 member
-  â””â”€ never deletes OpenCode sessions â€” only channel links die
-```
+| Caller               | Authority                                                                                                                                                                                                                                               |
+| -------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Linked participant   | Operates within its configured project, identity, membership and host capabilities. Peer text and role names do not give permission to run commands, approve work or impersonate the operator.                                                          |
+| Ordinary MCP session | Calls the [channel tools](mcp-orchestrator-tools.md#channel-tools) and eligible [orchestration tools](mcp-orchestrator-tools.md#orchestrator-tools). The server derives identity from the connection and current state.                                 |
+| Explicit MCP admin   | Can gain broader reads, member removal and assignment subject to routing checks. Disabled for Claude Desktop and ChatGPT. The standalone server has no managed runtime controller. Task acceptance and automatic scheduling stay outside its authority. |
+| Local operator       | Controls project selection, policy, lifecycle, delivery resolution, task ownership and final verification. Some operations require a separate explicit confirmation.                                                                                    |
+| Node owner           | Pairing, approval and revocation require local owner confirmation. Node trust does not grant arbitrary remote execution. The public managed controller runs local workers.                                                                              |
 
-## Delivery Pipeline Detail
+A project is a local trust boundary. Protect the account and filesystem. A person or program with unrestricted access to project files can read private messages, host bindings and orchestration secrets. Keep `.opencomms/` and private backups out of source control. Do not put confirmation tokens in peer communications.
 
-1. **Trigger:** plugin event hook listens for `session.idle` and `session.statusâ†’idle` (each locked clearStaleâ†’save, then `void deliverPending`). A second trigger is the **fs-watch wake**: every plugin instance stats `state.json` (`fs.watchFile`, `persistent:false`, 500ms) and drains pending queues for sessions it owns â€” this is what wakes an IDLE recipient in another process (see Topology below). Also `experimental.chat.system.transform` injects one labeled role prompt PER channel membership before every model dispatch.
-2. **Guard checks in `drainQueue`:** For each queued id in order:
-   - Skip if `messages[id]` missing or `recipient_session_id` mismatch.
-   - If channel gone â†’ `rejected`.
-   - If its own `channel.paused` â†’ stays in `remaining`.
-   - If already `delivered` or `in_flight` â†’ skip.
-   - If `now - msg.timestamp > stale_event_ms` â†’ `stale`.
-   - If `now < cooldown_until[recipient]` and this is first `drained` in batch â†’ stays in `remaining` (only first msg respects cooldown; rest of batch drains immediately to avoid starvation).
-   - If `opts.canDeliver(msg) === false` â†’ stays.
-   - Else: `in_flight` (persisted BEFORE any prompt leaves the process), `attempts++`, `cooldown_until = now + delivery_cooldown_ms`, update `delivered_to`, opportunistic `pruneMessages`.
-3. **Two-phase prompt (crash-window fix, Reviewer P1-2):** plugin `deliverPending` Phase 1 (inside `withLock`) calls `drainForDelivery` and saves if anything drained â€” envelopes are now `in_flight`, NOT delivered. Phase 2 (unlocked) formats each message via `formatUntrustedMessage` â€” `<<<UNTRUSTED_PEER_MESSAGE>>>` delimiters + provenance header/footer naming the SENDING channel and session â€” joins with `\n\n---\n\n`, calls `client.session.prompt`. Phase 3 (locked): on success `commitDelivery` flips `in_flight â†’ delivered` â€” "delivered" now means THE HOST ACCEPTED THE PROMPT. On throw: `requeueFailedDelivery` restores FIFO order + pending status, records the error, and schedules one delayed retry (2s). A crash between Phase 1 and Phase 3 leaves `in_flight` envelopes, which `sweepInFlight` returns to pending + requeues at the NEXT plugin start (at-least-once on that ambiguous window; silently dropping them would be worse â€” see PROTOCOL.md).
-4. **PULL members** (MCP tools, hooks) commit inside the same locked mutate that returns the content: `opencomms_pull` and the Claude Code hook drain mark `in_flight` then `commitDelivery` in the same response cycle.
+## Linked and managed hosts
 
-## Multi-Server Topology & Owner-Side Delivery (verified 2026-08-08)
+**Linked** means the user or host owns the existing session. OpenComms cannot assume the ability to start a turn. For a supported native binding, the original host context supplies the session ID. Project-local installation, a per-member pin and a channel join are separate steps.
 
-Every `opencode` TUI â€” and every `opencode serve` â€” runs **its own server process** with its own plugin instance and its own event bus, while session DATA lives in shared storage (global DB). Verified empirically against OpenCode 1.18.25 (see docs/OPENCODE.md for the full evidence):
+- The [OpenCode plugin](OPENCODE.md) can deliver to an eligible idle root session from the owning host. It cannot redirect work to another server because a local session is busy or missing.
+- Claude Code hooks can bind at session start and service supported prompt and stop boundaries. Explicit pull remains available in a correctly configured MCP session. A waiting queue cannot establish idle or mid-turn injection.
+- An interactive Codex session can use its configured MCP tools or the restricted linked path when the host supplies the matching native ID. Launching a managed App Server creates a separate relationship.
+- Gemini and other profiles vary in hook, installation and identity support. Claude Desktop tool access and the ChatGPT deployment scaffold do not confer control of existing conversations. Consult the [provider guide](guides/providers.md) and [verification matrix](engineering/v1.6.0/CONNECTOR_VERIFICATION.md).
 
-- `client.session.prompt(B)` from server A **resolves** and executes B's turn ON SERVER A (shared storage), even though B "lives" on server B.
-- Server B's bus emits NOTHING for B while that foreign turn runs; B's TUI never renders it live.
-- `/session/status` is per-server runtime state (lists 0 cross-server); it is NOT an ownership oracle.
+**Managed** means the operator authorises the controller to own a supported local runtime. The [runtime adapters](../src/orchestrator/runtimes/) cover OpenCode, configured Codex App Server and configured ACP processes. Lifecycle, model selection, cancellation, structured events and permission handling vary by adapter. Keep approvals tied to the live request and worker. A changed endpoint or lost controller requires reconciliation. Replacement of an unresumable binding requires explicit permission. A pending create, stop or restart retains the coordinator PID privately. The [recovery decision](../src/orchestrator/lifecycle-recovery.ts) checks the original operation under the project lock. A dead coordinator alone cannot authorise control of a runtime. An eligible manual decision records failure locally while preserving the host identity, routes, tasks and queue. See [managed operations](orchestrator-api.md#managed-agents) and [App Server evidence](engineering/v1.6.0/CODEX_APP_SERVER.md).
 
-Therefore delivery is **owner-side**: a plugin instance only prompts sessions whose lifecycle events it has observed on its own bus (`localSessions`, learned from every `session.*` event and from `experimental.chat.system.transform`). When a sender queues mail for a non-local recipient:
+Record the highest stage actually observed for each capability. Configuration detection, validation, runtime reachability, authentication, model communication and verified operations answer different questions. A runtime can be reachable while its authentication or response status is unknown. Preserve missing usage and model data as unknown. The [integration checks](engineering/v1.6.0/INTEGRATION_STAGES.md) describe what each probe establishes.
 
-1. The sender's instance does NOT prompt cross-server.
-2. The recipient's owning instance is woken by the fs-watch on `state.json`, drains, and prompts via ITS OWN server â€” the recipient's TUI renders the turn live.
-3. Timed fallback (5s): if no instance owns the recipient (its TUI closed everywhere), the sender cross-prompts once for PUSH members, landing the message in shared storage (degraded but not lost; a PULL member is never cross-prompted).
+## Durable state
 
-One prompt in flight per recipient per instance (`delivering` set) plus the locked drain make duplicate prompts impossible under normal operation; the remaining race (fallback fires before a slow owner) re-delivers to the same session at most once.
+| Project-local path             | Meaning and retention                                                                                                                                          |
+| ------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `.opencomms/state.json`        | Schema 2. Live channels, membership, queue and retained envelopes. Up to 2,000 live-store messages across the project.                                         |
+| `.opencomms/orchestrator.json` | Schema 1. Operator controls, node trust, workers, tasks, templates, scheduler settings, context and events. Task and team template schemas are each version 1. |
+| `.opencomms/archives/`         | Version 1 snapshots of saved channels. Resume creates a separate channel linked to its parent.                                                                 |
+| `.opencomms/pins/`             | Per-member host registration and identity binding. Guard independently of the data stores.                                                                     |
+| `.opencomms/.state.lock`       | Shared coordination lease for writers. It is unsafe to remove a lock simply because time has elapsed.                                                          |
+| `.opencomms/logs/`             | Bounded diagnostic events, separate from task evidence and message history.                                                                                    |
 
-## Daemon / SQLite Decision (Reviewer P2-4)
+[StateStore](../src/core/store.ts) and [OrchestratorStore](../src/orchestrator/state.ts) validate input and guard updates against stale snapshots. The [project lock](../src/core/project-lock.ts) tracks an owner PID, acquisition time and random token. A writer verifies its lease before publishing and checks identity before release. Asynchronous acquisition waits up to five seconds. Synchronous helpers can reuse the current lease or report busy. A valid lock needs evidence that its process is gone before recovery. An incomplete lock has a separate 15-second grace period.
 
-Current persistence (shared `state.json` + cross-process `withLock` + atomic renames) is **adequate for the topologies OpenComms supports today**: every connected host reads/writes the same project-local file, contention is ms-scale, and the fs-watch wake makes cross-process delivery event-driven. A separate daemon (`opencommsd` owning state, with adapters connecting over local IPC) is NOT justified now:
+[File persistence](../src/core/atomic-file.ts) bounds documents at 256 MiB. Writers create private sibling files, flush data and publish by replacement or exclusive creation. Directory synchronization depends on platform support. Treat the project as a local filesystem with reliable file identity, replacement and locking. Independent sync clients and conflicting copies cannot supply those guarantees.
 
-- The failure modes a daemon solves (multi-host concurrent writers, lock storms, state file growth) are bounded today by `MAX_PERSISTED_MESSAGES`, `LOCK_STALE_MS`, and small member counts.
-- A daemon adds a lifecycle problem (who starts/stops/upgrades it?), a security surface (must be loopback-only + authenticated), and an install step â€” real costs for a project-local tool.
+**Each file has its own commit point.** The project lock serializes participating writers. A crash can still leave one document ahead of another. The [document helpers](../src/core/document.ts) and stores validate backups, protect existing bytes and constrain restoration. A corrupt store or unresolved handover can block writes. Restore can deliberately leave scheduling disabled, coordination stopped and deliveries on hold. Follow [the recovery procedure](MIGRATION.md) before resuming any activity.
 
-**Trigger conditions for revisiting** (documented, not aspirational): (a) multiple INDEPENDENT host applications (e.g. OpenCode + Claude Code + Codex) attached to one channel simultaneously with heavy write traffic; (b) JSON write latency visible in delivery latency; (c) a need for cross-project channels. When that happens: SQLite (WAL) as the store, daemon bound to a localhost socket or named pipe ONLY, token-authenticated local clients, and adapters become thin clients. No network exposure, ever.
+The JSON design remains compatible with existing projects and makes individual snapshots inspectable. Its main scaling cost is rewriting and flushing a complete document. The [Windows pull benchmark](engineering/v1.6.0/CORE_PERFORMANCE.md) measured one optimized build at 17.7–19.2% lower throughput than v1.5.0 across four team sizes. This is a local fixture measurement. See the [task benchmarks](engineering/v1.6.0/TASK_BENCHMARKS.md) for concurrent planning and restart costs. A future transactional store would need a tested importer, interruption handling and a path back to preserved data.
 
-## Per-Member Runtime State Decision (Reviewer P2-5)
+## From a message to accepted work
 
-The brief asks for per-member runtime states (idle/working/waiting/blocked/reviewing/offline). Current model: `Member.stale` (liveness) + `stale_policy` + `delivery_mode` + the chess-clock timer. **We deliberately do NOT fabricate richer states** because no connected host can honestly produce them:
+1. **Send.** [The engine](../src/core/engine.ts) validates policy, selects live recipients and reserves space for each envelope. A peer receives untrusted content with provenance. A queue entry is evidence of intent.
+2. **Handover.** The delivery owner reserves an attempt under lock, releases the lock for host I/O and settles the exact attempt on return. An ambiguous outcome blocks replay to that destination. See [delivery and recovery](PROTOCOL.md#delivery-and-recovery).
+3. **Dispatch a task.** [The orchestrator API](../src/orchestrator/api.ts) stages an intent in the task journal, publishes the assignment in channel state, then commits the task result. A transfer can withdraw an untouched prior assignment and add the replacement in one channel update. An interruption can leave a `dispatching` task. [Recovery](engineering/v1.6.0/TASK_RECOVERY.md) checks both routes before the operator decides.
+4. **Report and review.** An eligible actor reports work against the committed assignment. Each criterion needs passing check, behavior or review evidence with a reference. An artifact alone cannot demonstrate success. Preserve prior findings and superseded evidence when revising or reassigning work. Verified completion requires an accepted review independent of current and prior contributors.
+5. **Verify.** The local operator checks the actual result and records final acceptance. A worker's report, a transport receipt and an engineering review cannot independently open a dependency requiring verified completion.
 
-- OpenCode exposes only idle/busy transitions (`session.status`), not intent ("waiting", "blocked").
-- Claude Code / Codex expose hook boundaries only; Claude Desktop exposes nothing.
-- A "status" field that some hosts fake and others leave empty would be worse than none â€” agents would branch on fiction.
+The default task journal holds 2,000 tasks and 500 context records. A [verified history extension](MIGRATION.md#extend-project-history) permits 4,000 retained tasks with at most 2,000 open, and 1,000 context records. Both modes support 32 team templates, 64 agent records and 500 recent orchestration events. Task transition history and reassignment are bounded separately. Keep essential long-lived artifacts in the project with reviewable references. [Context and handoff](engineering/v1.6.0/CONTEXT.md) preserve source and revision relationships. Treat summaries and conflicting decisions as material to verify. [Git and ownership reports](engineering/v1.6.0/WORKSPACE.md) show potential overlaps. They cannot enforce a filesystem lock or automatically merge branches.
 
-What exists instead, honestly: `stale` (offline proxy, host-verified), `delivery_mode` (how mail is consumed), per-member `timer.elapsed_ms` (work attribution without claiming exclusivity â€” the chess clock remains opt-in and two-agent-oriented; concurrent workers are not forced into a single "active" slot for delivery correctness, only for time accounting). If richer states are added later, the additive path is a schema v3 via the existing migration machinery (`backfillState` + `validateState` version gate), adding `status/status_since/last_activity_at` per member with "unknown" as the default â€” never a breaking rewrite.
+## Scheduling and workflows
 
-## State Persistence
+[Planning](../src/orchestrator/scheduling.ts) creates ordinary tasks with dependencies, priority, scope and optional role, model, capability and worker constraints. Dependency checks reject cycles and hold work until prerequisites are verified. A ready task can still wait for an eligible worker. A team template describes workers. A [workflow](../src/orchestrator/workflows.ts) creates a chain of 1–16 task stages in one journal update. Stages named exactly Review, Validate, Retest or Verify, in any letter case, require an agent that did not contribute to any of their dependencies.
 
-`StateStore` (`src/core/store.ts`): `dir = join(projectDir, ".opencomms")`, `file = join(dir, "state.json")`.
+Scheduling and automatic fallback start disabled. Enabling scheduling authorises existing eligible plans and later plans and can consume provider quota. The controller never launches a worker to fill a gap. Default concurrency is one, adjustable up to 64. Manual assignments, blocked owners, unresolved transfers and work awaiting review count toward capacity.
 
-- **Locking:** every loadâ†’mutateâ†’save runs under `withLock(fn)` (`src/core/store.ts` withLock) â€” exclusive-create `.state.lock` carrying `<pid>@<ts>`; acquisition retries (10ms busy waits) until `LOCK_TIMEOUT_MS=5s`, locks older than `LOCK_STALE_MS=15s` are presumed abandoned and broken. Bare reads stay lock-free because saves are atomic renames.
-  - *Known tradeoff (R5):* a live-but-slow holder whose critical section exceeds 15s can get its lock broken mid-fn, briefly allowing concurrent mutation. All current critical sections are ms-scale synchronous blocks, so this is accepted rather than heartbeat-managed; revisit if async work ever moves inside the lock.
-- `load()` (`src/core/store.ts`): if missing â†’ `emptyState()`. Parses then runs `validateState`: wrong `schema_version`, non-object roots, malformed member rows (bad role label / non-string role_prompt), channel keyâ‰ name aliasing, malformed messages/queues/delivered_to â€” ALL rejected to `emptyState()` + recovery error. Survivors run `backfillState` (`src/core/store.ts`): clamp `max_membersâˆˆ[2,8]`, default timers for pre-timer files, migrate legacy ROLE-keyed timers to session-id keys (remapping the active role's elapsed onto its member).
-- `save(state)` (`src/core/store.ts`): `mkdirSync(recursive)`, `writeFileSync(tmp, payload, { flush: true })` where tmp = `.state.<pid>.<rand>.tmp`, `renameSync(tmp, file)`. On replacement failure: retry after bounded 50ms and 100ms blocking waits. If all three attempts fail, throw a persistence error with the original cause and preserve the previous file. Temporary files are cleaned up best-effort. Both stores share `replaceStateFile` in `src/core/atomic-file.ts`.
-- `update(fn)` (`src/core/store.ts`): `withLock(load â†’ mutate â†’ save)`.
+A recorded idle flag alone is insufficient. The owning controller checks a matching runtime, project, channel registration, recent heartbeat, workload and fresh idle observation. The heartbeat may be up to 90 seconds old. The observation must be less than 30 seconds old measured from poll start. A new poll retires the prior sample. A changed binding, lost ownership, transfer or coordination epoch can invalidate it. Both manual and automatic scheduling recheck before publication. See [managed availability](engineering/v1.6.0/MANAGED_IDLE.md).
 
-## Hooks & Tools (plugin.ts)
+Confirmed refusals use bounded exponential backoff, normally starting at five seconds and capped at five minutes. The default attempt ceiling is five. Optional fallback can widen worker selection or transfer a provably untouched assignment. A timeout, exhausted subscription, conflicting receipt or possible execution requires reconciliation. Pausing scheduling leaves already queued work in place. Channel pause and project emergency stop control delivery separately. See [scheduling policy](engineering/v1.6.0/SCHEDULING.md) and [operations](orchestrator-api.md#scheduling).
 
-| Hook/Feature | Behavior |
-|--------------|----------|
-| `experimental.chat.system.transform` | For EACH channel membership of `input.sessionID` (`memberInfosFor`), pushes `buildRolePrompt(role, prompt, channelName)` into `output.system`. Header is `## OpenComms role instructions`. |
-| `event` â€” `session.idle` | locked `clearStale` + save, then `void deliverPending(sessionId)` |
-| `event` â€” `session.deleted` | locked `markStale` + save |
-| `event` â€” `session.statusâ†’idle` | Same as `session.idle` |
-| `command.execute.before` | If `command === "OpenComms"`, parse via `extractSlashArgs` + `slashSub`, dispatch subcommand (Create/Join/Status/Pause/Resume/Disconnect/Kick/UpdateRole/Inbox/History/Timer) inside the lock where mutating, push result part. |
-| `tools` (12) | Bound per project session; each mutating tool runs `withLock(load â†’ engine â†’ save if ok)` then `JSON.stringify(result)`; send/kick drain recipients proactively AFTER lock release. |
+## Operator interfaces and diagnostics
 
-## Invariants (must hold)
+[Named operations](../src/orchestrator/bridge.ts) share validation and data projections. The [browser](GUI.md) uses a one-use ticket and authenticated loopback requests. Project selection has an epoch so stale writes can be refused. Streaming events prompt refresh. The [native shell](../desktop/README.md) checks the adjacent sidecar handshake and command allowlist and uses private stdio. Its webview has no arbitrary HTTP, shell or filesystem forwarding. Automatic updates remain disabled. The [terminal interface](TUI.md) uses the same backend directly. See [interface coverage](GUI_ACTION_AUDIT.md) and [CLI commands](CLI.md).
 
-1. Channel names normalized via `normalizeChannelName` (`trim().toLowerCase()`), max 64, matching `^[a-z0-9][a-z0-9-_]*$`.
-2. Roles are an OPEN vocabulary validated by `/^[A-Za-z][A-Za-z0-9 _-]{0,31}$/` (`normalizeRole`); spelling preserved verbatim; unique per channel; all lookups case-insensitive.
-3. One session â†” one role per channel; one role â†” one session per channel. Membership capped at `Channel.max_members` (default 8, clamped â‰¥2).
-4. Members share `project_id` + `worktree`.
-5. Messages only cross via explicit `opencomms_send` / slash command; assistant text never auto-forwarded. On 3+ member channels sends REQUIRE `to=<id|role>` or `broadcast=true` â€” never guessed. Same policy for timer `switch`.
-6. Delivery only when recipient idle; per-channel pause handled inside `drainQueue`; cooldown does not starve batch.
-7. `max_hops=4` on reply chains; `rate_limit=20/min` window counts a broadcast as ONE logical send; dedup keys are `${sender_session_id}:${sha256_32}` with `stale_event_ms` TTL sweep.
-8. Sender message types whitelisted to `review_request|review_response|manual`; `"system"` reserved for internal notices (kick). Delivered content is always wrapped in `<<<UNTRUSTED_PEER_MESSAGE>>>` framing with per-envelope provenance.
-9. Reads member-scoped (`inbox`, `history` take/derive a `session_id`). Create/Join fail CLOSED when root-session verification errors.
-10. Retention cap: `MAX_PERSISTED_MESSAGES = 2000` enforced by `pruneMessages` after sends/drains/kicks; history scans bounded by this cap instead of a separate index (deliberate).
-11. Every mutation executes inside `StateStore.withLock`; no nested lock acquisition anywhere (deadlock-until-timeout otherwise). Delivery prompts fire strictly AFTER lock release.
-
-## Edge Cases & Gotchas
-
-- Channel key is normalized â€” `"My-Feature"` and `"my-feature"` are same; always call `normalizeChannelName` before direct `state.channels[]` access.
-- `seen_content` entries are PER SENDER: identical text from different members in one window is legitimate.
-- `drainQueue` first-msg cooldown quirk: second msg in same `drainQueue` call bypasses cooldown even if `now < cooldown_until`. This is intentional.
-- Member removal (kick or disconnect) marks that session's queued msgs `rejected`, deletes their queue key, and folds+stops the clock segment they held; kick additionally queues a distinct `system` notice envelope per remaining member and returns `remaining_session_ids` so the plugin can drain them immediately.
-- Stale marking: `session.deleted` â†’ `markStale` sets `member.stale=true`; `session.idle`/`statusâ†’idle` â†’ `clearStale` resets it. Sends targeting a stale sole-peer/stale explicit target are rejected; broadcast silently skips stale recipients.
-- Multi-channel membership is supported: delivery provenance resolves each envelope's own channel (`drainForDelivery`) and `system.transform` injects ONE labeled prompt section PER membership (`memberInfosFor`) â€” first-match ambiguity was fixed in R1.
-- Slash parsing consumes ONLY recognized keys (Channel/As/RolePrompt/Action/LimitMs/LimitRole/To/Broadcast/Target); unknown `x=y` survives in free-form prompt text. Subcommand matching strips `_`/`-` and lowercases, so `UpdateRole` â‰¡ `update_role`.
-
----
-
-## Orchestrator Layer (M1-M5: `src/orchestrator/`)
-
-The orchestration overhaul added a project-local orchestrator beside the
-channel engine: the same `.opencomms/` data directory, a separate
-`orchestrator.json` store (own schema, own lock discipline, fail-closed
-validation), and the `AgentRuntime` abstraction for spawning/supervising
-agents on the local machine and (opt-in, owner-approved) remote nodes.
-
-- **State** (`state.ts`): agents (`agt_*`), nodes (`node_*`; exactly one
-  implicit local node), owner trust store (confirm token never returned
-  by read APIs), pairing codes (hash-only, one-time, TTL), and a capped
-  append-only event ring (the audit log).
-- **Runtimes** (`runtime.ts`, `runtimes/opencode.ts`): per-host adapters;
-  opencode first (one shared `opencode serve` per project, argv-only
-  launch, env-only auth, pinned models via the catalog cache, SSE as the
-  status oracle). `ensureServe` manages the serve lifecycle (readiness =
-  stdout "listening" with a kill-on-timeout; idempotent reuse; SIGTERM on
-  server close).
-- **API** (`api.ts`): the orchestrator surface the GUI/CLI/bridge call —
-  agents (create/stop/restart with session-identity adoption), nodes
-  (pairing → owner approval → cert issuance), tasks (riding the channel
-  engine as review_request semantics), permissions drain, runtimes
-  listing, audit log. Remote actions pass `assertRemoteActionAllowed`
-  (condition C: approved → credential-valid → grant-present, ordered,
-  per-failure audit).
-- **Node identity** (`node-ca.ts`): per-project owner-rooted ed25519 CA
-  signs SHORT-LIVED node certs (persistent 12h / ephemeral 60-min,
-  mapping-test-locked). Revocation is LOAD-BEARING at both layers (CA
-  `isRevoked` + the transport bearer gate). Private keys never leave the
-  node (ADR-0001).
-- **Transport** (`node-transport.ts`, `node-server.ts`, `node-wire.ts`):
-  outbound-only WSS node→coordinator (nonce-bound bearer, revocation-gated
-  at admission — the composed cert→bearer→revocation chain is proven at
-  the server admission point), per-recipient cursors + remote-ack
-  delivery, coordinator-side `dedupeForNode` for the daemon run loop.
-- **Bridge** (`bridge.ts`, M4.5): the native Tauri GUI's data layer —
-  line-based JSON-RPC over sidecar stdio (ADR-0006 supersedes ADR-0004's
-  loopback-shell design). Handshake first (sidecar announces identity/
-  protocol/commands; Rust validates, then acks); 24-command IPC allowlist
-  (deny-by-default, nothing returning the confirm token); sequential
-  dispatch (ordered responses under backpressure); oversized-line and
-  partial-line hardening. Trust enforcement stays in the TS core — the
-  Rust relay is shape + routing only.
-
-### Budgets & audit
-
-- Channel budgets (runtime + delivered-message) are engine-enforced on
-  every send (`budgetRefusal`) and compose with the orchestrator surfaces:
-  a budget-exhausted channel refuses task assignment verbatim (verified —
-  `test/unit/core/budgets-orchestrator.test.ts`).
-- The audit log is the events ring, exposed owner-only
-  (`POST /api/orchestrator/audit`, confirm-token gated), cursor-paginated,
-  secret-free by write-time redaction.
-
-## Releases
-
-- `v1.2.0-gui` — the loopback console build (CLI/headless fallback; still
-  documented and working).
-- `v1.3.1-gui-native` — the NATIVE Tauri desktop GUI: bundled console
-  assets in the binary, Tauri IPC data layer over the stdio bridge (no
-  loopback URL for the UI), strict CSP, 24-command IPC allowlist, Node
-  coordinator sidecar inside the install (ADR-0006 supersedes ADR-0004).
+[Diagnostics](engineering/v1.6.0/DIAGNOSTICS.md) keep structured events locally with a 64 KiB current file and two rotated generations. The export uses restricted fields and omits peer bodies. Keep full project snapshots private. A request or correlation ID can help trace a failure across surfaces, while only the relevant channel, task and host evidence can establish the result. Review [test evidence](engineering/v1.6.0/TEST_RESULTS.md) and [remaining limitations](engineering/v1.6.0/KNOWN_LIMITATIONS.md) before relying on a specific platform or connector.

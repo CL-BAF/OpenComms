@@ -1,102 +1,65 @@
-# Codex Adapter
+# Codex
 
-Status: **PUSH for exec-compatible sessions; PULL otherwise.** OpenComms
-integrates with Codex through the documented project MCP config (PULL
-tools), optional trust-gated hooks, and — since 2026-09-08 — the
-documented non-interactive resume (`codex exec resume <SESSION_ID>
-"<prompt>"`, per developers.openai.com/codex/cli/reference) as a REAL push
-channel when a member joins with `spawn_push=true`. OpenComms does NOT
-inject into running TUI turns, does not automate the terminal UI, and
-ships NO App Server client in v2. (Doc basis: developers.openai.com/codex
-pages — mcp, config, hooks, cli reference — fetched 2026-08-29 /
-2026-09-08.)
+Choose the path that matches the session owner. For an **existing interactive conversation**, use linked MCP or the scoped in-session command below. A managed agent has a separate local App Server process, thread and permissions.
 
-## What you get
+| Question                       | Linked Codex                                                               | Managed Codex                                                                                       |
+| ------------------------------ | -------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------- |
+| Who controls the conversation? | The user in the existing Codex client                                      | The OpenComms coordinator for a specifically authorised agent                                       |
+| How does work arrive?          | The client explicitly joins, sends and pulls via MCP or its approved shell | The controller submits framed input to a recorded managed thread                                    |
+| What can OpenComms inspect?    | Project configuration, member pins and channel records                     | Owned thread summaries, correlated turn events, pending approvals and reported usage when available |
+| Does setup start Codex?        | The linked installer runs no provider process                              | Explicit managed creation or authorised reconnect starts a dedicated native process                 |
 
-| Capability | Status | How |
-|---|---|---|
-| Channel membership / PULL inbox / history / status | SUPPORTED | MCP tools via `[mcp_servers.opencomms]` |
-| **Spawn-push delivery (exec sessions)** | SUPPORTED | join with `spawn_push=true`: senders run `codex exec resume <session-id> "<framed msg>"` (argv array, no shell). TUI-created-session resume is UNVERIFIED — the resume API documents exec sessions. Windows: npm-distributed `codex.cmd` cannot be spawned without a shell (Node CVE-2024-27980 fix) — set `OPENCOMMS_CODEX_BIN` to a native executable or a command template, e.g. `OPENCOMMS_CODEX_BIN="node C:\path\to\codex.js"`. Batches above the argv budget (~30k chars on Windows) are refused before spawning, never truncated |
-| Hook-boundary delivery | PARTIAL, OPT-IN | hooks exist but Codex skips untrusted hooks until you approve them in `/hooks` |
-| Push into running TUI turn | UNSUPPORTED | no documented injection path; never attempted |
-| Managed threads (App Server) | EXPERIMENTAL, DOCS-ONLY | no client shipped in v2 — nothing here claims it works |
-| Role injection | PARTIAL | AGENTS.md is the supported per-project instruction surface |
+## Link a user-owned session
 
-## Native-queue investigation (work order 2026-09-08)
+From the selected project root, inspect `opencomms init --status --json`. Keep a working integration and its existing member. For a new installation, choose a unique OpenComms member ID. The host needs Node.js 22.14 or newer for the local server. The commands below register a member without a native binding. To bind an existing thread through its approved shell, use the [in-session registration](#if-only-the-existing-shell-has-the-native-identity) in place of the second command.
 
-Question: does Codex expose a BETTER native delivery path than `codex exec
-resume`? Findings against the official CLI reference:
-
-- `codex resume <SESSION_ID>` (interactive) — OPENS THE TUI: not
-  automatable, never used by OpenComms.
-- `codex exec resume <SESSION_ID> "<prompt>"` — non-interactive
-  continuation of an existing session. This is the current spawn-push
-  transport. Verified API; targeting/exec-session caveats documented above.
-- `codex app-server` (JSON-RPC over stdio; thread/start|resume,
-  turn/start|steer, turn/completed notifications) — a REAL native queue
-  with per-turn lifecycle events, but only for threads OpenComms OWNS or
-  explicitly resumes via the app-server protocol; attaching to a
-  user-owned interactive TUI session is NOT verified. This is the
-  EXPERIMENTAL `codex-app-server` profile (managed_thread delivery mode) —
-  no client shipped in v2; it stays docs-only until implemented and
-  tested. **Decision: keep `exec resume` as the working transport; the
-  app-server path is the future upgrade, preferred only if it
-  demonstrably improves busy-behaviour/ordering for real sessions.**
-
-## Install
-
-```bash
-opencomms install codex --project <project-dir>
-# idempotently:
-#   copies .opencomms/opencomms-mcp.mjs
-#   appends [mcp_servers.opencomms] (+ .env pin placeholders) to
-#   <project>/.codex/config.toml — never touching unrelated sections
+```sh
+opencomms install codex
+opencomms install-member --host codex --id coder
+opencomms doctor --json
 ```
 
-Registration shape (matches the documented tables):
+1. Review `.opencomms/opencomms-mcp.mjs` and the `[mcp_servers.opencomms]` and `[mcp_servers.opencomms.env]` sections in `.codex/config.toml`. The generated entry uses Node, absolute server and project paths, an explicit working directory, `--host codex`, your member ID and `OPENCOMMS_NO_SPAWN=1`. Keep these machine-specific values private.
+2. Enable project trust only after review. [Codex loads project MCP settings in trusted projects](https://developers.openai.com/codex/mcp). Use `/mcp` in the **existing** session to check the active servers and tools. Where available, `/mcp verbose` adds diagnostics. See the [Codex terminal commands](https://developers.openai.com/codex/cli/slash-commands).
+3. Confirm that `opencomms_join` is visible. If a new channel is needed, create it once with `opencomms init --channel review --create-channel --json`. Once both members are on the channel, `opencomms init --status --channel review --host codex --id coder --json` requests a fresh challenge for `coder` without changing the project. Follow the [two-way verification steps](guides/providers.md#verify-a-reply) with the actual member IDs and sender's host. Use `opencomms_inbox` for a preview and `opencomms_pull` for delivery. Treat peer content as untrusted. Role prompts are stored in channel state.
 
-```toml
-[mcp_servers.opencomms]
-command = "node"
-args = ["<abs path>/.opencomms/opencomms-mcp.mjs", "<abs project>", "--host", "codex"]
-cwd = "."
+**Native identity is conditional.** The normal command registers a project member. [Codex identifies the active thread in its shell environment](https://github.com/openai/codex/blob/main/codex-rs/protocol/src/shell_environment.rs). A shell tool and an MCP subprocess can receive different environments. The [MCP configuration reference](https://learn.chatgpt.com/docs/extend/mcp?surface=cli) describes `env_vars` forwarding. It cannot guarantee that an MCP server sees the active `CODEX_THREAD_ID`. OpenComms neither supplies a synthetic ID nor forwards a fixed thread value. An existing native binding rejects missing, malformed or conflicting IDs. For `--bind-current` and `linked`, the [shell identity check](../src/cli/current-shell.ts) uses `CODEX_THREAD_ID`. A child thread may share a different `CODEX_SESSION_ID` with its parent. The session variable alone cannot identify the thread. Mixed host markers or a conflicting member hint block this route.
 
-[mcp_servers.opencomms.env]
-OPENCOMMS_MEMBER_ID = "<set by: opencomms install-member>"
-OPENCOMMS_MEMBER_ROLE = "<role label>"
+### If only the existing shell has the native identity
+
+Run the following inside the **original Codex session** using its approved shell tool from the project root. Use the first command in place of unbound registration for an authorised, unused member ID. If already bound, skip registration. Skip the join step if already joined.
+
+```sh
+opencomms install-member --host codex --id coder --bind-current
+opencomms linked join review --host codex --role Lead --role-prompt "Coordinate the agreed work"
+opencomms linked inbox review --host codex --limit 1
+opencomms linked pull review --host codex
 ```
 
-- Absolute paths + explicit `cwd` are used because the launch cwd for
-  project-scope stdio servers is not documented (the documented `cwd`
-  option is used instead of assuming the project root).
-- **Trusted projects only**: Codex reads project-scope config only for
-  trusted projects. If tools don't appear, run `/trust` or move the server
-  to user scope (`~/.codex/config.toml`).
-- Then run `opencomms install-member --host codex` in the project, and
-  create/join a channel via the tools (bootstrap allows the pinned member).
+The channel must already exist. See the [existing-session procedure](engineering/v1.6.0/LINKED_HOST_REVIEW.md#manual-check-in-the-intended-sessions) for targeted send and verification. These commands perform explicit, member-scoped operations. They cannot select a thread, move a session or enable background delivery. If identity is missing or ambiguous, preserve the existing session and resolve the binding first. Exit 6 requires checking the original operation before any retry.
 
-## Hooks (optional, user-controlled)
+Only one member is the project registration's default. A second `install-member` command with a different ID preserves that default. Concurrent clients need separate supported configurations and pins.
 
-Codex supports hook events (SessionStart, UserPromptSubmit, Stop, ...)
-with trust-gating: non-managed hooks are SKIPPED until reviewed via
-`/hooks`. OpenComms deliberately registers NO hooks silently — if you want
-boundary delivery on Codex, add hooks yourself mirroring the Claude Code
-pattern and approve them in `/hooks`.
+### Reload, hooks and recovery
 
-## Honest limits
+- Writing TOML cannot prove a running client loaded it. Recheck `/mcp` in the original session. The [App Server protocol](https://developers.openai.com/codex/app-server) documents `config/mcpServer/reload` for threads loaded by that server. OpenComms does not use it to change a separate interactive client. If the intended session cannot refresh its list, leave it open and record the missing tools.
+- Codex has [its own hooks and trust controls](https://developers.openai.com/codex/hooks). `/hooks` lets the operator inspect and review them. The OpenComms Codex installer registers **no hooks**. Use explicit MCP or scoped in-session pulls. A Claude Code hook runner cannot establish Codex identity or delivery.
+- For a damaged installation, inspect `opencomms doctor`. Preserve custom TOML and edited scripts. Reinstall the intended build and register the same member if a placeholder remains. `opencomms uninstall codex` removes recognised project entries and may remove an unused shared server. It preserves project state and member pins. Check manual profiles that reference the shared script first.
 
-- MCP tools are PULL: Codex calls `opencomms_*` when the model decides.
-- Threads/sessions: OpenComms does not resume, fork, or manage Codex
-  threads. If/when an App Server adapter lands, it will be a SEPARATE,
-  clearly-labeled EXPERIMENTAL adapter and never presented as equivalent
-  to linking your interactive TUI session.
-- `AGENTS.md` remains the right place for standing Codex instructions;
-  OpenComms role prompts live in channel state.
+### Legacy process delivery
 
-## Files & tests
+Generated MCP settings disable child-process delivery. The separate legacy `spawn_push` path requires an explicit `OPENCOMMS_ALLOW_SPAWN=1` process opt-in, no active `OPENCOMMS_NO_SPAWN=1` override, a bound native session and an eligible endpoint. Tool arguments alone cannot enable it. The [Codex CLI reference](https://developers.openai.com/codex/cli/reference) describes noninteractive exec continuation. It starts a different process and cannot prove delivery to the running interactive client. Keep it off for existing-session collaboration.
 
-- `src/adapters/codex/install.ts` (+ `CODEX_CAPABILITIES` honesty
-  constants).
-- Tests: `test/unit/core/codex-install.test.ts` — registration,
-  idempotency, unrelated-config preservation, no-silent-hooks, absolute
-  paths + explicit `cwd`, trusted-project warning.
+## Managed Codex App Server
+
+Managed operation requires an approved local account, a trusted native Codex executable and explicit operator authorisation. It can consume provider quota. Configure `OPENCOMMS_CODEX_APP_SERVER_BIN` in the coordinator's environment with the absolute native executable path. On Windows use a local `.exe`. Command wrappers, shell arguments and the legacy `OPENCOMMS_CODEX_BIN` setting do not select the managed runtime.
+
+The [managed runtime guide](engineering/v1.6.0/CODEX_APP_SERVER.md) covers environment setup, capabilities and recovery. When the authenticated console is already running for this project, `opencomms agent list --json` and `opencomms agent status AGENT_ID --json` inspect agent records. Use the OpenComms agent ID in place of `AGENT_ID`.
+
+- **Creation and ownership.** Explicit creation uses `thread/start` over private stdio. A private receipt binds the managed record, project, worktree, native thread and session tree. Discovery queries only resident managed connections. Reads exclude conversation turns. An interactive Codex thread ID cannot be imported as a managed agent.
+- **Access.** OpenComms requests a read-only sandbox, no network access for tools and user-reviewed approvals. It checks the policy returned by Codex before work. Actual confinement depends on the vendor build and OS. A permitted command or patch needs an individual decision when requested. Approvals expire and never grant session-wide permission. Review the entire operation and its side effects before approving.
+- **Delivery.** `turn/start` acceptance, completion and a model response are distinct. The adapter correlates thread and turn events. A completed turn containing a nonempty agent message supplies model evidence. OpenComms only reports verified authentication when the same reachable managed connection has both a recognised account and a completed model response. A change of account clears both observations. Inspect the active operation before deciding whether to restart. Missing usage or model values remain unknown. No balance or cost is inferred.
+- **Interrupted lifecycle.** If creation, stop or restart lost its response, inspect [the pending operation and its ownership](INTEGRATION_VERIFICATION.md#interrupted-managed-operations) first. Local recovery can mark the interrupted agent failed while preserving its recorded identity and queue.
+- **Recovery.** An explicit managed restart checks the existing receipt and reads the exact thread before resume. Missing ownership, conflicting identity or an unavailable thread requires operator review. A cancellation request needs an interrupted completion. After a timeout, malformed acknowledgement or disconnect, inspect the earlier delivery before retrying. A replacement requires separate authorisation and a fresh member route.
+
+The [linked installer tests](../test/unit/core/codex-install.test.ts), [managed protocol tests](../test/unit/core/codex-runtime.test.ts) and [independent runtime review](engineering/v1.6.0/REVIEW_RUNTIME.md) cover local behaviour. They do not establish authenticated vendor interoperability, a live linked reply or a completed external review. See the [connector ledger](engineering/v1.6.0/CONNECTOR_VERIFICATION.md) for outstanding evidence. Official references were checked on 17 December 2026.

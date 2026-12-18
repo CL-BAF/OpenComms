@@ -2,7 +2,10 @@
 
 import { test } from "node:test"
 import assert from "node:assert/strict"
-import { mkdtempSync, rmSync, readFileSync, existsSync } from "node:fs"
+import { mkdtempSync, rmSync, readFileSync, existsSync, writeFileSync } from "node:fs"
+import { StateStore } from "../../../src/core/store.js"
+import type { State } from "../../../src/core/types.js"
+import { createSessionAsOperator, joinChannel, sendMessage, sendMessageAsOperator } from "../../../src/core/engine.js"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import type { ChildProcess } from "node:child_process"
@@ -20,7 +23,12 @@ import {
 } from "../../../src/orchestrator/state.js"
 import { OrchestratorApi, agentWorktreeDir, assertRemoteActionAllowed } from "../../../src/orchestrator/api.js"
 import { createOrchestratorFeed, listEvents } from "../../../src/orchestrator/events.js"
-import { parseModelsOutput, ensureServe, resolveOpencodeBinary } from "../../../src/orchestrator/runtimes/opencode.js"
+import {
+  createOpencodeRuntime,
+  parseModelsOutput,
+  ensureServe,
+  resolveOpencodeBinary,
+} from "../../../src/orchestrator/runtimes/opencode.js"
 import {
   NodeCertificateAuthority,
   fingerprintForPublicKeyPem,
@@ -140,6 +148,7 @@ function testDeps(
   dir: string,
   overrides: Partial<ConstructorParameters<typeof OrchestratorApi>[0]> = {},
 ): ConstructorParameters<typeof OrchestratorApi>[0] {
+  const runtime = fakeRuntime(new Map())
   const feed = createOrchestratorFeed(async (fn) => {
     const state = store.load()
     const seq = fn(state)
@@ -156,7 +165,7 @@ function testDeps(
     saveOrchestrator: (s: ReturnType<typeof store.load>) => store.save(s),
     feed,
     projectId: () => null,
-    createRuntime: () => fakeRuntime(new Map()),
+    createRuntime: () => runtime,
     loadChannelEngineState: () => ({ messages: {} }),
     engineSend: () => ({ ok: true, message: "sent (test fake)" }),
     saveChannelEngineState: () => {},
@@ -194,10 +203,12 @@ test("orchestrator state: tampered file fails closed and records the reason", ()
     const file = join(dir, ".opencomms", "orchestrator.json")
     const raw = JSON.parse(readFileSync(file, "utf8")) as Record<string, unknown>
     raw["orchestrator_schema_version"] = 99
-    store.save(raw as never)
+    assert.throws(() => store.save(raw as never), /invalid|rejected|schema/i)
+    writeFileSync(file, JSON.stringify(raw))
     const reloaded = new OrchestratorStore(dir).load()
     assert.equal(reloaded.orchestrator_schema_version, 1)
     assert.ok(reloaded.events.some((e) => e.type === "state_rejected"))
+    assert.equal(readFileSync(file, "utf8"), JSON.stringify(raw), "read diagnostics must preserve forward-version data")
     assert.equal(validateOrchestratorState({ nope: true }).ok, false)
   } finally {
     rmSync(dir, { recursive: true, force: true })
@@ -500,13 +511,171 @@ test("orchestrator restart preserves identity on failed resume; replacement requ
   }
 })
 
+test("concurrent coordinators reserve one replacement, detach old member links and never lose the first identity", async () => {
+  const dir = tmpProject()
+  try {
+    const store = new OrchestratorStore(dir)
+    const runtime = fakeRuntime(new Map(), { resumeFails: true })
+    const create = runtime.create.bind(runtime)
+    let release!: () => void,
+      entered!: () => void,
+      launches = 0
+    const wait = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    const started = new Promise<void>((resolve) => {
+      entered = resolve
+    })
+    runtime.create = async (req) => {
+      if (++launches === 2) {
+        entered()
+        await wait
+      }
+      return create(req)
+    }
+    const deps = testDeps(store, dir, { createRuntime: () => runtime })
+    const first = new OrchestratorApi(deps),
+      second = new OrchestratorApi(deps)
+    assert.ok((await first.createAgent({ name: "Builder", role: "Worker", role_prompt: "work" })).ok)
+    await store.update((s) => {
+      s.agents[0]!.channel_ids = ["old-link"]
+    })
+    const before = store.load().agents[0]!
+    assert.equal(before.member_id, `managed_${before.id}`)
+    const body = { agent_id: before.id, allow_replacement: true }
+    const pending = first.restartAgent(body)
+    await started
+    try {
+      const reservation = store.load().agents[0]!
+      assert.equal(reservation.lifecycle_operation?.kind, "restart")
+      assert.equal(reservation.host_session_id, before.host_session_id)
+      assert.equal((await second.restartAgent(body)).ok, false)
+      assert.equal((await second.stopAgent(body)).ok, false)
+      assert.equal(launches, 2)
+    } finally {
+      release()
+    }
+    const result = await pending
+    assert.ok(result.ok, result.message)
+    const after = store.load().agents[0]!
+    assert.notEqual(after.member_id, before.member_id)
+    assert.notEqual(after.host_session_id, before.host_session_id)
+    assert.deepEqual(after.channel_ids, [])
+    assert.equal(after.restart_count, 1)
+    assert.equal(after.lifecycle_operation, undefined)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test("OpenCode creation journals native identity before prompting, retains it on uncertain failure and cannot silently replay", async () => {
+  for (const emergency of [false, true]) {
+    const dir = tmpProject()
+    try {
+      const store = new OrchestratorStore(dir)
+      let creations = 0,
+        prompts = 0,
+        journaled = false
+      const runtime = createOpencodeRuntime({
+        projectDir: dir,
+        port: 1,
+        env: { OPENCOMMS_ORCH_SERVE_PASSWORD: "test-only" },
+        transport: {
+          async createSession() {
+            creations++
+            if (emergency)
+              await store.update((s) => {
+                s.coordination = { stopped: true, emergency_paused_channels: [] }
+              })
+            return { id: "native-id" }
+          },
+          async prompt() {
+            prompts++
+            const row = store.load().agents[0]!
+            journaled = row.host_session_id === "native-id" && row.status === "starting"
+            throw new Error("lost acknowledgement")
+          },
+          async messages() {
+            return []
+          },
+          async abort() {},
+          async permissionsList() {
+            return null
+          },
+          async permissionsRespond() {},
+        },
+      })
+      const api = new OrchestratorApi(testDeps(store, dir, { createRuntime: () => runtime }))
+      const request = { name: "worker", role: "Worker", role_prompt: "work", operation_id: "stable-create" }
+      const result = await api.createAgent(request)
+      assert.equal(result.ok, false)
+      assert.match(result.message, emergency ? /emergency stop/i : /uncertain/)
+      assert.equal(prompts, emergency ? 0 : 1)
+      assert.equal(journaled, !emergency)
+      const row = store.load().agents[0]!
+      assert.equal(row.status, "failed")
+      assert.equal(row.host_session_id, "native-id")
+      assert.equal((await api.createAgent(request)).ok, false)
+      assert.equal(creations, 1)
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  }
+})
+
+test("durable emergency stop and invalid runtime, workspace or node identities fence all lifecycle and permission actions", async () => {
+  const dir = tmpProject()
+  try {
+    const store = new OrchestratorStore(dir)
+    let factories = 0
+    const runtime = fakeRuntime(new Map())
+    const api = new OrchestratorApi(
+      testDeps(store, dir, {
+        createRuntime: () => {
+          factories++
+          return runtime
+        },
+      }),
+    )
+    const req = { name: "worker", role: "Worker", role_prompt: "work" }
+    for (const model of ["", "provider/", "provider//model", "provider/ bad"]) {
+      assert.equal((await api.createAgent({ ...req, model })).ok, false)
+    }
+    assert.ok((await api.createAgent(req)).ok)
+    const agent = store.load().agents[0]!
+    await store.update((s) => {
+      s.coordination = { stopped: true, emergency_paused_channels: [] }
+    })
+    assert.equal((await api.createAgent({ ...req, name: "blocked" })).ok, false)
+    assert.equal((await api.restartAgent({ agent_id: agent.id, allow_replacement: true })).ok, false)
+    assert.equal((await api.listPermissions(agent.id)).ok, false)
+    assert.equal((await api.respondPermission(agent.id, "p", { response: "allow" })).ok, false)
+    assert.equal((await api.listRuntimes(agent.node_id)).ok, false)
+    assert.equal(factories, 1)
+    for (const change of [{ runtime: "other" }, { worktree: join(dir, "other") }, { node_id: "node_remote" }]) {
+      await store.update((s) => {
+        s.coordination = { stopped: false, emergency_paused_channels: [] }
+        if (change.node_id) s.nodes.push({ ...s.nodes[0]!, id: change.node_id, kind: "remote", name: "remote" })
+        s.agents[0] = { ...agent, ...change }
+      })
+      assert.equal((await api.stopAgent({ agent_id: agent.id })).code, "unsupported")
+      assert.equal((await api.restartAgent({ agent_id: agent.id, allow_replacement: true })).code, "unsupported")
+      assert.equal((await api.respondPermission(agent.id, "p", { response: "allow" })).code, "unsupported")
+      assert.equal(factories, 1)
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
 test("orchestrator api M2: stop is graceful, lead-protected, and idempotent", async () => {
   const dir = tmpProject()
   try {
     const store = new OrchestratorStore(dir)
     const assigned = new Map<string, string>()
     const aborts: number[] = []
-    const deps = { ...testDeps(store, dir), createRuntime: () => fakeRuntime(assigned, { aborts }) }
+    const runtime = fakeRuntime(assigned, { aborts })
+    const deps = { ...testDeps(store, dir), createRuntime: () => runtime }
     const api = new OrchestratorApi(deps)
     const lead = await api.createAgent({
       name: "lead",
@@ -839,11 +1008,21 @@ test("M4 condition C: remote spawn + remote task assignment are gated with 403 +
     const audited = store.load().events.find((e) => e.type === "trust_denied" && e.node_id === "node_unapproved_m4")
     assert.ok(audited, "remote spawn denial was not audited")
     assert.match(audited.message, /Remote spawn denied/)
-    // Approval alone cannot satisfy the issued-credential gate.
-    await api.approveOrRevoke(
+    // An unpaired row cannot be approved. Simulate legacy administrative
+    // approval to exercise the distinct missing-credential gate as well.
+    const unpaired = await api.approveOrRevoke(
       { node_id: "node_unapproved_m4", confirm_token: store.load().trust.owner_confirm_token },
       "approve",
     )
+    assert.equal(unpaired.ok, false)
+    assert.match(unpaired.message, /pairing claim/)
+    await store.update((current) => {
+      const legacy = current.nodes.find((node) => node.id === remote.id)!
+      legacy.status = "online"
+      legacy.approved_at = Date.now()
+      legacy.approved_by = "owner"
+      current.trust.approved_node_ids.push(remote.id)
+    })
 
     const deniedCred = await api.createAgent({
       name: "remote-worker",
@@ -854,6 +1033,101 @@ test("M4 condition C: remote spawn + remote task assignment are gated with 403 +
     })
     assert.equal(deniedCred.ok, false)
     assert.match(deniedCred.message, /credential invalid/)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test("ephemeral pairing cannot gain persistent trust or inherit a revoked identity, key or grants", async () => {
+  const dir = tmpProject()
+  try {
+    const store = new OrchestratorStore(dir)
+    const api = new OrchestratorApi(testDeps(store, dir))
+    const owner = store.load().trust.owner_confirm_token
+    const issue = (trust_tier: string) =>
+      api.createPairingCode({ confirm_token: owner, node_name: "paired-worker", trust_tier })
+    assert.equal((await issue("mistyped")).ok, false)
+    const first = await issue("persistent")
+    const second = await issue("ephemeral")
+    const { publicKey, privateKey } = generateKeyPairSync("ed25519")
+    const publicPem = publicKey.export({ type: "spki", format: "pem" }).toString()
+    const code = (second.data as { code: string }).code
+    assert.equal(
+      (
+        await api.claimPairingCode({
+          pairing_code: (first.data as { code: string }).code,
+          node_public_key_pem: publicPem,
+        })
+      ).ok,
+      false,
+    )
+    assert.equal(
+      (
+        await api.claimPairingCode({
+          pairing_code: code,
+          node_public_key_pem: privateKey.export({ type: "pkcs8", format: "pem" }).toString(),
+        })
+      ).ok,
+      false,
+    )
+    const claim = await api.claimPairingCode({
+      pairing_code: code,
+      node_public_key_pem: publicPem,
+      trust_tier: "persistent",
+    })
+    assert.ok(claim.ok, claim.message)
+    const id = (claim.data as { node_id: string }).node_id
+    const action = { confirm_token: owner, node_id: id }
+    const restarted = new OrchestratorApi(testDeps(store, dir))
+    assert.equal(
+      (await restarted.approveOrRevoke(action, "approve")).ok,
+      false,
+      "lost key material requires a new claim",
+    )
+    assert.ok((await api.approveOrRevoke(action, "approve")).ok)
+    const approved = store.load().nodes.find((n) => n.id === id)!
+    assert.equal(approved.trust_tier, "ephemeral")
+    assert.ok(approved.credential_expires_at! <= Date.now() + EPHEMERAL_NODE_CERT_VALIDITY_MS)
+    assert.equal((await api.approveOrRevoke(action, "approve")).ok, false)
+    assert.equal((await issue("persistent")).ok, false)
+    await store.update((s) => {
+      s.nodes.find((n) => n.id === id)!.grants = ["spawn"]
+    })
+    assert.ok((await api.approveOrRevoke(action, "revoke")).ok)
+    const reissued = await issue("ephemeral")
+    const next = await api.claimPairingCode({
+      pairing_code: (reissued.data as { code: string }).code,
+      node_public_key_pem: publicPem,
+    })
+    assert.ok(next.ok, next.message)
+    const newId = (next.data as { node_id: string }).node_id
+    assert.notEqual(newId, id)
+    assert.deepEqual(store.load().nodes.find((n) => n.id === newId)?.grants, [])
+    assert.ok(new NodeCertificateAuthority(dir).isRevoked(id))
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test("malformed revocation and CA files fail closed without overwriting their exact bytes", () => {
+  const dir = tmpProject()
+  try {
+    const ca = new NodeCertificateAuthority(dir)
+    ca.caFingerprint()
+    ca.revoke("node_previous")
+    const file = join(dir, ".opencomms", "ca", "revoked.json")
+    for (const content of ["{truncated", "{}", '[{"node_id":"node_previous"}]']) {
+      writeFileSync(file, content)
+      assert.equal(ca.isRevoked("node_previous"), true)
+      assert.equal(ca.isRevoked("node_other"), true)
+      assert.throws(() => ca.revoke("node_next"), /ledger/i)
+      assert.equal(readFileSync(file, "utf8"), content)
+    }
+    const keyFile = join(dir, ".opencomms", "ca", "ca-keypair.json")
+    writeFileSync(keyFile, "{malformed")
+    assert.throws(() => ca.caFingerprint(), /restore/i)
+    assert.throws(() => new NodeCertificateAuthority(dir).ensure(), /restore/i)
+    assert.equal(readFileSync(keyFile, "utf8"), "{malformed")
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }
@@ -1245,58 +1519,52 @@ test("orchestrator api M2: tasks/assign rides the engine and GET /tasks derives 
     const store = new OrchestratorStore(dir)
 
     const sentTasks: Array<{ channel: string; content: string; type: string; sender: string }> = []
-    let engineMessages: Record<
-      string,
-      {
-        message_id: string
-        channel_id: string
-        sender_session_id: string
-        recipient_session_id: string
-        timestamp: number
-        message_type: string
-        content: string
-        hop_count: number
-        correlation_id: string
-        delivery_status: string
-      }
-    > = {}
-    let counter = 0
+    const channelStore = new StateStore(dir)
     const deps = {
       ...testDeps(store, dir),
-      loadChannelEngineState: () => ({ messages: engineMessages }),
+      loadChannelEngineState: () => channelStore.load(),
       engineSend: (
         state: unknown,
         input: { channel: string; content: string; message_type: "review_request"; to?: string },
         sender: string,
       ) => {
-        void state
-        counter += 1
         sentTasks.push({ channel: input.channel, content: input.content, type: input.message_type, sender })
-        const taskId = /\[task (tsk_[0-9a-f]{24})\]/.exec(input.content)?.[1] ?? "unknown"
-        engineMessages = {
-          ...engineMessages,
-          [`msg_${counter}`]: {
-            message_id: `msg_${counter}`,
-            channel_id: input.channel,
-            sender_session_id: sender,
-            recipient_session_id: input.to ?? "ses_worker",
-            timestamp: Date.now(),
-            message_type: input.message_type,
-            content: input.content,
-            hop_count: 0,
-            correlation_id: `cor_${taskId}`,
-            delivery_status: "pending",
-          },
-        }
-        return { ok: true, message: `sent msg_${counter}` }
+        return sendMessageAsOperator(state as State, {
+          channel: input.channel,
+          content: input.content,
+          type: input.message_type,
+          to: input.to,
+        })
       },
-      saveChannelEngineState: () => {},
+      saveChannelEngineState: (state: unknown) => channelStore.save(state as State),
     }
     const api = new OrchestratorApi(deps)
     const created = await api.createAgent({ name: "w", host: "opencode", role: "Worker", role_prompt: "p" })
     assert.ok(created.ok)
     const data = created.data as { id: string }
-
+    const agent = store.load().agents.find((a) => a.id === data.id)!
+    const memberId = agent.member_id ?? agent.host_session_id!
+    const channel = { channel: "m1-proof", project_id: "gui-local-project", worktree: dir }
+    const initial = channelStore.load()
+    assert.ok(createSessionAsOperator(initial, channel).ok)
+    assert.ok(
+      joinChannel(initial, {
+        ...channel,
+        session_id: memberId,
+        role: "Worker",
+        role_prompt: "work",
+        host: "opencode",
+        host_session_id: agent.host_session_id!,
+        surface: "api",
+        delivery_mode: "pull",
+        stale_policy: { mode: "none", window_ms: null },
+      }).ok,
+    )
+    assert.ok(joinChannel(initial, { ...channel, session_id: "reviewer", role: "Reviewer", role_prompt: "review" }).ok)
+    channelStore.save(initial)
+    await store.update((state) => {
+      state.agents.find((a) => a.id === data.id)!.channel_ids = [channel.channel]
+    })
     const noTitle = await api.assignTask({ agent_id: data.id, task: { body: "b", channel: "c" } })
     assert.equal(noTitle.ok, false)
     const noChannel = await api.assignTask({ agent_id: data.id, task: { title: "t", body: "b" } })
@@ -1327,21 +1595,23 @@ test("orchestrator api M2: tasks/assign rides the engine and GET /tasks derives 
     assert.equal(list[0]?.task_id, assignedData.task_id)
     assert.equal(list[0]?.status, "queued")
     // Acked: a later reply envelope in the same correlation chain.
-    engineMessages = {
-      ...engineMessages,
-      msg_reply: {
-        message_id: "msg_reply",
-        channel_id: "m1-proof",
-        sender_session_id: engineMessages["msg_1"]?.recipient_session_id ?? "ses_worker",
-        recipient_session_id: "operator",
-        timestamp: Date.now() + 1,
-        message_type: "review_response",
-        content: "done",
-        hop_count: 1,
-        correlation_id: engineMessages["msg_1"]?.correlation_id ?? "cor_x",
-        delivery_status: "delivered",
-      },
-    }
+    const engine = channelStore.load()
+    const first = Object.values(engine.messages).find((m) => m.message_type === "review_request")!
+    assert.equal(first.recipient_session_id, memberId)
+    assert.ok(
+      sendMessage(
+        engine,
+        {
+          channel: channel.channel,
+          to: "reviewer",
+          type: "review_response",
+          reply_to: first.message_id,
+          content: "done",
+        },
+        memberId,
+      ).ok,
+    )
+    channelStore.save(engine)
     const after = api.listTasks()
     const afterList = (after.data as { tasks: Array<{ task_id: string; status: string }> }).tasks
     assert.equal(afterList[0]?.status, "acked")
@@ -1355,6 +1625,7 @@ test("orchestrator api M2: permissionsDrain surface is operator-only and honest 
   try {
     const store = new OrchestratorStore(dir)
     let respondCalls = 0
+    let reviewedTool = "bash"
     const assigned = new Map<string, string>()
     // Both create and resume handles must retain host permission methods.
     const deps = {
@@ -1363,7 +1634,7 @@ test("orchestrator api M2: permissionsDrain surface is operator-only and honest 
         fakeRuntime(assigned, {
           handleExtras: {
             async permissionsDrain() {
-              return [{ permission_id: "perm_1", request: { tool: "bash" } }]
+              return [{ permission_id: "perm_1", request: { tool: reviewedTool } }]
             },
             async permissionsRespond(permissionId: string, response: string) {
               respondCalls++
@@ -1379,7 +1650,11 @@ test("orchestrator api M2: permissionsDrain surface is operator-only and honest 
 
     const list = await api.listPermissions(data.id)
     assert.ok(list.ok, list.message)
-    const listData = list.data as { supported: boolean; pending: Array<{ permission_id: string; request: unknown }> }
+    const listData = list.data as {
+      supported: boolean
+      identity_revision: string
+      pending: Array<{ permission_id: string; request: unknown; request_revision: string }>
+    }
     assert.equal(listData.supported, true)
     assert.equal(listData.pending.length, 1)
     assert.equal(listData.pending[0]?.permission_id, "perm_1")
@@ -1388,7 +1663,23 @@ test("orchestrator api M2: permissionsDrain surface is operator-only and honest 
     assert.equal(badResponse.ok, false)
     assert.match(badResponse.message, /allow" or "deny/)
 
-    const allowed = await api.respondPermission(data.id, "perm_1", { response: "allow" })
+    const answer = {
+      response: "allow",
+      expected_agent: listData.identity_revision,
+      expected_permission: listData.pending[0]!.request_revision,
+    }
+    assert.match(answer.expected_agent, /^[a-f0-9]{64}$/)
+    assert.match(answer.expected_permission, /^[a-f0-9]{64}$/)
+    reviewedTool = "changed"
+    const changed = await api.respondPermission(data.id, "perm_1", answer)
+    assert.equal(changed.ok, false)
+    assert.match(changed.message, /changed or expired/)
+    reviewedTool = "bash"
+    assert.equal((await api.respondPermission(data.id, "perm_1", { ...answer, expected_agent: "prior" })).ok, false)
+    assert.equal((await api.stopAgent({ agent_id: data.id, expected_agent: "prior" })).ok, false)
+    assert.equal((await api.restartAgent({ agent_id: data.id, expected_agent: "prior" })).ok, false)
+    assert.equal(respondCalls, 0)
+    const allowed = await api.respondPermission(data.id, "perm_1", answer)
     assert.ok(allowed.ok, allowed.message)
     assert.equal(respondCalls, 1)
     const events = api.listEvents(0)
@@ -1409,7 +1700,7 @@ test("ensureServe: fake serve child reports listening -> ok with port; no passwo
     const fakeChild = {
       stdout: {
         on: (_: string, cb: (d: Buffer) => void) =>
-          setTimeout(() => cb(Buffer.from("opencode server listening on http://127.0.0.1:4923")), 20),
+          setTimeout(() => cb(Buffer.from("opencode server listening on http://127.0.0.1:4923\n")), 20),
         off: () => {},
       },
       stderr: { on: () => {}, off: () => {} },
@@ -1422,6 +1713,7 @@ test("ensureServe: fake serve child reports listening -> ok with port; no passwo
     const result = await ensureServe({
       projectDir: dir,
       preferredPort: 4923,
+      healthFetch: async () => Response.json({ healthy: true, version: "1.18.25" }),
       env: {},
       spawnFn: (cmd, args, spOpts) => {
         captured = { cmd, args, env: spOpts.env }
@@ -1443,11 +1735,33 @@ test("ensureServe: fake serve child reports listening -> ok with port; no passwo
 test("ensureServe: idempotent — a live existing child returns the same port without respawning", async () => {
   const dir = tmpProject()
   try {
-    const existing = { kill: () => true, killed: false, exitCode: null } as unknown as ChildProcess
+    const { EventEmitter } = await import("node:events")
+    const { PassThrough } = await import("node:stream")
+    const child = Object.assign(new EventEmitter(), {
+      stdout: new PassThrough(),
+      stderr: new PassThrough(),
+      kill: () => true,
+      killed: false,
+      exitCode: null,
+    })
+    const existing = child as unknown as ChildProcess
+    const healthFetch = async () => Response.json({ healthy: true, version: "1.18.25" })
+    const first = await ensureServe({
+      projectDir: dir,
+      preferredPort: 4924,
+      env: {},
+      healthFetch,
+      spawnFn: () => {
+        queueMicrotask(() => child.stdout.write("opencode server listening on http://127.0.0.1:4924\n"))
+        return existing
+      },
+    })
+    assert.ok(first.ok, first.detail)
     let spawned = 0
     const result = await ensureServe({
       projectDir: dir,
       preferredPort: 4924,
+      healthFetch,
       env: {},
       existing,
       existingPort: 4924,
@@ -1460,6 +1774,7 @@ test("ensureServe: idempotent — a live existing child returns the same port wi
     assert.equal(result.port, 4924)
     assert.equal(result.detail, "serve already running")
     assert.equal(spawned, 0)
+    child.emit("close")
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }
@@ -1484,6 +1799,7 @@ test("ensureServe: startup timeout kills the child and fails cleanly (no open-en
     const result = await ensureServe({
       projectDir: dir,
       preferredPort: 4925,
+      healthFetch: async () => assert.fail("No health check before a listening banner"),
       env: {},
       readyTimeoutMs: 300,
       spawnFn: () => silentChild,
@@ -1503,6 +1819,7 @@ test("ensureServe: a THROWING spawn (ENOENT class) fails cleanly without escapin
     const result = await ensureServe({
       projectDir: dir,
       preferredPort: 4926,
+      healthFetch: async () => assert.fail("No health check after failed startup"),
       env: {},
       spawnFn: () => {
         throw new Error("spawn opencode ENOENT")
@@ -1536,6 +1853,7 @@ test("ensureServe: an 'error'-event child (post-spawn error) settles without han
     const result = await ensureServe({
       projectDir: dir,
       preferredPort: 4927,
+      healthFetch: async () => assert.fail("No health check after failed startup"),
       env: {},
       readyTimeoutMs: 1500,
       spawnFn: () => errorChild,

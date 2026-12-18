@@ -1,16 +1,19 @@
 import { test } from "node:test"
 import assert from "node:assert/strict"
 import { createChannel, joinChannel, sendMessage } from "../../../src/core/engine.js"
-import { emptyState } from "../../../src/core/store.js"
-import { StateStore } from "../../../src/core/store.js"
+import { mkdtempSync, rmSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
+import { emptyState, StateStore } from "../../../src/core/store.js"
 import type { State, ToolResult } from "../../../src/core/types.js"
 import { buildMcpToolDefs } from "../../../src/mcp/opencomms-tools.js"
 
 const PROJECT = "proj-pull"
-const WORKTREE = "C:\\repo"
 const PIN = "sess_pin_pull"
 
 function setup(opts: { admin?: boolean; env?: Record<string, string> } = {}) {
+  const dir = mkdtempSync(join(tmpdir(), "oc-pulltest-"))
+  const env = opts.env ?? { OPENCOMMS_MEMBER_ID: PIN }
   const state = emptyState()
   const created = createChannel(state, {
     channel: "pull-ch",
@@ -18,18 +21,17 @@ function setup(opts: { admin?: boolean; env?: Record<string, string> } = {}) {
     role_prompt: "p",
     session_id: "sess_peer",
     project_id: PROJECT,
-    worktree: WORKTREE,
+    worktree: dir,
     stale_policy: { mode: "none", window_ms: null },
   })
   assert.equal(created.ok, true)
-  process.env["OPENCOMMS_MEMBER_ID"] = PIN
   const joined = joinChannel(state, {
     channel: "pull-ch",
     role: "Reviewer",
     role_prompt: "p",
     session_id: PIN,
     project_id: PROJECT,
-    worktree: WORKTREE,
+    worktree: dir,
     host: "claude-desktop",
     surface: "mcp",
     delivery_mode: "pull",
@@ -37,7 +39,6 @@ function setup(opts: { admin?: boolean; env?: Record<string, string> } = {}) {
   })
   assert.equal(joined.ok, true)
 
-  const dir = mkdtempSync(join(tmpdir(), "oc-pulltest-"))
   const store = new StateStore(dir)
   store.save(state)
 
@@ -56,7 +57,7 @@ function setup(opts: { admin?: boolean; env?: Record<string, string> } = {}) {
     io.mutate((s) => sendMessage(s, { channel: "pull-ch", content }, "sess_peer"))
   const tools = buildMcpToolDefs(
     store,
-    { host: "claude-desktop", admin: opts.admin ?? false, projectId: PROJECT, worktree: WORKTREE },
+    { host: "claude-desktop", admin: opts.admin ?? false, projectId: PROJECT, worktree: dir, env },
     io,
   )
   const find = (name: string) => tools.find((t) => t.name === name)
@@ -67,18 +68,14 @@ function setup(opts: { admin?: boolean; env?: Record<string, string> } = {}) {
     const tool = find(name)
     assert.ok(tool, `tool ${name} must exist`)
     const payload = await tool.execute(args)
+    await payload.afterWrite?.(true)
     return JSON.parse(payload.text)
   }
   return { state: () => store.load(), call, sendAsPeer, cleanup, store }
   function cleanup(): void {
-    delete process.env["OPENCOMMS_MEMBER_ID"]
     rmSync(dir, { recursive: true, force: true })
   }
 }
-
-import { mkdtempSync, rmSync } from "node:fs"
-import { tmpdir } from "node:os"
-import { join } from "node:path"
 
 test("opencomms_pull drains and MARKS DELIVERED (second pull returns nothing)", async () => {
   const h = setup()
@@ -124,9 +121,8 @@ test("opencomms_inbox previews WITHOUT consuming (messages stay pending)", async
 })
 
 test("unpinned member cannot pull (fail closed)", async () => {
-  const h = setup()
+  const h = setup({ env: {} })
   try {
-    delete process.env["OPENCOMMS_MEMBER_ID"]
     const result = await h.call("opencomms_pull", { channel: "pull-ch" })
     assert.equal(result.ok, false, "unpinned pull must be denied")
   } finally {

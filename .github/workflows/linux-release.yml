@@ -2,12 +2,31 @@ name: Linux release smoke test
 
 on:
   workflow_dispatch:
+    inputs:
+      verify_desktop:
+        description: Run the optional Linux WebKit and Debian package checks
+        type: boolean
+        required: true
+        default: false
+      retain_artifacts:
+        description: Upload verified Linux downloads to this workflow run
+        type: boolean
+        required: true
+        default: false
   push:
     branches: ["main"]
     paths:
       - "src/**"
+      - "adapters/**"
+      - "assets/**"
+      - "LICENSE"
+      - "README.md"
       - "scripts/**"
       - "installer/**"
+      - "desktop/**"
+      - "test/**"
+      - "sea-config.json"
+      - "tsconfig*.json"
       - "package.json"
       - "package-lock.json"
       - "install.mjs"
@@ -23,47 +42,108 @@ permissions:
 jobs:
   linux:
     runs-on: ubuntu-24.04
+    timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v4.2.2
-      - uses: actions/setup-node@v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22.14.0
           cache: npm
       - name: Install dependencies
         run: npm ci
-      - name: Typecheck and unit tests
+      - name: Validate Linux source and assets
+        shell: bash
         run: |
-          npm run typecheck
-          npm run test:unit
-      - name: Name the failing test
-        if: failure()
-        run: |
+          set -euo pipefail
           mkdir -p ci-failure
-          npm run typecheck > ci-failure/typecheck.txt 2>&1 || true
-          npm run test:unit > ci-failure/test-unit.txt 2>&1 || true
-          tail -c 20000 ci-failure/test-unit.txt >> ci-failure/combined.txt 2>&1 || true
-          grep "^not ok" ci-failure/combined.txt | head -n 5 | while read -r l; do echo "::error::${l:0:300}"; done
-          grep -n -B 2 -A 12 "failing tests" ci-failure/combined.txt | head -n 40 | while IFS= read -r line; do
-            [ -n "$line" ] && echo "::error failing-block::${line:0:300}"
-          done
-          grep -n -B 2 -A 8 "unhandledRejection\|Unhandled" ci-failure/combined.txt | head -n 20 | while IFS= read -r line; do
-            [ -n "$line" ] && echo "::error unhandled::${line:0:300}"
-          done
-          grep -n -B 3 "cancelled 0" ci-failure/combined.txt | head -n 6 | while IFS= read -r line; do
-            [ -n "$line" ] && echo "::error precounters::${line:0:300}"
-          done
+          npm run format:check 2>&1 | tee ci-failure/format.txt
+          npm run typecheck 2>&1 | tee ci-failure/typecheck.txt
+          npm run test:unit 2>&1 | tee ci-failure/test-unit.txt
+          npm run test:contract 2>&1 | tee ci-failure/test-contract.txt
+          npm run audit
+          npm audit
+          npm run test:package -- --online
+          npm run test:browser
+          node scripts/benchmark-tasks.mjs dist --smoke
+          node scripts/build-shell-asset.mjs
+          node scripts/test-native-assets.mjs
       - name: Upload failure logs
-        if: failure()
-        uses: actions/upload-artifact@v4.6.2
+        if: failure() && github.event_name == 'workflow_dispatch' && inputs.retain_artifacts == true
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ci-failure-logs
+          if-no-files-found: ignore
           path: ci-failure/
       - name: Build Linux release tarball
         run: npm run build:release
       - name: Smoke-test Linux release
         run: node scripts/test-linux-release.mjs
+      - name: Exercise copied standalone adapters and console
+        run: node scripts/test-standalone-artifacts.mjs dist-release/opencomms
+      - name: Test CLI and standalone in disposable Linux terminals
+        run: OPENCOMMS_TEST_STANDALONE=1 python3 scripts/test-terminal-linux.py
       - name: Upload release artifacts
-        uses: actions/upload-artifact@v4.6.2
+        if: github.event_name == 'workflow_dispatch' && inputs.retain_artifacts == true
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: opencomms-linux
-          path: dist-release/*
+          if-no-files-found: error
+          path: |
+            dist-release/opencomms-linux-*.tar.gz
+            dist-release/opencomms-linux-*.tar.gz.sha256
+
+  # This optional compatibility check produces no release downloads.
+  desktop:
+    if: github.event_name == 'workflow_dispatch' && inputs.verify_desktop == true
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22.14.0
+      - name: Install WebKitGTK, packaging and private display dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential file libwebkit2gtk-4.1-dev libxdo-dev libssl-dev \
+            libayatana-appindicator3-dev librsvg2-dev pkg-config libdbus-1-dev \
+            dbus dbus-daemon desktop-file-utils libgl1-mesa-dri libegl-mesa0 \
+            at-spi2-core xvfb xauth x11-utils fonts-dejavu-core python3
+          rustc --version
+          cargo --version
+          npm ci
+          npm ci --prefix desktop
+          cargo fetch --locked --manifest-path desktop/src-tauri/Cargo.toml --target x86_64-unknown-linux-gnu
+      - name: Verify the coordinator in Rust and WebKitGTK
+        shell: bash
+        run: |
+          set -euo pipefail
+          node scripts/make-icon.mjs --linux
+          npm run build:release
+          node scripts/build-shell-asset.mjs
+          node scripts/test-native-assets.mjs
+          node scripts/build-desktop-sidecar.mjs --target x86_64-unknown-linux-gnu
+          cargo test --offline --locked --manifest-path desktop/src-tauri/Cargo.toml --target x86_64-unknown-linux-gnu
+          node scripts/test-desktop-bridge.mjs --coordinator dist-release/opencomms
+          OPENCOMMS_TEST_HIDDEN_WEBVIEW=1 node scripts/test-desktop-bridge.mjs --coordinator dist-release/opencomms --webview
+      - name: Build and exercise the extracted Debian desktop
+        shell: bash
+        run: |
+          set -euo pipefail
+          npm run tauri --prefix desktop -- build --ci --no-sign --target x86_64-unknown-linux-gnu --bundles deb -- --locked --offline
+          shopt -s nullglob
+          packages=(desktop/src-tauri/target/x86_64-unknown-linux-gnu/release/bundle/deb/*.deb)
+          test "${#packages[@]}" -eq 1
+          digest="$(sha256sum "${packages[0]}" | cut -d' ' -f1)"
+          node scripts/test-linux-desktop.mjs --deb "${packages[0]}" --sha256 "$digest"

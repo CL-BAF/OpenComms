@@ -58,6 +58,18 @@ function seedState(dir: string): void {
   store.save(state)
 }
 
+test("license reads the complete distribution notice and never substitutes a project file", (t) => {
+  const { dir, cleanup } = mkProject()
+  t.after(cleanup)
+  writeFileSync(join(dir, "LICENSE"), "Unrelated project notice")
+  const result = runCli(["license", "--project", dir])
+  assert.equal(result.code, 0)
+  assert.equal(result.output, readFileSync(join(repoRoot, "LICENSE"), "utf8").trimEnd())
+  assert.match(result.output, /MIT License/)
+  assert.equal(readFileSync(join(dir, "LICENSE"), "utf8"), "Unrelated project notice")
+  assert.deepEqual(readdirSync(dir), ["LICENSE"])
+})
+
 test("version command reports the version and schema", () => {
   const r = runCli(["version"])
   assert.equal(r.code, 0)
@@ -105,10 +117,12 @@ test("doctor reports state, hosts and pin without printing secrets", () => {
     )
     const r = runCli(["doctor", "--project", p.dir])
     assert.equal(r.code, 0)
-    assert.match(r.output, /Hosts:/)
+    assert.match(r.output, /Project state:/)
     assert.match(r.output, /OpenCode/)
     assert.match(r.output, /Claude Code/)
-    assert.match(r.output, /delivery: PULL ONLY/)
+    assert.match(r.output, /Member pins: 1/)
+    assert.match(r.output, /Local checks only.*delivery capabilities.*doctorCommand/)
+    assert.doesNotMatch(r.output, /delivery: PUSH|delivery: PULL ONLY/)
     assert.ok(!r.output.includes("sess_secret_pin_value"), "doctor must not print pin values")
   } finally {
     p.cleanup()
@@ -213,9 +227,11 @@ test("uninstall codex removes only the opencomms section (other config survives)
     mkdirSync(join(p.dir, ".codex"), { recursive: true })
     writeFileSync(
       join(p.dir, ".codex", "config.toml"),
-      'model = "keep"\n\n[mcp_servers.docs]\ncommand = "docs"\n\n[mcp_servers.opencomms]\ncommand = "node"\n\n[mcp_servers.opencomms.env]\nA = "b"\n',
+      'model = "keep"\n\n[mcp_servers.docs]\ncommand = "docs"\n',
       "utf8",
     )
+    const installed = runCli(["install", "codex", "--project", p.dir])
+    assert.equal(installed.code, 0, installed.output)
     const r = runCli(["uninstall", "codex", "--project", p.dir])
     assert.equal(r.code, 0)
     const toml = readFileSync(join(p.dir, ".codex", "config.toml"), "utf8")
@@ -223,6 +239,22 @@ test("uninstall codex removes only the opencomms section (other config survives)
     assert.ok(toml.includes('model = "keep"'), "unrelated keys preserved")
     assert.ok(toml.includes("[mcp_servers.docs]"), "other mcp servers preserved")
     assert.ok(existsSync(join(p.dir, ".opencomms", "state.json")), "STATE MUST SURVIVE uninstall")
+  } finally {
+    p.cleanup()
+  }
+})
+
+test("uninstall codex preserves foreign OpenComms tables and leaves the operator a recovery message", () => {
+  const p = mkProject()
+  try {
+    mkdirSync(join(p.dir, ".codex"))
+    const path = join(p.dir, ".codex", "config.toml")
+    const raw = '[mcp_servers.opencomms]\ncommand = "node"\n\n[mcp_servers.opencomms.env]\nA = "b"\n'
+    writeFileSync(path, raw)
+    const result = runCli(["uninstall", "codex", "--project", p.dir])
+    assert.notEqual(result.code, 0)
+    assert.match(result.output, /custom|mismatch|review/i)
+    assert.equal(readFileSync(path, "utf8"), raw)
   } finally {
     p.cleanup()
   }

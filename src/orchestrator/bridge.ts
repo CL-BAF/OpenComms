@@ -4,7 +4,11 @@
  * Requests run sequentially with bounded frames. Args and tokens are never logged.
  */
 
-import { StringDecoder } from "node:string_decoder"
+import { boundedJsonFrames, parseFrameObject, type JsonFrame } from "../core/json-frames.js"
+import type { channelOperations } from "./channels.js"
+import { diagnosticExport, logDiagnostic } from "../core/diagnostics.js"
+import { taskDetailPage, taskReceipt } from "./task-board.js"
+import { taskTranscriptFits } from "./task-transcript.js"
 import { VERSION } from "../version.js"
 import type { OrchestratorApi, ApiResult } from "./api.js"
 
@@ -37,6 +41,11 @@ export const BRIDGE_COMMANDS = [
   "permissions_list",
   "integration_bootstrap",
   "team_template_list",
+  "messages_list",
+  "scheduler_status",
+  "workflows_list",
+  "workspace_changes",
+  "diagnostic_export",
 
   "session_create",
   "session_save",
@@ -50,9 +59,11 @@ export const BRIDGE_COMMANDS = [
   "emergency_stop",
   "agent_stop",
   "agent_restart",
+  "agent_recover",
   "task_assign",
   "task_transition",
   "task_reassign",
+  "task_recover",
   "team_template_save",
   "team_template_delete",
   "context_add",
@@ -61,6 +72,14 @@ export const BRIDGE_COMMANDS = [
   "workspace_select",
   "integration_action",
   "permission_respond",
+  "message_send",
+  "delivery_resolve",
+  "scheduler_configure",
+  "task_plan",
+  "task_schedule",
+  "workflow_create",
+  "member_role",
+  "session_limits",
 ] as const
 
 export type BridgeCommand = (typeof BRIDGE_COMMANDS)[number]
@@ -76,6 +95,13 @@ export function handshakeAnnouncement(): string {
 }
 
 export interface BridgeDeps {
+  /** Selected by the trusted backend, never by request arguments. */
+  projectDir?: string
+  channels?: ReturnType<typeof channelOperations>
+  projectEpoch?: string
+  workspaceChanges?: () => Promise<ApiResult>
+  /** Empty project selection has no authority over bootstrap storage. */
+  projectSelected?: boolean
   /** The SAME OrchestratorApi the HTTP routes call (no logic duplication). */
   api: OrchestratorApi
   /** Refresh project-bound API and closures before each serialized command. */
@@ -88,13 +114,14 @@ export interface BridgeDeps {
   guiReads: {
     sessions: () => ApiResult
     sessionMembers: (name: string) => ApiResult
-    sessionDetail?: (name: string) => ApiResult
+    sessionDetail?: (name: string, channelId?: string) => ApiResult
     sessionJoinCommand?: (name: string, host: string, role: string) => ApiResult
     capabilities?: () => ApiResult
     workspaceState: () => ApiResult
     integrationsList: () => ApiResult
     integrationsOverview?: () => Promise<ApiResult>
     integrationBootstrap?: () => ApiResult | Promise<ApiResult>
+    diagnosticExport?: (limit?: number) => ApiResult
     diagnostics: () => ApiResult
   }
   /** The GUI-server session mutations (same lock + engine fns as routes). */
@@ -113,8 +140,8 @@ export interface BridgeDeps {
     agentLink?: (body: Record<string, unknown>) => Promise<ApiResult>
     emergencyStop?: (body: Record<string, unknown>) => Promise<ApiResult>
   }
-  /** Test seam / production: write one response line (process.stdout). */
-  write: (line: string) => void
+  /** Await the production pipe write. Test sinks may return synchronously. */
+  write: (line: string) => unknown
   /** Handshake timeout (gate A): ms the sidecar waits before its first line. */
   handshakeTimeoutMs?: number
   /** Injected error sink (production: process.stderr; tests: collector). */
@@ -133,18 +160,16 @@ export interface BridgeRequest {
   args: Record<string, unknown>
 }
 
-/** Parse one request line; null when unparseable (responds with an error). */
+/** Invalid input is never included in a response or diagnostic. */
 export function parseBridgeRequest(line: string): BridgeRequest | { error: string } {
-  let parsed: unknown
+  if (line.length > BRIDGE_MAX_LINE_CHARS) return { error: "request line too large" }
+  let rec: Record<string, unknown> | null
   try {
-    parsed = JSON.parse(line)
+    rec = parseFrameObject(line)
   } catch {
-    // JSON parser errors can quote the input (including tokens).
     return { error: "invalid JSON request" }
   }
-  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed))
-    return { error: "request must be a JSON object" }
-  const rec = parsed as Record<string, unknown>
+  if (!rec) return { error: "request must be a JSON object" }
   const id = typeof rec["id"] === "string" ? rec["id"] : null
   const cmd = typeof rec["cmd"] === "string" ? rec["cmd"] : null
   if (!id || !cmd) return { error: 'request requires string "id" and "cmd"' }
@@ -159,7 +184,11 @@ export function parseBridgeRequest(line: string): BridgeRequest | { error: strin
 }
 
 /** Route one allowlisted request; the delegated core enforces authorization. */
-export async function dispatchBridgeCommand(deps: BridgeDeps, req: BridgeRequest): Promise<ApiResult> {
+export async function dispatchBridgeCommand(
+  deps: BridgeCoreDeps,
+  req: BridgeRequest,
+  component: "desktop" | "tui" | "gui" = "desktop",
+): Promise<ApiResult> {
   if (!COMMAND_SET.has(req.cmd)) {
     return {
       ok: false,
@@ -173,25 +202,125 @@ export async function dispatchBridgeCommand(deps: BridgeDeps, req: BridgeRequest
       return { ok: false, message: "Select a project before this operation.", data: { code: "not_configured" } }
     deps = { ...deps, ...current }
   }
+  const { __workspace_epoch: projectEpoch, ...input } = req.args
+  // Stale views need to distinguish a coordinator restart from a transient
+  // error, even if the replacement has no active project. Never return a
+  // new epoch to a stale caller or let a retry rebind an old operation.
+  if (projectEpoch !== undefined && projectEpoch !== deps.projectEpoch)
+    return {
+      ok: false,
+      code: "temporarily_unavailable",
+      data: { reason: "workspace_changed" },
+      message: "Workspace changed. Reload and inspect the target before retrying.",
+    }
+  if (
+    deps.projectSelected === false &&
+    !["workspace_state", "workspace_select", "capabilities", "diagnostics", "sessions_list"].includes(req.cmd)
+  )
+    return { ok: false, code: "not_configured", message: "Select a project before this operation." }
+  req = { ...req, args: input }
+  if (["task_plan", "workflow_create", "scheduler_configure", "task_schedule"].includes(req.cmd)) {
+    delete req.args.operation_id
+    if (["scheduler_configure", "task_schedule"].includes(req.cmd)) delete req.args.request_id
+  }
   // Stable caller identifiers are retained for durable task idempotency;
   // otherwise the originating transport request supplies the correlation.
-  req = { ...req, args: { request_id: req.id, operation_id: req.args["request_id"] ?? req.id, ...req.args } }
+  if (["task_plan", "workflow_create"].includes(req.cmd)) req = { ...req, args: { request_id: req.id, ...req.args } }
+  else if (!["scheduler_configure", "task_schedule"].includes(req.cmd))
+    req = { ...req, args: { request_id: req.id, operation_id: req.args["request_id"] ?? req.id, ...req.args } }
   const dispatch = async () => {
-    const result = await dispatchResolvedCommand(deps, req)
-    return deps.normalizeResult?.(result) ?? result
+    const result = await dispatchResolvedCommand(deps, req, component)
+    const normalized = deps.normalizeResult?.(result) ?? result
+    if (req.cmd === "task_get" && req.args.view === "detail") return taskDetailPage(normalized, req.args)
+    if (
+      [
+        "task_assign",
+        "task_transition",
+        "task_reassign",
+        "task_recover",
+        "task_plan",
+        "task_schedule",
+        "workflow_create",
+      ].includes(req.cmd)
+    )
+      return taskReceipt(normalized)
+    return normalized
   }
-  return MUTATING_COMMANDS.has(req.cmd) && deps.withMutation ? deps.withMutation(dispatch) : dispatch()
+  if (!MUTATING_COMMANDS.has(req.cmd)) return dispatch()
+  const started = performance.now()
+  let ok = false
+  try {
+    const result = await (deps.withMutation ? deps.withMutation(dispatch) : dispatch())
+    ok = result.ok
+    return result
+  } finally {
+    if (deps.projectDir)
+      logDiagnostic(deps.projectDir, {
+        component,
+        code: ok ? "request_completed" : "request_failed",
+        level: ok ? "info" : "warn",
+        correlation_id: req.id,
+        task_id: typeof req.args.task_id === "string" ? req.args.task_id : undefined,
+        agent_id: typeof req.args.agent_id === "string" ? req.args.agent_id : undefined,
+        message_id: typeof req.args.message_id === "string" ? req.args.message_id : undefined,
+        duration_ms: Math.round(performance.now() - started),
+      })
+  }
 }
 
-async function dispatchResolvedCommand(deps: BridgeDeps, req: BridgeRequest): Promise<ApiResult> {
+async function dispatchResolvedCommand(
+  deps: BridgeCoreDeps,
+  req: BridgeRequest,
+  component: "desktop" | "tui" | "gui",
+): Promise<ApiResult> {
   const api = deps.api
+  const fullTaskBytes = component === "gui" ? 32 * 1024 * 1024 : BRIDGE_MAX_LINE_BYTES
   switch (req.cmd) {
+    case "messages_list":
+      return deps.channels?.messagesList(req.args) ?? unavailable(req.cmd)
+    case "message_send":
+      return deps.channels?.messageSend(req.args) ?? unavailable(req.cmd)
+    case "delivery_resolve":
+      return deps.channels?.deliveryResolve(req.args) ?? unavailable(req.cmd)
+    case "member_role":
+      return deps.channels?.memberRole(req.args) ?? unavailable(req.cmd)
+    case "session_limits":
+      return deps.channels?.sessionLimits(req.args) ?? unavailable(req.cmd)
+    case "scheduler_status":
+      return api.scheduler.status()
+    case "workflows_list":
+      return api.scheduler.workflows()
+    case "scheduler_configure":
+      return api.scheduler.configure(req.args)
+    case "task_plan":
+      return api.scheduler.plan(req.args)
+    case "task_schedule":
+      return api.scheduler.schedule(req.args)
+    case "workflow_create":
+      return api.scheduler.createWorkflow(req.args)
+    case "workspace_changes":
+      return deps.workspaceChanges?.() ?? unavailable(req.cmd)
+    case "diagnostic_export": {
+      const limit = typeof req.args.limit === "number" ? req.args.limit : undefined
+      return (
+        deps.guiReads.diagnosticExport?.(limit) ??
+        (deps.projectDir
+          ? {
+              ok: true,
+              message: "Credential-free diagnostic snapshot.",
+              data: diagnosticExport(deps.projectDir, { limit }),
+            }
+          : unavailable(req.cmd))
+      )
+    }
     case "nodes_list":
       return api.listNodes()
     case "agents_list":
       return api.listAgents()
     case "tasks_list":
-      return api.listTasks()
+      return req.args.view === "board"
+        ? api.listTasks(req.args)
+        : api.listTasks({}, undefined, undefined, fullTaskBytes)
     case "events_list": {
       const since = Number(req.args["since"] ?? "0")
       return api.listEvents(Number.isFinite(since) ? since : 0)
@@ -205,7 +334,10 @@ async function dispatchResolvedCommand(deps: BridgeDeps, req: BridgeRequest): Pr
     case "session_detail": {
       const name = stringArg(req.args, "name")
       if (!name) return invalid("session_detail requires args.name")
-      return deps.guiReads.sessionDetail?.(name) ?? unavailable("session_detail")
+      return (
+        deps.guiReads.sessionDetail?.(name, stringArg(req.args, "channel_id") || undefined) ??
+        unavailable("session_detail")
+      )
     }
     case "session_join_command": {
       const name = stringArg(req.args, "name")
@@ -221,7 +353,10 @@ async function dispatchResolvedCommand(deps: BridgeDeps, req: BridgeRequest): Pr
     case "session_members": {
       const name = typeof req.args["name"] === "string" ? req.args["name"] : ""
       if (!name) return { ok: false, message: "session_members requires args.name" }
-      return deps.guiReads.sessionDetail?.(name) ?? deps.guiReads.sessionMembers(name)
+      return (
+        deps.guiReads.sessionDetail?.(name, stringArg(req.args, "channel_id") || undefined) ??
+        deps.guiReads.sessionMembers(name)
+      )
     }
     case "workspace_state":
       return deps.guiReads.workspaceState()
@@ -236,6 +371,8 @@ async function dispatchResolvedCommand(deps: BridgeDeps, req: BridgeRequest): Pr
     case "runtimes_list": {
       const nodeId = typeof req.args["node_id"] === "string" ? req.args["node_id"] : ""
       if (!nodeId) return { ok: false, message: "runtimes_list requires args.node_id" }
+      if (req.args.managed_threads === true || req.args.managed_threads === "true")
+        return api.inspectManagedThreads(stringArg(req.args, "agent_id") || undefined)
       return api.listRuntimes(nodeId)
     }
 
@@ -264,15 +401,42 @@ async function dispatchResolvedCommand(deps: BridgeDeps, req: BridgeRequest): Pr
       return api.stopAgent(req.args)
     case "agent_restart":
       return api.restartAgent(req.args)
+    case "agent_recover":
+      return api.recoverAgent(req.args)
     case "task_assign":
       return deps.guiWrites.taskAssign?.(req.args) ?? api.assignTask(req.args)
     case "task_get": {
       const taskId = stringArg(req.args, "task_id")
-      return taskId ? api.getTask(taskId) : invalid("task_get requires args.task_id")
+      if (!taskId) return invalid("task_get requires args.task_id")
+      // A history page is a set of complete transitions. The redacted
+      // response may still need several byte fragments on the wire.
+      const window = Object.hasOwn(req.args, "history_offset") || Object.hasOwn(req.args, "history_snapshot")
+      if (req.args.view === "detail") return api.getTask(taskId, true, undefined, window ? req.args : undefined)
+      if (window) return { ok: false, code: "invalid_input", message: "Task history pages require view=detail." }
+      const result = api.getTask(taskId)
+      if (taskTranscriptFits(result, fullTaskBytes)) return result
+      return {
+        ok: false,
+        code: "response_unavailable",
+        message:
+          "The full task transcript exceeds the response limit. Open this task in the GUI or TUI, or use view=detail for the task record and recent message excerpts. Pass each next_offset as offset with its snapshot.",
+      }
     }
     case "task_transition": {
       const taskId = stringArg(req.args, "task_id")
+      if (req.args.actor_id !== undefined && req.args.actor_id !== "operator")
+        return {
+          ok: false,
+          code: "permission_denied",
+          message: "An operator command cannot report execution on behalf of an agent.",
+        }
       return taskId ? api.transitionTask(taskId, req.args) : invalid("task_transition requires args.task_id")
+    }
+    case "task_recover": {
+      // The server requires explicit operator confirmation even under an emergency stop.
+      // The operator's decision never resumes coordination or publishes an envelope.
+      const taskId = stringArg(req.args, "task_id")
+      return taskId ? api.recoverTask(taskId, req.args) : invalid("task_recover requires args.task_id")
     }
     case "task_reassign": {
       const taskId = stringArg(req.args, "task_id")
@@ -292,11 +456,11 @@ async function dispatchResolvedCommand(deps: BridgeDeps, req: BridgeRequest): Pr
         : invalid("team_template_delete requires args.template_id")
     }
     case "context_list":
-      return api.listContext(stringArg(req.args, "query") || stringArg(req.args, "q"))
+      return api.listContext(stringArg(req.args, "query") || stringArg(req.args, "q"), req.args)
     case "context_add":
       return api.addContext(req.args)
     case "context_handoff":
-      return api.contextHandoff()
+      return api.contextHandoff(req.args)
     case "permissions_list": {
       const agentId = stringArg(req.args, "agent_id")
       return agentId ? api.listPermissions(agentId) : invalid("permissions_list requires args.agent_id")
@@ -337,7 +501,7 @@ function invalid(message: string): ApiResult {
   return { ok: false, message, data: { code: "invalid_request" } }
 }
 
-function respond(deps: BridgeDeps, req: BridgeRequest, result: ApiResult): void {
+function encodeResponse(req: BridgeRequest, result: ApiResult): string {
   const metadata = result as ApiResult & { code?: string; error?: { state: string; recovery?: string } }
   const data = result.data && typeof result.data === "object" ? (result.data as Record<string, unknown>) : null
   const code = metadata.code ?? data?.["code"] ?? "failed"
@@ -350,7 +514,7 @@ function respond(deps: BridgeDeps, req: BridgeRequest, result: ApiResult): void 
   ].includes(String(code))
     ? code
     : "execution_failed"
-  const line = JSON.stringify({
+  return JSON.stringify({
     ...result,
     id: req.id,
     request_id: req.id,
@@ -366,51 +530,48 @@ function respond(deps: BridgeDeps, req: BridgeRequest, result: ApiResult): void 
       : {}),
     data: result.data ?? null,
   })
-  deps.write(line)
 }
 
-/**
- * Announce first, then process one bounded request and response at a time.
- * Pre-ack input cannot execute. Errors never include bodies or credentials.
- */
+/** Match desktop/src-tauri/src/bridge_io.rs. The byte limit includes LF,
+ * while the request character limit counts UTF-16 units before LF. */
 export const BRIDGE_MAX_LINE_CHARS = 1_000_000
+export const BRIDGE_MAX_LINE_BYTES = 4_000_000
 
-type BridgeLine = { line: string } | { error: "oversized" | "partial" }
-
-/** Bound incomplete frames while receiving them, before JSON parsing. */
-export async function* boundedBridgeLines(input: NodeJS.ReadableStream): AsyncGenerator<BridgeLine> {
-  const decoder = new StringDecoder("utf8")
-  let buffered = ""
-  let oversized = false
-  for await (const chunk of input as NodeJS.ReadableStream & AsyncIterable<Buffer | string>) {
-    const text = typeof chunk === "string" ? chunk : decoder.write(chunk)
-    let start = 0
-    while (start < text.length) {
-      const newline = text.indexOf("\n", start)
-      const end = newline < 0 ? text.length : newline
-      const fragment = text.slice(start, end)
-      if (!oversized) {
-        if (buffered.length + fragment.length > BRIDGE_MAX_LINE_CHARS) {
-          buffered = ""
-          oversized = true
-        } else buffered += fragment
-      }
-      if (newline < 0) break
-      yield oversized ? { error: "oversized" } : { line: buffered.replace(/\r$/, "") }
-      buffered = ""
-      oversized = false
-      start = newline + 1
-    }
+function boundedResponse(req: BridgeRequest, result: ApiResult): string {
+  let reason = "Response exceeds the native bridge size limit."
+  try {
+    const line = encodeResponse(req, result)
+    if (Buffer.byteLength(line) < BRIDGE_MAX_LINE_BYTES) return line
+  } catch {
+    reason = "Response could not be encoded."
   }
-  const tail = decoder.end()
-  if (oversized || buffered.length + tail.length > BRIDGE_MAX_LINE_CHARS) yield { error: "oversized" }
-  else if (buffered.length > 0 || tail.length > 0) yield { error: "partial" }
+  // A compact, correlated reply keeps the Rust reader synchronized. An
+  // operation may have committed before we learned the result did not fit.
+  const mutation = MUTATING_COMMANDS.has(req.cmd)
+  const recovery = mutation
+    ? "Outcome uncertain. Check persisted state using this request ID before retrying."
+    : "Request a smaller result or use a paginated view where available."
+  return JSON.stringify({
+    id: req.id,
+    request_id: req.id,
+    operation: req.cmd,
+    ok: false,
+    code: mutation ? "outcome_uncertain" : "response_unavailable",
+    ...(mutation ? { outcome: "unknown" } : {}),
+    message: reason + " " + recovery,
+    error: { state: "execution_failed", recovery },
+    data: null,
+  })
+}
+
+export function boundedBridgeLines(input: NodeJS.ReadableStream): AsyncGenerator<JsonFrame> {
+  return boundedJsonFrames(input, { maxBytes: BRIDGE_MAX_LINE_BYTES - 1, maxUnits: BRIDGE_MAX_LINE_CHARS })
 }
 
 export async function runBridge(deps: BridgeDeps, input: NodeJS.ReadableStream): Promise<void> {
   // HANDSHAKE FIRST: speak before listening (anti-spoofing; the Rust host
   // validates this line before writing any command).
-  deps.write(handshakeAnnouncement())
+  const announcement = deps.write(handshakeAnnouncement())
   let handshakeDone = false
   const handshakeTimer = setTimeout(() => {
     // Stop if the host does not acknowledge the handshake within the timeout.
@@ -420,6 +581,7 @@ export async function runBridge(deps: BridgeDeps, input: NodeJS.ReadableStream):
   handshakeTimer.unref?.()
 
   try {
+    await announcement
     // Sequential dispatch and the bounded frame reader apply backpressure
     // without retaining arbitrary incomplete lines in readline's buffer.
     for await (const frame of boundedBridgeLines(input)) {
@@ -427,12 +589,12 @@ export async function runBridge(deps: BridgeDeps, input: NodeJS.ReadableStream):
         if (!handshakeDone) continue
         const message =
           frame.error === "oversized"
-            ? `request line too large (max ${BRIDGE_MAX_LINE_CHARS} chars)`
-            : "incomplete request line; operation was not executed"
-        deps.error(
-          frame.error === "oversized" ? "bridge: oversized request rejected" : "bridge: incomplete request rejected",
-        )
-        deps.write(JSON.stringify({ id: null, ok: false, code: "invalid_request", message }))
+            ? "request line too large for the native bridge"
+            : frame.error === "utf8"
+              ? "invalid UTF-8 request"
+              : "incomplete request line; operation was not executed"
+        deps.error("bridge: " + frame.error + " request rejected")
+        await deps.write(JSON.stringify({ id: null, ok: false, code: "invalid_request", message }))
         continue
       }
       const line = frame.line
@@ -440,13 +602,13 @@ export async function runBridge(deps: BridgeDeps, input: NodeJS.ReadableStream):
         // The sidecar ignores stdin until the host has acknowledged the
         // handshake (the Rust side sends `{"hello_ok":true}` as the ack).
         // Anything else pre-ack is dropped WITHOUT execution.
-        let ack: unknown = null
+        let ack: Record<string, unknown> | null
         try {
-          ack = JSON.parse(line)
+          ack = parseFrameObject(line)
         } catch {
           continue
         }
-        if (ack !== null && typeof ack === "object" && (ack as Record<string, unknown>)["hello_ok"] === true) {
+        if (ack?.hello_ok === true) {
           handshakeDone = true
           clearTimeout(handshakeTimer)
         }
@@ -454,18 +616,19 @@ export async function runBridge(deps: BridgeDeps, input: NodeJS.ReadableStream):
       }
       const req = parseBridgeRequest(line)
       if ("error" in req) {
-        deps.write(JSON.stringify({ id: null, ok: false, message: req.error }))
+        await deps.write(JSON.stringify({ id: null, ok: false, code: "invalid_request", message: req.error }))
         continue
       }
+      let result: ApiResult
       try {
-        const result = await dispatchBridgeCommand(deps, req)
-        respond(deps, req, result)
+        result = await dispatchBridgeCommand(deps, req)
       } catch {
-        // Exception messages can contain request bodies or credentials.
-        // Log the bounded allowlisted operation and correlation id only.
-        deps.error(`bridge dispatch failed for ${req.cmd}`)
-        respond(deps, req, { ok: false, message: "Operation failed. Use the request identifier in diagnostics." })
+        deps.error("bridge dispatch failed for " + (COMMAND_SET.has(req.cmd) ? req.cmd : "unknown operation"))
+        result = { ok: false, message: "Operation failed. Use the request identifier in diagnostics." }
       }
+      // A broken pipe can have accepted a prefix. Stop here rather than
+      // writing a second reply or dispatching a later mutation.
+      await deps.write(boundedResponse(req, result))
     }
   } finally {
     clearTimeout(handshakeTimer)

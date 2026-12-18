@@ -1,7 +1,7 @@
 {
   "name": "opencomms",
   "displayName": "OpenComms",
-  "version": "2.0.0",
+  "version": "1.6.0",
   "description": "Cross-agent communication channels: link existing Claude Code sessions to OpenComms channels shared with other agents (OpenCode, Codex, ChatGPT). Hook-boundary message delivery, MCP tools for pull inbox, pinned per-member identity.",
   "author": {
     "name": "OpenComms"

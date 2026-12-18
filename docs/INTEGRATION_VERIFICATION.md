@@ -1,39 +1,88 @@
-# Integration verification, 2026-10-05
+# Integration verification
 
-This upgrade was verified through real local processes, persisted state, temporary Git repositories and loopback HTTP fixtures. Vendor login and model execution remain separate gates. This checkout contains no OpenCode, Claude or Gemini executable; Codex version detection is available but does not prove login or a tool roundtrip. No real user host configuration was changed during these checks.
+Use [provider setup](guides/providers.md) from the intended project. `opencomms doctor --json` and `opencomms init --status --json` inspect local files and state. They do not start or authenticate a vendor. An observed executable or a valid server registration can coexist with a disconnected client.
 
-## Current official references
+## What counts as evidence
 
-- [OpenCode server API](https://opencode.ai/docs/server/) documents session lookup, session status, asynchronous prompt acceptance (`204`), abort and the server OpenAPI specification. The [official generated SDK](https://github.com/anomalyco/opencode/blob/dev/packages/sdk/js/src/v2/gen/sdk.gen.ts) supplies the current permission list/reply and `directory` selector contracts. Permission listing uses `/permission`, filtered to exact `sessionID`; a reply uses `/permission/:requestID/reply` with `once` or `reject`.
-- [Claude Code hooks](https://code.claude.com/docs/en/hooks) define hook-event input, session identity and context responses. Installed hook dispatch reads `hook_event_name` directly when the registered command has no subcommand. Hook output remains framed peer data.
-- [Gemini hook reference](https://geminicli.com/docs/hooks/reference/) and [configuration reference](https://geminicli.com/docs/reference/configuration/) define project hooks and MCP configuration. Its [official hook runner](https://github.com/google-gemini/gemini-cli/blob/main/packages/core/src/hooks/hookRunner.ts) expands `$GEMINI_PROJECT_DIR` and shell-escapes that value. Gemini onboarding preserves unrelated settings and does not auto-enable hook or MCP trust.
-- [Codex App Server](https://developers.openai.com/codex/app-server/) documents managed thread primitives. This build has no App Server client; those primitives are explicitly unsupported here. Existing Codex integration remains MCP pull plus opt-in documented CLI resume delivery.
-- ACP [initialization](https://agentclientprotocol.com/protocol/v1/initialization), [session setup](https://agentclientprotocol.com/protocol/v1/session-setup), [prompt turn](https://agentclientprotocol.com/protocol/v1/prompt-turn) and [tool permissions](https://agentclientprotocol.com/protocol/v1/tool-calls) define the implemented stdio protocol. Session load is conditional on advertised `loadSession`. Requests for client filesystem or terminal operations are refused because those capabilities are not advertised.
+| Check                   | Evidence                                                                                                             | Limits                                                                          |
+| ----------------------- | -------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------- |
+| Configuration detected  | A specific project file or package exists                                                                            | It can be stale, malformed or edited.                                           |
+| Configuration validated | The adapter checked the command, scope and owned artifacts it understands                                            | Host discovery and project trust still require the intended client.             |
+| Runtime reachable       | A supported operation returned a scoped response from the intended running process                                   | A health route or local tool list alone says nothing about provider access.     |
+| Account verified        | Current provider evidence ties a recognised account to a successful response on the same managed connection          | A server password controls local transport. It cannot establish provider login. |
+| Model communication     | A successful turn returned fresh, correlated assistant content                                                       | Model name, cost and usage remain unknown unless independently reported.        |
+| Capability verified     | The actual operation succeeded on that route, such as an accepted prompt, a confirmed reply or a scoped cancellation | A single operation cannot verify unrelated features.                            |
 
-## Linked onboarding
+The [integration stages](engineering/v1.6.0/INTEGRATION_STAGES.md) describe which observations OpenComms can collect. Unobserved stages stay unknown. Preserve linked and managed results separately, even for the same vendor. A previous build, machine or account cannot certify a new connection. Earlier results in [the upgrade handoff](UPGRADE_HANDOFF.md) remain historical.
 
-Install the selected integration from the GUI or `opencomms install <host> --project <directory>`. Claude Code, Codex and Gemini require an explicit member pin and corresponding `OPENCOMMS_MEMBER_ID` configuration. Review the host's project trust and tool approval prompts. The installer and doctor inspect project artifacts; they do not log in to a vendor or claim live execution.
+## Linked onboarding and current limits
 
-Claude Desktop creates an extension directory containing its manifest and standalone server. Pack and install it through the official MCPB/Desktop flow. ChatGPT installation is a connector scaffold and still requires an authenticated public HTTPS MCP service.
+1. Install only the selected integration. Review its generated command, project paths, host settings, trust prompts and tool permissions.
+2. For a project MCP installation, choose a distinct OpenComms member for each client and review the default registration. A host may still need approval or reload. A native pin requires matching native evidence. Configuring another member cannot transfer the original session.
+3. In each intended client, follow [Verify a reply](guides/providers.md#verify-a-reply). Check the returned content, correlation and delivered records. A preview leaves mail pending. A delivery receipt confirms handover to the output or host contract. The receiving participant must demonstrate what it received and return a fresh response.
 
-For Goose, Cursor, Cline, Roo, Continue, VS Code/Copilot and legacy Windsurf/Cascade, [manual MCP profiles](MCP_PROFILES.md) provide read-only configuration exports, current official setup references and explicit native identity/lifecycle limits. Each exported server command is regression-tested with an actual standalone MCP subprocess, pinned membership and framed pull. This verifies our server configuration without claiming authenticated editor/model interoperability.
+| Route                                        | Local coverage and remaining gate                                                                                                                                                                                                                                                               |
+| -------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| [Claude Code](CLAUDE_CODE.md)                | Project MCP, [lifecycle hooks](https://code.claude.com/docs/en/hooks), scoped command and output settlement have local checks. The original interactive conversation still needs a correlated acknowledgment.                                                                                   |
+| [Codex](CODEX.md)                            | Linked MCP and approved shell operations are separate from the [managed App Server](engineering/v1.6.0/CODEX_APP_SERVER.md). Local protocol tests exercise managed lifecycle, events and decisions. They do not establish live access to an existing client.                                    |
+| [OpenCode V1](OPENCODE.md)                   | Local tests cover plugin ownership, SDK requests and managed [server routes](https://github.com/anomalyco/opencode/blob/dev/services/site/src/docs/v1/content/server.mdx). The authenticated suites below are separate. [V2 uses incompatible APIs](https://opencode.ai/docs/migrate-v1/).      |
+| [Gemini CLI](guides/providers.md#gemini-cli) | [Hooks](https://geminicli.com/docs/hooks/reference/) and [settings](https://geminicli.com/docs/reference/configuration/) have deterministic coverage. First native binding requires an eligible SessionStart. Verify the active client's tool discovery, hook execution and account separately. |
+| [Claude Desktop](CLAUDE_DESKTOP.md)          | A packaged MCPB layout requires extension validation, installation and approval on the target platform. A package check cannot establish a chat identity.                                                                                                                                       |
+| [ChatGPT](CHATGPT.md)                        | The generated scaffold checks deployment configuration. The authenticated HTTPS service, project authorization and an approved client connection must exist independently.                                                                                                                      |
+| [Manual MCP profiles](MCP_PROFILES.md)       | Local subprocess tests check the exported server and framed pull for Goose, Cursor, Cline, Roo, Continue, VS Code/Copilot and legacy Windsurf/Cascade profiles. They cannot establish editor installation, current vendor support or an authenticated model response.                           |
+
+See [the connector ledger](engineering/v1.6.0/CONNECTOR_VERIFICATION.md) for evidence by route and [existing-session checks](engineering/v1.6.0/LINKED_HOST_REVIEW.md) for a shell already authorised by the host. No new paid vendor run or Claude handshake is claimed here.
 
 ## Configured ACP managed mode
 
-Set `OPENCOMMS_ACP_COMMAND` to the exact executable and ACP arguments documented by the selected host before starting OpenComms. The value is parsed into an argv array and never executed through a shell. On Windows, use a native executable or `node` plus the real JS entrypoint; `.cmd` and `.bat` launchers are refused. Authentication must already be configured in that host's environment. Detection performs an ACP initialization handshake without creating a model turn.
+Set `OPENCOMMS_ACP_COMMAND` in the controller environment to the trusted executable and ACP arguments documented by the chosen host. OpenComms parses an argument vector without a shell. On Windows use a native executable or Node and a reviewed script entry point. The adapter refuses `.cmd` and `.bat` wrappers. Configure vendor authentication separately without putting credentials into command arguments.
 
-ACP session creation is quiet. A role prompt accompanies the first framed assignment. The host's own configured model is preserved: this adapter does not invent a model catalogue, switch models, proxy client filesystem/terminal access, or discover existing interactive conversations. Permission requests remain pending for an operator; once-only approval or rejection is explicit and cancellation resolves outstanding requests as cancelled.
+Passive detection only locates the command. Explicit creation starts a managed process and negotiates [ACP initialization](https://agentclientprotocol.com/protocol/v1/initialization) and [session setup](https://agentclientprotocol.com/protocol/v1/session-setup). The first [prompt](https://agentclientprotocol.com/protocol/v1/prompt-turn) includes the role and framed assignment. OpenComms retains the host's configured model. It does not discover user-owned conversations, select another model, or offer filesystem and terminal services to the peer.
+
+[Permission requests](https://agentclientprotocol.com/protocol/v1/tool-calls) require a current operator decision. Allowance is once only. Cancellation resolves outstanding requests as cancelled. Loading an earlier managed session requires advertised `loadSession` support and the original managed agent, session, role and worktree. If the host cannot load it, preserve the record and inspect the old session before deciding on replacement.
+
+## Interrupted managed operations
+
+Use this procedure for a managed OpenCode, Codex or ACP agent with an interrupted create, stop or restart. Linked sessions retain their original host lifecycle. From the intended checkout, use the [authenticated operator console](CLI.md#connect-to-the-operator-console). Replace `AGENT_ID` with the OpenComms managed record ID.
+
+```sh
+opencomms agent status AGENT_ID --project . --json
+```
+
+1. Check the project, agent and original provider session. Inspect the original host, outstanding assignments, queue and any uncertain delivery. A missing response cannot establish whether work started.
+2. Inspect `data.lifecycle_recovery`. A null value means there is no recorded interruption to clear. If `eligible` is false, use the reported reason. The coordinator must have recorded the previous process and confirmed it exited. The runtime must have no remaining owner. OpenCode also requires the project-wide service claim to be free. A live owner, unavailable ownership evidence or a protected lead blocks recovery.
+3. Only if you have reviewed the exact operation and intend to mark the record failed, replace `AGENT_REVISION` with `data.identity_revision` and `OPERATION_REVISION` with `data.lifecycle_recovery.revision`. The operation ID and these revisions have different purposes.
+
+```sh
+opencomms agent recover AGENT_ID --project . --expected-agent AGENT_REVISION --expected-operation OPERATION_REVISION --confirm
+```
+
+The [recovery check](../src/orchestrator/lifecycle-recovery.ts) revalidates the operation and records failure locally. Recorded identities, tasks and queued work remain in place. No host starts, stops or resumes. If the record changed or the result is uncertain, inspect status and project events again before deciding on any further action. [Restart and delivery decisions](orchestrator-api.md#interrupted-managed-operations) require separate review.
 
 ## Opt-in live verification
 
-`npm run test:vendor` contains actual managed OpenCode and ACP text-token roundtrip tests. By default both are skipped. To execute one, set:
+These commands are for a **separately authorised disposable project and account**. They can create sessions, spend provider quota and leave history. Never point them at a user's running conversation. Supply credentials privately in the test environment. Keep opt-in flags scoped to that run. Without the respective flag the suites skip. `npm run test:all` also includes both guarded suites. A skipped run is unverified.
 
-```text
-OPENCOMMS_VENDOR_LIVE=1
-OPENCOMMS_VENDOR_LIVE_HOST=opencode or acp
-OPENCOMMS_VENDOR_LIVE_PROJECT=<explicit disposable project directory>
-```
+### Linked OpenCode
 
-For OpenCode also set `OPENCODE_SERVER_URL` to an authenticated loopback server, `OPENCODE_SERVER_PASSWORD`, optionally `OPENCODE_SERVER_USERNAME`, and `OPENCODE_LIVE_MODEL=provider/model`. For ACP set the real `OPENCOMMS_ACP_COMMAND` and preconfigure host authentication. The harness creates separate managed sessions, sends a unique framed verification token, observes an actual agent text response and checks preserved resume identity. It refuses the deterministic ACP unit fixture as live evidence. A peer without session-load support fails that resume gate honestly. These tests can use a paid model and require deliberate opt-in.
+Use `npm run test:live` only after selecting an authenticated, already running V1 server with the reviewed project plugin loaded. The suite does not start the server. Set all required variables in that shell.
 
-`npm run test:live` retains the existing guarded linked OpenCode end-to-end flow. Missing runtime/authentication prerequisites or skipped tests are recorded as unverified, never successful interoperability. Unit protocol fixtures establish our wire behavior and persistence; they do not substitute for either live test.
+| Name                       | Value                                                                                                   |
+| -------------------------- | ------------------------------------------------------------------------------------------------------- |
+| `OPENCOMMS_LIVE`           | `1` explicitly enables linked tests.                                                                    |
+| `OPENCOMMS_LIVE_PROJECT`   | Absolute path to an existing disposable project with no existing OpenCode sessions.                     |
+| `OPENCODE_SERVER_URL`      | Explicit loopback HTTP origin such as `http://127.0.0.1:4096`. No credentials, path, query or fragment. |
+| `OPENCODE_SERVER_PASSWORD` | Local server password.                                                                                  |
+| `OPENCODE_SERVER_USERNAME` | Optional. Defaults to `opencode`.                                                                       |
+| `OPENCODE_LIVE_MODEL`      | A tool-capable, authorised `provider/model`.                                                            |
+
+The checks exercise reachability, a Builder/Reviewer exchange, channel controls and an autonomous reply after an initial send. The suite confirms the exact tool call, delivery record, framed input and recipient turn. The two scenarios create fresh pairs and attempt to remove only the sessions whose new IDs and project scope they can confirm. If cleanup is unconfirmed, inspect the test server manually. The project journal can retain channel and message history.
+
+### Managed OpenCode or ACP
+
+Use `npm run test:vendor` with `OPENCOMMS_VENDOR_LIVE=1`, `OPENCOMMS_VENDOR_LIVE_HOST` set to exactly `opencode` or `acp`, and `OPENCOMMS_VENDOR_LIVE_PROJECT` set to the absolute path of a separate disposable directory. The managed flag does not enable linked tests.
+
+- **OpenCode** requires the password and model above. The existing V1 loopback server defaults to `http://127.0.0.1:4096` when the URL is omitted. Select the exact server and username explicitly where needed. The test verifies an accepted prompt, a successful assistant completion matching the unique token on the new native session and a scoped resume. Stopping a managed session does not delete its history.
+- **ACP** requires a preauthenticated vendor command in `OPENCOMMS_ACP_COMMAND` with session loading supported. The test checks a real text response on the newly created session, stops the managed connection and explicitly loads the same identity. The deterministic ACP test fixture is refused as vendor evidence.
+
+If verification stops after a prompt, inspect that session and the delivery record before repeating a paid operation. Record the failing stage, product version and redacted error. Keep credentials, private identifiers and transcripts out of public reports.

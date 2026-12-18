@@ -1,0 +1,18 @@
+# Prettier and executable scripts require reproducible line endings on Windows checkouts.
+*.ts text eol=lf
+*.mjs text eol=lf
+*.sh text eol=lf
+*.py text eol=lf
+*.service text eol=lf
+*.yml text eol=lf
+*.rs text eol=lf
+*.ico binary
+*.png binary
+# Keep contributor instructions independent of the checkout platform.
+/AGENTS.md text eol=lf
+# Copied verbatim into the npm tarball.
+/README.md text eol=lf
+/adapters/claude-desktop/manifest.json text eol=lf
+/LICENSE text eol=lf
+/package.json text eol=lf
+/package-lock.json text eol=lf

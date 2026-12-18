@@ -4,35 +4,28 @@
  * The manager owns locking.
  */
 
-import { existsSync, mkdirSync, unlinkSync, writeFileSync } from "node:fs"
-import { join, resolve } from "node:path"
-import { randomBytes } from "node:crypto"
-import { StateStore } from "../core/store.js"
-import { listMemberPins, type PinnedMember } from "../mcp/identity.js"
-import { detectCodex } from "../adapters/codex/install.js"
-import { detectClaudeCode } from "../adapters/claude-code/install.js"
-import { detectChatGptDesktop } from "../adapters/chatgpt/install.js"
-import { VERSION } from "../version.js"
+import { createServer } from "node:net"
+import { diagnosticVersion } from "../core/diagnostics.js"
 import { createDefaultManager } from "../integrations/registry.js"
+import { connectorRows, inspectConnectorHosts, inspectIntegrations } from "../integrations/verification.js"
+import { compareVersions } from "../integrations/versioning.js"
 import { PLACEHOLDER_ISSUE } from "../integrations/types.js"
 import type { IntegrationManager } from "../integrations/manager.js"
 import type { IntegrationContext, IntegrationDetection } from "../integrations/types.js"
+import { check, failOf, inspectDoctor, type DoctorCheck, type DoctorReport } from "./doctor-read.js"
+import { doctorArgumentIssue } from "./project-options.js"
+export {
+  commandPathCheck,
+  runtimeNodeCheck,
+  type DoctorCheckStatus,
+  type DoctorCheck,
+  type DoctorReport,
+} from "./doctor-read.js"
 
-export type DoctorCheckStatus = "ok" | "warn" | "fail"
-
-export interface DoctorCheck {
-  id: string
-  label: string
-  status: DoctorCheckStatus
-  detail: string
-  fixable: boolean
-}
-
-export interface DoctorReport {
-  ok: boolean
-  checks: DoctorCheck[]
-  fixed: string[]
-  unfixable: string[]
+export interface DoctorOptions {
+  fix: boolean
+  /** Only an explicit port is tested. No client traffic or vendor process is involved. */
+  port?: number
 }
 
 const PLACEHOLDER_PATTERN = /placeholder/i
@@ -43,20 +36,23 @@ function isPlaceholderBroken(detection: IntegrationDetection): boolean {
   return PLACEHOLDER_PATTERN.test([...detection.issues, ...detection.details].join(" "))
 }
 
-function failOf(id: string, label: string, detail: string, fixable: boolean): DoctorCheck {
-  return { id, label, status: "fail", detail, fixable }
-}
-
 function hostCheck(id: string, label: string, detection: IntegrationDetection, currentVersion: string): DoctorCheck {
+  const row = "host:" + id
+  const version = diagnosticVersion(detection.installedVersion)
+  if (detection.installedVersion && !version)
+    return failOf(row, label, "Invalid integration version. Inspect the project marker before repair.", false)
+  if (version && compareVersions(version, currentVersion) > 0)
+    return check(row, label, "warn", "Newer integration detected. Use a matching OpenComms build to avoid downgrading.")
   switch (detection.status) {
     case "installed":
-      return {
-        id: `host:${id}`,
+      return check(
+        row,
         label,
-        status: "ok",
-        detail: `installed${detection.installedVersion ? ` (${detection.installedVersion})` : ""}`,
-        fixable: false,
-      }
+        "ok",
+        "Configuration present" +
+          (version ? " (" + version + ")" : "") +
+          ". Host trust, authentication and model communication remain unverified.",
+      )
     case "absent":
       return {
         id: `host:${id}`,
@@ -66,209 +62,146 @@ function hostCheck(id: string, label: string, detection: IntegrationDetection, c
         fixable: false,
       }
     case "outdated": {
-      const have = detection.installedVersion ?? "unknown"
       return {
         id: `host:${id}`,
         label,
         status: "warn",
-        detail: `installed ${have} < current ${currentVersion} (update available via \`opencomms doctor --fix\`)`,
+        detail: "Configuration or bundle differs from this build. Review and run opencomms doctor --fix.",
         fixable: true,
       }
     }
-    case "broken":
+    case "broken": {
+      if (isPlaceholderBroken(detection))
+        return failOf(
+          row,
+          label,
+          "Replace the member placeholder using opencomms install-member --host " + id + " --id <member>.",
+          false,
+        )
+      // Adapter text can contain configuration fragments, paths and credentials.
+      const issues = detection.issues.join(" ")
+      if (/custom|edited|modified|foreign|mismatched|unsafe|unrecognized|parse|invalid|duplicate JSON/i.test(issues))
+        return failOf(
+          row,
+          label,
+          "Review custom, malformed or unsafe files before reinstalling. Preserve your changes.",
+          false,
+        )
+      if (/bundle.*missing.*build|built .* missing|adapter asset/i.test(issues))
+        return failOf(row, label, "The packaged adapter is missing. Rebuild or reinstall OpenComms first.", false)
       return failOf(
-        `host:${id}`,
+        row,
         label,
-        [...detection.issues, ...detection.details].join("; ") || "broken (no details reported)",
-        !isPlaceholderBroken(detection),
+        "Incomplete configuration or missing files. Inspect the project before running opencomms doctor --fix.",
+        true,
       )
+    }
   }
 }
 
-function machineCheck(
-  id: string,
-  label: string,
-  probe: () => { detected: boolean; version: string | null },
-  missingDetail: string,
-): DoctorCheck {
-  try {
-    const found = probe()
-    if (found.detected) {
-      return {
-        id,
-        label,
-        status: "ok",
-        detail: `detected${found.version ? ` (${found.version})` : ""}`,
-        fixable: false,
-      }
-    }
-    return { id, label, status: "warn", detail: missingDetail, fixable: false }
-  } catch (error) {
-    const detail = error instanceof Error ? error.message : String(error)
-    return { id, label, status: "warn", detail: `detection failed (treated as missing): ${detail}`, fixable: false }
-  }
-}
-
-function stateCheck(projectDir: string): DoctorCheck {
-  try {
-    const store = new StateStore(projectDir)
-    const fresh = !existsSync(store.file)
-    const state = store.load()
-    return {
-      id: "state",
-      label: "Project state",
-      status: "ok",
-      detail: fresh
-        ? "fresh project (no .opencomms/state.json yet)"
-        : `.opencomms/state.json present (schema v${state.schema_version})`,
-      fixable: false,
-    }
-  } catch (error) {
-    const detail = error instanceof Error ? error.message : String(error)
-    return failOf("state", "Project state", `state unreadable: ${detail}`, false)
-  }
-}
-
-function pinsCheck(projectDir: string): DoctorCheck {
-  let pins: PinnedMember[]
-  try {
-    pins = listMemberPins(projectDir)
-  } catch (error) {
-    const detail = error instanceof Error ? error.message : String(error)
-    return failOf("pins", "Member pins", `pin listing failed: ${detail}`, false)
-  }
-  if (pins.length === 0) {
-    return {
-      id: "pins",
-      label: "Member pins",
-      status: "warn",
-      detail: "none — run `opencomms install-member` inside a host session to pin a member",
-      fixable: false,
-    }
-  }
-  const shown = pins
-    .map((p) => `${p.member_id.slice(0, 12)}...`)
-    .join(", ")
-    .slice(0, 200)
-  return { id: "pins", label: "Member pins", status: "ok", detail: `${pins.length} pinned (${shown})`, fixable: false }
-}
-
-function permsCheck(projectDir: string): DoctorCheck {
-  const dir = join(projectDir, ".opencomms")
-  const probe = join(dir, `.doctor-probe.${process.pid}.${randomBytes(4).toString("hex")}.tmp`)
-  try {
-    mkdirSync(dir, { recursive: true })
-    writeFileSync(probe, "doctor write probe", "utf8")
-    return {
-      id: "perms",
-      label: "Filesystem permissions",
-      status: "ok",
-      detail: ".opencomms/ is writable",
-      fixable: false,
-    }
-  } catch (error) {
-    const detail = error instanceof Error ? error.message : String(error)
-    return failOf("perms", "Filesystem permissions", `.opencomms/ is not writable: ${detail}`, false)
-  } finally {
+async function portCheck(port: number): Promise<DoctorCheck> {
+  const label = "Loopback port"
+  return new Promise((resolveCheck) => {
+    const server = createServer((client) => client.destroy())
+    const failed = (error: NodeJS.ErrnoException) =>
+      resolveCheck(
+        failOf(
+          "port",
+          label,
+          error.code === "EADDRINUSE"
+            ? "127.0.0.1 port " + port + " is in use. Select another port or inspect the existing owner."
+            : "Loopback binding failed. Check port permissions and local firewall rules.",
+          false,
+        ),
+      )
+    server.once("error", failed)
     try {
-      unlinkSync(probe)
+      server.listen({ host: "127.0.0.1", port, exclusive: true }, () => {
+        server.close((error) =>
+          error
+            ? failed(error)
+            : resolveCheck(check("port", label, "ok", "127.0.0.1 port " + port + " was available at check time.")),
+        )
+      })
     } catch {
-      /* probe cleanup is best effort */
+      failed(new Error("Loopback check failed"))
     }
-  }
+  })
 }
 
 export async function doctorReportWithManager(
   projectDir: string,
-  opts: { fix: boolean },
-  manager: IntegrationManager,
+  opts: DoctorOptions,
+  injectedManager?: IntegrationManager,
 ): Promise<DoctorReport> {
-  const target = resolve(projectDir)
-  const currentVersion = VERSION
-  const ctx: IntegrationContext = { projectDir: target, currentVersion }
-  const checks: DoctorCheck[] = [stateCheck(target)]
-  const hostIds = manager.list().map((a) => ({ id: a.id, name: a.name }))
-
-  for (const host of hostIds) {
-    let detection: IntegrationDetection
-    try {
-      detection = await manager.detect(ctx, host.id)
-    } catch (error) {
-      const detail = error instanceof Error ? error.message : String(error)
-      checks.push(failOf(`host:${host.id}`, host.name, `detection failed: ${detail}`, false))
-      continue
-    }
-    checks.push(hostCheck(host.id, host.name, detection, currentVersion))
-  }
-
-  checks.push(
-    machineCheck(
-      "machine:codex",
-      "Codex CLI",
-      detectCodex,
-      "not detected on PATH (project Codex config can still exist)",
-    ),
-    machineCheck(
-      "machine:claude-code",
-      "Claude Code CLI",
-      detectClaudeCode,
-      "not detected on PATH (project hooks/MCP config can still exist)",
-    ),
-    machineCheck(
-      "machine:chatgpt",
-      "ChatGPT Desktop",
-      detectChatGptDesktop,
-      "not directly detectable by design (no documented API); scaffold status is the project signal",
-    ),
-    pinsCheck(target),
-    permsCheck(target),
-  )
-
   const fixed: string[] = []
   const unfixable: string[] = []
-  if (opts.fix) {
-    for (const check of checks) {
-      if (!check.id.startsWith("host:")) continue
-      const id = check.id.slice("host:".length)
-      const current = await safeDetect(manager, ctx, id)
-      if (!current) continue
-      if (current.status === "absent" || current.status === "installed") continue
-      if (current.status === "broken" && isPlaceholderBroken(current)) {
-        unfixable.push(
-          `${id}: ${PLACEHOLDER_ISSUE} — run \`opencomms install-member --host ${id} --role <label>\` inside a host session to bind a member (never auto-run; repair would only reinstall the placeholder)`,
-        )
-        continue
-      }
-      if (!check.fixable) continue
-      const action = current.status === "outdated" ? "update" : "repair"
-      let report
-      try {
-        report = action === "update" ? await manager.update(ctx, id) : await manager.repair(ctx, id)
-      } catch (error) {
-        const detail = error instanceof Error ? error.message : String(error)
-        unfixable.push(`${id}: ${action} threw: ${detail}`)
-        continue
-      }
-      if (report.ok) fixed.push(`${action === "update" ? "updated" : "repaired"} ${id}: ${report.actions.join("; ")}`)
-      else unfixable.push(`${id}: ${report.warnings.join("; ") || `${action} failed`}`)
+  const { fix, port } = opts ?? {}
+  const invalid = doctorArgumentIssue(projectDir, fix, false, port)
+  if (invalid)
+    return { ok: false, checks: [failOf(invalid.id, invalid.label, invalid.detail, false)], fixed, unfixable }
+  const local = inspectDoctor(projectDir)
+  if (!local.available) return { ok: false, checks: local.checks, fixed, unfixable }
+  const { target, currentVersion, safeToRepair, checks } = local
+  if (port !== undefined) checks.push(await portCheck(port))
+  const ctx: IntegrationContext = { projectDir: target, currentVersion: currentVersion ?? "0.0.0" }
+  const manager = injectedManager ?? createDefaultManager()
+  // An injected registry may contain custom adapters without a verification
+  // guide. Production detection supplies both the checks and the stage matrix.
+  const snapshot = !injectedManager && currentVersion ? await inspectConnectorHosts(target, undefined, manager) : null
+  const repairs: { id: string; expected: "broken" | "outdated" }[] = []
+  for (const host of manager.list()) {
+    const id = host.id
+    if (!/^[a-z][a-z0-9-]{0,48}$/.test(id)) {
+      checks.push(
+        failOf("host:unknown", "Integration", "Invalid integration identifier. Review the registered adapter.", false),
+      )
+      continue
+    }
+    try {
+      const detection = snapshot?.hosts.find((h) => h.id === id)?.detection ?? (await manager.detect(ctx, id))
+      const row = hostCheck(id, host.name, detection, ctx.currentVersion)
+      if (host.scope !== "project" || !safeToRepair) row.fixable = false
+      checks.push(row)
+      if (!fix || detection.status === "absent" || detection.status === "installed") continue
+      if (isPlaceholderBroken(detection))
+        unfixable.push(id + ": run opencomms install-member --host " + id + " --id <member> in the intended project.")
+      else if (!row.fixable) unfixable.push(id + ": review project integrity and configuration before repair.")
+      else repairs.push({ id, expected: detection.status })
+    } catch {
+      checks.push(failOf("host:" + id, host.name, "Detection failed. Inspect project configuration.", false))
     }
   }
-
-  return { ok: checks.every((c) => c.status !== "fail") && unfixable.length === 0, checks, fixed, unfixable }
-}
-
-async function safeDetect(
-  manager: IntegrationManager,
-  ctx: IntegrationContext,
-  id: string,
-): Promise<IntegrationDetection | null> {
-  try {
-    return await manager.detect(ctx, id)
-  } catch {
-    return null
+  for (const { id, expected } of repairs) {
+    const action = expected === "outdated" ? "update" : "repair"
+    try {
+      const report = await manager.repairIfPresent(ctx, id, expected)
+      const after = report.ok ? await manager.detect(ctx, id) : null
+      if (after?.status === "installed") {
+        fixed.push((expected === "outdated" ? "updated " : "repaired ") + id + ": local configuration rechecked.")
+        continue
+      }
+    } catch {
+      // Never echo an adapter exception, command line, or config file into the report.
+    }
+    unfixable.push(id + ": could not " + action + " " + id + ". Inspect the project before retrying.")
+  }
+  // Keep the documented pre-repair checks. A repair can also change the shared
+  // profile server, so refresh the whole display after any attempted write.
+  const connectors = snapshot
+    ? repairs.length
+      ? (await inspectIntegrations(target, undefined, manager)).connectors
+      : connectorRows(snapshot, local.preparation)
+    : undefined
+  return {
+    ok: checks.every((c) => c.status !== "fail") && !unfixable.length,
+    checks,
+    fixed,
+    unfixable,
+    ...(connectors ? { connectors } : {}),
   }
 }
 
-export async function doctorReport(projectDir: string, opts: { fix: boolean }): Promise<DoctorReport> {
-  return doctorReportWithManager(projectDir, opts, createDefaultManager())
+export async function doctorReport(projectDir: string, opts: DoctorOptions): Promise<DoctorReport> {
+  return doctorReportWithManager(projectDir, opts)
 }

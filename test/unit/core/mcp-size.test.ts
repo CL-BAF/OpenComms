@@ -25,16 +25,8 @@ function feedChunks(
     import { readFileSync } from 'node:fs';
     import { McpStdioServer } from ${JSON.stringify(moduleUrl)};
     const chunks = JSON.parse(readFileSync(0, 'utf8'));
-    let receive;
-    process.stdin.setEncoding = () => process.stdin;
-    process.stdin.on = (event, callback) => {
-      if (event === 'data') receive = callback;
-      return process.stdin;
-    };
-    process.stdin.resume = () => process.stdin;
-    new McpStdioServer({name:'test',version:'1',tools:[]}).listen();
-    for (const chunk of chunks) receive(chunk);
-    await new Promise(resolve => setImmediate(resolve));
+    async function* source() { yield* chunks }
+    await new McpStdioServer({name:'test',version:'1',tools:[]}).serve(source(),process.stdout);
   `
   const result = spawnSync(process.execPath, ["--input-type=module", "-e", script], {
     input: JSON.stringify(chunks),
@@ -67,7 +59,13 @@ for (const character of ["x", "😀", "界"]) {
 
 test("MCP accumulates UTF-8 bytes across chunks for the buffer limit and recovers", () => {
   const chunk = "界".repeat(Math.floor(MAX_LINE_BYTES / 3))
-  const replies = feedChunks([chunk, chunk, "界", '{"jsonrpc":"2.0","id":2,"method":"ping"}\n'])
+  const replies = feedChunks([
+    chunk,
+    chunk,
+    "界",
+    '{"jsonrpc":"2.0","id":1,"method":"ping"}\n',
+    '{"jsonrpc":"2.0","id":2,"method":"ping"}\n',
+  ])
   assert.equal(replies.length, 2)
   assert.match(replies[0]?.error?.message ?? "", /Oversized/)
   assert.deepEqual(replies[1], { jsonrpc: "2.0", id: 2, result: {} })

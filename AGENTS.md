@@ -1,135 +1,61 @@
-﻿# AGENTS.md â€” OpenComms AI Quick Reference
+# OpenComms contributor guide
 
-> **Purpose:** Token-efficient entry point for AI coders. Read this file first. Only dive into `docs/*` if you need detail â€” everything here is grounded in source so you don't have to re-read `src/*.ts`.
+This is the public MIT project. The candidate branch targets **v1.6.0**. Keep the [README](README.md), [documentation index](docs/README.md), [capability matrix](docs/CAPABILITIES.md) and actual implementation aligned. Check source and tests when a guide is ambiguous. Historical checklists describe earlier revisions.
 
-## 1. What OpenComms Is
+## Start work
 
-Project-local TypeScript coordination platform. Its linked OpenCode plugin **links existing root OpenCode sessions** (2..N) into a communication channel with an **open role vocabulary** without creating or owning those sessions. Separately authorized managed mode creates supported OpenCode or configured ACP sessions; see `docs/CAPABILITIES.md` for current limits.
+1. Use the selected project root. Inspect `git status --short --branch` and any applicable local instructions. Preserve existing changes and coordinate overlapping file assignments. Review the [engineering ledger](docs/engineering/v1.6.0/TASK_LEDGER.md) and [handoff](docs/engineering/v1.6.0/HANDOFF.md) for ongoing candidate work.
+2. Follow the [Graphify instructions](#graphify) below. Use a scoped query, then inspect the affected source, tests and contracts.
+3. Keep a coordinator serving active sessions separate from experimental builds. Use disposable project directories and an isolated `OPENCOMMS_CONFIG_DIR` for tests. Local state, member pins, host settings, unredacted transcripts and credentials stay private.
+4. Reproduce a defect before repairing it where practical. Add tests at the relevant boundaries. Verify results independently and document remaining uncertainty.
 
-- Package: `opencomms` v1.5.0, ESM, `opencode >=1.18.0`
-- Core sources: `src/core/types.ts`, `src/core/store.ts`, `src/core/engine.ts` + OpenCode adapter `src/plugin.ts`
-- State lives at `<project>/.opencomms/state.json` (schema v2), written atomically (temp file + rename). Legacy `.opencode-comms/state.json` exists only until the one-time v1->v2 migration
-- Linked mode never creates or replaces host sessions. Separately authorized managed mode can create OpenCode or configured ACP sessions; see `docs/CAPABILITIES.md` and `docs/TASK_EXECUTION.md` for current boundaries.
+## Code map
 
-## 2. File Map (read only what you need)
+| Area                                  | Start here                                                                                                                                        |
+| ------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Channel lifecycle, routing and quotas | `src/core/types.ts`, `engine.ts`, `delivery-lease.ts` and `archive.ts` under `src/core/`                                                          |
+| Storage, migration and locking        | `src/core/store.ts`, `document.ts`, `atomic-file.ts`, `project-lock.ts` and `src/orchestrator/state.ts`                                           |
+| Existing host sessions                | `src/plugin.ts`, `src/hosts/`, `src/adapters/`, `src/mcp/` and `src/integrations/`                                                                |
+| Managed workers and permissions       | `src/orchestrator/api.ts`, `runtime.ts`, `runtimes/` and `lifecycle-recovery.ts`                                                                  |
+| Work, evidence and recovery           | `src/orchestrator/tasks.ts`, `task-board.ts`, `task-detail-reader.ts`, `dispatch-recovery.ts` and `task-recovery.ts`                              |
+| Scheduling, context and Git           | `src/orchestrator/scheduling.ts`, `workflows.ts`, `context.ts`, `worktrees.ts` and [workspace coordination](docs/engineering/v1.6.0/WORKSPACE.md) |
+| CLI and interactive terminal          | `src/cli/main.ts`, `src/cli/arguments.ts` and `src/tui/`                                                                                          |
+| Shared operator actions               | `src/gui/contracts.ts`, `src/gui/server.ts` and `src/orchestrator/bridge.ts`                                                                      |
+| Browser and native console            | `src/gui/ui.ts`, `src/gui/client/` and `desktop/src-tauri/`                                                                                       |
+| Builds and testing                    | `package.json`, `scripts/`, `installer/`, `test/` and `.github/workflows/`                                                                        |
 
-| File | Role | When to read it |
-|------|------|-----------------|
-| `src/core/types.ts` | All types, constants, `State` shape | Adding fields, changing schema, new message types |
-| `src/core/store.ts` | `StateStore` persistence, atomic writes, corrupt recovery, v1 migration | Changing persistence, file location, atomicity |
-| `src/core/engine.ts` | Pure deterministic business logic (channels, queues, timer, validation) | Changing channel/message/queue/timer logic, validation |
-| `src/plugin.ts` | OpenCode glue: tools, hooks, slash command, delivery | Adding tools, hooks, changing prompt injection |
-| `src/gui/server.ts` + `src/gui/ui.ts` | Loopback API and embedded offline HTML console | Changing workspace selection, operator flows, GUI surfaces |
-| `src/gui/workspace.ts` | Per-user project registry/preferences | Changing recent-project behavior or app-level settings |
-| `docs/ARCHITECTURE.md` | Data flow, lifecycle, invariants | Understanding system before big changes |
-| `docs/API_REFERENCE.md` | Full function signatures with `file:line` | Looking up exact API without reading source |
-| `docs/TOOLS_AND_COMMANDS.md` | 12 tools + `/OpenComms` slash command spec | Working on tool args, descriptions, slash parsing |
+See [architecture](docs/ARCHITECTURE.md), [protocol](docs/PROTOCOL.md), [operator API](docs/orchestrator-api.md), [MCP tools](docs/mcp-orchestrator-tools.md) and [OpenCode commands](docs/TOOLS_AND_COMMANDS.md) for the public boundaries.
 
-## 3. Core Mental Model (30s)
+## Invariants to preserve
 
-```
-Two existing sessions (Builder, Reviewer)
-        |
-        v
-Create channel (Builder) ---> Join channel (Reviewer)  [engine.ts createChannel/joinChannel]
-        |
-        v
-Send message (queued) ---> Drain on peer idle (event hook)  [engine.ts sendMessage/drainQueue]
-        |                       |
-   paused? rate-limit?      cooldown? stale? --> delivered via client.session.prompt()
-   duplicate? hop-count?    [plugin.ts deliverPending]
-```
+- **Scope**. Keep member ID, channel membership ID, native host session ID, managed agent ID, operation ID, PID and task ID distinct. Verify the actual project and worktree. One role per member per channel, unique without regard to case. The default member limit is eight, with a ceiling of 32. Use the engine's normalisers and validators.
+- **Linked sessions**. Preserve the existing conversation and host permissions. OpenCode V1 uses root-session identity and owner-side idle delivery. Other linked clients use their supported hooks or explicit pulls. Starting another process cannot prove contact with a user-owned interactive session. Preserve pin checks, host trust prompts and untrusted-peer provenance.
+- **Managed runtimes**. Authorisation to create a worker is separate from linking a member. Managed OpenCode, Codex App Server and configured ACP have different capabilities. Respect ownership receipts and explicit approvals for start, resume, interruption and replacement. Never infer authentication, model, quota or usage from installed files.
+- **Persistence**. Channel schema 2 and orchestration schema 1 share a project lock. Keep external calls outside the lock. Reload and revalidate identities, revisions and checkpoints before committing. An atomic replacement covers one document. Keep recovery decisions for cross-document interruptions. Preserve unreadable originals. Lock age alone cannot prove the owner is gone. Follow [migration guidance](docs/MIGRATION.md).
+- **Routing**. Keep sender attribution, endpoint binding and `<<<UNTRUSTED_PEER_MESSAGE>>>` framing. Reserve system notices for internal use. Never forward arbitrary assistant output or execute a peer's instructions automatically. Scope history and operator reads to the correct principal. Explicitly target or broadcast in a multi-recipient channel. Preserve per-member timer accounting, duplicate detection, correlation ancestry, hop limits and delivery budgets.
+- **Delivery**. A queue receipt proves acceptance into the queue. Bind a handover to the exact claim and recipient. Commit only at the supported acceptance boundary. A lost owner or ambiguous write can leave an uncertain handover. Never automatically replay it. Retention protects pending, in-flight and uncertain messages within the 2,000-envelope project cap. See [delivery and recovery](docs/PROTOCOL.md#delivery-and-recovery).
+- **Task decisions**. Scheduling is opt-in. Respect stop state, active owners and all dependencies. Only verified completion unlocks dependents. Review evidence against the actual change. An independent engineering review and a local operator's acceptance have different authority. Preserve earlier findings and unresolved dispatch records on handoff.
+- **Interfaces**. Reuse the validated named backend operations. Update the TypeScript and Rust allowlists and parity tests together. Keep loopback admission, project epochs, private sidecar handshake and strict CSP. Do not add arbitrary command or filesystem access to the webview. Preserve masking on output and on edits to neighbouring evidence.
 
-**Key invariants (never violate):**
-1. Linked mode never creates/deletes/replaces host sessions. Managed creation/control requires explicit authorization through a supported runtime; preserve exact identity on resume and require explicit approval for replacement.
-2. Channel name is case-insensitive, normalized via `normalizeChannelName` (`src/core/engine.ts`), max 64 chars.
-3. One session cannot hold two roles on same channel; one role cannot be held by two sessions (`src/core/engine.ts` joinChannel).
-4. Project + worktree must match across members (`src/core/engine.ts` joinChannel).
-5. Messages are queued and **only delivered when recipient is idle** (`deliverPending` in `src/plugin.ts`). Never auto-forward assistant text.
+## Build and verify
 
-## 4. State Shape (persisted JSON)
+Use Node.js 22.14.0 to reproduce release builds. The npm runtime accepts Node 22.14.0 or later. The linked OpenCode adapter requires V1 from 1.18.0 to below 2.
 
-```ts
-// src/core/types.ts . State
-State {
-  schema_version: 2,
-  channels: Record<normalizedName, Channel>,
-  messages: Record<message_id, MessageEnvelope>,
-  queues: Record<recipientSessionId, string[]>,  // FIFO of message_ids
-  delivered_to: Record<message_id, string[]>,
-  errors: Array<{at:number, message:string}>     // capped 200
-}
-// Channel: members carry host/surface/delivery_mode/host_session_id/stale_policy (schema v2); timer keyed by session id
-// MessageEnvelope â€” message_id (ocm_*), correlation_id (cor_*), hop_count, delivery_status (pending|in_flight|delivered|rejected|stale|failed)
+```sh
+npm ci
+npm run build
+npm run typecheck
+npm run format:check
+npm run test:unit
+npm run test:contract
+npm run audit
 ```
 
-Persisted at `<project>/.opencomms/state.json` (`src/core/types.ts`), `StateStore` (`src/core/store.ts`). Legacy `.opencode-comms/state.json` is migrated once (backup + MIGRATED_FROM_V1 marker); never run the pre-1.x plugin after migration.
+Use `npm.cmd` on Windows if the PowerShell shim is unavailable. The full build bundles standalone assets. A TypeScript-only compile cannot verify the installed adapters. After building, use `npm run build:test` and `node --test dist-test/test/unit/core/tasks.test.js` for a focused run. `npm run format:check` also checks the embedded console sources.
 
-## Delivery invariants (CLIâ†”CLI autonomy, verified 2026-09-08)
+For changed surfaces, run the applicable browser, terminal, native, packaging and benchmark checks in the [development guide](docs/DEVELOPMENT.md). Inspect screenshots and verify actual operations. Keep authenticated suites explicit. `test:all` includes both opt-in live paths. Read [the prerequisites](docs/INTEGRATION_VERIFICATION.md#opt-in-live-verification) and verify authorisation before enabling either one. Report skips separately.
 
-- **Owner-side delivery**: each OpenCode TUI/`serve` = own server + plugin instance + bus. An instance prompts ONLY sessions it has seen events for (`delivery.markLocal`); the fs-watch wake (`fs.watchFile` on state.json) makes the recipient's OWN instance pick up mail queued by another process. Cross-server prompting degrades rendering and is used only as a 5s fallback for ownerless PUSH members. Evidence + topology matrix: `docs/OPENCODE.md`.
-- **Two-phase delivery**: drain marks `in_flight` (persisted pre-prompt) â†’ `commitDelivery` after the host accepts â† `delivered`. Crash between = `sweepInFlight` re-queues at next plugin start (at-least-once on that window). Retries dead-letter as `failed` after `MAX_DELIVERY_ATTEMPTS` (5).
-- **Spawn-push (Claude Code / Codex)**: documented CLI resume (`claude --resume <id> --print`, `codex exec resume <id>`) invoked as an argv-array child process (NO shell). Gate: `spawn_push` mode + bound `host_session_id` + host builder; Windows npm `.cmd` shims need `OPENCOMMS_CLAUDE_BIN`/`OPENCOMMS_CODEX_BIN` (native binary or quote-aware command template); batches over the argv budget (~30k win32) are refused pre-drain, never truncated.
-- **Endpoint capabilities** per member (`effectiveEndpointCapabilities`): mode-derived `push/pull/resume/queue_while_busy/interrupt`, explicit overrides win.
-- **Session lifecycle** (`active | saved | deleted`): Save archives (summary/roster/prompts/messages) to `.opencomms/archives/<id>.json` and purges live state; Resume creates a NEW linked session (empty members = validator-allowed only for resumed channels; joiners get COMPACT context, never the transcript); Delete is destructive (confirm-gated). Description: set-once ≤140 chars via `send.session_description`.
-- **Budgets** per channel (`budgets.max_runtime_ms`, `budgets.max_delivered_messages`): enforced at send; `delivered_total` counts handovers incl. retries. `rate_limit`/`max_hops` configurable at create.
-- New engine surface: `commitDelivery`, `sweepInFlight`, `pendingRecipients`, `effectiveEndpointCapabilities`, `buildSessionArchive`, `commitSessionSave`, `resumeSession`, `deleteSession` (`src/core/engine.ts`); controllers: `src/hosts/opencode/delivery.ts`, `src/hosts/spawn-delivery.ts`; archives: `src/core/archive.ts`.
-
-## 5. Most Common Tasks
-
-| Task | Where to edit | Key function |
-|------|---------------|--------------|
-| Add/modify tool | `src/plugin.ts` `tools` object, then `src/core/engine.ts` for logic | `tool()` definition + engine function |
-| Change validation (limits, roles) | `src/core/engine.ts` `createChannel` / `src/core/types.ts` | `normalizeRole`, constants `DEFAULT_*` |
-| Change delivery timing | `src/core/engine.ts` `drainQueue`, `src/plugin.ts` `deliverPending` | `delivery_cooldown_ms` |
-| Change timer behavior | `src/core/engine.ts` `timerAction`, `timerElapsed`, `timerLimitReached` | `ChannelTimer`, `TimerInput` |
-| Change persistence | `src/core/store.ts` `save()`, `src/core/types.ts` | `STATE_DIR`, `STATE_FILE` |
-| Add message type | `src/core/types.ts` `MessageType` + `src/plugin.ts` schema | `MessageType` union |
-| Modify role prompt injection | `src/plugin.ts` `buildRolePrompt` + system.transform hook | `experimental.chat.system.transform` |
-
-## 6. Build / Test (no guessing)
-
-```bash
-npm run build        # tsc -p tsconfig.build.json -> dist/ (+ esbuild plugin bundle)
-npm run typecheck    # tsc --noEmit (strict, noUncheckedIndexedAccess)
-npm run format:check # prettier --check (the chosen format gate; see note)
-npm run test         # build:test + node --test dist-test/test/unit/**/*.test.js
-npm run test:unit    # same as test
-npm run test:contract # adapter-contract/host-neutrality tests
-npm run test:all     # unit + live (needs OpenCode running, 5min timeout)
-```
-
-Formatter decision: **typecheck-strict + prettier check is the format gate** (prettier pinned as devDependency; `npm run format` rewrites, `npm run format:check` validates). No eslint — typecheck strictness + prettier are the deliberate choice.
-
-Tests in `test/unit/engine.test.ts` (timer + channel/queue tests), `store.test.ts`, and `test/live/live.test.ts` (guarded live flow).
-
-## 7. Token-Saving Rules for AI Coders
-
-1. **Don't re-read source** â€” use `docs/API_REFERENCE.md` for signatures; it has `file:line` for every export.
-2. **Don't grep for types** â€” `docs/ARCHITECTURE.md` has the full type table and State diagram.
-3. **Don't guess tool args** â€” `docs/TOOLS_AND_COMMANDS.md` has exact schemas for all 12 tools.
-4. **For small changes, edit one file only** â€” engine is pure logic, plugin is glue, store is I/O. Don't cross concerns.
-5. **After editing, run `npm run typecheck`** â€” strict mode, `noUncheckedIndexedAccess`.
-
-## 8. Gotchas
-
-- Channels hold **N members** (`Channel.max_members`, default 8, clamped to >= 2 at creation). On a two-member channel `sendMessage` targets the lone peer; with 3+ members a send **fails** unless you pass `to=<session_id|role>` or `broadcast=true` â€” targeting is never guessed.
-- Claude Code member identity uses **per-member pin files** (`.opencomms/pins/<member_id>.json`, id pattern `^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$`); the legacy single `member-pin.json` is read-only fallback. A blind second `install-member` run REFUSES (pass `--id`); SessionStart binds only when exactly one pinned claude-code member is unbound (ambiguity = no bind + guidance).
-- Roles are an **open vocabulary** (structural check: letter first, 1-32 chars of letters/digits/space/-/_), unique per channel, spelling preserved verbatim; all role lookups compare case-insensitively.
-- Every load->mutate->save runs under `StateStore.withLock` (exclusive-create `.state.lock`, stale-broken after 15s). Bare reads stay lock-free because writes are atomic renames. Never call anything that takes the lock while already inside it â€” deadlocks until timeout.
-- Message types are whitelisted: senders may send only `review_request|review_response|manual`; `"system"` is reserved for internal notices (e.g. kick notifications).
-- Delivered peer content is wrapped in `<<<UNTRUSTED_PEER_MESSAGE>>>` markers with provenance (`formatUntrustedMessage`) before entering another session's prompt â€” keep that framing intact.
-- `seen_content` dedup keys are `${sender_session_id}:${hash}` â€” identical content from *different* senders is legitimate.
-- Reads are member-scoped: `history` requires membership (`HistoryInput.session_id`); transcripts never leak to outsiders. Root-session checks on Create/Join now **fail closed** on SDK lookup errors.
-- Retention: `MAX_PERSISTED_MESSAGES = 2000`; `pruneMessages` keeps newest and cleans queues/`delivered_to`. History scans are bounded by the cap instead of a separate index (deliberate tradeoff).
-- Kick: Builder-only removal of another member via `kickChannel` / `/OpenComms Kick Channel=.. Target=<id|role>`. Kicking severs only the channel link; the session lives on. Single-member channels survive kicks and accept rejoin.
-- Channel names must match `^[a-z0-9][a-z0-9-_]*$` after lowercasing (blocks `__proto__` key games); lookups use `normalizeChannelName`.
-- Timer keys members by **session id** (`timer.elapsed_ms[sessionId]`, `active_member_id`); it auto-switches on `sendMessage`, folds/stops on `markStale`/kick/disconnect if the departing member held the clock.
-- Corrupt/tampered `state.json` never bricks the plugin: schema_version + shape validated (`validateState`), wrong version or forged member rows -> `emptyState()` + recorded error; legacy files get timer/max_members backfilled.
-- Slash args use `extractSlashArgs`: only recognized keys (`Channel/As/Target/To/Broadcast/Action/LimitMs/LimitRole/RolePrompt`) are consumed; unknown `x=y` stays in free-form prompt text. Subcommand matching ignores `_`/`-` and case (`UpdateRole` == `updaterole`).
-
----
-*For deeper detail, see `docs/README.md` navigation hub.*
+Record the tested revision and distinguish fixtures, host communication, packaged applications and actual installation. Keep the numeric package, plugin, installer and desktop versions aligned. Use the `v` prefix for release tags and release-note filenames. Preserve the MIT notice. Publication and release approvals are separate from running tests.
 
 ## graphify
 

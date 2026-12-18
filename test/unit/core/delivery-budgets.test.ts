@@ -1,7 +1,14 @@
 import { test } from "node:test"
 import assert from "node:assert/strict"
 import { emptyState } from "../../../src/core/store.js"
-import { createChannel, joinChannel, sendMessage, drainQueue, requeueFailedDelivery } from "../../../src/core/engine.js"
+import {
+  createChannel,
+  joinChannel,
+  sendMessage,
+  drainQueue,
+  commitDelivery,
+  requeueFailedDelivery,
+} from "../../../src/core/engine.js"
 
 function queued(budgets: { max_runtime_ms?: number; max_delivered_messages?: number }) {
   const state = emptyState()
@@ -9,9 +16,9 @@ function queued(budgets: { max_runtime_ms?: number; max_delivered_messages?: num
   assert.ok(
     createChannel(state, {
       channel: "bounded",
-      role: "Operator",
+      role: "Coordinator",
       role_prompt: "Coordinate",
-      session_id: "operator",
+      session_id: "budget-coordinator",
       project_id: "budget",
       worktree: "/budget",
       budgets,
@@ -29,7 +36,7 @@ function queued(budgets: { max_runtime_ms?: number; max_delivered_messages?: num
     }).ok,
   )
   for (let i = 0; i < 3; i++)
-    assert.ok(sendMessage(state, { channel: "bounded", content: `Distinct work ${i}` }, "operator").ok)
+    assert.ok(sendMessage(state, { channel: "bounded", content: `Distinct work ${i}` }, "budget-coordinator").ok)
   return { state, now }
 }
 
@@ -41,6 +48,8 @@ test("delivery lifetime budget gates every queued handover instead of allowing a
   assert.equal(state.queues["worker"]!.length, 2)
   assert.ok(state.queues["worker"]!.every((id) => state.messages[id]!.delivery_status === "pending"))
   state.channels["bounded"]!.budgets.max_delivered_messages = 3
+  assert.equal(drainQueue(state, "worker", { now: now + 60000 }).length, 0, "a budget change cannot bypass ordering")
+  commitDelivery(state, "worker", [batch[0]!.message_id], "pull")
   assert.equal(drainQueue(state, "worker", { now: now + 60_000 }).length, 2, "explicit extension admits retained work")
 })
 

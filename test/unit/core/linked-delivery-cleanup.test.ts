@@ -74,7 +74,8 @@ for (const terminal of ["stale", "rejected"] as const) {
         },
         recordError: (message) => errors.push(message),
       })
-      await controller.deliverPending("worker", { allowCrossServer: true })
+      controller.markIdle("worker")
+      await controller.deliverPending("worker")
       const fresh = new StateStore(f.dir).load()
       assert.equal(prompts, 0)
       assert.deepEqual(errors, [])

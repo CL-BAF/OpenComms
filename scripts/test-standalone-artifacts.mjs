@@ -14,7 +14,10 @@ import {
 import { tmpdir } from "node:os"
 import { createServer } from "node:net"
 import { join, resolve } from "node:path"
-import { fileURLToPath } from "node:url"
+import { fileURLToPath, pathToFileURL } from "node:url"
+import { verifyArchive } from "./check-desktop-archive.mjs"
+import { smokeLinked } from "./smoke-linked.mjs"
+import { smokeConsoleHeaders } from "./console-access.mjs"
 import { createHash } from "node:crypto"
 
 const packageRoot = resolve(fileURLToPath(new URL("..", import.meta.url)))
@@ -82,11 +85,34 @@ try {
       { encoding: "utf8", timeout: 60000 },
     )
     assert.equal(installed.status, 0, installed.stdout + installed.stderr)
+    const { verifyPublicInstall } = await import("./test-npm-package.mjs")
+    verifyPublicInstall(install, packageVersion)
+    actions.push({ action: "Run installed npm command and import opencomms by name", verified: true })
+    // Keep direct control of the Node process for the long-running GUI
+    // smoke. Terminating a Windows command wrapper can leave its child alive.
     prefix = [join(install, "node_modules", "opencomms", "dist", "cli", "main.js")]
   }
   assert.equal(execute(["version"]).match(/^opencomms ([^\s]+)/)?.[1], packageVersion)
+  const license = readFileSync(join(packageRoot, "LICENSE"), "utf8").replaceAll("\r\n", "\n").trimEnd()
+  writeFileSync(join(project, "LICENSE"), "Unrelated project notice", { flag: "wx" })
+  assert.equal(execute(["license"]).replaceAll("\r\n", "\n").trimEnd(), license)
+  assert.equal(readFileSync(join(project, "LICENSE"), "utf8"), "Unrelated project notice")
+  smokeLinked(executable, prefix, root)
+  actions.push({ action: "Linked CLI round trip in two synthetic host environments", verified: true })
   for (const host of ["opencode", "claude-code", "codex", "gemini-cli", "claude-desktop"])
     execute(["install", host, "--project", project])
+  // Import exactly the installed file with no host process and no repository
+  // module resolution. A successful copy alone could still have missing imports.
+  const plugin = join(project, ".opencode", "plugins", "plugin.js")
+  const copied = await import(pathToFileURL(plugin).href)
+  assert.equal(typeof copied.default, "function")
+  assert.equal(copied.default, copied.OpenCommsPlugin)
+  if (npmMode) {
+    const npmPlugin = await import(pathToFileURL(join(install, "node_modules", "opencomms", "dist", "plugin.js")).href)
+    assert.equal(typeof npmPlugin.OpenCommsPlugin, "function")
+    assert.equal(npmPlugin.default, npmPlugin.OpenCommsPlugin)
+  }
+  actions.push({ action: "import installed OpenCode plugin", exported: true })
   const mcp = join(project, ".opencomms", "opencomms-mcp.mjs")
   assert.ok(existsSync(mcp), "Installed standalone MCP artifact must exist.")
   const initializeRequest =
@@ -117,6 +143,28 @@ try {
   }
   assert.ok(existsSync(join(project, "opencomms-claude-desktop", "manifest.json")))
   const desktopMcp = join(project, "opencomms-claude-desktop", "server", "main.mjs")
+  for (const file of [
+    plugin,
+    mcp,
+    desktopMcp,
+    join(project, ".opencomms", "claude-code-hooks.mjs"),
+    join(project, ".opencomms", "gemini-cli-hooks.mjs"),
+  ]) {
+    assert.ok(
+      readFileSync(file, "utf8").replaceAll("\r\n", "\n").includes(license),
+      "Missing project notice in " + file,
+    )
+  }
+  actions.push({ action: "MIT notice in CLI and all copied JavaScript entry points", verified: true })
+  const archive = JSON.parse(execute(["pack", "claude-desktop", "--project", project, "--json"]))
+  assert.equal(archive.ok, true)
+  assert.equal(archive.file, "opencomms-desktop-" + packageVersion + ".mcpb")
+  const bytes = readFileSync(join(project, archive.file))
+  assert.equal(archive.signed, false)
+  assert.equal(archive.sha256, createHash("sha256").update(bytes).digest("hex"))
+  assert.equal(archive.bytes, bytes.length)
+  verifyArchive(bytes, join(project, "opencomms-claude-desktop"))
+  actions.push({ action: "Unsigned Desktop archive contains only the two reviewed project resources", verified: true })
   assert.ok(existsSync(desktopMcp), "Desktop bundle must contain the MCP entry point.")
   assert.match(nodeAdapter(desktopMcp, initializeRequest), /serverInfo/)
   const probe = createServer()
@@ -143,13 +191,15 @@ try {
     if (!address) await new Promise((done) => setTimeout(done, 100))
   }
   assert.ok(address, "Copied executable GUI must report its bound address: " + output + errors)
-  const capabilities = await (await fetch(address + "/api/capabilities")).json()
+  assert.equal(address, "http://127.0.0.1:" + port)
+  const headers = await smokeConsoleHeaders(env.OPENCOMMS_CONFIG_DIR, port)
+  const capabilities = await (await fetch(address + "/api/capabilities", { headers, redirect: "error" })).json()
   assert.equal(capabilities.ok, true)
   assert.equal(capabilities.data?.version, packageVersion)
   const created = await (
     await fetch(address + "/api/sessions", {
       method: "POST",
-      headers: { "Content-Type": "application/json", Origin: address },
+      headers: { ...headers, "Content-Type": "application/json", Origin: address },
       body: JSON.stringify({ name: "standalone-smoke" }),
     })
   ).json()

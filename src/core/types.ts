@@ -20,12 +20,14 @@ export const MIGRATION_MARKER = "MIGRATED_FROM_V1"
 export const DEFAULT_MAX_MEMBERS = 8
 /** Hard membership ceiling; DEFAULT_MAX_MEMBERS remains the default. */
 export const MAX_MEMBERS_CEILING = 32
+/** Limit on the fully framed envelope content, in UTF-16 code units. */
+export const MAX_MESSAGE_CHARS = 100_000
 
 /** Legacy default roles, kept for docs/fallbacks only â€” not a closed set. */
 export const ROLE_BUILDER = "Builder"
 export const ROLE_REVIEWER = "Reviewer"
 
-export type DeliveryStatus = "pending" | "in_flight" | "delivered" | "failed" | "rejected" | "stale"
+export type DeliveryStatus = "pending" | "in_flight" | "uncertain" | "delivered" | "failed" | "rejected" | "stale"
 
 /**
  * Message types a sender may choose freely. The "system" type is RESERVED:
@@ -39,6 +41,23 @@ export type MessageType = SenderMessageType | "system"
 export const VALID_SENDER_MESSAGE_TYPES: readonly SenderMessageType[] = ["review_request", "review_response", "manual"]
 
 export interface MessageEnvelope {
+  /** Only set by the trusted operator send path. Never copied from tool arguments. */
+  operator_origin?: true
+  /** Local delivery lease metadata. No PID or native session ID is a member ID. */
+  delivery_owner_pid?: number
+  /** Original sending member at enqueue. Older and operator envelopes do not prove a native sender. */
+  sender_endpoint?: string
+  /** Digest of the membership and native identity at handover, required for safe replay. */
+  delivery_recipient?: string
+  /** The original pull route changed during output. Preserve the original
+   * digest for task history, but never use it to retry a retired route. */
+  delivery_retired?: true
+  /** Routing membership at enqueue if no native session has been bound yet. */
+  addressed_membership?: string
+  delivery_started_at?: number
+  delivery_error?: string
+  /** Restored unresolved work or an operator decision. A zero attempt count no longer proves a pristine queue entry. */
+  delivery_recovered?: true
   message_id: string
   channel_id: string
   sender_session_id: string
@@ -62,6 +81,10 @@ export interface MessageEnvelope {
 
 export interface Member {
   session_id: string
+  /** Fresh on each join. A local membership marker, never a provider identity or credential. */
+  membership_id?: string
+  /** Last managed submission reservation. Never reuse an older idle observation after another controller delivers. */
+  managed_handover?: string
   /** Open vocabulary role label, unique within the channel. */
   role: string
   role_prompt: string
@@ -236,14 +259,26 @@ export interface ChannelTimer {
   segment_started_at: number | null
   /** Cumulative active ms keyed by member session id (excludes running segment). */
   elapsed_ms: Record<string, number>
-  /** Optional hard cap in ms; agents can query it and self-limit. */
+  /** Optional advisory threshold in ms. Agents can query it and self-limit. */
   limit_ms: number | null
   /** Session id the limit applies to (null = total across all members). */
   limit_member_id: string | null
 }
 
 export interface State {
+  /** Terminal outcomes of retired assignments, keyed by the exact envelope digest. */
+  task_delivery_receipts?: import("./task-receipts.js").AssignmentReceipts
   schema_version: number
+  project_binding?: string
+  coordination_stopped?: boolean
+  /** Changes on each emergency stop and resume, even within one millisecond. */
+  coordination_epoch?: string
+  /** Channel IDs paused by the stop. Names can be reused while stopped. */
+  emergency_pause_ids?: string[]
+  /** Written with the imported state, even if the separate migration marker was interrupted. */
+  migrated_from_v1?: true
+  /** Read-only diagnostic view returned when a document cannot safely be loaded. */
+  recovery_required?: boolean
   channels: Record<string, Channel>
   messages: Record<string, MessageEnvelope>
   /** Per-recipient FIFO queues of message ids. */
@@ -256,6 +291,8 @@ export interface State {
 export interface ChannelSummary {
   id: string
   name: string
+  /** Retained saved/deleted records can still have a roster and queue. */
+  lifecycle: SessionLifecycle
   project_id: string
   worktree: string
   created_at: number
@@ -377,6 +414,8 @@ export interface InboxInput {
   channel: string
   session_id: string
   limit?: number
+  /** Continue the FIFO preview after this pending message. */
+  after_id?: string
 }
 
 export interface HistoryInput {
@@ -384,6 +423,8 @@ export interface HistoryInput {
   /** History reads are member-only: content stays inside the channel. */
   session_id: string
   limit?: number
+  /** Continue towards older retained messages. */
+  before_id?: string
 }
 
 export interface StatusInput {

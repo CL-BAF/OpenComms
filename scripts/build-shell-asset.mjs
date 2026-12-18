@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Build the actual offline Tauri frontend from the shared console, with no
 // inline JavaScript (the native CSP intentionally disallows it).
-import { spawnSync } from "node:child_process"
+import { execFileSync, spawnSync } from "node:child_process"
 import { createHash } from "node:crypto"
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs"
 import { dirname, join } from "node:path"
@@ -9,6 +9,13 @@ import { fileURLToPath, pathToFileURL } from "node:url"
 import { Script } from "node:vm"
 
 const root = dirname(dirname(fileURLToPath(import.meta.url)))
+if ((process.env.TAURI_ENV_PLATFORM || process.platform) === "linux") {
+  execFileSync(process.execPath, [join(root, "scripts", "make-icon.mjs"), "--linux"], {
+    cwd: root,
+    stdio: "inherit",
+    windowsHide: true,
+  })
+}
 const compiler = join(root, "node_modules", "typescript", "bin", "tsc")
 const compiled = spawnSync(process.execPath, [compiler, "-p", join(root, "tsconfig.build.json")], {
   cwd: root,

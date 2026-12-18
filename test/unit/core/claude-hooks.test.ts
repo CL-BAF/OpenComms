@@ -8,7 +8,9 @@ import { join, resolve, dirname } from "node:path"
 import { spawnSync } from "node:child_process"
 import { fileURLToPath } from "node:url"
 import { registerProjectMember } from "../../../src/adapters/claude-code/install.js"
+import { scrubHostIdentityEnv } from "./host-env.js"
 
+scrubHostIdentityEnv()
 const here = dirname(fileURLToPath(import.meta.url))
 const repoRoot = resolve(join(here, "..", "..", "..", ".."))
 const HOOK_CLI = join(repoRoot, "dist", "adapters", "claude-code", "hook-cli.js")
@@ -505,7 +507,7 @@ test("P1-1: multiple unbound pins are AMBIGUOUS - no auto-bind, guidance message
   }
 })
 
-test("P1-1: stale (session-ended) member is rebindable at SessionStart - no silent loss after a Claude restart", async (t) => {
+test("a stale member requires explicit previous identity and operator confirmation before transfer", async (t) => {
   if (!existsSync(HOOK_CLI)) {
     t.skip("dist build missing")
     return
@@ -566,14 +568,35 @@ test("P1-1: stale (session-ended) member is rebindable at SessionStart - no sile
     writeFileSync(stateFileOf(dir), JSON.stringify(state), "utf8")
     installPin(dir, "sess_pin_restart")
 
-    // The user restarts Claude -> NEW session uuid. The stale member's old
-    // binding must not strand it: the pin reclaims the member.
+    // A different session cannot inherit the previous session's mail implicitly.
     const res = runHookCli(dir, "session-start", { session_id: "claude-uuid-new", cwd: dir })
     assert.equal(res.status, 0, res.stderr)
     const after = JSON.parse(readFileSync(stateFileOf(dir), "utf8"))
     const member = after.channels["cc-ch"].members[0]
-    assert.equal(member.host_session_id, "claude-uuid-new", "stale member rebound to the new session")
-    assert.equal(member.stale, false, "staleness cleared on rebind")
+    assert.equal(member.host_session_id, "claude-uuid-old")
+    assert.equal(member.stale, true)
+    const options = {
+      memberId: "sess_pin_restart",
+      host: "claude-code",
+      nativeSessionId: "claude-uuid-new",
+      previousSessionId: "claude-uuid-old",
+    }
+    assert.equal(registerProjectMember(dir, options).ok, false)
+    assert.equal(registerProjectMember(dir, { ...options, confirm: true, previousSessionId: "wrong-id" }).ok, false)
+    const changed = registerProjectMember(dir, { ...options, confirm: true })
+    assert.ok(changed.ok, JSON.stringify(changed))
+    const rebound = JSON.parse(readFileSync(stateFileOf(dir), "utf8")).channels["cc-ch"].members[0]
+    assert.equal(rebound.host_session_id, "claude-uuid-new")
+    assert.equal(rebound.stale, false)
+    assert.equal(
+      registerProjectMember(dir, {
+        ...options,
+        confirm: true,
+        nativeSessionId: "another",
+        previousSessionId: "claude-uuid-new",
+      }).ok,
+      false,
+    )
   } finally {
     rmDirQuiet(dir)
   }

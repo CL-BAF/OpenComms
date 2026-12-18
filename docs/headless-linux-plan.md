@@ -1,107 +1,33 @@
-# Headless Linux Plan — M0 Gap Analysis
+# Headless Linux gap analysis · September 2026 (archived)
 
-Owner: Platform (ses_f712a151cffewzD4P4V4aryHlb). Status: M0 draft for Lead
-approval. Grounded in source survey 2026-09-11 (file:line refs). Scope:
-server-Linux (Debian/Ubuntu/VPS, no display) headless OpenComms operation,
-reusing the same core services as the desktop GUI.
+The [M0 survey at public commit `8a6d8de`](https://github.com/CL-BAF/OpenComms/blob/8a6d8de7bffab21059ab4d63cfd0838ac074e361/docs/headless-linux-plan.md) records the original gaps and proposed verification sequence. Its file references and package names describe the September checkout. For current evidence see [Linux verification](engineering/v1.6.0/LINUX_VERIFICATION.md) and [release checks](engineering/v1.6.0/RELEASE_CI.md).
 
-## 0. Ground truth (verified in source today)
+## What became operational
 
-Already cross-platform, no work needed:
+- The public Linux package target is `opencomms-linux-X.Y.Z-x86_64.tar.gz`. It includes a standalone CLI, a user service template, the installer, a readme and payload checksums. Verify the archive against the matching release manifest before extraction. The [installer](../scripts/install.sh) supports explicit local input and a separate opt-in service. Enabling that service remains a manual operation.
+- The server uses the [loopback console](CLI.md#connect-to-the-operator-console). Keep its private connection data local. The standalone coordinator includes Node. Hooks and project MCP integrations can have separate runtime prerequisites in their [provider setup guides](guides/providers.md).
+- `npm run build:release` prepares the archive required by the Linux tests. `build:exe` alone creates only an executable and readme. The [desktop procedure](../desktop/README.md#linux-desktop-packaging) covers separate Linux desktop builds. Debian desktop checks do not create a public CLI package.
+- The initial version-probe proposal was superseded. Detecting an executable or settings does not establish authentication, reachability or a model exchange. See the [six verification stages](CAPABILITIES.md).
 
-- **Paths**: `appDataRoot()` already branches to `XDG_CONFIG_HOME ||
-  ~/.config/OpenComms` on non-win32 (`src/gui/workspace.ts:26-27`).
-  `OPENCOMMS_CONFIG_DIR` override exists (`workspace.ts:31`).
-- **SEA exe build**: `scripts/build-exe.mjs` is platform-generic —
-  `exeName` is `opencomms` (no `.exe`) on Linux (`build-exe.mjs:57`), and the
-  smoke check (`build-exe.mjs:76`) runs on any OS.
-- **Release pipeline**: `build-release.mjs` skips the Inno Setup installer on
-  non-win32 and still emits the exe + SHA-256 (`build-release.mjs:16-23`).
-- **GUI server**: loopback-only bind enforced (`src/gui/server.ts:48,83-85`);
-  `SIGINT`/`SIGTERM` graceful shutdown already wired (`src/cli/main.ts:544-545`)
-  — correct for systemd.
-- **Browser open**: `xdg-open` branch exists (`main.ts:519`); headless mode
-  must default it off (`--no-open` / `--server` already exist, `main.ts:716`).
-- **Core services** (`StateStore`, engine, `ArchiveStore`, MCP identity) are
-  pure Node fs/path — no Windows assumptions found.
-- **Host capability profiles** (`src/hosts/profiles.ts`) are OS-agnostic.
+## Original issues
 
-Windows-only by design (leave as-is, gated correctly): `shouldLaunchWizard`
-(`main.ts:584`), `launchWizard` (`main.ts:599`), `runUninstallSelf`
-(`main.ts:648`).
+The September survey identified a missing user unit, no installer or tarball, incomplete standalone path resolution, uncertain runtime discovery under systemd, no daemon supervision policy, no Linux smoke checks and browser opening on a server without a display. It considered a shared foreground server with systemd supervision, separate executable and project paths, a later Debian package and explicit user control over service activation.
 
-## 1. Gaps → work items
+See the original [gap table](https://github.com/CL-BAF/OpenComms/blob/8a6d8de7bffab21059ab4d63cfd0838ac074e361/docs/headless-linux-plan.md#L33-L43) and [packaging discussion](https://github.com/CL-BAF/OpenComms/blob/8a6d8de7bffab21059ab4d63cfd0838ac074e361/docs/headless-linux-plan.md#L78-L107) for the alternate proposals and earlier test assumptions.
 
-| # | Gap | Evidence | M0/M1 plan |
-|---|-----|----------|------------|
-| G1 | No systemd integration: no unit file, no daemon-mode docs. `opencomms gui` blocks in foreground which *works* under systemd `simple`, but nothing ships it | `main.ts:530-550` | Add `installer/linux/opencomms.service` (systemd **user** unit, `WantedBy=default.target`), `ExecStart=<bin> gui --project %h/<project> --no-open --server`. Document `loginctl enable-linger` for pre-login operation. No forking/Type=notify until M4 |
-| G2 | `scripts/install.sh` is referenced but missing | `main.ts:602` error text | Write it: install exe to `~/.local/bin`, optional systemd user unit, `XDG_CONFIG_HOME` respect. Mirror of what the Windows wizard does |
-| G3 | No Linux packaging beyond raw exe | `build-release.mjs` | M0: tarball (`opencomms-linux-x64-vX.Y.Z.tar.gz`: exe + README + systemd unit + checksums). M5: `.deb` (per plan §4 M5 "release installers for Win+Linux") |
-| G4 | No Linux release smoke test | `scripts/test-windows-release.mjs` is Windows-specific | New `scripts/test-linux-release.mjs` mirroring it: run exe `version`/`doctor` from tarball extraction dir, start `gui --no-open` over loopback, SIGTERM, assert project state untouched |
-| G5 | Runtime discovery is file-existence based, Linux PATH conventions unverified on Linux | `fmtDoctor` `main.ts:148-199` | Extend doctor: detect `opencode`/`claude`/`codex` on `PATH` (works both OSes), report `$XDG_DATA_HOME`/`$HOME/.local/bin` conventions, flag when GUI browser-open will fail headless |
-| G6 | No daemon/service supervision loop (auto-restart policy) | n/a | M4 per plan (headless daemon mode). M0-M3: systemd `Restart=on-failure` is sufficient |
-| G7 | `openGuiUrl` assumes a display on Linux | `main.ts:519` | Already safe (spawn failure is logged, not fatal — `main.ts:523`); only document `--no-open` as the headless default |
+<details>
+<summary>Original M0 gap table</summary>
 
-## 2. Core services needing Linux-only guards (Lead's direct question)
+This table describes the pre-implementation survey. It retains the earlier proposed format and names for comparison only.
 
-Audit result — **almost none**:
+| #   | Gap                                                                                                                                                        | Evidence                                               | M0/M1 plan                                                                                                                                                                                                                                              |
+| --- | ---------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| G1  | No systemd integration: no unit file, no daemon-mode docs. `opencomms gui` blocks in foreground which _works_ under systemd `simple`, but nothing ships it | `main.ts:530-550`                                      | Add `installer/linux/opencomms.service` (systemd **user** unit, `WantedBy=default.target`), `ExecStart=<bin> gui --project %h/<project> --no-open --server`. Document `loginctl enable-linger` for pre-login operation. No forking/Type=notify until M4 |
+| G2  | `scripts/install.sh` is referenced but missing                                                                                                             | `main.ts:602` error text                               | Write it: install exe to `~/.local/bin`, optional systemd user unit, `XDG_CONFIG_HOME` respect. Mirror of what the Windows wizard does                                                                                                                  |
+| G3  | No Linux packaging beyond raw exe                                                                                                                          | `build-release.mjs`                                    | M0: tarball (`opencomms-linux-x64-vX.Y.Z.tar.gz`: exe + README + systemd unit + checksums). M5: `.deb` (per plan §4 M5 "release installers for Win+Linux")                                                                                              |
+| G4  | No Linux release smoke test                                                                                                                                | `scripts/test-windows-release.mjs` is Windows-specific | New `scripts/test-linux-release.mjs` mirroring it: run exe `version`/`doctor` from tarball extraction dir, start `gui --no-open` over loopback, SIGTERM, assert project state untouched                                                                 |
+| G5  | Runtime discovery is file-existence based, Linux PATH conventions unverified on Linux                                                                      | `fmtDoctor` `main.ts:148-199`                          | Extend doctor: detect `opencode`/`claude`/`codex` on `PATH` (works both OSes), report `$XDG_DATA_HOME`/`$HOME/.local/bin` conventions, flag when GUI browser-open will fail headless                                                                    |
+| G6  | No daemon/service supervision loop (auto-restart policy)                                                                                                   | n/a                                                    | M4 per plan (headless daemon mode). M0-M3: systemd `Restart=on-failure` is sufficient                                                                                                                                                                   |
+| G7  | `openGuiUrl` assumes a display on Linux                                                                                                                    | `main.ts:519`                                          | Already safe (spawn failure is logged, not fatal — `main.ts:523`); only document `--no-open` as the headless default                                                                                                                                    |
 
-1. `startGui`/`startGuiServer`: no guard needed; loopback + SIGTERM already
-   correct. The only Linux consideration is systemd wanting `--no-open`.
-2. `StateStore.withLock`: `.state.lock` exclusive-create works on Linux ext4;
-   the 15s stale-break is OS-independent. No guard.
-3. `install.mjs` (OpenCode plugin installer): not yet audited for
-   Windows-specific path assumptions — flagged for a targeted check in M1
-   when I touch install flows.
-4. Windows-only code: already gated at call sites; on Linux the wizard/
-   uninstall-self commands fail with clear messages (`main.ts:600-604,649-652`).
-   Improvement (M1, small): point Linux users at `install.sh` instead of the
-   macOS/Linux sentence, since Linux becomes first-class.
-
-Proposed new Linux-only code lives in NEW files I own
-(`installer/linux/**`, `scripts/test-linux-release.mjs`, additions under
-`scripts/**` for packaging) — no `src/gui/**` or `src/orchestrator/**` edits.
-
-## 3. Runtime discovery on Linux (M1+)
-
-- Node runtime: SEA exe removes the Node requirement on targets (same as
-  Windows). `opencomms doctor` reports Node only when running under Node.
-- Agent runtimes: PATH lookup for `opencode`, `claude`, `codex` binaries +
-  version probe (`--version`), same contract as `detectCodex()`
-  (`main.ts:24`). Linux conventions: `~/.local/bin`, `/usr/local/bin`,
-  nvm-managed node (`~/.nvm/`) noted as *not* on systemd PATH — doctor must
-  warn when a runtime resolves only via nvm/fnm shim dirs.
-- Verification honesty: every Linux claim in doctor output must be verified
-  by running on Linux (CI job or Frontend's Tauri Linux toolchain), never
-  assumed from Windows.
-
-## 4. Packaging decision proposal (needs Lead approval)
-
-- **M0/M1 artifact**: tarball per release (exe + unit + README + sha256).
-  Zero new tooling, works on any distro, matches VPS reality.
-- **M5 artifact**: `.deb` (Debian/Ubuntu) via `dpkg-deb` from a plain
-  staging dir (no external deps): binary to `/usr/lib/opencomms/`,
-  symlink `/usr/bin/opencomms`, systemd unit to `/usr/lib/systemd/user/`,
-  postinst prints enable instructions (never auto-enables).
-- Non-goal: rpm/AUR until asked.
-
-## 5. Verification plan (no Linux box assumed)
-
-1. Unit tests for new pure logic (path resolution, unit-file generation)
-   run on Windows CI as today (`node --test`).
-2. Linux CI job (Frontend's Tauri Linux toolchain or a plain
-   `ubuntu-latest` runner): `npm ci && npm run build:exe && node
-   scripts/test-linux-release.mjs`.
-3. Manual VPS checklist in this doc once M1 lands: install → doctor → gui
-   loopback → agent create (via Backend's API) → SIGTERM → resume.
-
-## 6. Open questions for Lead
-
-1. Approve packaging split (tarball M0/M1, `.deb` M5)?
-2. Headless daemon: confirm `opencomms gui --server --no-open` IS the
-   daemon mode for M4 (no separate daemon binary), or do you want a
-   dedicated `opencomms serve` alias with systemd-specific flags?
-3. For `opencomms agent` CLI (my separate deliverable): when Backend's
-   Orchestrator API lands, CLI calls the same loopback HTTP API rather than
-   importing `src/orchestrator/**` directly — keeps your file-ownership
-   rule intact. Confirm.
+</details>

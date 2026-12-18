@@ -1,8 +1,18 @@
 #!/usr/bin/env node
 /** Build all distributable release artifacts in one reproducible step. */
 import { execFileSync } from "node:child_process"
-import { existsSync, mkdirSync, copyFileSync, readFileSync, writeFileSync, chmodSync } from "node:fs"
-import { join, resolve } from "node:path"
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  realpathSync,
+  rmSync,
+  copyFileSync,
+  readFileSync,
+  writeFileSync,
+  chmodSync,
+} from "node:fs"
+import { basename, dirname, join, resolve } from "node:path"
 import { createHash } from "node:crypto"
 import { fileURLToPath } from "node:url"
 import { tmpdir } from "node:os"
@@ -15,7 +25,8 @@ if (process.platform === "linux" && process.arch !== "x64")
 mkdirSync(outDir, { recursive: true })
 const node = process.execPath
 const buildExe = join(repoRoot, "scripts", "build-exe.mjs")
-execFileSync(node, [buildExe, "--out", "dist-release"], { cwd: repoRoot, stdio: "inherit" })
+const gate = process.platform === "win32" ? ["--require-unsigned"] : []
+execFileSync(node, [buildExe, "--out", "dist-release", ...gate], { cwd: repoRoot, stdio: "inherit" })
 
 const exe = join(outDir, process.platform === "win32" ? "opencomms.exe" : "opencomms")
 if (!existsSync(exe)) throw new Error(`Release executable missing: ${exe}`)
@@ -45,7 +56,22 @@ writeFileSync(
 console.log(`[opencomms-release] executable: ${exe}`)
 
 function buildLinuxTarball(repoRoot, outDir) {
-  const staging = resolve(join(tmpdir(), `opencomms-stage-${process.pid}-${Date.now()}`))
+  const temp = realpathSync(tmpdir())
+  const staging = mkdtempSync(join(temp, "opencomms-stage-"))
+  try {
+    return packageLinuxFiles(repoRoot, outDir, staging)
+  } finally {
+    if (
+      realpathSync(staging) !== staging ||
+      dirname(staging) !== temp ||
+      !basename(staging).startsWith("opencomms-stage-")
+    )
+      throw new Error("Unexpected staging path. Inspect Linux release staging manually.")
+    rmSync(staging, { recursive: true, force: true })
+  }
+}
+
+function packageLinuxFiles(repoRoot, outDir, staging) {
   const payloadDir = join(staging, "opencomms")
   mkdirSync(payloadDir, { recursive: true })
 
@@ -60,20 +86,23 @@ function buildLinuxTarball(repoRoot, outDir) {
   copyFileSync(installShSource, join(payloadDir, "install.sh"))
   chmodSync(join(payloadDir, "install.sh"), 0o755)
   writeFileSync(join(payloadDir, "README-linux.txt"), readmeLinux(version), "utf8")
+  copyFileSync(join(repoRoot, "LICENSE"), join(payloadDir, "LICENSE"))
 
-  const payloadFiles = ["opencomms", "opencomms.service", "install.sh", "README-linux.txt"]
+  const payloadFiles = ["opencomms", "opencomms.service", "install.sh", "README-linux.txt", "LICENSE"]
   const sums = payloadFiles
     .map((base) => {
       const file = join(payloadDir, base)
       return `${createHash("sha256").update(readFileSync(file)).digest("hex")}  opencomms/${base}`
     })
     .join("\n")
-  writeFileSync(join(staging, "SHA256SUMS"), `${sums}\n`, "utf8")
   // Payload checksums live inside the tarball; its own checksum lives beside it.
-  copyFileSync(join(staging, "SHA256SUMS"), join(payloadDir, "SHA256SUMS"))
+  writeFileSync(join(payloadDir, "SHA256SUMS"), `${sums}\n`, "utf8")
 
   const tarball = join(outDir, `opencomms-linux-${version}-x86_64.tar.gz`)
-  execFileSync("tar", ["-czf", tarball, "-C", staging, "opencomms"], { cwd: repoRoot, stdio: "inherit" })
+  const env = { ...process.env }
+  delete env.TAR_OPTIONS
+  delete env.GZIP
+  execFileSync("tar", ["-czf", tarball, "-C", staging, "opencomms"], { cwd: repoRoot, stdio: "inherit", env })
   const tarChecksum = createHash("sha256").update(readFileSync(tarball)).digest("hex")
   writeFileSync(
     join(outDir, `${tarball.split(/[\\/]/).pop()}.sha256`),
@@ -93,9 +122,11 @@ Contents:
   opencomms/install.sh          installer (binary, unit, PATH note; service
                                 enable/start and linger actions remain manual)
   opencomms/README-linux.txt    this file
+  opencomms/LICENSE             OpenComms MIT licence and copyright notice
 
 Quick start (no root required):
   tar -xzf opencomms-linux-*.tar.gz
+  sha256sum -c opencomms/SHA256SUMS                # in the extraction directory
   opencomms/opencomms doctor                      # verify it runs
   opencomms/opencomms gui --project /path --server --no-open
 
@@ -108,16 +139,27 @@ Then enable the service with:
   loginctl enable-linger \$USER     # optional: run the service before login
 
 Uninstall:
+  systemctl --user disable --now opencomms  # if previously enabled
   ./opencomms/install.sh --uninstall   # preserves project state
+  systemctl --user daemon-reload       # if the service was installed
+
+Installation writes .opencomms-install beside the binary to track the
+executable and optional service by checksum. Leave this receipt in place.
+For older untracked installations, inspect the existing binary and unit,
+then move them aside before upgrading. Uninstall leaves shell profiles alone.
+If setup was interrupted, verify no installer is running and inspect the
+.opencomms-stage-* or .opencomms-update-* recovery files before removing an
+empty .opencomms-install.lock directory. Never discard an unverified backup.
 
 Headless daemon = \`opencomms gui --server --no-open\` (loopback-only, never
 network-exposed). Verify with \`opencomms doctor\`.
 
 OpenComms persists project state and may store local credentials for managed
-runtime connections or node enrollment. Keep project data private. Vendor
+runtime connections. Keep project data private. Vendor
 authentication is configured separately in the selected host. Uninstall
 preserves project state and does not remove host credentials.
 
-Verify checksums:   sha256sum -c SHA256SUMS   (from the extraction dir)
+Check the downloaded archive against the release SHA256SUMS before extracting.
+Checksums detect corruption and do not provide a separate publisher signature.
 `
 }

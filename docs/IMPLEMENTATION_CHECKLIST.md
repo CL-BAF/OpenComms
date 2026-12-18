@@ -1,6 +1,6 @@
-# Upgrade implementation record — 2026-10-05
+# Historical v1.4.0 implementation checklist · 5 October 2026
 
-Current local build: 1.4.0. Validation began from an archive without Git metadata; history was restored afterward for the user's authorized publication. Exact tested source SHA256 and artifacts are recorded in [UPGRADE_HANDOFF.md](UPGRADE_HANDOFF.md). The whole upgrade remains unaccepted while real host/native packaging gates are unverified.
+These are the results of the [October build](UPGRADE_HANDOFF.md). Checkboxes describe that environment only. The [original checklist](https://github.com/CL-BAF/OpenComms/blob/8a6d8de7bffab21059ab4d63cfd0838ac074e361/docs/IMPLEMENTATION_CHECKLIST.md) is preserved with the v1.5.0 source. For the current candidate see the [v1.6.0 ledger](engineering/v1.6.0/TASK_LEDGER.md) and [test results](engineering/v1.6.0/TEST_RESULTS.md).
 
 - [x] Inspect the request, guidance, source/tests/build configuration; preserve unrelated files.
 - [x] Install locked dependencies and record baseline limitations separately from upgrade regressions.
@@ -16,6 +16,6 @@ Current local build: 1.4.0. Validation began from an archive without Git metadat
 - [ ] Rust formatting/unit/compile and actual Tauri WebView/packaged-native workflows (Rust/cargo missing).
 - [ ] Inno installer build and real Windows install/uninstall smoke (ISCC missing; both attempted commands exit 1).
 - [ ] Real coordination comparison cohorts (harness implemented; no outcome/usage invented).
-- [ ] Graph update when graphify is available (no graph/tool exists here).
+- [ ] Update the repository graph. The October test environment lacked the tool and graph.
 
-Native-seam browser success does not prove a native installer. Configuration checks do not prove vendor authentication or execution. No release, push, public bridge or paid service was created. The cancelled subject/course assignment change is absent from source and generated UI.
+Browser tests using a simulated transport did not exercise a native installer. File checks left authentication and model communication unverified.

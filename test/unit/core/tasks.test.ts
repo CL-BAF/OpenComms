@@ -1,18 +1,34 @@
 import { test } from "node:test"
+import { createHash } from "node:crypto"
 import assert from "node:assert/strict"
 import { mkdtempSync, rmSync, readFileSync, writeFileSync, mkdirSync, readdirSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import { OrchestratorApi, type OrchestratorApiDeps } from "../../../src/orchestrator/api.js"
+import { OrchestratorApi, type OrchestratorApiDeps, type ApiResult } from "../../../src/orchestrator/api.js"
 import { OrchestratorStore, newAgentId, validateOrchestratorState } from "../../../src/orchestrator/state.js"
 import { StateStore } from "../../../src/core/store.js"
-import { createChannel, joinChannel, sendMessage } from "../../../src/core/engine.js"
+import {
+  createChannel,
+  drainQueue,
+  joinChannel,
+  sendMessage,
+  sendMessageAsOperator,
+  markDeliveryUncertain,
+} from "../../../src/core/engine.js"
 import type { State } from "../../../src/core/types.js"
-import type { TaskRecord } from "../../../src/orchestrator/tasks.js"
+import {
+  dependencyBlockers,
+  indexTaskConstraints,
+  ownershipConflicts,
+  type TaskRecord,
+} from "../../../src/orchestrator/tasks.js"
 import { orchestratorTools } from "../../../src/mcp/orchestrator-tools.js"
 import { buildOrchestratorApi } from "../../../src/mcp/main.js"
 import { startGuiServer } from "../../../src/gui/server.js"
-import { dispatchBridgeCommand, type BridgeDeps } from "../../../src/orchestrator/bridge.js"
+import { exposeConsoleKey } from "../../../src/gui/access.js"
+import { resolveAction } from "../../../src/gui/contracts.js"
+import { readOperatorDetail, validHistoryWindow } from "../../../src/orchestrator/task-detail-reader.js"
+import { dispatchBridgeCommand, type BridgeDeps, type BridgeCoreDeps } from "../../../src/orchestrator/bridge.js"
 import {
   taskList,
   taskAssign,
@@ -29,7 +45,7 @@ function fixture() {
   const store = new OrchestratorStore(dir, channelStore)
   const orch = store.load()
   const agentId = newAgentId()
-  const sender = `operator-${orch.local_node_id}`
+  const sender = "fixture-coordinator"
   orch.agents.push({
     id: agentId,
     name: "Worker",
@@ -71,6 +87,11 @@ function fixture() {
         role: role!,
         role_prompt: role!,
         session_id: session_id!,
+        host: "opencode",
+        host_session_id: session_id!,
+        surface: "api",
+        delivery_mode: "pull",
+        stale_policy: { mode: "none", window_ms: null },
         project_id: dir,
         worktree: dir,
       }).ok,
@@ -89,18 +110,14 @@ function fixture() {
     saveOrchestrator: (s) => store.save(s),
     loadChannelEngineState: () => channelStore.load(),
     saveChannelEngineState: (s) => channelStore.save(s as State),
-    engineSend: (state, input, senderId) => {
+    engineSend: (state, input) => {
       sends += 1
-      return sendMessage(
-        state as State,
-        {
-          channel: input.channel,
-          content: input.content,
-          type: input.message_type,
-          to: input.to,
-        },
-        senderId,
-      )
+      return sendMessageAsOperator(state as State, {
+        channel: input.channel,
+        content: input.content,
+        type: input.message_type,
+        to: input.to,
+      })
     },
     feed: { emit() {} },
   }
@@ -175,6 +192,580 @@ test("task assignment targets only its owner on a three-member channel; concurre
     const replayAfterDisconnect = await f.api.assignTask(f.assignment())
     assert.ok(replayAfterDisconnect.ok, replayAfterDisconnect.message)
     assert.equal(f.sends(), 1)
+  } finally {
+    f.cleanup()
+  }
+})
+
+test("MCP reports and assignment replays return a compact receipt without changing retained evidence", async (t) => {
+  const f = fixture()
+  t.after(f.cleanup)
+  const tools = orchestratorTools(f.api, true, () => ({ session_id: "worker-session", host_session_id: null }))
+  const assign = tools.find((t) => t.name === "opencomms_task_assign")!
+  const report = tools.find((t) => t.name === "opencomms_task_report")!
+  const initial = JSON.parse((await assign.execute(f.assignment())).text)
+  assert.equal(initial.ok, true)
+  assert.equal(initial.data.truncated, undefined)
+  assert.equal(initial.data.task.title, f.assignment().task.title)
+  const id = initial.data.task_id
+  const sample = "検".repeat(3990)
+  await f.store.update((state) => {
+    state.tasks[0]!.evidence = Array.from({ length: 128 }, (_, i) => ({
+      criterion: "case " + i,
+      kind: "check",
+      passed: true,
+      reference: sample,
+      summary: sample + i,
+    }))
+  })
+  assert.ok(Buffer.byteLength(JSON.stringify(view(f.api, id))) > 2_500_000)
+  const args = { task_id: id, state: "running", expected_revision: 1 }
+  const updated = await report.execute(args)
+  const replay = await assign.execute(f.assignment())
+  for (const receipt of [updated, replay]) {
+    assert.equal(receipt.isError, false)
+    assert.ok(Buffer.byteLength(receipt.text) < 1024)
+    const { data } = JSON.parse(receipt.text)
+    assert.equal(data.truncated, true)
+    assert.equal(data.task_id, id)
+    assert.equal(data.task.revision, 2)
+    assert.equal(data.task.execution_state, "running")
+    assert.equal(data.task.evidence, undefined)
+  }
+  assert.equal(JSON.parse(replay.text).data.replayed, true)
+  assert.equal((await report.execute(args)).isError, true)
+  assert.equal(f.sends(), 1)
+  const stored = f.store.load().tasks[0]!
+  assert.equal(stored.revision, 2)
+  assert.equal(stored.evidence.length, 128)
+  assert.equal(stored.evidence[127]!.summary, sample + 127)
+})
+
+test("membership replacement cannot reopen a prior assignment even after envelope pruning", async (t) => {
+  const f = fixture()
+  t.after(f.cleanup)
+  const assigned = await f.api.assignTask(f.assignment())
+  const { task } = assigned.data as { task: TaskRecord }
+  const engine = f.channelStore.load()
+  const channel = engine.channels.team!
+  const scope = {
+    session_id: "worker-session",
+    host_session_id: "worker-session",
+    channels: [{ id: channel.id, name: channel.name }],
+  }
+  const tools = orchestratorTools(f.api, false, () => scope)
+  const read = async (tool: string, args: Record<string, unknown> = {}) =>
+    tools.find((t) => t.name === "opencomms_" + tool)!.execute({ task_id: task.task_id, ...args })
+  assert.equal((await read("task_get")).isError, false)
+  assert.match(task.recipient_endpoint!, /^[a-f0-9]{64}$/)
+  const member = channel.members.find((m) => m.session_id === scope.session_id)!
+  member.membership_id = "e".repeat(32)
+  // Preserve both public and host IDs but simulate the original envelope having expired.
+  delete engine.messages[task.message_id!]
+  engine.queues[scope.session_id] = []
+  f.channelStore.save(engine)
+  const before = f.store.load()
+  assert.ok(!(await read("task_list")).text.includes(task.task_id))
+  assert.ok((await read("task_get")).isError)
+  assert.ok((await read("task_report", { state: "running", expected_revision: 1 })).isError)
+  assert.equal((await change(f.api, task.task_id, "running", { actor_id: task.owner })).ok, false)
+  assert.deepEqual(f.store.load(), before)
+  assert.equal(view(f.api, task.task_id).execution_state, "assigned")
+})
+
+async function historicalTask(f: ReturnType<typeof fixture>, length = 4) {
+  const assignment = await f.api.assignTask(f.assignment())
+  assert.ok(assignment.ok, assignment.message)
+  const stored = f.store.load()
+  const task = stored.tasks[0]!
+  task.revision += length
+  task.history = Array.from({ length }, (_, i) => ({
+    revision: task.revision - length + i + 1,
+    at: task.updated_at - length + i,
+    from: i === 0 ? "assigned" : i % 2 === 0 ? "blocked" : "running",
+    to: i % 2 === 0 ? "running" : "blocked",
+    actor_id: "operator",
+    blocker: i % 2 === 0 ? null : "prior blocker",
+    review: null,
+    evidence_count: 128,
+    superseded_evidence: Array.from({ length: 128 }, () => ({
+      criterion: "observed",
+      kind: "check",
+      reference: "記".repeat(4000),
+      summary: "跡".repeat(4000),
+      passed: true,
+    })),
+  }))
+  task.execution_state = "blocked"
+  task.blocker = "inspection"
+  f.store.save(stored)
+  return task
+}
+
+test("bounded history reader verifies the entire retained range and exact cursor", () => {
+  const snapshot = "a".repeat(64)
+  const result = (revisions: number[], metadata: Record<string, unknown> = {}) => ({
+    task: { revision: 6, history: revisions.map((revision) => ({ revision })) },
+    history_page: { snapshot, total: 4, offset: 1, next_offset: 3, ...metadata },
+  })
+  assert.ok(validHistoryWindow(result([2, 5]), 1, snapshot))
+  assert.ok(validHistoryWindow(result([], { offset: 0, total: 0, next_offset: null }), 0))
+  assert.ok(validHistoryWindow(result([1], { offset: 3, next_offset: null }), 3, snapshot))
+  for (const pending of [
+    null,
+    [],
+    {},
+    result([]),
+    result([2, 2]),
+    result([4, 3]),
+    result([1, 3]),
+    result([3, 6]),
+    ...[
+      { next_offset: null },
+      { next_offset: 4 },
+      { snapshot: "b".repeat(64) },
+      { total: 65 },
+      { total: 3 },
+      { total: 7 },
+      { total: "4" },
+    ].map((page) => result([2, 4], page)),
+  ])
+    assert.ok(!validHistoryWindow(pending, 1, snapshot))
+  assert.ok(!validHistoryWindow(result([3, 4]), 0, snapshot))
+  assert.ok(!validHistoryWindow(result([3, 4]), 1))
+})
+
+test("operator history slices precede redaction, fit detail reads and bind retained evidence independently of byte pages", async (t) => {
+  const f = fixture()
+  t.after(f.cleanup)
+  const task = await historicalTask(f)
+  await f.store.update((state) => {
+    state.tasks[0]!.history_omitted = 1
+  })
+  const observed: number[] = []
+  const bridge = async (args: Record<string, unknown>) =>
+    dispatchBridgeCommand(
+      {
+        api: f.api,
+        normalizeResult(result: ApiResult) {
+          if (result.ok) observed.push((result.data as { task: TaskRecord }).task.history!.length)
+          return result
+        },
+      } as BridgeCoreDeps,
+      { id: "read", cmd: "task_get", args: { task_id: task.task_id, ...args } },
+    )
+  const read = (args: Record<string, unknown>) =>
+    readOperatorDetail((cursor) => bridge({ view: "detail", ...args, ...cursor }))
+  const first = await read({ history_offset: 0 })
+  assert.ok(first.ok, first.message)
+  type Window = {
+    task: TaskRecord
+    history_page: { offset: number; total: number; next_offset: number | null; snapshot: string }
+  }
+  const recent = first.data as Window
+  assert.deepEqual(
+    recent.task.history?.map((e) => e.revision),
+    task.history!.slice(1).map((e) => e.revision),
+  )
+  assert.equal(recent.task.history_omitted, 1)
+  assert.ok(validHistoryWindow(recent, 0))
+  assert.equal(recent.history_page.total, 4)
+  assert.equal(recent.history_page.next_offset, 3)
+  assert.equal(recent.history_page.offset, 0)
+  assert.match(recent.history_page.snapshot, /^[0-9a-f]{64}$/)
+  assert.ok(observed.length > 1 && observed.every((n) => n === 3))
+  const cursor = { history_offset: 3, history_snapshot: recent.history_page.snapshot }
+  const last = (await read(cursor)).data as Window
+  assert.equal(last.history_page.next_offset, null)
+  assert.ok(validHistoryWindow(last, 3, recent.history_page.snapshot))
+  assert.equal(last.history_page.offset, 3)
+  assert.equal(last.history_page.snapshot, recent.history_page.snapshot)
+  assert.equal(last.task.history?.length, 1)
+  assert.equal(last.task.history?.[0]?.revision, task.history![0]!.revision)
+  assert.equal((await bridge({ history_offset: 0 })).code, "invalid_input")
+  for (const params of [
+    { history_offset: -1 },
+    { history_offset: null },
+    { history_offset: 1 },
+    { history_snapshot: cursor.history_snapshot },
+    { ...cursor, history_offset: 0 },
+    { ...cursor, history_offset: 1 },
+    { ...cursor, history_offset: 4 },
+  ]) {
+    assert.equal((await read(params)).code, "invalid_input")
+  }
+  assert.equal((await read({ ...cursor, history_snapshot: "0".repeat(64) })).code, "snapshot_changed")
+  await f.store.update((state) => {
+    state.tasks[0]!.history![0]!.superseded_evidence![0]!.summary = "recovered evidence"
+  })
+  assert.equal((await read(cursor)).code, "snapshot_changed")
+  const retained = f.store.load().tasks[0]!
+  assert.equal(retained.history?.length, 4)
+  assert.equal(retained.history_omitted, 1)
+})
+
+test("operator history cursors use the same strict query mapping for HTTP and native actions", () => {
+  const resolve = (q: string) => resolveAction("/api/orchestrator/tasks/example?view=detail&" + q, "GET", {})?.args
+  assert.deepEqual(resolve("history_offset=0"), { task_id: "example", view: "detail", history_offset: 0 })
+  assert.deepEqual(resolve("history_offset=3&history_snapshot=abc&offset=1800000&snapshot=def"), {
+    task_id: "example",
+    view: "detail",
+    history_offset: 3,
+    history_snapshot: "abc",
+    offset: 1800000,
+    snapshot: "def",
+  })
+  for (const invalid of ["", "01", "0x0", "1e0", "1.5", "-1", "0&history_offset=0"])
+    assert.equal(resolve("history_offset=" + invalid)?.history_offset, null)
+  assert.equal(resolve("history_offset=3&history_snapshot=a&history_snapshot=b")?.history_snapshot, null)
+})
+
+test("an oversized restored history gets an exact private backup before a smaller transition evicts proof", async (t) => {
+  const f = fixture()
+  t.after(f.cleanup)
+  const task = await historicalTask(f)
+  const before = readFileSync(f.store.file)
+  const list = () => readdirSync(f.store.dir).filter((name) => name.startsWith("orchestrator.backup."))
+  const submit = (revision: number) =>
+    f.api.transitionTask(task.task_id, {
+      expected_revision: revision,
+      actor_id: "operator",
+      state: "running",
+    })
+  assert.ok(!(await submit(task.revision - 1)).ok)
+  assert.equal(list().length, 0, "an invalid request must not create a backup")
+  const result = await submit(task.revision)
+  assert.ok(result.ok, result.message)
+  assert.equal(list().length, 1)
+  assert.ok(readFileSync(join(f.store.dir, list()[0]!)).equals(before))
+  const updated = f.store.load()
+  assert.equal(updated.tasks[0]?.history_omitted, 1)
+  assert.ok(updated.events.some((e) => e.type === "task_history_preserved" && e.task_id === task.task_id))
+  assert.match(result.message, /backup/i)
+  assert.ok((await change(f.api, task.task_id, "blocked", { blocker: "finish inspection" })).ok)
+  assert.equal(list().length, 1)
+  await f.store.restore(list()[0]!)
+  const recovered = f.store.load()
+  assert.equal(recovered.tasks[0]?.history?.length, 4)
+  assert.equal(recovered.tasks[0]?.history_omitted, undefined)
+  assert.equal(recovered.coordination?.stopped, true)
+})
+
+test("a history backup requires the original live document revision", (t) => {
+  const f = fixture()
+  t.after(f.cleanup)
+  const before = f.store.load()
+  assert.throws(() => f.store.backup(structuredClone(before)), /changed/i)
+  const copy = f.store.load()
+  f.store.save(copy)
+  assert.throws(() => f.store.backup(before), /changed/i)
+  assert.ok(!readdirSync(f.store.dir).some((name) => name.startsWith("orchestrator.backup.")))
+  const backup = f.store.backup(copy)
+  assert.equal(backup.sha256, createHash("sha256").update(readFileSync(f.store.file)).digest("hex"))
+  assert.equal(f.store.backup().file, backup.file)
+})
+
+test("loopback CLI reads the full retained history in windows and stops on a changed earlier proof", async () => {
+  const f = fixture()
+  const previous = process.env
+  process.env = {
+    ...previous,
+    OPENCOMMS_NO_SPAWN: "1",
+    OPENCOMMS_NO_WIZARD: "1",
+    OPENCOMMS_CONFIG_DIR: join(f.dir, "private-settings"),
+    OPENCOMMS_ORCH_SERVE_PASSWORD: "",
+  }
+  try {
+    const task = await historicalTask(f)
+    await f.store.update((state) => {
+      state.coordination = { stopped: true, emergency_paused_channels: [] }
+      state.tasks[0]!.history![0]!.superseded_evidence![0]!.summary = "Bearer fixture-discard-this-credential"
+    })
+    const server = await startGuiServer({ projectDir: f.dir, hostname: "127.0.0.1", port: 0 })
+    const key = exposeConsoleKey(server.port, server.token)
+    process.env.OPENCOMMS_ORCH_API_PORT = String(server.port)
+    try {
+      const args = [task.task_id, "--detail", "--history", "--project", f.dir, "--json"]
+      const start = await taskShow(args)
+      assert.equal(start.code, 0, start.output.slice(0, 140))
+      const first = JSON.parse(start.output).data
+      assert.ok(validHistoryWindow(first, 0))
+      assert.equal(first.history_page.next_offset, 3)
+      const flags = ["--offset", String(first.history_page.next_offset), "--snapshot", first.history_page.snapshot]
+      const last = await taskShow([...args, ...flags])
+      assert.equal(last.code, 0, last.output.slice(0, 140))
+      assert.ok(!last.output.includes("fixture-discard-this-credential"))
+      assert.ok(!last.output.includes(server.token))
+      const oldest = JSON.parse(last.output).data
+      assert.ok(validHistoryWindow(oldest, 3, first.history_page.snapshot))
+      assert.equal(oldest.history_page.next_offset, null)
+      const revisions = (rows: TaskRecord["history"]) => rows?.map((row) => row.revision)
+      assert.deepEqual(revisions([...oldest.task.history, ...first.task.history]), revisions(task.history))
+      assert.match(oldest.task.history[0].superseded_evidence[0].summary, /REDACTED/)
+      await f.store.update((state) => {
+        state.tasks[0]!.history![0]!.blocker = "review details"
+      })
+      const changed = await taskShow([...args, ...flags])
+      assert.equal(changed.code, 3)
+      assert.equal(JSON.parse(changed.output).code, "snapshot_changed")
+      assert.ok(!changed.output.includes("review details"))
+      assert.equal(f.store.load().tasks[0]!.history?.length, 4)
+      assert.ok(!readdirSync(f.store.dir).some((name) => name.startsWith("orchestrator.backup.")))
+    } finally {
+      key.close()
+      await server.close()
+    }
+  } finally {
+    process.env = previous
+    f.cleanup()
+  }
+})
+
+test("a conflicting history backup stops closure before revoking an assignment", async (t) => {
+  const f = fixture()
+  t.after(f.cleanup)
+  const task = await historicalTask(f)
+  const before = readFileSync(f.store.file)
+  const queue = readFileSync(f.channelStore.file)
+  const hash = createHash("sha256").update(before).digest("hex")
+  const scope = f.store.load().project_binding!.slice(0, 16)
+  const file = join(f.store.dir, "orchestrator.backup." + scope + "." + hash + ".json")
+  writeFileSync(file, "reserved", { flag: "wx" })
+  const result = await f.api.transitionTask(task.task_id, {
+    actor_id: "operator",
+    expected_revision: task.revision,
+    state: "cancelled",
+  })
+  assert.equal(result.ok, false)
+  assert.match(result.message, /backup/i)
+  assert.equal(readFileSync(file, "utf8"), "reserved")
+  assert.ok(readFileSync(f.store.file).equals(before))
+  assert.ok(readFileSync(f.channelStore.file).equals(queue))
+})
+
+test("transition history preserves prior proof, refuses self review and counts eviction", async (t) => {
+  const f = fixture()
+  t.after(f.cleanup)
+  const assigned = await f.api.assignTask(f.assignment({ acceptance_criteria: ["ack", "old scope"] }))
+  const { task_id: id } = assigned.data as { task_id: string }
+  const failed = {
+    criterion: "ack",
+    kind: "behavior",
+    reference: "first.log",
+    summary: "No acknowledgement",
+    passed: false,
+  }
+  const passing = { ...failed, reference: "second.log", summary: "Observed", passed: true }
+  const accepted = { reviewer: "Independent", outcome: "accepted", summary: "Verified both endpoints." }
+  const update = async (state: string, fields: Record<string, unknown> = {}) => {
+    const result = await change(f.api, id, state, fields)
+    assert.ok(result.ok, result.message)
+  }
+  await update("running", { artifacts: ["initial.patch"] })
+  await update("review", { evidence: [failed], acceptance_criteria: ["ack"] })
+  assert.equal((await change(f.api, id, "verified_complete", { evidence: [passing], review: accepted })).ok, false)
+  await update("running", {
+    review: { ...accepted, outcome: "changes_requested", summary: "Rerun with acknowledgement." },
+  })
+  await update("review", { evidence: [passing], artifacts: ["new.patch"] })
+  const saved = f.store.load().tasks[0]!
+  assert.deepEqual(saved.history?.[1]?.superseded_criteria, ["old scope"])
+  assert.deepEqual(saved.history?.[3]?.superseded_evidence, [failed])
+  assert.deepEqual(saved.history?.[3]?.superseded_artifacts, ["initial.patch"])
+  for (const reviewer of ["worker-session", " woRKER ", f.agentId]) {
+    const result = await change(f.api, id, "verified_complete", { review: { ...accepted, reviewer } })
+    assert.equal(result.ok, false, result.message)
+  }
+  await update("verified_complete", { review: accepted })
+  assert.equal(view(f.api, id).history?.length, 5)
+  const copy = structuredClone(saved)
+  const { transitionTaskRecord, validTask } = await import("../../../src/orchestrator/tasks.js")
+  for (let i = 0; i < 70; i++) {
+    const error = transitionTaskRecord(
+      copy,
+      {
+        state: i % 2 ? "blocked" : "running",
+        actor_id: "operator",
+        blocker: "Change requested",
+        ...(i === 0 ? { review: { ...accepted, outcome: "changes_requested" } } : {}),
+        expected_revision: copy.revision,
+      },
+      [copy],
+    )
+    assert.equal(error, null)
+  }
+  assert.equal(copy.history?.length, 64)
+  assert.equal(copy.history_omitted, 10)
+  assert.ok(validTask(copy))
+  copy.history![1]!.revision = copy.history![0]!.revision
+  assert.equal(validTask(copy), false)
+})
+
+test("invalid task channels, hidden credentials and aliases cannot alter the task journal", async () => {
+  const f = fixture()
+  try {
+    const before = readFileSync(f.store.file, "utf8")
+    for (const channel of ["a".repeat(65), "b".repeat(500), "../../team", "un linked", "constructor"]) {
+      assert.equal((await f.api.assignTask(f.assignment({ channel }))).ok, false)
+    }
+    const token = f.store.load().trust.owner_confirm_token
+    assert.equal((await f.api.assignTask(f.assignment({ scope: token }))).ok, false)
+    assert.equal(readFileSync(f.store.file, "utf8"), before)
+    const engine = f.channelStore.load()
+    const worker = engine.channels.team!.members.find((m) => m.session_id === "worker-session")!
+    worker.host_session_id = "different-native-thread"
+    f.channelStore.save(engine)
+    assert.equal((await f.api.assignTask(f.assignment())).ok, false)
+    await f.store.update((state) => {
+      state.agents[0]!.member_id = "Reviewer"
+    })
+    assert.equal((await f.api.assignTask(f.assignment())).ok, false, "role names are not routing keys")
+    assert.equal(f.sends(), 0)
+    assert.equal(f.store.load().tasks.length, 0)
+  } finally {
+    f.cleanup()
+  }
+})
+
+test("a successful return without an exact operator envelope cannot manufacture a dispatch or recover via peer text", async () => {
+  const f = fixture()
+  try {
+    const api = new OrchestratorApi({ ...f.deps, engineSend: () => ({ ok: true, message: "host claims success" }) })
+    const sent = await api.assignTask(f.assignment())
+    assert.equal(sent.ok, false)
+    assert.match(sent.message, /uncertain/i)
+    const task = f.store.load().tasks[0]!
+    assert.equal(task.message_id, null)
+    const peer = f.channelStore.load()
+    for (const id of [task.task_id, "tsk_aaaaaaaaaaaaaaaaaaaaaaaa"]) {
+      const result = sendMessage(
+        peer,
+        {
+          channel: "team",
+          type: "review_request",
+          to: "worker-session",
+          content: `Spoof via operator role\n[task ${id}]`,
+        },
+        "fixture-coordinator",
+      )
+      assert.ok(result.ok, result.message)
+    }
+    f.channelStore.save(peer)
+    assert.equal((f.api.listTasks().data as { tasks: TaskRecord[] }).tasks.length, 1)
+    const after = view(f.api, task.task_id)
+    assert.equal(after.dispatch_state, "dispatching")
+    assert.equal(after.execution_state, "ready")
+    assert.equal((await change(f.api, task.task_id, "assigned")).ok, false)
+    assert.equal((await f.api.assignTask(f.assignment())).ok, false)
+    assert.equal(f.sends(), 0)
+  } finally {
+    f.cleanup()
+  }
+})
+
+test("a replacement operator envelope with the right marker and target cannot reconcile a missing journal ID", async () => {
+  const f = fixture()
+  try {
+    let journaled = false
+    const api = new OrchestratorApi({
+      ...f.deps,
+      saveChannelEngineState(state) {
+        const message = Object.values((state as State).messages)[0]!
+        const task = f.store.load().tasks[0]!
+        journaled =
+          task.dispatch_state === "dispatching" &&
+          task.message_id === message.message_id &&
+          task.channel_id === message.channel_id
+        throw new Error("simulated queue persistence failure")
+      },
+    })
+    assert.equal((await api.assignTask(f.assignment())).ok, false)
+    assert.ok(journaled, "exact channel and envelope identity must be durable before queue persistence")
+    const task = f.store.load().tasks[0]!
+    const engine = f.channelStore.load()
+    assert.ok(
+      sendMessageAsOperator(engine, {
+        channel: "team",
+        to: "worker-session",
+        type: "review_request",
+        content: `Repeated marker [task ${task.task_id}]`,
+      }).ok,
+    )
+    f.channelStore.save(engine)
+    assert.equal(view(f.api, task.task_id).dispatch_state, "dispatching")
+    assert.equal((await f.api.assignTask(f.assignment())).ok, false)
+    assert.equal(f.sends(), 1)
+  } finally {
+    f.cleanup()
+  }
+})
+
+test("queued cancellation revokes the pending envelope and uncertain host acceptance forbids a confirmed handoff", async () => {
+  const f = fixture()
+  try {
+    const target = await destination(f)
+    const first = await f.api.assignTask(f.assignment())
+    assert.ok(first.ok, first.message)
+    const task = f.store.load().tasks[0]!
+    assert.ok((await change(f.api, task.task_id, "cancelled")).ok)
+    const afterCancel = f.channelStore.load()
+    assert.equal(afterCancel.messages[task.message_id!]!.delivery_status, "rejected")
+    assert.deepEqual(drainQueue(afterCancel, "worker-session"), [])
+    const second = await f.api.assignTask({ ...f.assignment(), request_id: "second" })
+    assert.ok(second.ok, second.message)
+    const secondId = (second.data as { task_id: string }).task_id
+    const engine = f.channelStore.load()
+    const ids = drainQueue(engine, "worker-session").map((m) => m.message_id)
+    assert.equal(ids.length, 1)
+    markDeliveryUncertain(engine, "worker-session", ids, "lost acceptance")
+    f.channelStore.save(engine)
+    assert.equal(view(f.api, secondId).delivery_state, "uncertain")
+    const handoff = await f.api.reassignTask(secondId, {
+      actor_id: "operator",
+      agent_id: target,
+      request_id: "no-duplicate",
+      expected_revision: 1,
+      reason: "A prompt may have reached the host",
+      handoff_confirmed: true,
+    })
+    assert.equal(handoff.ok, false)
+    assert.match(handoff.message, /uncertain/)
+    assert.equal((await change(f.api, secondId, "cancelled")).ok, false)
+    assert.equal(f.sends(), 2)
+  } finally {
+    f.cleanup()
+  }
+})
+
+test("durable emergency stop prevents new dispatch, handoffs, and execution starts after API reconstruction", async () => {
+  const f = fixture()
+  try {
+    const target = await destination(f)
+    const first = await f.api.assignTask(f.assignment())
+    assert.ok(first.ok, first.message)
+    const id = (first.data as { task_id: string }).task_id
+    await f.store.update((s) => {
+      s.coordination = { stopped: true, emergency_paused_channels: [] }
+    })
+    const api = new OrchestratorApi(f.deps)
+    const attempt = await api.assignTask({ ...f.assignment({ ownership: [] }), request_id: "next" })
+    assert.equal(attempt.code, "temporarily_unavailable")
+    assert.equal((await change(api, id, "running")).code, "temporarily_unavailable")
+    assert.equal(
+      (
+        await api.reassignTask(id, {
+          actor_id: "operator",
+          request_id: "handoff",
+          agent_id: target,
+          expected_revision: 1,
+          reason: "Emergency stop should prevent this handoff",
+        })
+      ).code,
+      "temporarily_unavailable",
+    )
+    assert.equal(f.sends(), 1)
+    assert.equal(view(api, id).owner, f.agentId)
+    assert.ok((await change(api, id, "cancelled")).ok, "cancellation remains available")
   } finally {
     f.cleanup()
   }
@@ -311,7 +902,7 @@ test("deterministic refused handoff retains prior owner and queue; retrying that
     assert.deepEqual(f.channelStore.load().queues["worker-session"], [original.message_id])
     assert.equal(view(f.api, id).reassignments![0]!.dispatch_state, "failed")
     assert.equal((await f.api.reassignTask(id, request)).ok, false)
-    assert.equal(f.sends(), 2)
+    assert.equal(f.sends(), 1, "an absent endpoint must be rejected before calling the channel engine")
   } finally {
     f.cleanup()
   }
@@ -373,7 +964,12 @@ test("handoff recovery after persisted queue but interrupted final save uses its
     assert.equal(recovered.execution_state, "assigned")
     assert.equal(recovered.reassignments![0]!.dispatch_state, "sent")
     assert.equal(recovered.blocker, null)
-    assert.ok((await f.api.reassignTask(id, request)).ok)
+    const before = f.store.load()
+    const replay = await f.api.reassignTask(id, request)
+    assert.ok(replay.ok, replay.message)
+    assert.match(replay.message, /on hold for operator recovery/i)
+    assert.equal((replay.data as { replayed: boolean }).replayed, true)
+    assert.deepEqual(f.store.load(), before)
     assert.equal(f.sends(), 2)
   } finally {
     f.cleanup()
@@ -514,7 +1110,7 @@ test("acknowledgement is delivery evidence only; completion requires matching be
         channel: "team",
         content: "done",
         type: "review_response",
-        to: initial.sender_session_id,
+        to: "fixture-coordinator",
         reply_to: initial.message_id,
       },
       "worker-session",
@@ -593,6 +1189,139 @@ test("acknowledgement is delivery evidence only; completion requires matching be
   }
 })
 
+test("task constraint index preserves boundaries, order, nested paths and verified dependency gates", async () => {
+  const f = fixture()
+  try {
+    assert.ok((await f.api.assignTask(f.assignment())).ok)
+    const base = f.store.load().tasks[0]!
+    const tasks: TaskRecord[] = [
+      { ...base, task_id: "parent", ownership: ["src/"] },
+      { ...base, task_id: "nested", ownership: ["Src\\App\\file.ts", "src/app/other.ts"] },
+      { ...base, task_id: "near", ownership: ["src/apple/"] },
+      { ...base, task_id: "ready", ownership: ["src/app"], dependencies: ["unverified", "missing"] },
+      { ...base, task_id: "cancelled", ownership: ["src/app"], execution_state: "cancelled" },
+      { ...base, task_id: "unverified", execution_state: "verified_complete", review: null, evidence: [] },
+    ]
+    const index = indexTaskConstraints(tasks)
+    assert.deepEqual(ownershipConflicts(["src/app/"], tasks, "ready", index), ["parent", "nested"])
+    assert.deepEqual(ownershipConflicts(["src/app/file.ts"], tasks, undefined, index), ["parent", "nested", "ready"])
+    assert.deepEqual(ownershipConflicts(["src"], tasks, "parent", index), ["nested", "near", "ready"])
+    assert.deepEqual(dependencyBlockers(tasks[3]!, tasks, index), ["unverified", "missing"])
+    assert.deepEqual(dependencyBlockers(tasks[3]!, tasks), ["unverified", "missing"])
+  } finally {
+    f.cleanup()
+  }
+})
+
+test("immediate and scheduled assignments share literal path validation before any durable side effect", async (t) => {
+  const f = fixture()
+  t.after(f.cleanup)
+  const before = f.store.load().tasks
+  for (const ownership of [
+    ["."],
+    ["./src"],
+    ["src//a"],
+    ["src/../a"],
+    ["src/./file.ts"],
+    ["src\\" + "\\subdir"],
+    ["/absolute"],
+    ["D:work"],
+    ["file.ts:stream"],
+    ["src\r\nnested"],
+    ["\tsrc"],
+    Array(7)
+      .fill("x".repeat(1950))
+      .map((v, i) => v + i),
+  ]) {
+    const assign = await f.api.assignTask(f.assignment({ ownership }))
+    const plan = await f.api.scheduler.plan({ description: "Review path", channel: "team", ownership })
+    assert.equal(assign.ok, false, assign.message)
+    assert.equal(plan.ok, false, plan.message)
+    assert.match(assign.message, /ownership/i)
+    assert.equal(plan.message, assign.message)
+  }
+  assert.equal(f.sends(), 0)
+  assert.deepEqual(f.store.load().tasks, before)
+
+  const request = f.assignment({ ownership: [" src\\view\\ ", "src/view", "lib/index.ts"] })
+  const assigned = await f.api.assignTask(request)
+  assert.ok(assigned.ok, assigned.message)
+  const task = view(f.api, (assigned.data as { task_id: string }).task_id)
+  assert.deepEqual(task.ownership, ["src/view", "lib/index.ts"])
+  const message = f.channelStore.load().messages[task.message_id!]!
+  assert.ok(message.content.includes("Advisory file ownership\nsrc/view\nlib/index.ts"))
+  const replay = await f.api.assignTask(f.assignment({ ownership: ["src/view", "lib/index.ts"] }))
+  assert.ok(replay.ok, replay.message)
+  assert.equal((replay.data as { replayed: boolean }).replayed, true)
+  assert.equal(f.sends(), 1)
+  const conflicting = await f.api.assignTask({
+    ...f.assignment({ ownership: ["SRC\\VIEW\\nested.ts"] }),
+    request_id: "different",
+  })
+  assert.equal(conflicting.ok, false)
+  assert.match(conflicting.message, /ownership overlaps/)
+  assert.equal(f.sends(), 1)
+})
+
+test("legacy ownership spellings stay visible to conflict checks and exact request retries", async (t) => {
+  const f = fixture()
+  t.after(f.cleanup)
+  const request = f.assignment({ ownership: ["src\\view\\"] })
+  const result = await f.api.assignTask(request)
+  assert.ok(result.ok, result.message)
+  await f.store.update((state) => {
+    const old = state.tasks[0]!
+    old.ownership = ["src\\view\\"]
+    const metadata = {
+      agent_id: old.agent_id,
+      title: old.title,
+      body: old.body,
+      channel: old.channel,
+      scope: old.scope,
+      dependencies: old.dependencies,
+      acceptance_criteria: old.acceptance_criteria,
+      ownership: old.ownership,
+      max_review_rounds: old.max_review_rounds,
+    }
+    old.request_fingerprint = createHash("sha256").update(JSON.stringify(metadata)).digest("hex")
+  })
+  const before = f.store.load()
+  const retry = await f.api.assignTask(request)
+  assert.ok(retry.ok, retry.message)
+  assert.equal((retry.data as { replayed: boolean }).replayed, true)
+  assert.deepEqual(f.store.load(), before)
+  assert.equal(f.sends(), 1)
+  const task = before.tasks[0]!
+  const claims = ["./src//view", "src\\.\\view\\", "src", "src2", ".", "../legacy", "D:/unknown"].map((p, i) => ({
+    ...task,
+    ownership: [p],
+    task_id: String(i),
+  }))
+  assert.deepEqual(ownershipConflicts(["src/view/file.ts"], claims), ["0", "1", "2", "4", "5", "6"])
+  assert.deepEqual(ownershipConflicts(["src2"], claims), ["3", "4", "5", "6"])
+  assert.deepEqual(ownershipConflicts(["."], claims), ["0", "1", "2", "3", "4", "5", "6"])
+  assert.deepEqual(ownershipConflicts([], claims), [])
+})
+
+test("a last-round decision requires resolving an uncertain delivery before recommending closure", async (t) => {
+  const f = fixture()
+  t.after(f.cleanup)
+  const assigned = await f.api.assignTask(f.assignment({ max_review_rounds: 1 }))
+  const { task_id } = assigned.data as { task_id: string }
+  const engine = f.channelStore.load()
+  const ids = drainQueue(engine, "worker-session").map((message) => message.message_id)
+  assert.equal(ids.length, 1)
+  markDeliveryUncertain(engine, "worker-session", ids, "lost acceptance")
+  f.channelStore.save(engine)
+  assert.ok((await change(f.api, task_id, "running", { actor_id: "operator" })).ok)
+  assert.ok((await change(f.api, task_id, "review", { actor_id: "operator" })).ok)
+  const view = f.api.getTask(task_id, true).data as { transitions: string[]; review_limit: string }
+  assert.match(view.review_limit, /final review round/i)
+  assert.match(view.review_limit, /resolve.*delivery/i)
+  assert.doesNotMatch(view.review_limit, /record (a|the) failure|cancel/i)
+  for (const state of ["failed", "verified_complete", "cancelled"]) assert.ok(!view.transitions.includes(state))
+})
+
 test("task revisions, dependency admission, advisory ownership conflicts and bounded review cycles are enforced", async () => {
   const f = fixture()
   try {
@@ -621,6 +1350,10 @@ test("task revisions, dependency admission, advisory ownership conflicts and bou
     assert.equal(blocked.ok, false)
     assert.match(blocked.message, /Dependencies must be verified complete/)
     assert.ok((await change(f.api, id, "review")).ok)
+    const last = f.api.getTask(id, true).data as { review_limit?: string; transitions: string[]; handoff: boolean }
+    assert.match(last.review_limit ?? "", /final review round/i)
+    assert.ok(last.transitions.includes("verified_complete"))
+    assert.equal(last.handoff, false)
     assert.equal((await change(f.api, id, "running")).ok, false)
     assert.ok(
       (
@@ -629,6 +1362,9 @@ test("task revisions, dependency admission, advisory ownership conflicts and bou
         })
       ).ok,
     )
+    const exhausted = f.api.getTask(id, true).data as { review_limit?: string; transitions: string[] }
+    assert.match(exhausted.review_limit ?? "", /no review rounds remain/i)
+    assert.equal(exhausted.transitions.includes("review"), false)
     assert.equal((await change(f.api, id, "review")).ok, false)
     assert.ok(
       (await change(f.api, id, "failed", { blocker: "Review budget exhausted; scope an explicit follow-up task." })).ok,
@@ -689,6 +1425,11 @@ test("legacy task migration preserves original data and never turns old replies 
     const assigned = await f.api.assignTask(f.assignment())
     const id = (assigned.data as { task_id: string }).task_id
     const raw = JSON.parse(readFileSync(f.store.file, "utf8")) as Record<string, unknown>
+    const engine = f.channelStore.load()
+    const historical = Object.values(engine.messages)[0]!
+    delete historical.operator_origin
+    historical.sender_session_id = `operator-${f.store.load().local_node_id}`
+    f.channelStore.save(engine)
     delete raw["task_schema_version"]
     delete raw["tasks"]
     delete raw["project_context"]
@@ -782,7 +1523,13 @@ test("later malformed orchestration recovery preserves exact bytes even after th
     assert.equal(backups.length, 1)
     assert.equal(readFileSync(join(f.store.dir, backups[0]!), "utf8"), malformed)
     assert.equal(readFileSync(migrationBackup, "utf8"), "prior migration bytes")
-    assert.equal(validateOrchestratorState(JSON.parse(readFileSync(f.store.file, "utf8"))).ok, true)
+    assert.equal(readFileSync(f.store.file, "utf8"), malformed)
+    assert.throws(() => f.store.save(f.store.load()), /recover|invalid/i)
+    assert.equal(readFileSync(f.store.file, "utf8"), malformed, "failed recovery cannot overwrite original bytes")
+    assert.deepEqual(
+      readdirSync(f.store.dir).filter((name) => name.startsWith("orchestrator.unreadable.")),
+      backups,
+    )
   } finally {
     f.cleanup()
   }
@@ -1096,7 +1843,7 @@ test("real HTTP and native backend execute assignment through evidence review wi
     const http = async (path: string, body?: unknown) => {
       const response = await fetch(`http://127.0.0.1:${handle.port}${path}`, {
         method: body === undefined ? "GET" : "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: { "Content-Type": "application/json", Authorization: "Bearer " + handle.token },
         body: body === undefined ? undefined : JSON.stringify(body),
       })
       return (await response.json()) as {
@@ -1150,7 +1897,10 @@ test("real HTTP and native backend execute assignment through evidence review wi
     assert.ok(complete.ok, complete.message)
     const detail = await http(`/api/orchestrator/tasks/${id}`)
     assert.equal(detail.data.task?.execution_state, "verified_complete")
-    assert.equal(detail.data.task?.delivery_state, "queued", "Operator acceptance never fabricates a host handover")
+    assert.equal(detail.data.task?.delivery_state, "failed", "Operator acceptance never fabricates a host handover")
+    const afterAcceptance = f.channelStore.load()
+    assert.equal(afterAcceptance.messages[detail.data.task!.message_id!]!.delivery_status, "rejected")
+    assert.deepEqual(afterAcceptance.queues["worker-session"], [], "completed work cannot execute later")
     assert.equal(f.store.load().tasks[0]?.evidence[0]?.reference, "checks/scenario.log")
     assert.equal(Object.values(f.channelStore.load().messages).length, 1)
     assert.ok(

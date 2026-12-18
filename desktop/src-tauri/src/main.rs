@@ -1,50 +1,18 @@
-// Native IPC relays to the coordinator; backend validation remains authoritative.
+// Native IPC relays to the coordinator. Backend validation remains authoritative.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-use serde_json::Value;
-use serde::Serialize;
-use std::process::{Child, Command, Stdio};
-use std::sync::{Arc, Mutex};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::{Receiver, SyncSender};
-use std::time::{Duration, Instant};
-
 mod bridge_io;
+mod coordinator;
+mod dispatch;
+mod storage;
+mod window_layout;
 
-/// Owns the child lifetime; dropping kills and reaps it.
-struct Coordinator {
-    child: Child,
-    stdin: SyncSender<bridge_io::WriteRequest>,
-    stdout: Receiver<Result<String, String>>,
-}
-
-impl Drop for Coordinator {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
-}
-
-struct CoordinatorState {
-    connection: Mutex<Option<Coordinator>>,
-    closing: AtomicBool,
-}
-
-impl CoordinatorState {
-    fn new() -> Self {
-        Self {
-            connection: Mutex::new(None),
-            closing: AtomicBool::new(false),
-        }
-    }
-
-    fn shutdown(&self) {
-        // Tauri exits the process directly, so managed-state destructors are insufficient.
-        self.closing.store(true, Ordering::SeqCst);
-        let mut connection = self.connection.lock().unwrap_or_else(|error| error.into_inner());
-        connection.take();
-    }
-}
+use dispatch::{BridgeError, CloseRequest, Dispatch};
+use serde_json::Value;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use storage::WindowState;
+use tauri::Manager;
 
 /// Explicit operation surface mirrored by src/orchestrator/bridge.ts.
 /// Unknown commands and arbitrary URLs are refused; no generic proxy.
@@ -71,6 +39,11 @@ const ALLOWED_COMMANDS: &[&str] = &[
     "permissions_list",
     "integration_bootstrap",
     "team_template_list",
+    "messages_list",
+    "scheduler_status",
+    "workflows_list",
+    "workspace_changes",
+    "diagnostic_export",
     "session_create",
     "session_save",
     "session_resume",
@@ -83,9 +56,11 @@ const ALLOWED_COMMANDS: &[&str] = &[
     "emergency_stop",
     "agent_stop",
     "agent_restart",
+    "agent_recover",
     "task_assign",
     "task_transition",
     "task_reassign",
+    "task_recover",
     "team_template_save",
     "team_template_delete",
     "context_add",
@@ -94,314 +69,330 @@ const ALLOWED_COMMANDS: &[&str] = &[
     "workspace_select",
     "integration_action",
     "permission_respond",
+    "message_send",
+    "delivery_resolve",
+    "scheduler_configure",
+    "task_plan",
+    "task_schedule",
+    "workflow_create",
+    "member_role",
+    "session_limits",
 ];
 
-/// The first stdout frame must announce this identity and protocol before commands.
-const HANDSHAKE_ID: &str = "opencomms-coordinator";
-const PROTOCOL_VERSION: u64 = 1;
-const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
-const COMMAND_TIMEOUT: Duration = Duration::from_secs(120);
-static REQUEST_SEQUENCE: AtomicU64 = AtomicU64::new(1);
+struct PickerPermit<'a>(&'a AtomicBool);
 
-#[derive(Debug, Serialize)]
-struct BridgeError {
-    ok: bool,
-    code: &'static str,
-    message: String,
-    request_id: String,
-    operation: String,
-    outcome: &'static str,
-    error: NativeErrorDetail,
-}
-
-#[derive(Debug, Serialize)]
-struct NativeErrorDetail {
-    state: &'static str,
-    recovery: &'static str,
-}
-
-impl BridgeError {
-    fn new(code: &'static str, message: impl Into<String>, request_id: &str, operation: &str, outcome: &'static str) -> Self {
-        let state = match code {
-            "unsupported" => "unsupported",
-            "temporarily_unavailable" => "temporarily_unavailable",
-            _ => "execution_failed",
-        };
-        let recovery = if outcome == "unknown" {
-            "Check persisted operation state before retrying. Use this request ID in Diagnostics."
-        } else {
-            "Correct the request or repair the coordinator connection. The operation was not executed."
-        };
-        Self { ok: false, code, message: message.into(), request_id: request_id.into(), operation: operation.into(), outcome,
-            error: NativeErrorDetail { state, recovery } }
+impl<'a> PickerPermit<'a> {
+    fn acquire(open: &'a AtomicBool) -> Result<Self, String> {
+        open.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .map(|_| Self(open))
+            .map_err(|_| "The project picker is already open.".to_string())
     }
 }
 
-/// Log connection lifecycle only in per-user app data; never log command bodies.
-fn bridge_log(exe_dir: &std::path::Path, message: &str) {
-    use std::io::Write as _;
-    let directory = fallback_project_dir(exe_dir).join("logs");
-    if std::fs::create_dir_all(&directory).is_err() { return; }
-    let path = directory.join("bridge.log");
-    let entry = format!(
-        "[{}] {}\n",
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0),
-        message
-    );
-    let existing = std::fs::read_to_string(&path).unwrap_or_default();
-    let mut lines: Vec<&str> = existing.lines().collect();
-    lines.push(entry.trim_end());
-    if lines.len() > 50 {
-        let start = lines.len() - 50;
-        lines = lines[start..].to_vec();
-    }
-    if let Ok(mut f) = std::fs::File::create(&path) {
-        let _ = writeln!(f, "{}", lines.join("\n"));
+impl Drop for PickerPermit<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
     }
 }
 
-/// Validate identity, protocol and operation surface before relaying commands.
-/// The native handshake deadline is independent of the sidecar's deadline.
-fn connect_coordinator() -> Result<Coordinator, String> {
-    let exe_dir = std::env::current_exe()
-        .map_err(|e| format!("resolve exe: {e}"))?
-        .parent()
-        .ok_or("no parent dir")?
-        .to_path_buf();
-    let sidecar = exe_dir.join(if cfg!(windows) { "opencomms-coordinator.exe" } else { "opencomms-coordinator" });
-    let seeded_project = installed_project_dir(&exe_dir);
-    let bootstrap = seeded_project.is_none();
-    let project = seeded_project.unwrap_or_else(|| fallback_project_dir(&exe_dir));
-
-    let mut child = if sidecar.exists() {
-        let mut command = Command::new(&sidecar);
-        hide_coordinator_window(&mut command);
-        command.arg("bridge").arg("--project").arg(&project);
-        if bootstrap {
-            command.arg("--bootstrap");
-        }
-        match command
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-        {
-            Ok(c) => c,
-            Err(e) => {
-                let msg = format!("spawn sidecar failed: {e}");
-                bridge_log(&exe_dir, &msg);
-                return Err(msg);
-            }
-        }
-    } else {
-        bridge_log(&exe_dir, "sidecar not found beside exe (installed context)");
-        if !cfg!(debug_assertions) {
-            return Err("Bundled coordinator is missing. Repair or reinstall OpenComms.".into());
-        }
-        let root = repo_root();
-        let script = root.join("dist").join("cli").join("main.js");
-        if !script.exists() {
-            let msg = format!("coordinator not found: {}", script.display());
-            bridge_log(&exe_dir, &msg);
-            return Err(msg);
-        }
-        let node = if cfg!(windows) { "node.exe" } else { "node" };
-        let mut command = Command::new(node);
-        hide_coordinator_window(&mut command);
-        match command
-            .arg(&script)
-            .arg("bridge")
-            .arg("--project")
-            .arg(&root)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-        {
-            Ok(c) => c,
-            Err(e) => {
-                let msg = format!("spawn dev coordinator failed: {e}");
-                bridge_log(&exe_dir, &msg);
-                return Err(msg);
-            }
-        }
-    };
-
-    let pipes = match (child.stdin.take(), child.stdout.take()) {
-        (Some(stdin), Some(stdout)) => (stdin, stdout),
-        _ => {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err("coordinator stdio unavailable".into());
-        }
-    };
-    // Own the child before validation so every failure kills and reaps it.
-    let coordinator = Coordinator {
-        child,
-        stdin: bridge_io::request_writer(pipes.0),
-        stdout: bridge_io::response_reader(pipes.1),
-    };
-    let line = coordinator.stdout.recv_timeout(HANDSHAKE_TIMEOUT)
-        .map_err(|_| "coordinator handshake timed out after 10 seconds".to_string())??;
-    let hello: Value = serde_json::from_str(line.trim())
-        .map_err(|_| "coordinator handshake is not valid JSON".to_string())?;
-    if hello.get("hello").and_then(|v| v.as_str()) != Some(HANDSHAKE_ID) {
-        let msg = "handshake identity mismatch — not the OpenComms coordinator".to_string();
-        bridge_log(&exe_dir, &msg);
-        return Err(msg);
-    }
-    if hello.get("protocol").and_then(|v| v.as_u64()) != Some(PROTOCOL_VERSION) {
-        let msg = "handshake protocol version mismatch".to_string();
-        bridge_log(&exe_dir, &msg);
-        return Err(msg);
-    }
-    let announced = hello
-        .get("api")
-        .and_then(|v| v.as_array())
-        .ok_or_else(|| "handshake missing api list".to_string())?;
-    for cmd in ALLOWED_COMMANDS {
-        if !announced.iter().any(|a| a.as_str() == Some(*cmd)) {
-            let msg = format!("coordinator missing IPC command: {cmd}");
-            bridge_log(&exe_dir, &msg);
-            return Err(msg);
-        }
-    }
-
-    // The sidecar discards pre-ack commands and exits without this acknowledgement.
-    bridge_io::write_frame(&coordinator.stdin, "{\"hello_ok\":true}\n".into(), HANDSHAKE_TIMEOUT)?;
-
-    Ok(coordinator)
-}
-
-fn hide_coordinator_window(command: &mut Command) {
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        command.creation_flags(0x08000000); // CREATE_NO_WINDOW
-    }
-    #[cfg(not(windows))]
-    let _ = command;
-}
-
-fn relay(coordinator: &mut Coordinator, request_id: &str, cmd: &str, args: &Value) -> Result<Value, BridgeError> {
-    if !ALLOWED_COMMANDS.contains(&cmd) {
-        return Err(BridgeError::new("unsupported", "Native operation is not supported.", request_id, cmd, "not_executed"));
-    }
-    let request = serde_json::json!({ "id": request_id, "cmd": cmd, "args": args });
-    let mut line = serde_json::to_string(&request)
-        .map_err(|_| BridgeError::new("invalid_request", "Request could not be encoded.", request_id, cmd, "not_executed"))?;
-    line.push('\n');
-    if line.len() > bridge_io::MAX_LINE_BYTES || line.encode_utf16().count().saturating_sub(1) > 1_000_000 {
-        return Err(BridgeError::new("invalid_request", "Request exceeds the native bridge size limit.", request_id, cmd, "not_executed"));
-    }
-    let deadline = Instant::now() + COMMAND_TIMEOUT;
-    bridge_io::write_frame(&coordinator.stdin, line, COMMAND_TIMEOUT)
-        .map_err(|_| BridgeError::new("temporarily_unavailable", "Coordinator connection failed. Check the operation result before retrying.", request_id, cmd, "unknown"))?;
-    let response = coordinator.stdout.recv_timeout(deadline.saturating_duration_since(Instant::now()))
-        .map_err(|_| BridgeError::new("temporarily_unavailable", "Coordinator did not respond within 120 seconds. Check the operation result before retrying.", request_id, cmd, "unknown"))?
-        .map_err(|message| BridgeError::new("temporarily_unavailable", message, request_id, cmd, "unknown"))?;
-    bridge_io::validate_response(&response, request_id)
-        .map_err(|message| BridgeError::new("failed", message, request_id, cmd, "unknown"))
-}
-
-fn installed_project_dir(install_dir: &std::path::Path) -> Option<std::path::PathBuf> {
-    let seeded = install_dir.join(".opencomms");
-    if seeded.is_dir() {
-        return Some(install_dir.to_path_buf())
-    }
-    None
-}
-
-/// Keep bootstrap storage outside the installation directory and selected project.
-fn fallback_project_dir(install_dir: &std::path::Path) -> std::path::PathBuf {
-    let local_app_data = if cfg!(windows) { std::env::var_os("LOCALAPPDATA")
-        .map(std::path::PathBuf::from)
-        .or_else(|| {
-            std::env::var_os("USERPROFILE")
-                .map(std::path::PathBuf::from)
-                .map(|profile| profile.join("AppData").join("Local"))
-        })
-    } else { std::env::var_os("XDG_STATE_HOME")
-        .map(std::path::PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(std::path::PathBuf::from)
-            .map(|profile| profile.join(".local").join("state")))
-    }.unwrap_or_else(|| std::env::temp_dir());
-    let path = local_app_data.join("OpenComms").join("bridge-runtime");
-    if path == install_dir {
-        std::env::temp_dir().join("OpenComms").join("bridge-runtime")
-    } else {
-        path
-    }
-}
-
-/// The picker returns a candidate; workspace_select validates it in the backend.
+/// A picker returns a candidate only. workspace_select performs validation.
 #[tauri::command]
-async fn pick_project() -> Result<Option<String>, String> {
-    tauri::async_runtime::spawn_blocking(|| {
-        rfd::FileDialog::new()
-            .set_title("Choose an OpenComms project directory")
-            .pick_folder()
-            .map(|path| path.to_string_lossy().into_owned())
-    }).await.map_err(|_| "Project picker could not be opened.".to_string())
+async fn pick_project(window: tauri::WebviewWindow) -> Result<Option<String>, String> {
+    static PICKER_OPEN: AtomicBool = AtomicBool::new(false);
+    if !interactive_desktop() {
+        return Err(
+            "The native picker is unavailable. Enter the project directory instead.".into(),
+        );
+    }
+    let permit = PickerPermit::acquire(&PICKER_OPEN)?;
+    let picker = rfd::FileDialog::new()
+        .set_parent(&window)
+        .set_title("Choose an OpenComms project directory");
+    let selected = tauri::async_runtime::spawn_blocking(move || {
+        // The dialog owns the permit even if the invoking page goes away.
+        let _permit = permit;
+        picker.pick_folder()
+    })
+    .await;
+    selected
+        .map_err(|_| "Project picker could not be opened.".to_string())?
+        .map(|path| {
+            path.into_os_string()
+                .into_string()
+                .map_err(|_| "Select a project with a UTF-8 path.".to_string())
+        })
+        .transpose()
 }
 
-fn repo_root() -> std::path::PathBuf {
-    std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .ancestors()
-        .nth(2)
-        .unwrap_or_else(|| std::path::Path::new("."))
-        .to_path_buf()
-}
-
-/// Forward validated request shapes without logging token-bearing bodies.
 #[tauri::command]
 async fn orchestrator_invoke(
-    state: tauri::State<'_, Arc<CoordinatorState>>,
+    window: tauri::WebviewWindow,
+    state: tauri::State<'_, Arc<Dispatch>>,
     cmd: String,
     args: Value,
 ) -> Result<Value, BridgeError> {
-    let request_id = format!("native-{}-{}", std::process::id(), REQUEST_SEQUENCE.fetch_add(1, Ordering::Relaxed));
-    if !ALLOWED_COMMANDS.contains(&cmd.as_str()) {
-        return Err(BridgeError::new("unsupported", "Native operation is not supported.", &request_id, &cmd, "not_executed"));
+    // Admit into the bounded FIFO before scheduling a blocking waiter.
+    let pending = state.submit(cmd, args)?;
+    let id = pending.id.clone();
+    let operation = pending.cmd.clone();
+    let mutation = pending.mutation;
+    let reply = tauri::async_runtime::spawn_blocking(move || pending.receive())
+        .await
+        .unwrap_or_else(|_| {
+            Err(BridgeError::new(
+                "failed",
+                "Native worker stopped. Check the operation result before retrying.",
+                &id,
+                &operation,
+                "unknown",
+            ))
+        });
+    if dispatch::uncertain_write(mutation, &reply)
+        && !state.closing()
+        && interactive_desktop()
+        && matches!(window.is_focused(), Ok(false))
+    {
+        // No message contents, credentials or project identifiers leave the window.
+        let _ = window.request_user_attention(Some(tauri::UserAttentionType::Informational));
     }
-    if !args.is_object() {
-        return Err(BridgeError::new("invalid_request", "Operation arguments must be an object.", &request_id, &cmd, "not_executed"));
-    }
-    let connection = Arc::clone(state.inner());
-    let operation = cmd.clone();
-    let id = request_id.clone();
-    tauri::async_runtime::spawn_blocking(move || {
-        let mut guard = connection.connection.lock().map_err(|_| BridgeError::new("failed", "Coordinator state is unavailable. Restart OpenComms.", &id, &operation, "not_executed"))?;
-        if connection.closing.load(Ordering::SeqCst) {
-            return Err(BridgeError::new("temporarily_unavailable", "OpenComms is closing. Reopen it to submit another operation.", &id, &operation, "not_executed"));
-        }
-        if guard.is_none() {
-            *guard = Some(connect_coordinator().map_err(|message| BridgeError::new("temporarily_unavailable", message, &id, &operation, "not_executed"))?);
-        }
-        let result = relay(guard.as_mut().expect("coordinator connected"), &id, &operation, &args);
-        if result.is_err() {
-            // Reconnect only on an explicit request; uncertain mutations must not replay.
-            guard.take();
-        }
-        result
-    }).await.map_err(|_| BridgeError::new("failed", "Native operation worker failed. Check its result before retrying.", &request_id, &cmd, "unknown"))?
+    reply
 }
 
-fn main() {
-    // Bundled assets use coordinator IPC; the webview does not load a loopback page.
-    let connection = Arc::new(CoordinatorState::new());
-    let shutdown = Arc::clone(&connection);
-    let app = tauri::Builder::default()
-        .manage(connection)
-        .invoke_handler(tauri::generate_handler![orchestrator_invoke, pick_project])
-        .build(tauri::generate_context!())
-        .expect("error while building tauri application");
-    app.run(move |_app, event| {
-        if matches!(event, tauri::RunEvent::Exit) {
-            shutdown.shutdown();
+fn interactive_desktop() -> bool {
+    !cfg!(test)
+        && !matches!(std::env::var("CI").as_deref(), Ok("1" | "true"))
+        && std::env::var("OPENCOMMS_TEST_HIDDEN_WEBVIEW").as_deref() != Ok("1")
+        && (cfg!(windows)
+            || std::env::var_os("DISPLAY").is_some()
+            || std::env::var_os("WAYLAND_DISPLAY").is_some())
+}
+
+const CLOSE_NOW: &str = "Close now";
+
+fn chose_close(result: &rfd::MessageDialogResult) -> bool {
+    matches!(result, rfd::MessageDialogResult::No)
+        || matches!(result, rfd::MessageDialogResult::Custom(label) if label == CLOSE_NOW)
+}
+
+fn confirm_close(window: &tauri::Window, connection: Arc<Dispatch>) {
+    // Windows without custom button support shows Yes / No / Cancel in that
+    // order. The first choice, dismissal, and dialog errors all keep the app open.
+    let detail = if cfg!(windows) {
+        "Choose Yes to wait or No to close now."
+    } else {
+        "Choose Wait to keep OpenComms open."
+    };
+    let prompt = rfd::MessageDialog::new()
+        .set_parent(window)
+        .set_title("Wait for pending changes?")
+        .set_description(format!(
+            "{detail}\n\nClosing now may interrupt a change before its result is known. Check the project before retrying."
+        ))
+        .set_level(rfd::MessageLevel::Warning)
+        .set_buttons(rfd::MessageButtons::YesNoCancelCustom(
+            "Wait".into(), CLOSE_NOW.into(), "Cancel".into()
+        ));
+    let window = window.clone();
+    tauri::async_runtime::spawn(async move {
+        let result = tauri::async_runtime::spawn_blocking(move || prompt.show()).await;
+        let close = result.as_ref().is_ok_and(chose_close);
+        connection.close_choice(close);
+        if close && window.close().is_err() {
+            connection.close_choice(false);
         }
     });
+}
+
+#[cfg(all(test, any(windows, target_os = "linux")))]
+#[path = "../../tests/hidden_webview.rs"]
+mod hidden_webview;
+
+fn restore_window(window: &tauri::WebviewWindow, saved: WindowState) -> tauri::Result<()> {
+    let monitor = window
+        .current_monitor()
+        .ok()
+        .flatten()
+        .or_else(|| window.primary_monitor().ok().flatten());
+    if let Some(monitor) = monitor {
+        let area = monitor.work_area();
+        let inner = window.inner_size()?;
+        let outer = window.outer_size()?;
+        let frame = tauri::PhysicalSize::new(
+            outer.width.saturating_sub(inner.width),
+            outer.height.saturating_sub(inner.height),
+        );
+        if let Some(layout) = window_layout::placement(
+            saved,
+            area.position,
+            area.size,
+            frame,
+            monitor.scale_factor(),
+        ) {
+            if let Some(minimum) = layout.reduced_minimum {
+                window.set_min_size(Some(minimum))?;
+            }
+            window.set_size(layout.size)?;
+            window.set_position(layout.origin)?;
+        }
+    }
+    if saved.maximized {
+        window.maximize()?;
+    }
+    Ok(())
+}
+
+fn native_builder(
+    connection: Arc<Dispatch>,
+    save: Result<std::path::PathBuf, String>,
+) -> tauri::Builder<tauri::Wry> {
+    let saved = save
+        .as_deref()
+        .ok()
+        .and_then(WindowState::load)
+        .unwrap_or_default();
+    let geometry = Mutex::new(saved);
+    let restore = save.clone();
+    let lifecycle = Arc::clone(&connection);
+    tauri::Builder::default()
+        .manage(connection)
+        .invoke_handler(tauri::generate_handler![orchestrator_invoke, pick_project])
+        .setup(move |app| {
+            if let Some(window) = app.get_webview_window("main") {
+                if restore_window(&window, saved).is_err() {
+                    if let Ok(directory) = restore.as_ref() {
+                        storage::log(directory, "window placement unavailable");
+                    }
+                }
+            }
+            Ok(())
+        })
+        .on_window_event(move |window, event| {
+            if window.label() != "main" {
+                return;
+            }
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                if interactive_desktop() {
+                    match lifecycle.request_close() {
+                        CloseRequest::Allow => {}
+                        CloseRequest::Ask => {
+                            api.prevent_close();
+                            confirm_close(window, Arc::clone(&lifecycle));
+                            return;
+                        }
+                        CloseRequest::AwaitChoice => {
+                            api.prevent_close();
+                            return;
+                        }
+                    }
+                }
+            } else if matches!(event, tauri::WindowEvent::Focused(true)) && interactive_desktop() {
+                let _ = window.request_user_attention(None);
+            }
+            let Ok(directory) = save.as_ref() else { return };
+            let size = match event {
+                tauri::WindowEvent::Resized(size) => Some(*size),
+                tauri::WindowEvent::ScaleFactorChanged { new_inner_size, .. } => {
+                    Some(*new_inner_size)
+                }
+                tauri::WindowEvent::CloseRequested { .. } => window.inner_size().ok(),
+                _ => return,
+            };
+            // Query the OS before taking the state lock. Some platforms deliver
+            // nested window events while servicing synchronous window queries.
+            let normal = matches!(window.is_minimized(), Ok(false))
+                && matches!(window.is_fullscreen(), Ok(false));
+            if let (true, Some(size), Ok(scale), Ok(maximized)) =
+                (normal, size, window.scale_factor(), window.is_maximized())
+            {
+                let mut last = geometry.lock().unwrap_or_else(|e| e.into_inner());
+                window_layout::observe(&mut last, size, scale, maximized);
+            }
+            if matches!(event, tauri::WindowEvent::CloseRequested { .. }) {
+                let last = *geometry.lock().unwrap_or_else(|e| e.into_inner());
+                if last.save(directory).is_err() {
+                    storage::log(directory, "window settings could not be saved");
+                }
+            }
+        })
+}
+
+fn main() -> Result<(), &'static str> {
+    let runtime = storage::runtime_directory();
+    let connection = Arc::new(coordinator::desktop_bridge(
+        runtime.clone(),
+        ALLOWED_COMMANDS,
+    ));
+    let shutdown = Arc::clone(&connection);
+    let stop = move |directory: Option<&std::path::Path>| {
+        if !shutdown.shutdown() {
+            if let Some(directory) = directory {
+                storage::log(directory, "coordinator shutdown deadline exceeded");
+            }
+        }
+    };
+    let app = native_builder(connection, runtime.clone())
+        .build(tauri::generate_context!())
+        .map_err(|_| {
+            // Release any partially initialized worker before awaiting user input.
+            stop(runtime.as_deref().ok());
+            if let Ok(directory) = runtime.as_ref() {
+                storage::log(
+                    directory,
+                    "desktop startup failed. Check WebView runtime and profile permissions",
+                );
+            }
+            let message = if cfg!(windows) {
+                "OpenComms could not open the desktop window. Check WebView2 and your user profile permissions, then restart OpenComms."
+            } else {
+                "OpenComms could not open the desktop window. Check the WebKit runtime, display and profile permissions, then restart OpenComms."
+            };
+            // A release build on Windows has no console. No application
+            // window exists yet, so show a fixed native recovery message.
+            if interactive_desktop() {
+                rfd::MessageDialog::new()
+                    .set_title("OpenComms startup failed")
+                    .set_description(message)
+                    .set_level(rfd::MessageLevel::Error)
+                    .show();
+            }
+            message
+        })?;
+    app.run(move |_app, event| {
+        if matches!(event, tauri::RunEvent::Exit) {
+            stop(runtime.as_deref().ok());
+        }
+    });
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tests_use_no_native_prompts_and_dismissal_keeps_the_window_open() {
+        use rfd::MessageDialogResult::*;
+        assert!(!interactive_desktop());
+        assert!(!chose_close(&Yes));
+        assert!(!chose_close(&Cancel));
+        assert!(!chose_close(&Custom("Wait".into())));
+        assert!(!chose_close(&Custom("Cancel".into())));
+        assert!(chose_close(&No));
+        assert!(chose_close(&Custom(CLOSE_NOW.into())));
+    }
+
+    #[test]
+    fn picker_permit_belongs_to_dialog_until_completion_or_cancellation() {
+        let open = AtomicBool::new(false);
+        let first = PickerPermit::acquire(&open).unwrap();
+        let dialog = move || drop(first);
+        assert!(PickerPermit::acquire(&open).is_err());
+        // A cancelled blocking job drops its captured permit even if the
+        // command future is no longer polled.
+        drop(dialog);
+        let next = PickerPermit::acquire(&open).unwrap();
+        assert!(PickerPermit::acquire(&open).is_err());
+        drop(next);
+        assert!(PickerPermit::acquire(&open).is_ok());
+    }
 }

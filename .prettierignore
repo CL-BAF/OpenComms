@@ -1,0 +1,2 @@
+# Local test and packaging output can include full fixture packages.
+test/output/

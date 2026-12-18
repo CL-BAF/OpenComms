@@ -19,5 +19,6 @@
     "sourceMap": false,
     "outDir": "dist"
   },
-  "include": ["src/**/*.ts", "test/**/*.ts"]
+  "include": ["src/**/*.ts", "test/**/*.ts"],
+  "exclude": ["test/output", "node_modules", "dist", "dist-test"]
 }

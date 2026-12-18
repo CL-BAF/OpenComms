@@ -1,7 +1,15 @@
 # Coordinator sidecar
 
-The v1.5.0 Tauri shell requires the coordinator built from the same release source. Binary files are generated and gitignored; this directory contains no committed executable.
+The native shell requires the standalone coordinator from the same release.
+Generated binaries are ignored by Git.
 
-Build the portable coordinator with the pinned Node 22.14.0 toolchain, then place it under the target-specific name expected by `bundle.externalBin`, for example `opencomms-coordinator-x86_64-pc-windows-msvc.exe` on Windows.
+From the repository root, use the pinned Node version and run
+`npm run build`, `npm run build:release` and
+`node scripts/build-desktop-sidecar.mjs` on the target platform.
+The packaging hook also runs this last check before a Tauri release build.
 
-Before packaging, check the sidecar's reported version, checksum, handshake identity, protocol and command allowlist. Generate checksums from the actual release artifacts rather than retaining a checksum from an older build. The bridge probe checks routing and protocol behavior; authenticated vendor sessions and packaged WebView/installer behavior require separate verification.
+The script reads the release SHA256SUMS, checks the executable version,
+validates its protocol and exact operation list, acknowledges the greeting
+and requires clean shutdown. The target-specific sidecar is replaced only
+after verification. A checksum from the same build detects accidental
+changes. It provides no independent publisher signature.

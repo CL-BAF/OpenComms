@@ -1,8 +1,11 @@
-# INTEGRATIONS_PLAN.md — Automatic Project Bootstrap & Host Integration Installers
+# Historical integration installer plan · 21 September 2026
 
-Owner: Lead (channel `integration-bootstrap`). Last updated: M4 COMPLETE —
-**Reviewer charter-level PASS issued 2026-09-21.** All milestones (M1–M4)
-closed: 329/329 unit, 2/2 contract, typecheck/format/build clean.
+This is a dated engineering log. The milestone results, feature labels, file ownership and uninstall behavior describe the September build. They provide no evidence of vendor authentication or model communication for a later release. The [original plan](https://github.com/CL-BAF/OpenComms/blob/8a6d8de7bffab21059ab4d63cfd0838ac074e361/docs/INTEGRATIONS_PLAN.md) remains available.
+
+Use [provider setup](guides/providers.md) for installation and repair, [capabilities](CAPABILITIES.md) for the six evidence stages, and [verification](INTEGRATION_VERIFICATION.md) for live prerequisites. The [installation review](engineering/v1.6.0/INSTALLATION_REVIEW.md) covers current preservation and ownership checks.
+
+<details>
+<summary>September architecture, test results and review decisions</summary>
 
 ## Purpose
 
@@ -14,7 +17,7 @@ machine-level host integrations separated from project-level repository
 integrations. GUI calls backend integration APIs only; the UI never edits
 provider config files directly.
 
-## Current-state survey (done 2026-09-21, verified in source)
+## Survey of the September source
 
 - Installers exist per host but with NO common abstraction and NO versioning:
   - `src/cli/install-opencode.ts` — `opencodeInstallReport()` writes
@@ -51,7 +54,7 @@ provider config files directly.
    (temp + rename) and idempotent (re-run = no-op or safe patch).
 3. **Version marker**: project integration version stamped in
    `.opencomms/integration.json` `{ schema_version: 1, integrations: { <id>:
-   { version, installed_at, updated_at, host_meta } } }`. Current version =
+{ version, installed_at, updated_at, host_meta } } }`. Current version =
    package VERSION. Compatibility = semver-major compare; migrations live in
    each adapter.
 4. **Scope split**: machine-level (OpenCode host plugin availability, Claude Code
@@ -91,7 +94,7 @@ provider config files directly.
   --fix repairs broken + updates outdated under manager locking; absent never
   implicitly installed; placeholder member env → unfixable with install-member
   guidance, never auto-run; idempotent), CLI dispatch `opencomms doctor
-  [--fix]` (async for --fix, sync read-only otherwise), doctorCommand text
+[--fix]` (async for --fix, sync read-only otherwise), doctorCommand text
   renderer over the shared backend, help text updated. One real bug fixed by
   Builder's own tests (placeholder branch unreachable behind the fixable
   gate). Reviewer review requested.
@@ -132,7 +135,7 @@ provider config files directly.
 - **M4** — Full suite (typecheck/format/unit/contract), Reviewer PASS, docs update
   (ADAPTERS.md, TOOLS_AND_COMMANDS.md if any tool surface changes).
 
-## File ownership (avoid collisions)
+## File ownership during that review
 
 - Lead: `docs/INTEGRATIONS_PLAN.md`, reviews, integration of final wiring,
   `src/cli/install-opencode.ts`, `src/cli/update.ts`, `src/cli/main.ts`,
@@ -259,3 +262,5 @@ provider config files directly.
   required", never installable to FULL.
 - Claude Desktop bundle presence check is heuristic (dir exists) until real
   .mcpb install detection lands.
+
+</details>

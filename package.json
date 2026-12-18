@@ -1,7 +1,7 @@
 {
   "name": "opencomms",
-  "version": "1.5.0",
-  "description": "OpenComms links existing OpenCode, Claude Code, Claude Desktop, Codex and Gemini CLI sessions into project-local multi-agent channels, and separately creates explicitly managed OpenCode or configured ACP sessions. Includes framed push/pull messaging, workflow records, loopback GUI, integration onboarding and a standalone CLI. Linked sessions remain user-owned; managed capabilities and live verification limits are explicit.",
+  "version": "1.6.0",
+  "description": "Project-local channels, delivery receipts and task coordination for user-owned coding sessions. Operate from the CLI, TUI or offline console. Explicitly managed runtimes support OpenCode V1, Codex App Server and configured ACP agents.",
   "type": "module",
   "license": "MIT",
   "main": "./dist/plugin.js",
@@ -14,11 +14,13 @@
     }
   },
   "files": [
-    "dist/"
+    "dist/",
+    "!dist/cli/cli-bundle.cjs"
   ],
   "engines": {
-    "opencode": ">=1.18.0",
-    "buildNode": "22.14.0"
+    "opencode": ">=1.18.0 <2",
+    "buildNode": "22.14.0",
+    "node": ">=22.14.0"
   },
   "scripts": {
     "install:plugin": "node install.mjs",
@@ -30,25 +32,39 @@
     "test:windows-release": "node scripts/test-windows-release.mjs",
     "build:test": "tsc -p tsconfig.test.json",
     "typecheck": "tsc -p tsconfig.json --noEmit",
-    "format": "prettier --write \"src/**/*.ts\" \"test/**/*.ts\"",
-    "format:check": "prettier --check \"src/**/*.ts\" \"test/**/*.ts\"",
+    "format:console": "node scripts/format-console.mjs --write",
+    "format": "prettier --write \"src/**/*.ts\" \"test/**/*.ts\" && npm run format:console",
+    "format:check": "prettier --check \"src/**/*.ts\" \"test/**/*.ts\" && node scripts/format-console.mjs",
     "test": "npm run test:unit",
     "test:unit": "npm run build && npm run build:test && node --test --test-reporter=tap --test-concurrency=1 \"dist-test/test/unit/**/*.test.js\"",
     "test:contract": "npm run build:test && node --test --test-concurrency=1 dist-test/test/contract/*.test.js",
     "test:live": "npm run build:test && node --test --test-concurrency=1 --test-timeout=300000 dist-test/test/live/live.test.js",
     "test:vendor": "npm run build && npm run build:test && node --test --test-concurrency=1 dist-test/test/live/managed-vendor.test.js",
-    "test:all": "npm run build && npm run build:test && node --test --test-concurrency=1 \"dist-test/test/unit/**/*.test.js\" dist-test/test/live/live.test.js dist-test/test/live/managed-vendor.test.js",
-    "audit": "npm audit --omit=dev"
+    "test:all": "npm run build && npm run build:test && node --test --test-concurrency=1 --test-timeout=300000 \"dist-test/test/unit/**/*.test.js\" \"dist-test/test/contract/*.test.js\" dist-test/test/live/live.test.js dist-test/test/live/managed-vendor.test.js",
+    "audit": "npm audit --omit=dev",
+    "test:package": "npm run build && node scripts/test-npm-package.mjs",
+    "test:browser": "npm run build && node scripts/test-browser-startup.mjs && node scripts/test-browser-workflows.mjs && node scripts/test-browser-focus.mjs && node scripts/test-browser-workspace.mjs && node scripts/test-native-selectors.mjs"
   },
   "dependencies": {
-    "@opencode-ai/plugin": "1.18.23",
-    "@opencode-ai/sdk": "1.18.23"
+    "toml": "5.0.1"
   },
   "devDependencies": {
+    "@opencode-ai/plugin": "1.18.23",
+    "@opencode-ai/sdk": "1.18.23",
     "@types/node": "^22.10.0",
     "esbuild": "^0.28.2",
     "postject": "^1.0.0-alpha.6",
     "prettier": "^3.9.6",
-    "typescript": "^5.7.0"
+    "typescript": "^5.7.0",
+    "playwright": "1.66.0"
+  },
+  "overrides": {
+    "@opencode-ai/sdk": {
+      "cross-spawn": "7.1.2"
+    },
+    "@opencode-ai/plugin": {
+      "zod": "4.6.7",
+      "effect": "4.2.1"
+    }
   }
 }
