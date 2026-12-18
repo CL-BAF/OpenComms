@@ -28,6 +28,10 @@ Two existing OpenCode root sessions were linked to the Claude Code orchestrator,
 
 The release-candidate gate at `d73605b` passed from a clean build: build, typecheck, format, production audit (0 vulnerabilities), 1680 of 1681 unit tests with one platform skip, contract 2/2, the installed npm tarball check, four browser suites and native selectors. The gate passed again at `8d176f8` after the last code changes, with 1693 of 1694 unit tests and one platform skip ([results](TEST_RESULTS.md#final-release-candidate-gate-at-8d176f8)). Throughput is about 17–21% below v1.5.0 and about 12–14% above the previous v1.6.0 snapshot. Idle CPU is lower, and task, writer and memory costs remain higher.
 
+## External review
+
+An independent DeepSeek review arranged by the operator confirmed the gates and found one high and six medium items ([dispositions](REVIEW_DEEPSEEK.md)). The handoff deadlock (H1), archive framing (M2), C1 controls (M3) and plugin manifest version were fixed in `6755003`, `ebd0e14` and `e471405`. The deliberate integration lock (M1) was kept. M4 to M6 remain P3 policy and documentation items. Afterwards the gate passed at `c469640` with 1697 of 1698 unit tests and one platform skip ([results](TEST_RESULTS.md#gate-after-the-deepseek-fixes-at-c469640)). Claude Code's solo pre-publication review found no private data, local paths, session identifiers, tracked local state or large binaries in the branch.
+
 ## Remaining before release
 
 1. Operator review of the branch, then a decision on push. Nothing has been pushed, merged, tagged or published.
