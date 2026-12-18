@@ -20,6 +20,10 @@ The operator arranged an independent review by a DeepSeek model at maximum effor
 
 The operator ran the same review again on the fixed branch. It re-ran the gates (1697 of 1698 unit tests with one platform skip, contract 2/2, audit 0) and confirmed `ebd0e14` and `e471405` as correct and complete. It agreed with the M1 decision and the P3 dispositions for M4, M5 and M6. It found NEW-1, a P1: the H1 fix did not cover confirmed handoffs, which have no checkpoint. That is fixed in `8970231`. NEW-2, documentation that implied the first fix was complete, is corrected in the same commit. NEW-3 is accepted: the marker check relies on the task suffix that every dispatch adds, and the destination and previous-owner checks limit its reach. The ARCHITECTURE.md independence wording now names exact stages. Two items carried over from v1.5.0 remain for the operator: `docs/research` contains historical message IDs, and `CODEX_APP_SERVER.md` shows a generic tool path. The one-line suggestions for the resume ladder and the Windows unlink retry remain deferred, to keep this candidate's change set small.
 
+## Re-review at f89e1b9
+
+The third pass re-ran the gates (1699 of 1700 unit tests with one platform skip, contract 2/2, audit 0) and traced every persisted handoff shape. It verified that `8970231` closes NEW-1, with tests that fail without the change, and found no P0 or P1. R1, a P2 that predates this cycle: a replacement delivered before recovery leaves both decisions unavailable in the checkpointed, reserved and initial dispatch paths. It is filed in [known limitations](KNOWN_LIMITATIONS.md) with operator guidance, and a delivered-replacement decision is planned. The commit message of `8970231` therefore overstates its coverage: it covers every interruption while the replacement is still undelivered. R2, for information only: a crash under a local build between `6755003` and `8970231` could leave a reserved handoff that recovery refuses. No published build produced that shape.
+
 ## Verification after the fixes
 
 The new tests fail when each fix is removed, and pass with it. The full gate after the fixes is recorded in [test results](TEST_RESULTS.md).
