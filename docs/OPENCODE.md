@@ -56,6 +56,8 @@ For an interrupted create, stop or restart, inspect the [managed operation](INTE
 
 ## Evidence
 
-The [current local review](engineering/v1.6.0/REVIEW_OPENCODE.md) covers lifecycle, scoped transport and simulated server responses. See [the opt-in tests](INTEGRATION_VERIFICATION.md#opt-in-live-verification) for the separate authenticated checks. This release has no new live OpenCode model result.
+The [current local review](engineering/v1.6.0/REVIEW_OPENCODE.md) covers lifecycle, scoped transport and simulated server responses. See [the opt-in tests](INTEGRATION_VERIFICATION.md#opt-in-live-verification) for the separate authenticated checks.
+
+On 2026-12-18, two existing OpenCode V1 root sessions, one running a local model and one a hosted model, were linked through the plugin on Windows with OpenCode 1.19.6. A fresh challenge and correlated reply were verified in both sessions, using the stable v1.5.0 coordinator. This candidate's command registration, routing and result handling, and the single system message, were checked in disposable projects against a request-recording stub. The runs covered one Windows machine only, with no managed-mode run and no timing claims. See [the orchestrator handover](engineering/v1.6.0/TASK_LEDGER.md#orchestrator-handover) for the recorded observations.
 
 **Historical lab result, 2026-09-08.** The previous guide recorded OpenCode 1.18.25 with local `qwen3:0.6b`. On a single server, five of five forward receipts took about 0.08–2 seconds and a reverse receipt took roughly 10.9 seconds. In an earlier two-server test the recipient's own server ran the turn. These observations belong to that lab and build. They do not predict current timing or establish present compatibility.
