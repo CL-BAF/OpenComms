@@ -185,7 +185,7 @@ Use a single UTF-8 JSON object with unique keys for each record. A plan for the 
 }
 ```
 
-Use `channel_id` to pin the reviewed live channel. Other optional fields include `dependencies`, `ownership`, `acceptance_criteria`, `required_capabilities`, `required_role`, `required_model` and `preferred_agents`. Priority runs from 0 to 100, higher first. A workflow takes `channel`, `description` and `template` (`implement`, `research`, `audit` or `plan`). Add `channel_id` and optionally 1–16 custom stage names in `stages`.
+Use `channel_id` to pin the reviewed live channel. Other optional fields include `dependencies`, `ownership`, `acceptance_criteria`, `required_capabilities`, `required_role`, `required_model` and `preferred_agents`. Priority runs from 0 to 100, higher first. A workflow takes `channel`, `description` and `template` (`implement`, `research`, `audit` or `plan`). Add `channel_id` and optionally 1–16 custom stage names in `stages`. A workflow can take `stage_roles`, an array with one entry per stage in stage order. Each entry is a channel role label of 1–32 characters or `null` for no role constraint. It cannot be combined with `required_role`.
 
 ```sh
 opencomms scheduler status --project . --json

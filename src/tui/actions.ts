@@ -5,6 +5,7 @@ import { dispatchAvailability } from "../gui/contracts.js"
 import { dispatchView } from "../gui/dispatch-view.js"
 import { handoffView } from "../gui/handoff-view.js"
 import { cleanDisplayLine } from "../core/display.js"
+import { WORKFLOW_TEMPLATES } from "../orchestrator/workflows.js"
 import type { BridgeCommand } from "../orchestrator/bridge.js"
 import type { Fields, Preferences } from "./backend.js"
 import {
@@ -111,6 +112,16 @@ export function formValues(action: Action, raw: string[]): Fields {
     else values[field.name] = value
   }
   return action.args?.(values) ?? values
+}
+
+function workflowArgs(fields: Fields): Fields {
+  if (typeof fields.stage_roles !== "string") return fields
+  const template = WORKFLOW_TEMPLATES.find((t) => t.id === fields.template)
+  const names = Array.isArray(fields.stages) ? fields.stages : template?.stages
+  const roles = fields.stage_roles.split(",").map((part) => part.trim())
+  if (!names || roles.length !== names.length || roles.some((role) => !role))
+    throw new Error("Enter one role per stage, separated by commas. Use * for any role.")
+  return { ...fields, stage_roles: roles.map((role) => (role === "*" ? null : role)) }
 }
 
 const managedWarning =
@@ -669,8 +680,11 @@ function operations(scope: Scope): Action[] {
             input("description", "Description"),
             choose("template", "Template", ["implement", "research", "audit", "plan"]),
             list("stages", "Custom stages in order"),
+            input("stage_roles", "Roles in order · commas · * for any", true),
           ],
-          warning: "Creates dependent work. The scheduler may dispatch when enabled.",
+          args: workflowArgs,
+          warning:
+            "Creates dependent work. Review, Verify, Validate and Retest need a worker independent of their dependencies. Scheduling can start when enabled.",
         })
       if (typeof settings.enabled === "boolean") {
         const revision = settings.policy_revision

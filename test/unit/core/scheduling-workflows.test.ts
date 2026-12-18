@@ -162,15 +162,15 @@ function fixture(t: TestContext) {
     )
   const transition = (id: string, state: string, extra: Args = {}) =>
     api.transitionTask(id, { actor_id: "operator", expected_revision: task(id).revision, state, ...extra })
-  function drain(id: string, action: "deliver" | "uncertain" | "hold" = "deliver") {
+  function drain(id: string, action: "deliver" | "uncertain" | "hold" = "deliver", at = Date.now()) {
     const item = task(id)
     const snapshot = channels.load()
-    const batch = drainQueue(snapshot, item.recipient_session_id)
+    const batch = drainQueue(snapshot, item.recipient_session_id, { now: at })
     assert.deepEqual(
       batch.map((m) => m.message_id),
       [item.message_id],
     )
-    if (action === "deliver") commitDelivery(snapshot, item.recipient_session_id, [item.message_id!])
+    if (action === "deliver") commitDelivery(snapshot, item.recipient_session_id, [item.message_id!], "push", at)
     if (action === "uncertain")
       markDeliveryUncertain(snapshot, item.recipient_session_id, [item.message_id!], "fixture")
     channels.save(snapshot)
@@ -1337,5 +1337,155 @@ test("same-channel handoff preserves its original correlation across the retenti
       assert.equal(f.counts.sends, 1)
       assert.deepEqual(f.channels.load(), before)
     }
+  }
+})
+
+async function acceptWorkerStage(f: ReturnType<typeof fixture>, id: string) {
+  const worker = f.task(id).recipient_session_id
+  const engine = f.channels.load()
+  const cooldown = engine.channels.team!.cooldown_until[worker] ?? 0
+  if (cooldown > f.now.time) {
+    // A worker can return for Fix after Implement. The queued message
+    // remains pending until that worker’s normal delivery window.
+    assert.deepEqual(drainQueue(engine, worker, { now: cooldown - 1 }), [])
+    assert.equal(engine.messages[f.task(id).message_id!]!.delivery_status, "pending")
+    f.now.time = cooldown
+  }
+  f.drain(id, "deliver", f.now.time)
+  ok(await f.transition(id, "running"))
+  ok(await f.transition(id, "review"))
+  const evidence = f.task(id).acceptance_criteria.map((criterion) => ({
+    criterion,
+    kind: "check",
+    reference: "fixture",
+    summary: "Observed expected state.",
+    passed: true,
+  }))
+  ok(
+    await f.transition(id, "verified_complete", {
+      evidence,
+      review: { outcome: "accepted", reviewer: "Independent", summary: "Reviewed workflow fixture." },
+    }),
+  )
+}
+
+test("workflow role requirements survive replay, restart and verified independent stages", async (t) => {
+  const f = fixture(t)
+  await f.configure()
+  const body = {
+    channel: "team",
+    template: "implement",
+    description: "Build and verify locally",
+    request_id: "stage-roles",
+    stage_roles: ["Builder", "Reviewer", null, "Researcher"],
+  }
+  const first = ok<{ tasks: TaskRecord[]; task_ids: string[] }>(await f.scheduler.createWorkflow(body))
+  const replay = ok<{ replayed: boolean; task_ids: string[] }>(await createScheduler(f.deps).createWorkflow(body))
+  assert.equal(replay.replayed, true)
+  assert.deepEqual(replay.task_ids, first.task_ids)
+  const different = await f.scheduler.createWorkflow({
+    ...body,
+    stage_roles: ["Reviewer", "Builder", null, "Researcher"],
+  })
+  assert.equal(different.ok, false)
+  assert.match(different.message, /request ID/)
+  assert.deepEqual(
+    f.store.load().tasks.map((row) => row.schedule?.required_role),
+    body.stage_roles,
+  )
+  const summary = ok<{ workflows: { stages: { required_role?: string }[] }[] }>(f.scheduler.workflows())
+  assert.deepEqual(
+    summary.workflows[0]!.stages.map((row) => row.required_role ?? null),
+    body.stage_roles,
+  )
+  assert.equal(f.store.load().tasks.length, 4)
+  const [build, review, fix, verify] = first.task_ids as [string, string, string, string]
+  assert.deepEqual(f.status().ready[0]!.eligible_agents, [f.builder.id])
+  assert.equal((await f.schedule())[0]!.task_id, build)
+  assert.deepEqual(await f.schedule(), [])
+  await acceptWorkerStage(f, build)
+  const entry = f.status().ready[0]!
+  assert.equal(entry.task_id, review)
+  assert.deepEqual(entry.manual_agents, [f.reviewer.id])
+  for (const agent of [f.builder, f.researcher]) {
+    const refused = await f.scheduler.schedule({ task_id: review, agent_id: agent.id, expected_revision: 1 })
+    assert.equal(refused.ok, false)
+  }
+  assert.equal((await f.schedule())[0]!.agent_id, f.reviewer.id)
+  await acceptWorkerStage(f, review)
+  assert.equal(
+    (await f.schedule({ task_id: fix, agent_id: f.builder.id, expected_revision: 1 }))[0]!.agent_id,
+    f.builder.id,
+  )
+  await acceptWorkerStage(f, fix)
+  assert.deepEqual(f.status().ready[0]!.eligible_agents, [f.researcher.id])
+  assert.equal((await f.schedule())[0]!.task_id, verify)
+  await acceptWorkerStage(f, verify)
+  assert.equal(f.task(verify).execution_state, "verified_complete")
+})
+
+test("workflow role lists must match the exact sequence without overriding a global constraint", async (t) => {
+  const f = fixture(t)
+  const body = {
+    channel: "team",
+    template: "audit",
+    stages: ["Observe", "Verify"],
+    description: "Use evidence",
+    request_id: "custom-roles",
+  }
+  for (const stage_roles of [
+    null,
+    [],
+    ["Builder"],
+    ["Builder", null, null],
+    ["Builder", false],
+    [null, ""],
+    ["Review\nX", null],
+    [" Reviewer", null],
+    ["reviewer ", "Builder"],
+    ["a".repeat(33), null],
+    "Builder,Reviewer",
+    { 0: "Builder", 1: "Reviewer" },
+  ]) {
+    assert.equal((await f.scheduler.createWorkflow({ ...body, stage_roles })).ok, false, JSON.stringify(stage_roles))
+  }
+  const stage_roles = ["Builder", "Peer Reviewer"]
+  assert.equal((await f.scheduler.createWorkflow({ ...body, stage_roles, required_role: "Builder" })).ok, false)
+  assert.equal((await f.scheduler.plan({ channel: "team", description: "single task", stage_roles })).ok, false)
+  assert.equal(f.store.load().tasks.length, 0)
+  assert.equal(f.counts.sends, 0)
+  const valid = ok<{ tasks: TaskRecord[] }>(await f.scheduler.createWorkflow({ ...body, stage_roles }))
+  assert.deepEqual(
+    valid.tasks.map((row) => row.schedule?.required_role),
+    stage_roles,
+  )
+})
+test("legacy global roles and preferences diagnose independent review without automatic substitution", async (t) => {
+  for (const useRole of [true, false]) {
+    const f = fixture(t)
+    await f.configure()
+    const body = {
+      channel: "team",
+      template: "research",
+      description: "Reproduce stage role issue",
+      ...(useRole ? { required_role: "Builder" } : { preferred_agents: [f.builder.id] }),
+    }
+    const { task_ids } = ok<{ task_ids: string[] }>(await f.scheduler.createWorkflow(body))
+    const [first, second] = task_ids as [string, string]
+    assert.equal((await f.schedule())[0]!.agent_id, f.builder.id)
+    await acceptWorkerStage(f, first)
+    const blocked = f.status().blocked.find((row) => row.task_id === second)!
+    assert.match(blocked.reason!, /independent/i)
+    if (useRole) {
+      assert.match(blocked.reason!, /role/i)
+      assert.deepEqual(blocked.manual_agents, [])
+    } else {
+      assert.match(blocked.reason!, /prefer/i)
+      assert.ok(blocked.manual_agents!.includes(f.reviewer.id))
+    }
+    assert.deepEqual(await f.schedule(), [])
+    assert.equal(f.counts.sends, 1)
+    const result = await f.scheduler.schedule({ task_id: second, agent_id: f.reviewer.id, expected_revision: 1 })
+    assert.equal(result.ok, !useRole)
   }
 })

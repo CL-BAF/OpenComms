@@ -487,6 +487,39 @@ test("TUI plans preserve dependencies, explicit scheduler consent and workflow s
       stages: ["Gather", "Check", "Record"],
     },
   ])
+  await press("n", "tab", "@Bounded", "tab", "tab", "tab", "@Builder,,Reviewer,*", "^s")
+  assert.match(model.notice, /one role per stage/)
+  assert.equal(requests("workflow_create").length, 1)
+  await press("^u", "@Builder,Reviewer,*,Tester", "^s", "@yes", "return")
+  assert.deepEqual(requests("workflow_create")[1], {
+    channel: "dev",
+    channel_id: channel.id,
+    description: "Bounded",
+    template: "implement",
+    stage_roles: ["Builder", "Reviewer", null, "Tester"],
+  })
+  await press(
+    "n",
+    "tab",
+    "@Research",
+    "tab",
+    "right",
+    "tab",
+    "@Collect, Validate",
+    "tab",
+    "@Analyst, Reviewer",
+    "^s",
+    "@yes",
+    "return",
+  )
+  assert.deepEqual(requests("workflow_create")[2], {
+    channel: "dev",
+    channel_id: channel.id,
+    description: "Research",
+    template: "research",
+    stages: ["Collect", "Validate"],
+    stage_roles: ["Analyst", "Reviewer"],
+  })
   await action("configure scheduler")
   await press("right", "^s", "@yes", "return")
   assert.deepEqual(requests("scheduler_configure"), [

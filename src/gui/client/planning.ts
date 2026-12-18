@@ -75,6 +75,58 @@ const listField = (name, label, hint = "One per line") =>
   '" placeholder="' +
   esc(hint) +
   '" maxlength="16000"></textarea></label>'
+// Preserve an explicit choice only for the same named stage. Edits can
+// insert, remove or reorder stages, including identical labels.
+function bindStageRoles() {
+  const stages = $("#workflowStages")
+  const panel = $("#stageRolePanel")
+  const grid = $("#stageRoleGrid")
+  const review = $("#stageRoleReview")
+  const summary = $("#stageRoleCount")
+  const roleInputs = () => [...grid.querySelectorAll("input")]
+  let previous = []
+  const count = () => {
+    const specified = roleInputs().filter((input) => input.value.trim()).length
+    summary.textContent = specified ? specified + " of " + previous.length + " specified" : "Optional"
+  }
+  const render = () => {
+    const names = lines(stages.value)
+    if (JSON.stringify(names) === JSON.stringify(previous)) return
+    const remembered = new Map()
+    for (const [i, input] of roleInputs().entries()) {
+      const key = previous[i]
+      const saved = remembered.get(key) || []
+      saved.push(input.value)
+      remembered.set(key, saved)
+    }
+    if (!review.hidden || roleInputs().some((input) => input.value.trim())) {
+      review.hidden = false
+      review.querySelector("input").checked = false
+      panel.open = true
+    }
+    previous = names
+    grid.replaceChildren()
+    if (names.length > 16) grid.textContent = "Keep at most 16 stages."
+    else
+      for (const [i, name] of names.entries()) {
+        const label = document.createElement("label")
+        label.className = "field"
+        label.textContent = i + 1 + ". " + name
+        const input = document.createElement("input")
+        input.name = "stage_role"
+        input.maxLength = 32
+        input.placeholder = "Any eligible role"
+        input.value = remembered.get(name)?.shift() || ""
+        input.oninput = count
+        label.append(input)
+        grid.append(label)
+      }
+    count()
+  }
+  stages.oninput = render
+  render()
+  return render
+}
 async function openPlan(workflow = false) {
   const token = viewToken
   const [sessions, templates, allTasks] = await Promise.all([
@@ -108,7 +160,10 @@ async function openPlan(workflow = false) {
     body +=
       '<label class="field">Template<select name="template" id="workflowTemplate">' +
       choices.map((t) => '<option value="' + esc(t.id) + '">' + esc(t.name) + "</option>").join("") +
-      '</select></label><label class="field">Stages · one per line<textarea name="stages" rows="4" id="workflowStages" required maxlength="1616"></textarea></label>'
+      '</select></label><label class="field">Stages · one per line<textarea name="stages" rows="4" id="workflowStages" required maxlength="1616"></textarea></label>' +
+      '<details class="stage-roles" id="stageRolePanel"><summary>Stage roles <span id="stageRoleCount" class="muted"></span></summary>' +
+      '<p class="muted">Use a different worker for Review, Verify, Validate and Retest. Channel roles are unique. Leave roles blank to allow any eligible worker.</p>' +
+      '<div id="stageRoleGrid"></div><label id="stageRoleReview" class="check" hidden><input name="roles_reviewed" type="checkbox">I checked the roles after editing the stages.</label></details>'
   body +=
     '<div class="inline-fields">' +
     selectChannel(channels) +
@@ -133,7 +188,9 @@ async function openPlan(workflow = false) {
           .join("") +
         "</select></label>"
       : '<p class="muted">No existing tasks to depend on.</p>') +
-    '<div class="inline-fields"><label class="field">Required role<input name="required_role" maxlength="32"></label><label class="field">Required model<input name="required_model" maxlength="256"></label></div>' +
+    '<div class="inline-fields">' +
+    (workflow ? "" : '<label class="field">Required role<input name="required_role" maxlength="32"></label>') +
+    '<label class="field">Required model<input name="required_model" maxlength="256"></label></div>' +
     listField("required_capabilities", "Required capabilities", "Exact capability names, one per line") +
     listField("preferred_agents", "Preferred agents", "Agent IDs, in preference order") +
     '</details><p class="form-error" role="alert"></p>'
@@ -152,6 +209,14 @@ async function openPlan(workflow = false) {
     if (workflow) {
       args.template = fd.get("template")
       args.stages = lines(fd.get("stages"))
+      const roles = fd.getAll("stage_role").map((role) => role.trim() || null)
+      if (!args.stages.length || args.stages.length > 16 || roles.length !== args.stages.length)
+        return formError("Choose 1–16 stages and check the role list.")
+      if (!$("#stageRoleReview").hidden && !fd.has("roles_reviewed")) {
+        $("#stageRolePanel").open = true
+        return formError("Check the roles for the edited stages and confirm your selection under Stage roles.")
+      }
+      if (roles.some(Boolean)) args.stage_roles = roles
     }
     const r = await api(workflow ? "/api/orchestrator/workflows" : "/api/orchestrator/tasks/plan", {
       method: "POST",
@@ -167,9 +232,11 @@ async function openPlan(workflow = false) {
     renderRoute(workflow ? "workflows" : "tasks")
   })
   if (workflow) {
+    const updateRoles = bindStageRoles()
     const select = $("#workflowTemplate")
     select.onchange = () => {
       $("#workflowStages").value = choices.find((t) => t.id === select.value)?.stages.join("\n") || ""
+      updateRoles()
     }
     select.onchange()
   }
@@ -331,8 +398,12 @@ async function renderPlanning() {
                 esc(stage.task_id) +
                 '"><span class="stage-index">' +
                 (i + 1) +
-                '</span><span class="stage-label">' +
+                '</span><span class="stage-identity"><span class="stage-label">' +
                 esc(stage.name) +
+                "</span>" +
+                (stage.required_role
+                  ? '<small class="stage-role">Role · ' + esc(stage.required_role) + "</small>"
+                  : "") +
                 "</span>" +
                 statePill(
                   stage.execution_state === "ready"

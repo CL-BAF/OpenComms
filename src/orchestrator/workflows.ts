@@ -92,6 +92,7 @@ export function workflowSummaries(tasks: readonly TaskRecord[]) {
       task_id: task.task_id,
       index: task.workflow!.index,
       name: task.workflow!.name,
+      ...(task.schedule?.required_role ? { required_role: task.schedule.required_role } : {}),
       execution_state: task.execution_state,
       owner: task.owner,
       dispatch_state: task.dispatch_state,

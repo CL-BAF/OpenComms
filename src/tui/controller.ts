@@ -93,6 +93,17 @@ const channelWrites = new Set([
   "agent_link",
 ])
 const compareEvidence: Action = { key: "v", title: "View evidence draft copy" }
+
+interface ListOrigin {
+  view: "Channels" | "Workflows"
+  stage?: string
+  project: string
+  epoch?: string
+  search: string
+  key?: string
+  name?: string
+}
+
 const help = [
   "1–9   Select a view     Tab / Shift+Tab   Next / previous",
   "↑ ↓ or J K   Move     PgUp / PgDn   Page     Home / End   Jump",
@@ -233,6 +244,7 @@ export class TuiController {
   private settings?: ReturnType<typeof preferences>
   private preferenceError = ""
   private retained?: EvidenceCopy
+  private origin?: ListOrigin
   constructor(
     private backend: Coordinator,
     private options: Partial<Preferences> = {},
@@ -321,6 +333,11 @@ export class TuiController {
     return this.rebuild(selectedTask)
   }
   private async refilter() {
+    if (this.originList && this.selection.search) {
+      // A newly applied search explicitly selects from a new result set.
+      this.rows = []
+      this.index = 0
+    }
     return this.activityPaused ? this.rebuild() : this.refresh()
   }
   private async rebuild(selectedTask?: string) {
@@ -360,12 +377,101 @@ export class TuiController {
       this.inform("Workflow task unavailable. Refresh to review the current task list.", true)
       return true
     }
+    if (this.originList && (this.index < 0 || (previous && found < 0))) {
+      this.clearSelection()
+      return true
+    }
     this.index = found < 0 ? 0 : found
+    if (this.origin?.stage && this.row?.id !== this.origin.stage) this.origin = undefined
     if (found < 0) this.scroll = 0
     if (!this.rows.length) this.focus = "list"
     this.inform(this.preferenceError || this.data.issues[0] || "", !!(this.preferenceError || this.data.issues.length))
     await this.fetchDetail()
     return true
+  }
+
+  private get channelList() {
+    return this.selection.view === "Channels" && !this.selection.timeline
+  }
+
+  private get originList() {
+    return this.channelList || this.selection.view === "Workflows"
+  }
+
+  private clearSelection() {
+    this.index = -1
+    this.focus = "list"
+    this.scroll = 0
+    this.detail = {}
+    const label = this.channelList ? "Channel" : "Workflow"
+    this.inform(this.data.issues[0] || label + " changed. Use the arrows to select a row.", true)
+  }
+
+  private currentOrigin(view: ListOrigin["view"]): ListOrigin {
+    return {
+      view,
+      project: this.project,
+      epoch: this.workspaceEpoch,
+      search: this.selection.search,
+      key: this.row?.id,
+      name: this.row?.title,
+    }
+  }
+
+  private async returnToList(origin: ListOrigin, parent?: string) {
+    this.origin = undefined
+    this.filters = {}
+    this.selection = { view: origin.view, search: origin.project === this.project ? origin.search : "" }
+    this.rows = []
+    this.clearSelection()
+    // Read with no selection first. Never load another row's details while a
+    // receipt, old history cursor or same-name replacement is being checked.
+    await this.refresh()
+    if (!origin.epoch || origin.epoch !== this.workspaceEpoch || origin.project !== this.project) {
+      this.selection.search = ""
+      this.rows = []
+      this.inform("Project changed or unavailable. Refresh before selecting a row.", true)
+      return false
+    }
+    const matches = this.rows.filter(
+      (row) =>
+        row.id === origin.key && row.title === origin.name && (!parent || row.value.parent_channel_id === parent),
+    )
+    if (matches.length !== 1) return false
+    this.index = this.rows.indexOf(matches[0]!)
+    this.inform(this.data.issues[0] || "", !!this.data.issues.length)
+    await this.fetchDetail()
+    return !!this.row
+  }
+
+  private async followChannelChange(command: string, args: Fields, receipt: Fields) {
+    const archive = command === "session_save"
+    const resume = command === "session_resume"
+    const channelId = archive ? receipt.archive_id : receipt.channel_id
+    const name = archive ? args.name : receipt.name
+    // A resumed name may receive an automatic suffix. Match the archive
+    // lineage and require a new ID, even when it already has live children.
+    const existing = entries(this.data.sessions_list?.live).some((channel) => channel.id === channelId)
+    const valid =
+      typeof channelId === "string" &&
+      !!channelId &&
+      typeof name === "string" &&
+      !!name &&
+      (archive
+        ? channelId === args.channel_id
+        : !existing &&
+          (resume
+            ? receipt.parent_channel_id === args.channel_id && receipt.archive_name === this.row?.title
+            : name === String(args.name).toLowerCase()))
+    return this.returnToList(
+      {
+        ...this.currentOrigin("Channels"),
+        search: "",
+        key: valid ? (archive ? "archive/" : "live/") + channelId : undefined,
+        name: valid ? name : undefined,
+      },
+      resume ? String(args.channel_id) : undefined,
+    )
   }
 
   private async fetchDetail() {
@@ -382,14 +488,26 @@ export class TuiController {
       else this.inform(response.message, true)
       return
     }
-    const request = selectedDetail(this.selection.view, this.row.value, this.data)
+    const selected = this.row
+    const request = selectedDetail(this.selection.view, selected.value, this.data)
     if (!request) return
     const response = await this.backend.call(request.cmd, request.args)
-    if (response.ok) this.detail = object(response.data)
+    if (this.row !== selected) return
+    if (response.ok && this.channelList && selected.value.id && object(response.data).id !== selected.value.id)
+      this.clearSelection()
+    else if (response.ok) this.detail = object(response.data)
     else this.inform(response.message, true)
   }
 
   private async go(view: View, timeline?: string, selectedTask?: string) {
+    if (view === "Workflows" && this.origin?.stage && this.origin.stage === this.row?.id) {
+      await this.returnToList(this.origin)
+      return
+    }
+    if (selectedTask && this.selection.view === "Workflows")
+      this.origin = { ...this.currentOrigin("Workflows"), stage: selectedTask }
+    else if (view !== "Channels" || !timeline) this.origin = undefined
+    else if (this.channelList) this.origin = this.currentOrigin("Channels")
     this.selection = {
       view,
       search: "",
@@ -804,6 +922,13 @@ export class TuiController {
       this.project = String(args.path)
       this.prefs = this.readSettings()
       await this.go("Overview")
+    } else if (
+      response.ok &&
+      this.channelList &&
+      ["session_create", "session_save", "session_resume"].includes(action.command)
+    ) {
+      if (!(await this.followChannelChange(action.command, args, object(response.data))))
+        return this.inform("Channel result unavailable. Check the list before repeating the action.", true)
     } else await this.refresh()
     if (refused) {
       const draft = messageDraft(this.backend, this.project, this.data, args)
@@ -1073,7 +1198,9 @@ export class TuiController {
           if (this.selection.timeline !== unresolved) this.selection.pages = undefined
           this.filters = {}
           await this.refilter()
-        } else if (this.selection.timeline) await this.go("Channels")
+        } else if (this.origin && (this.selection.timeline || this.origin.stage === this.row?.id))
+          await this.returnToList(this.origin)
+        else if (this.selection.timeline) await this.go("Channels")
       } else if (name === "left") this.focus = "list"
       else if (name === "return" || name === "right") {
         if (this.row && (name === "right" || this.focus === "list")) this.focus = "details"
@@ -1098,6 +1225,8 @@ export class TuiController {
         else {
           const next = step(this.index, delta, this.rows.length)
           if (next !== this.index) {
+            if (this.originList && this.index < 0) this.inform("")
+            if (this.origin?.stage) this.origin = undefined
             this.index = next
             this.scroll = 0
             await this.fetchDetail()

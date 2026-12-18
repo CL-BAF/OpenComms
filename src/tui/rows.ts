@@ -236,7 +236,7 @@ function channelRows(data: Snapshot) {
   return channels.map((channel) => {
     const agents = entries(channel.agents)
     return row(
-      channel.archived ? "archive/" + key(channel, "channel_id") : "live/" + key(channel, "name"),
+      channel.archived ? "archive/" + key(channel, "channel_id") : "live/" + key(channel, "id"),
       text(channel.name),
       channel.archived
         ? date(channel.saved_at)

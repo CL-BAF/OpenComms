@@ -1,4 +1,5 @@
 /** Opt-in scheduling on the existing task journal and operator queue. No host launches or host I/O. */
+import { normalizeRole } from "../core/engine.js"
 import { taskCapacityIssue } from "./journal-limits.js"
 import { protectedDispatch } from "./dispatch-recovery.js"
 import { createHash, randomBytes } from "node:crypto"
@@ -201,10 +202,11 @@ interface Intent {
   acceptance_criteria: string[]
   schedule: TaskSchedule
   stages: WorkflowStage[] | null
+  stage_roles?: (string | null)[]
 }
 
 function parseIntent(body: Args, workflow: boolean, now: number): Intent | string {
-  if (!keysAllowed(body, workflow ? [...intentKeys, "template", "stages"] : intentKeys))
+  if (!keysAllowed(body, workflow ? [...intentKeys, "template", "stages", "stage_roles"] : intentKeys))
     return "Unsupported planning field."
   if (typeof body.channel !== "string" || !validTaskChannel(body.channel.trim())) return "Select a valid channel name."
   if (body.channel_id !== undefined && !text(body.channel_id, 200)) return "Choose an existing channel identity."
@@ -242,7 +244,21 @@ function parseIntent(body: Args, workflow: boolean, now: number): Intent | strin
   schedule.required_capabilities = unique(schedule.required_capabilities)
   const stages = workflow ? workflowStages(body.template, body.stages) : null
   if (workflow && !stages) return "Choose implement, research, audit or plan and 1–16 short, single-line stages."
+  let stageRoles: (string | null)[] | undefined
+  if (body.stage_roles !== undefined) {
+    if (body.required_role !== undefined) return "Choose one shared required_role or separate stage_roles."
+    if (!stages || !Array.isArray(body.stage_roles) || body.stage_roles.length !== stages.length)
+      return "Provide one role per stage in order. Use null for a stage with no role constraint."
+    stageRoles = []
+    for (const role of body.stage_roles) {
+      if (role !== null && (typeof role !== "string" || normalizeRole(role) !== role))
+        return "Each stage role must be a valid channel role of 1–32 characters or null."
+      stageRoles.push(role)
+    }
+  }
   return {
+    // Omit this key for old requests to preserve durable replay fingerprints.
+    ...(stageRoles?.some(Boolean) ? { stage_roles: stageRoles } : {}),
     ...(typeof body.channel_id === "string" ? { channel_id: body.channel_id } : {}),
     description: (body.description as string).trim(),
     channel: body.channel.trim().toLowerCase(),
@@ -305,7 +321,10 @@ function planTasks(intent: Intent, channel_id: string): TaskRecord[] {
       request_id: tasks.length ? null : intent.request_id,
       request_fingerprint: !tasks.length && intent.request_id ? intentFingerprint(intent) : null,
       legacy: false,
-      schedule: structuredClone(intent.schedule),
+      schedule: {
+        ...structuredClone(intent.schedule),
+        required_role: stage && intent.stage_roles ? intent.stage_roles[stage.index]! : intent.schedule.required_role,
+      },
       ...(stage ? { workflow: stage } : {}),
     })
   }
@@ -714,12 +733,27 @@ function inspect(
         continue
       }
       entry.eligible_agents = rank(fits, schedule, history, policy.fallback)
-      if (!entry.eligible_agents.length)
+      if (entry.eligible_agents.length) ready.push(entry)
+      else if (independentStage(task)) {
+        const reason = "This stage requires an independent agent who did not contribute to its dependencies. "
+        if (!manual && compatible.length && schedule.preferred_agents.length && !policy.fallback)
+          hold(
+            entry,
+            reason +
+              "Check preferred agents and prior attempts. Review the eligible alternatives before selecting a worker explicitly.",
+          )
+        else if (schedule.required_role)
+          hold(
+            entry,
+            reason +
+              "Channel roles are unique. Check the required role and whether the worker is idle and eligible. Use different roles when planning adjacent implementation and review stages.",
+          )
+        else hold(entry, reason + "Check the linked workers, model, capabilities and availability.")
+      } else
         hold(
           entry,
           "No eligible idle agent. Check the local controller, current managed session, channel link, heartbeat, workload, role, model and required capabilities.",
         )
-      else ready.push(entry)
     }
   }
   ready.sort(

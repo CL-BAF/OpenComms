@@ -1042,9 +1042,32 @@ details.tech {
   color: var(--dim);
   font-variant-numeric: tabular-nums;
 }
-.stage-label {
+.stage-identity {
   flex: 1;
   min-width: 0;
+}
+.stage-roles {
+  margin: 10px 0;
+}
+.stage-roles summary span {
+  margin-left: 8px;
+  font-weight: normal;
+}
+#stageRoleGrid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 200px), 1fr));
+  gap: 0 15px;
+}
+#stageRoleGrid label,
+.stage-identity {
+  overflow-wrap: anywhere;
+}
+.stage-role {
+  display: block;
+  font-size: 11px;
+  font-weight: normal;
+  margin-top: 4px;
+  color: var(--dim);
 }
 .stage .pill {
   max-width: 45%;
