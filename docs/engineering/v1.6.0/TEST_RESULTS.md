@@ -256,3 +256,7 @@ Windows 11 and Node 22.14.0, from a clean `dist` and `dist-test`. A stale `dist/
 These results cover fixtures, an installed npm tarball and browser automation on one Windows machine. They do not cover a vendor session other than the linked OpenCode builder, a packaged native installer, a Linux host or operator acceptance.
 
 `/OpenComms` routing was exercised live with OpenCode 1.19.6 in disposable projects against a stub model that never calls tools. With the v1.5.0 plugin, `opencode run --command OpenComms` failed before any model request. With `6849223` the command was routed: a quoted argument reached the handler wrapped in quotes and was rejected, and an unquoted `Create` created the channel and then crashed because of the `ocm_` part ID. With `02867ff`, both forms completed without error, created the channel and passed the plugin's result to the model. Unit coverage is 48/48 across the plugin suites.
+
+## Final release candidate gate at 8d176f8
+
+The same gate passed again from a clean build after HOST-17 and LOCK-03: build, typecheck, format check and production audit (0 vulnerabilities); 1693 of 1694 unit tests with one skip (packaged Windows sidecar absent), the 13 additional tests being those of HOST-17 and LOCK-03; contract 2/2; the installed npm tarball `opencomms-1.6.0.tgz` (194 files, 930,468 bytes, SHA-256 `7054ee5fe1ad72c3613969bedeab64d68e1a64499c1539b63494a2bdbfd5cc44`); the browser startup, workflow, focus and workspace suites; and the native selector check. The working tree was unchanged before and after.

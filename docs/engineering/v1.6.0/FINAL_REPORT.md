@@ -26,7 +26,7 @@ Two existing OpenCode root sessions were linked to the Claude Code orchestrator,
 
 ## Verification
 
-The release-candidate gate at `d73605b` passed from a clean build: build, typecheck, format, production audit (0 vulnerabilities), 1680 of 1681 unit tests with one platform skip, contract 2/2, the installed npm tarball check, four browser suites and native selectors. Later commits were checked with their focused suites. Throughput is about 17–21% below v1.5.0 and about 12–14% above the previous v1.6.0 snapshot. Idle CPU is lower, and task, writer and memory costs remain higher.
+The release-candidate gate at `d73605b` passed from a clean build: build, typecheck, format, production audit (0 vulnerabilities), 1680 of 1681 unit tests with one platform skip, contract 2/2, the installed npm tarball check, four browser suites and native selectors. The gate passed again at `8d176f8` after the last code changes, with 1693 of 1694 unit tests and one platform skip ([results](TEST_RESULTS.md#final-release-candidate-gate-at-8d176f8)). Throughput is about 17–21% below v1.5.0 and about 12–14% above the previous v1.6.0 snapshot. Idle CPU is lower, and task, writer and memory costs remain higher.
 
 ## Remaining before release
 
