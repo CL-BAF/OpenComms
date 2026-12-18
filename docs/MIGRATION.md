@@ -141,6 +141,19 @@ When a valid execution transition first reduces an already oversized history, th
 
 If a restore reports that the write happened but the stop could not be confirmed, keep writers stopped. Inspect the files and reread the current state before any further change.
 
+### A project lock that never clears
+
+After a crash, commands that write the project can keep failing with `OpenComms timed out waiting for .state.lock. Check the active owner and retry.` after waiting five seconds. Some synchronous CLI saves instead report `OpenComms project is busy. Retry after the active writer finishes.` If the recorded process is actually gone, a new writer recovers the lock automatically. This section applies when the lock survives because its process ID now belongs to an unrelated process.
+
+OpenComms will not remove such a lock automatically. Age alone cannot prove that the owner is gone, and a reused process ID looks alive. Automatic removal could evict a live writer and lose state.
+
+1. Stop every OpenComms process and linked host session for this project, including the browser server, native coordinator, background integrations, plugin, hook and MCP activity. Wait until all of them have exited.
+2. Read the token inside `.opencomms/.state.lock`. It has the form `pid@time@nonce`. The first number is the process ID that took the lock. Confirm that this process is not a running OpenComms coordinator, plugin host or CLI for this project before going further.
+3. Remove only `.opencomms/.state.lock`. Do not remove or edit any other file under `.opencomms/` as part of this step.
+4. Run `opencomms doctor --project . --json`. Check the reported uncertain handovers at the original receiving hosts before resuming work.
+
+The only other leftovers that are safe to remove are `.oc.*.tmp` staging files and `.state.lock.reap-*` folders from a hard crash, and only once no OpenComms process is running.
+
 ## Return to an earlier build
 
 There is no automatic backwards converter. The previous reader may ignore a delivery hold or emergency gate, requeue a handover or write state without a new identity field. Even successful parsing cannot prove a safe downgrade.
