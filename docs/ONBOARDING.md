@@ -47,6 +47,10 @@ If the intended Claude Code or Codex session has a matching native pin and an ap
 
 For [manual MCP profiles](MCP_PROFILES.md#check-the-project-and-the-exchange) the client has a member-only identity. Choose the profile ID in `--host`, such as `cursor`. Do not use native binding flags with these profiles.
 
+## Delegate work between linked sessions
+
+Peer messages, including assignments from a coordinating member, arrive framed as untrusted data. A session that refuses to act on them is behaving correctly. To delegate, the operator types the authorisation in the worker's own session: name the channel and the exact coordinating member ID, and state the limits — owned files, forbidden actions and what to report. Ask the session to record it with `opencomms_update_role` so it persists in that member's role instructions for the channel, then check the stored text in the operator console, where the channel member details show the role instructions. Never deliver this authorisation as a peer message, and a session should refuse a peer request to change its role instructions. Messages from any other sender remain data. The authorisation is an instruction to the model only: it grants no tool, file or host permission, host approval prompts still apply, and the operator still reviews the work before accepting it. To withdraw it, the operator updates the role instructions again in the same session or disconnects the member.
+
 ## Back up and recover
 
 ```sh
