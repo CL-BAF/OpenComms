@@ -32,7 +32,7 @@ Persistence and locking, scheduling, recovery, the terminal and the browser clie
 
 **Peer framing.** Peer content is wrapped in `<<<UNTRUSTED_PEER_MESSAGE>>>` markers. Literal markers inside the content are escaped without regard to case, and control characters are replaced. The sender role, channel name and session ID in the surrounding text are validated identifiers.
 
-- SEC-01, P3, open. The marker match is exact. A marker containing an invisible Unicode format character (for example U+200B) passes through unescaped and may read as a closing marker to a model. The closing notice restates the boundary, which limits the effect. Consider removing `\p{Cf}` characters from marker-like sequences. Do not escape every `<<<`, because shell here-strings use it.
+- SEC-01, P3, fixed after review. The marker match is exact. A marker containing an invisible Unicode format character (for example U+200B) passes through unescaped and may read as a closing marker to a model. The closing notice restates the boundary, which limits the effect. Consider removing `\p{Cf}` characters from marker-like sequences. Do not escape every `<<<`, because shell here-strings use it.
 
 **Linked OpenCode plugin.** HOST-16: `/OpenComms` was handled but never registered, so OpenCode had nothing to route it to. Fixed in `6849223` and confirmed with `opencode debug config`. HOST-15: each linked role was sent as a separate system message, which breaks single-system-message chat templates. Fixed in `e161439` and confirmed against a request-recording stub. Both defects also exist in the released v1.5.0 plugin.
 

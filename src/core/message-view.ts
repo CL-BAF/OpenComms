@@ -15,6 +15,8 @@ export function formatUntrustedMessage(m: MessageEnvelope, channelName: string):
     "",
     "<<<UNTRUSTED_PEER_MESSAGE>>>",
     m.content
+      // Invisible format characters can hide a marker, including between its brackets.
+      .replace(/<\p{Cf}*<\p{Cf}*<[^<>]{0,96}>\p{Cf}*>\p{Cf}*>/gu, (span) => span.replace(/\p{Cf}/gu, ""))
       .replace(/<<<(END_)?UNTRUSTED_PEER_MESSAGE>>>/gi, (v) => v.replaceAll("<", "\\u003c"))
       .replace(/[\x00-\x08\x0b-\x1f\x7f]/g, "\ufffd"),
     "<<<END_UNTRUSTED_PEER_MESSAGE>>>",
