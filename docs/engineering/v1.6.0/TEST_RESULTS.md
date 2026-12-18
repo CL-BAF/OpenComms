@@ -260,3 +260,7 @@ These results cover fixtures, an installed npm tarball and browser automation on
 ## Final release candidate gate at 8d176f8
 
 The same gate passed again from a clean build after HOST-17 and LOCK-03: build, typecheck, format check and production audit (0 vulnerabilities); 1693 of 1694 unit tests with one skip (packaged Windows sidecar absent), the 13 additional tests being those of HOST-17 and LOCK-03; contract 2/2; the installed npm tarball `opencomms-1.6.0.tgz` (194 files, 930,468 bytes, SHA-256 `7054ee5fe1ad72c3613969bedeab64d68e1a64499c1539b63494a2bdbfd5cc44`); the browser startup, workflow, focus and workspace suites; and the native selector check. The working tree was unchanged before and after.
+
+## Gate after the DeepSeek fixes at c469640
+
+After H1, M2, M3 and the manifest alignment, the gate passed again from a clean build: build, typecheck, format check and production audit (0 vulnerabilities); 1697 of 1698 unit tests with one skip (packaged Windows sidecar absent), the 4 additional tests being the unpublished-handoff, C1 and archive framing cases; contract 2/2; the installed npm tarball `opencomms-1.6.0.tgz` (194 files, 932,059 bytes, SHA-256 `542c1189cd6ac018d9517495d0146f3040babecd597ec90368c70e404300b432`); four browser suites; and native selectors. The working tree was unchanged before and after.
