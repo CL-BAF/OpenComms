@@ -165,3 +165,20 @@ Windows x64, build 26200, Node 22.14.0, AMD Ryzen 9 9950X3D2, 32 logical CPUs an
 Each row has nine page timings across three separate runs. The mask experiment reduced repeated document reads but did not reduce peak memory. A separate internal reviewer alternated four matched baseline and prototype pairs with no intentional competing builds. Reusing only the immutable text of superseded proofs reduced median page time from 1,147.5 to 1,039.5 ms and median process peak from 550,698 to 477,292 KiB. The integrated version also checks the field types before reusing strings and keeps every mutable array, evidence object and extension independent. [Parity test](../../../test/unit/core/task-history-copy.test.ts).
 
 The isolated Debian guest completed the integrated workload in a separate run with 902, 1,605 and 927 ms per page and 496,500 KiB peak. The guest shares physical resources. Avoid direct speed comparisons with Windows. Large journals still require substantial memory for parsing, display filtering and recovery. No universal speedup or upper bound is inferred from this sample.
+
+## Final candidate re-measurement
+
+PERF-06 repeats the paired comparison for the release candidate at `afcd2d2` against the same frozen v1.5.0 build, with four alternating pairs on the machine described above. The candidate module digest is `889475a5d401da34fef2d56e5bfc6e65d011e73f25f888d6aab58641568bcaed`. No build ran during the measurement. A local language model server was resident on the GPU, one linked OpenCode session was editing documentation, and a second was reading files. Treat small differences with care.
+
+| Members | Version | Messages/s | P95 ms | Load ms | Batch ms | Tasks ms | Writers ms | RSS MiB |
+| ------: | :------ | ---------: | -----: | ------: | -------: | -------: | ---------: | ------: |
+| 2 | 1.5.0 | 6677 | 5.008 | 0.974 | 47.9 | 116.4 | 110.3 | 68.6 |
+| 2 | 1.6.0 | 5515 | 5.760 | 1.084 | 58.0 | 143.9 | 136.5 | 99.6 |
+| 4 | 1.5.0 | 7700 | 4.356 | 0.891 | 41.6 | 104.7 | 112.8 | 70.4 |
+| 4 | 1.6.0 | 6087 | 5.816 | 1.080 | 52.6 | 134.5 | 142.7 | 102.3 |
+| 8 | 1.5.0 | 7858 | 4.229 | 0.788 | 40.7 | 101.3 | 115.6 | 78.0 |
+| 8 | 1.6.0 | 6299 | 5.784 | 1.057 | 50.8 | 133.9 | 143.0 | 106.6 |
+| 16 | 1.5.0 | 7618 | 4.369 | 0.788 | 42.0 | 100.6 | 115.2 | 89.8 |
+| 16 | 1.6.0 | 6002 | 5.631 | 1.084 | 53.3 | 131.3 | 152.9 | 106.7 |
+
+Compared with the `176b64c` snapshot above, candidate throughput rose by about 12–14% and P95 delivery fell from 6.1–7.0 ms to 5.6–5.8 ms. The remaining gap to v1.5.0 is about 17–21% in throughput. Task and writer workloads take 24–33% longer and RSS is 17–31 MiB higher. Idle CPU over the sampled interval fell from 32 ms to 15 ms, and `opencomms status` p50 rose from 78.0 ms to 90.9 ms. An interrupted handover recovers as `uncertain` for explicit reconciliation, where v1.5.0 returns it to `pending`. The v1.5.0 throughput reproduces the earlier baseline within about 2%; its P95 values vary by up to 6%.
