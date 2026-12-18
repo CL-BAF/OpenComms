@@ -33,7 +33,7 @@ The release-candidate gate at `d73605b` passed from a clean build: build, typech
 1. Operator review of the branch, then a decision on push. Nothing has been pushed, merged, tagged or published.
 2. The operator decides whether to rewrite the attribution of earlier builder commits before any push (see [handoff](HANDOFF.md)).
 3. This cycle rebuilt and verified no native installers or signed binaries, ran nothing on Linux, ran no managed-mode session and made no vendor run beyond the linked OpenCode sessions.
-4. Open items: LOCK-03 (revision in progress with the builder, uncommitted), MIG-03 and CLI-11 (P3), and the P3 notes from REVIEW-03 and REVIEW-05.
+4. Open items: MIG-03 and CLI-11 (P3), and the P3 notes from REVIEW-03 and REVIEW-05. LOCK-03 was integrated in `a8553a8`.
 
 ## Recommended next work
 
