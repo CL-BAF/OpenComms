@@ -8,7 +8,9 @@ import { join, resolve, dirname } from "node:path"
 import { spawnSync } from "node:child_process"
 import { fileURLToPath } from "node:url"
 import { registerProjectMember } from "../../../src/adapters/claude-code/install.js"
+import { scrubHostIdentityEnv } from "./host-env.js"
 
+scrubHostIdentityEnv()
 const here = dirname(fileURLToPath(import.meta.url))
 const repoRoot = resolve(join(here, "..", "..", "..", ".."))
 const HOOK_CLI = join(repoRoot, "dist", "adapters", "claude-code", "hook-cli.js")

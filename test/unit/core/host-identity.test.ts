@@ -11,6 +11,9 @@ import { createChannel, joinChannel, sendMessage } from "../../../src/core/engin
 import { StateStore } from "../../../src/core/store.js"
 import { loadMemberPin, pinnedMember, saveMemberPin } from "../../../src/mcp/identity.js"
 import { runCli } from "../../../src/cli/main.js"
+import { scrubHostIdentityEnv } from "./host-env.js"
+
+scrubHostIdentityEnv()
 
 const temp = () => mkdtempSync(join(tmpdir(), "oc host fixture "))
 const host = "claude-code"

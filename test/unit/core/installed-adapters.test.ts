@@ -10,6 +10,9 @@ import { StateStore } from "../../../src/core/store.js"
 import { createChannel, joinChannel, sendMessage } from "../../../src/core/engine.js"
 import { claudeCodeAdapter } from "../../../src/integrations/adapters/claude-code.js"
 import { codexAdapter } from "../../../src/integrations/adapters/codex.js"
+import { scrubHostIdentityEnv } from "./host-env.js"
+
+scrubHostIdentityEnv()
 
 test("installed Claude hook runs without subcommand, binds identity and delivers framed queued mail", async () => {
   const dir = mkdtempSync(join(tmpdir(), "oc-installed-hook-"))
