@@ -152,6 +152,24 @@ export function assertLease(dir: string): void {
     throw new Error("OpenComms lost project lock ownership. Reload before retrying.")
 }
 
+/** Return the error to rethrow after a failed release. */
+function settleRelease(bodyThrew: boolean, bodyError: unknown, releaseError: unknown): unknown {
+  if (!bodyThrew) return releaseError
+  if (bodyError instanceof Error && bodyError.cause === undefined && !Object.hasOwn(bodyError, "cause")) {
+    try {
+      Object.defineProperty(bodyError, "cause", {
+        value: releaseError,
+        writable: true,
+        enumerable: false,
+        configurable: true,
+      })
+    } catch {
+      /* a failed attach must not mask the body error */
+    }
+  }
+  return bodyError
+}
+
 export async function withProjectLock<T>(dir: string, fn: () => T | Promise<T>): Promise<T> {
   ensurePrivateDirectory(dir)
   const path = lockPath(dir)
@@ -175,11 +193,21 @@ export async function withProjectLock<T>(dir: string, fn: () => T | Promise<T>):
     await delay(wait)
     wait = Math.min(75, wait + 5)
   }
+  let bodyThrew = false
+  let bodyError: unknown = undefined
   try {
     // Await inside try so a pending asynchronous mutation retains the lease.
     return await context.run(lease, fn)
+  } catch (error) {
+    bodyThrew = true
+    bodyError = error
+    throw error
   } finally {
-    release(lease)
+    try {
+      release(lease)
+    } catch (releaseError) {
+      throw settleRelease(bodyThrew, bodyError, releaseError)
+    }
   }
 }
 
@@ -195,9 +223,19 @@ export function withProjectLockSync<T>(dir: string, fn: () => T): T {
   ensurePrivateDirectory(dir)
   const lease = acquire(path) ?? acquire(path)
   if (!lease) throw new Error("OpenComms project is busy. Retry after the active writer finishes.")
+  let bodyThrew = false
+  let bodyError: unknown = undefined
   try {
     return context.run(lease, fn)
+  } catch (error) {
+    bodyThrew = true
+    bodyError = error
+    throw error
   } finally {
-    release(lease)
+    try {
+      release(lease)
+    } catch (releaseError) {
+      throw settleRelease(bodyThrew, bodyError, releaseError)
+    }
   }
 }
