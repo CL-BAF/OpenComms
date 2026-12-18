@@ -486,17 +486,58 @@ test("an interrupted scheduled fallback restores its exact prior plan without au
   f.unchanged()
 })
 
-test("a task without a persisted replacement checkpoint cannot be recovered from absence alone", async (t) => {
+test("a handoff interrupted before publication can be closed only while the previous assignment is unchanged", async (t) => {
   for (const mode of ["direct", "scheduled"] as const) {
     const f = await interrupted(t, "reserved", mode)
     assert.deepEqual(f.staged.schedule, f.original.schedule)
-    assert.equal(f.inspect()?.message_id, null)
-    assert.equal(f.inspect()?.restore_previous.allowed, false)
-    assert.equal(f.inspect()?.confirm_queued.allowed, false)
-    assert.match((await f.api.recoverTask(f.id, f.body)).message, /checkpoint/i)
-    assert.equal(f.counts.journalWrites, f.before.journalWrites)
+    const descriptor = f.inspect()!
+    assert.equal(descriptor.message_id, null)
+    assert.equal(descriptor.restore_previous.allowed, true, descriptor.restore_previous.reason)
+    assert.match(descriptor.restore_previous.reason, /before any replacement was published/)
+    assert.equal(descriptor.confirm_queued.allowed, false)
+    assert.equal((await f.api.recoverTask(f.id, { ...f.body, decision: "confirm_queued" })).ok, false)
+    const recovered = ok<Recovery>(await f.api.recoverTask(f.id, f.body))
+    assert.equal(recovered.replayed, false)
+    assert.equal(recovered.resolution, "restored")
+    assert.equal(f.counts.journalWrites, f.before.journalWrites + 1)
+    assert.equal(f.inspect(), null, "no interrupted handoff remains")
+    // Nothing was staged on the task, so its own assignment and delivery state are kept exactly.
+    const { updated_at, revision, reassignments, ...remaining } = f.read()
+    const { updated_at: _u, revision: _r, reassignments: _s, ...original } = f.original
+    assert.deepEqual(remaining, original)
+    assert.equal(revision, f.staged.revision + 1)
+    assert.ok(updated_at >= f.staged.updated_at)
+    const receipt = reassignments!.at(-1)!
+    assert.equal(receipt.dispatch_state, "failed")
+    assert.equal(receipt.message_id, null)
+    assert.match(receipt.blocker ?? "", /before publication/)
+    assert.equal(receipt.resolution?.decision, "restore_previous")
+    const replay = ok<Recovery>(await f.api.recoverTask(f.id, f.body))
+    assert.equal(replay.replayed, true)
+    assert.equal(f.counts.journalWrites, f.before.journalWrites + 1)
     f.unchanged()
   }
+})
+
+test("an unpublished handoff stays held while any envelope for the task exists outside its references", async (t) => {
+  const f = await interrupted(t, "reserved")
+  const engine = f.channels.load()
+  // A stray assignment for this task, for example after inconsistent journal restores.
+  const stray = sendMessageAsOperator(engine, {
+    channel: "build",
+    to: f.receipt.to_recipient_session_id!,
+    type: "review_request",
+    content: "Stray assignment\n[task " + f.id + "]",
+  })
+  assert.ok(stray.ok, stray.message)
+  f.channels.save(engine)
+  const descriptor = f.inspect()!
+  assert.equal(descriptor.restore_previous.allowed, false)
+  assert.match(descriptor.restore_previous.reason, /envelope for this task/)
+  const refused = await f.api.recoverTask(f.id, f.body)
+  assert.equal(refused.ok, false)
+  assert.equal(f.counts.journalWrites, f.before.journalWrites)
+  assert.deepEqual(journalTask(f), f.staged, "a refused recovery leaves the journal untouched")
 })
 
 type HandoffInspection = Inspection & { transitions: string[]; handoff: boolean }

@@ -86,6 +86,66 @@ function ownershipIssue({ projectDir, state, engine, task, handoff: h }: Evidenc
   return assignmentIssue(task, previous, projectDir, byId) ?? assignmentIssue(task, target, projectDir, byId)
 }
 
+/** A handoff interrupted after its receipt was journaled but before a
+ * replacement ID or checkpoint existed. The channel journal is written only
+ * after the checkpoint, so no replacement can have been published by this
+ * operation. A missing envelope alone is still insufficient: also require
+ * the unchanged previous assignment and no envelope for this task outside
+ * its recorded references. */
+function unpublished(e: Evidence): { decision: RecoveryDecision } | { reason: string } {
+  const { state, engine, task, handoff: h } = e
+  const previous = h.from_message_id ? engine.messages[h.from_message_id] : undefined
+  if (
+    !validTask(task) ||
+    task.legacy ||
+    !Number.isSafeInteger(task.revision + 1) ||
+    !uniqueRequest(state, h) ||
+    interrupted(task).length !== 1 ||
+    task.reassignments?.at(-1) !== h ||
+    task.dispatch_state === "dispatching" ||
+    task.owner !== h.from_owner ||
+    task.agent_id !== h.from_owner ||
+    task.channel !== h.from_channel ||
+    task.recipient_session_id !== h.from_recipient_session_id ||
+    task.message_id !== h.from_message_id ||
+    task.execution_state !== h.from_execution_state ||
+    task.blocker !== h.from_blocker ||
+    (h.from_message_id !== null && (!previous || previous.delivery_status === "rejected"))
+  )
+    return {
+      reason:
+        "The interrupted handoff no longer matches the previous assignment. Review the journal before proceeding.",
+    }
+  const related = new Set(task.related_message_ids)
+  const marker = "[task " + task.task_id + "]"
+  for (const [id, m] of Object.entries(engine.messages)) {
+    if (related.has(id)) continue
+    if (
+      m.content.trimEnd().endsWith(marker) ||
+      (m.recipient_session_id === h.to_recipient_session_id && ["in_flight", "uncertain"].includes(m.delivery_status))
+    )
+      return {
+        reason:
+          "An envelope for this task or an unsettled delivery to its destination exists. Check the destination queue and host before recovery.",
+      }
+  }
+  if (
+    state.tasks.some(
+      (other) =>
+        other !== task &&
+        interrupted(other).some(
+          (r) =>
+            r.from_recipient_session_id === h.to_recipient_session_id ||
+            r.to_recipient_session_id === h.to_recipient_session_id,
+        ),
+    )
+  )
+    return { reason: "Another unresolved handoff involves the same destination." }
+  return { decision: "restore_previous" }
+}
+
+const isUnpublished = (h: TaskReassignment) => h.message_id === null && !h.checkpoint
+
 /** A missing replacement is insufficient. Require positive proof of the
  * original pending delivery, or of its atomic withdrawal and replacement. */
 function inspect(e: Evidence): { decision: RecoveryDecision } | { reason: string } {
@@ -97,6 +157,7 @@ function inspect(e: Evidence): { decision: RecoveryDecision } | { reason: string
     return { reason: "Recover both project journals before inspecting this handoff." }
   if (!!state.coordination?.stopped !== !!engine.coordination_stopped)
     return { reason: "The project journals disagree about the emergency stop. Check both journals before recovery." }
+  if (isUnpublished(h)) return unpublished(e)
   if (!oldId || !newId || !point || !h.request_target)
     return { reason: "The recorded transfer lacks a complete checkpoint. Inspect both owners and queues." }
   if (
@@ -228,8 +289,9 @@ export function handoffRecovery(
     if ("reason" in proof) return { allowed: false, reason: proof.reason }
     return {
       allowed: decision === proof.decision,
-      reason:
-        proof.decision === "restore_previous"
+      reason: isUnpublished(handoff)
+        ? "The handoff stopped before any replacement was published. The previous assignment is unchanged. Confirm the destination host never received it."
+        : proof.decision === "restore_previous"
           ? "Only the original unattempted assignment is still queued."
           : "The original assignment was withdrawn and the exact replacement is queued.",
     }
@@ -297,9 +359,11 @@ export function reconcileTask(
     ok: true,
     message: replayed
       ? "Handoff recovery already recorded. No further action taken."
-      : restoring
-        ? "Restored previous ownership of the original queued assignment. No message sent."
-        : "Confirmed the published replacement assignment. No message sent.",
+      : restoring && reassignment.message_id === null
+        ? "Closed a handoff interrupted before publication. The previous assignment is unchanged. No message sent."
+        : restoring
+          ? "Restored previous ownership of the original queued assignment. No message sent."
+          : "Confirmed the published replacement assignment. No message sent.",
     data: {
       task_id: taskId,
       task,
@@ -329,7 +393,12 @@ export function reconcileTask(
   // Change only the staged dispatch fields and the original handoff receipt.
   const task = structuredClone(prior)
   const handoff = task.reassignments!.at(-1)!
-  if (restoring) {
+  // Nothing was staged on the task itself. Keep its real delivery state.
+  const closingUnpublished = restoring && isUnpublished(handoff)
+  if (closingUnpublished) {
+    handoff.dispatch_state = "failed"
+    handoff.blocker = "Operator closed a handoff interrupted before publication. No replacement exists."
+  } else if (restoring) {
     const point = handoff.checkpoint!
     task.owner = task.agent_id = handoff.from_owner
     task.channel = handoff.from_channel
@@ -353,9 +422,11 @@ export function reconcileTask(
     handoff.blocker = null
   }
   delete handoff.checkpoint
-  task.delivery_state = "queued"
-  task.acknowledged_at = null
-  task.dispatch_state = "sent"
+  if (!closingUnpublished) {
+    task.delivery_state = "queued"
+    task.acknowledged_at = null
+    task.dispatch_state = "sent"
+  }
   task.revision++
   task.updated_at = Math.max(Date.now(), task.updated_at)
   handoff.resolution = {

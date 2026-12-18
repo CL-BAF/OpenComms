@@ -265,13 +265,15 @@ const isDigest = (value: unknown) => typeof value === "string" && /^[a-f0-9]{64}
 function validHandoffEvidence(recorded: Record<string, unknown>) {
   const { checkpoint, resolution, dispatch_state } = recorded
   if (checkpoint === undefined && resolution === undefined) return true
+  // A handoff closed before publication never received a replacement ID.
+  const unpublished = checkpoint === undefined && recorded.message_id === null
+  if (!recorded.from_owner || recorded.from_owner === recorded.to_owner) return false
   if (
-    !recorded.request_target ||
-    !recorded.message_id ||
-    !recorded.from_message_id ||
-    recorded.message_id === recorded.from_message_id ||
-    !recorded.from_owner ||
-    recorded.from_owner === recorded.to_owner
+    !unpublished &&
+    (!recorded.request_target ||
+      !recorded.message_id ||
+      !recorded.from_message_id ||
+      recorded.message_id === recorded.from_message_id)
   )
     return false
   if (checkpoint !== undefined) {
@@ -294,7 +296,7 @@ function validHandoffEvidence(recorded: Record<string, unknown>) {
     record(resolution) &&
     resolution.actor_id === "operator" &&
     ((resolution.decision === "restore_previous" && dispatch_state === "failed") ||
-      (resolution.decision === "confirm_queued" && dispatch_state === "sent")) &&
+      (!unpublished && resolution.decision === "confirm_queued" && dispatch_state === "sent")) &&
     Number.isSafeInteger(resolution.at) &&
     Number(resolution.at) >= 0 &&
     Number.isSafeInteger(resolution.expected_revision) &&
