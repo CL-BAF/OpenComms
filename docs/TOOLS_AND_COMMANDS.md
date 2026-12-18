@@ -115,7 +115,7 @@ In an OpenCode root session, use the exact command name `/OpenComms`. The subcom
 
 These examples are independent. Run `Join` in the intended second session. Use `Kick` or `Disconnect` only when explicitly removing a link. `Status` can omit `Channel`. The timer accepts `LimitRole` as an alias for `To`. Recognised keys are removed from the free-text instructions. An explicit `RolePrompt` takes precedence.
 
-The hook appends a text summary to the host message. For structured data, sends, broadcasts or archives, call the corresponding tool. There is no slash `Send` action.
+The plugin registers the `OpenComms` command through the config hook without replacing a user-defined command, and handles it in the command.execute.before hook. The hook appends a text summary to the host message. For structured data, sends, broadcasts or archives, call the corresponding tool. There is no slash `Send` action.
 
 ## End-to-end flow example
 

@@ -41,6 +41,10 @@ import type { SenderMessageType, State, TimerInput, ToolResult } from "./core/ty
 import { DEFAULT_MAX_MEMBERS, MAX_MEMBERS_CEILING } from "./core/types.js"
 
 const ROLE_PROMPT_HEADER = "## OpenComms role instructions"
+const OPENCOMMS_COMMAND_TEMPLATE =
+  "OpenComms $ARGUMENTS. The OpenComms plugin already ran the action and appended its result. Report that result to the user. Do not call any opencomms_ tool for this command."
+const OPENCOMMS_COMMAND_DESCRIPTION =
+  "OpenComms channel commands: Create, Join, Status, Pause, Resume, Disconnect, Kick, UpdateRole, Inbox, History, Timer."
 const ROLE_RULES =
   'Role labels are user-defined; there is no allowed-role list. Preserve the user\'s label exactly (apart from surrounding whitespace). It must be 1-32 characters: letters first, then letters, digits, spaces, "-" or "_".'
 
@@ -726,6 +730,16 @@ export const OpenCommsPlugin: Plugin = async ({ client, project, directory, work
 
   return {
     tool: tools,
+
+    config: async (input) => {
+      if (!input.command) input.command = {}
+      if (!input.command.OpenComms) {
+        input.command.OpenComms = {
+          template: OPENCOMMS_COMMAND_TEMPLATE,
+          description: OPENCOMMS_COMMAND_DESCRIPTION,
+        }
+      }
+    },
 
     "experimental.chat.system.transform": async (input, output) => {
       if (!input.sessionID || disposed) return
