@@ -912,7 +912,7 @@ async function exercise(native) {
     await page.locator('#rtCredForm input[name="name"]').fill("FAKE_KEY")
     await page.locator('#rtCredForm input[name="secret"]').fill("test-secret-value")
     await page.locator("#rtCredForm button[type=submit]").click()
-    await page.locator("#toastRoot .toast").filter({ hasText: /saved/i }).waitFor()
+    await saved(page)
     assert.equal(await backend.get("FAKE_KEY"), "test-secret-value")
     await page.locator('#rtProviderForm input[name="id"]').fill("fake")
     await page.locator('#rtProviderForm input[name="base_url"]').fill(fake.base)
@@ -920,8 +920,8 @@ async function exercise(native) {
     await page.locator('#rtProviderForm select[name="credential_source"]').selectOption("store")
     await page.locator('#rtProviderForm input[name="credential"]').fill("FAKE_KEY")
     await page.locator("#rtProviderForm button[type=submit]").click()
-    await page.locator("#toastRoot .toast").filter({ hasText: /saved/i }).waitFor()
-    assert.match(await page.locator("#view").innerText(), /Saved credential · FAKE_KEY/)
+    await saved(page)
+    await page.locator("#view").getByText(/Saved credential · FAKE_KEY/).waitFor()
     await page.locator('[data-rt-ptest="fake"]').click()
     await page
       .locator("#rt-ptest-result-fake")
@@ -941,7 +941,7 @@ async function exercise(native) {
     await page.locator('#rtMasterForm select[name="provider"]').selectOption("fake")
     await page.locator('#rtMasterForm input[name="model"]').fill("fake-model")
     await page.locator("#rtMasterForm button[type=submit]").click()
-    await page.locator("#toastRoot .toast").filter({ hasText: /saved/i }).waitFor()
+    await saved(page)
     await revisionWorkflow()
     await nav("runtime-settings")
 
