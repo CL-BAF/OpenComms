@@ -146,7 +146,10 @@ async function exercise(native) {
     await until(rejected, (task) => task.verification?.status === "failed")
     const broken = await failed("Break one")
     const hidden = "example-hidden-value-849126"
-    const stopped = await create("Stop me " + hidden)
+    // Keep this task behind an unmet prerequisite. Cancelling an in-flight turn would hold the
+    // builder for an operator decision before it could accept the later test assignments.
+    const stopped = await create("Stop me " + hidden, [waiting])
+    assert.equal((await find(stopped)).status, "blocked")
     await must("runtime_task", { action: "update", task_id: stopped, status: "cancelled" })
     await credentials.set("SYNTH_KEY", hidden)
 
@@ -399,7 +402,7 @@ async function exercise(native) {
     // Stopped work: the operator must say that they checked what it already did.
     await open(stopped)
     assert.equal((await page.content()).includes(hidden), false)
-    assert.match(await page.locator("#rtRework").innerText(), /not confirmed or undone|stopped before it started/)
+    assert.match(await page.locator("#rtRework").innerText(), /stopped before it started/)
     await note.fill("Start again")
     await submit.click()
     assert.equal(await title.innerText(), "Redo this task", "The box is required")
@@ -590,6 +593,7 @@ async function exercise(native) {
       if (!native) await page.screenshot({ path: join(evidence, "rework-review-" + width + ".png") })
       await discard()
       await open(halted)
+      assert.match(await page.locator("#rtRework").innerText(), /not confirmed or undone/)
       await page.locator("#modalForm [name=reviewed]").scrollIntoViewIfNeeded()
       assert.deepEqual(await fits(".modal"), [false, []], "Stopped work at " + width)
       if (!native) await page.screenshot({ path: join(evidence, "rework-stopped-" + width + ".png") })
