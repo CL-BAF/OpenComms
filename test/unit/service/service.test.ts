@@ -114,9 +114,12 @@ const fixtures = new WeakMap<
  */
 const cleanup = (t: TestContext, run: () => unknown, expected?: RegExp) =>
   fixtures.get(t)!.cleanups.push({ run, expected })
-/** Ends a child this test started, only if it is still running. */
-const endChild = (child: ChildProcess) => () => {
-  if (child.exitCode === null && child.signalCode === null) child.kill()
+/** A signalled service can still write shutdown records. Wait for exit before removing its profile. */
+const endChild = (child: ChildProcess) => async () => {
+  const exited = () => child.exitCode !== null || child.signalCode !== null
+  if (exited()) return
+  child.kill()
+  await waitFor(exited, "the fixture child to exit")
 }
 
 const service = (root: string) => join(root, "service")
@@ -716,6 +719,7 @@ test("concurrent real starts elect exactly one owner; the rest report already_ru
 test("an abrupt death is recovered: same identity, higher generation", async (t) => {
   const root = profile(t)
   const first = await cli(root, ["service", "run", "--json"], false)
+  cleanup(t, endChild(first.child))
   await waitFor(() => readDiscovery(service(root)) !== null, "the first service")
   const before = readDiscovery(service(root))!
   first.child.kill("SIGKILL")
@@ -726,7 +730,6 @@ test("an abrupt death is recovered: same identity, higher generation", async (t)
   assert.deepEqual(hashes(service(root)), stale)
   const second = await cli(root, ["service", "run", "--json"], false)
   cleanup(t, endChild(second.child))
-  cleanup(t, endChild(first.child))
   await waitFor(() => readDiscovery(service(root))?.incarnation !== before.incarnation, "the successor to publish")
   const after = readDiscovery(service(root))!
   assert.equal(after.service_id, before.service_id)
