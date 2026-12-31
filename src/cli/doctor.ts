@@ -9,7 +9,7 @@ import { diagnosticVersion } from "../core/diagnostics.js"
 import { createDefaultManager } from "../integrations/registry.js"
 import { connectorRows, inspectConnectorHosts, inspectIntegrations } from "../integrations/verification.js"
 import { compareVersions } from "../integrations/versioning.js"
-import { PLACEHOLDER_ISSUE } from "../integrations/types.js"
+import { isMcpRegistrationIssue, MCP_REGISTRATION_ADVICE, PLACEHOLDER_ISSUE } from "../integrations/types.js"
 import type { IntegrationManager } from "../integrations/manager.js"
 import type { IntegrationContext, IntegrationDetection } from "../integrations/types.js"
 import { check, failOf, inspectDoctor, type DoctorCheck, type DoctorReport } from "./doctor-read.js"
@@ -43,6 +43,13 @@ function hostCheck(id: string, label: string, detection: IntegrationDetection, c
     return failOf(row, label, "Invalid integration version. Inspect the project marker before repair.", false)
   if (version && compareVersions(version, currentVersion) > 0)
     return check(row, label, "warn", "Newer integration detected. Use a matching OpenComms build to avoid downgrading.")
+  if (detection.recordOnly)
+    return check(
+      row,
+      label,
+      "warn",
+      `Only an installation record remains. Choose Repair in Integrations or run opencomms install ${id} to restore the files. Choose Uninstall or run opencomms uninstall ${id} to remove the record. Both require an explicit choice.`,
+    )
   switch (detection.status) {
     case "installed":
       return check(
@@ -79,6 +86,7 @@ function hostCheck(id: string, label: string, detection: IntegrationDetection, c
           false,
         )
       // Adapter text can contain configuration fragments, paths and credentials.
+      if (detection.issues.some(isMcpRegistrationIssue)) return failOf(row, label, MCP_REGISTRATION_ADVICE, false)
       const issues = detection.issues.join(" ")
       if (/custom|edited|modified|foreign|mismatched|unsafe|unrecognized|parse|invalid|duplicate JSON/i.test(issues))
         return failOf(
@@ -163,7 +171,7 @@ export async function doctorReportWithManager(
       const row = hostCheck(id, host.name, detection, ctx.currentVersion)
       if (host.scope !== "project" || !safeToRepair) row.fixable = false
       checks.push(row)
-      if (!fix || detection.status === "absent" || detection.status === "installed") continue
+      if (!fix || detection.recordOnly || detection.status === "absent" || detection.status === "installed") continue
       if (isPlaceholderBroken(detection))
         unfixable.push(id + ": run opencomms install-member --host " + id + " --id <member> in the intended project.")
       else if (!row.fixable) unfixable.push(id + ": review project integrity and configuration before repair.")
@@ -177,6 +185,15 @@ export async function doctorReportWithManager(
     try {
       const report = await manager.repairIfPresent(ctx, id, expected)
       const after = report.ok ? await manager.detect(ctx, id) : null
+      if (after && after.issues.length === 1 && isPlaceholderBroken(after)) {
+        unfixable.push(
+          id +
+            ": files restored. Run opencomms install-member --host " +
+            id +
+            " --id <member> in the intended project.",
+        )
+        continue
+      }
       if (after?.status === "installed") {
         fixed.push((expected === "outdated" ? "updated " : "repaired ") + id + ": local configuration rechecked.")
         continue

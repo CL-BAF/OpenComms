@@ -1,7 +1,7 @@
 /**
  * Explicit self-update; --check is read-only. Verify downloads and validate the
  * candidate before atomic replacement, with rollback and project state preserved.
- * Windows uses the installer because a running SEA executable is locked.
+ * The Windows desktop and terminal command are updated separately.
  */
 
 import { execFileSync } from "node:child_process"
@@ -308,8 +308,9 @@ export async function updateCommand(argv: string[], deps: UpdateDeps): Promise<U
         )
       if (platform === "win32")
         return fail(
-          "On Windows use the matching GitHub release. Upgrade Inno installations with OpenComms-Setup, " +
-            "wizard installations with the new standalone executable's install-wizard command, and portable copies by replacing the closed executable.",
+          "On Windows the .exe installer is for the desktop GUI only. To update the terminal command, " +
+            "install the verified opencomms-<version>.tgz from GitHub Releases with npm, then run opencomms tui. " +
+            "Use where.exe opencomms to check for older standalone copies on PATH.",
         )
       if (platform !== "linux" || (deps.arch ?? process.arch) !== "x64")
         return fail("In-place update only supports Linux x86_64.")

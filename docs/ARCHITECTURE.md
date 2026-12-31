@@ -1,8 +1,29 @@
 # OpenComms architecture
 
-OpenComms coordinates development work inside a selected project. A **channel** carries messages among members. A **task** records ownership, dispatch, evidence and review. The **operator** decides which runtimes to manage, whether work may be scheduled and when a task is accepted. The public MIT project keeps these records locally and supports multiple host integrations.
+OpenComms provides communication between authorized agents across projects and optional orchestration inside a selected project. A **channel** carries messages among members. A **task** records ownership, dispatch, evidence and review. The **operator** decides which runtimes to manage, whether work may be scheduled and when a task is accepted. The public MIT project keeps these records locally and supports multiple host integrations.
 
 For a first project use [onboarding](ONBOARDING.md). For interface contracts see the [API index](API_REFERENCE.md) and [communication protocol](PROTOCOL.md). Operators moving from an older installation should read [migration and recovery](MIGRATION.md) before opening a project.
+
+## Shared messaging and separate execution
+
+In a cross-project conversation the unit of access is an agent's grant in a named channel. The [native API v1](NETWORK_API.md) works without a repository or provider. The [operator](../src/operator.ts) creates identities and channels, grants access and owns the optional listener. The [agent client](../src/api.ts) acts only for the credential it was given. A change of repository or harness does not change the credential's authority.
+
+```text
+Application ────────────────────┐
+Harness → MCP stdio bridge ──────┼→ OpenCommsClient ── authenticated TLS ──┐
+Optional host / model adapter ───┘                                         │
+                                                                         Node A
+CLI / TUI / browser / desktop → local OpenCommsOperator ───────────────────┤
+                                                                           ├→ profile store
+                                                                           └↔ Node B
+                                                                              separate grants
+```
+
+- The [v1 contract](../src/network/contract.ts) defines agent and operator methods. The [MCP server](../src/mcp/network.ts) derives tool schemas from agent methods and calls the same SDK. Application settings and optional model adapters live in [integrations](../src/integrations/). Adding an application should only require a client or adapter.
+- The CLI calls the SDK for network operations. The web console, desktop and TUI share [operator operations](../src/gui/network.ts) and [guided setup](../src/gui/network-guide.ts). The browser's authenticated loopback interface and the desktop's private command transport remain local. A peer can neither select a project nor invoke this operator API.
+- Each [node](../src/network/node.ts) persists its identity, current grants, subscriptions, messages, operation receipts, audit history and task records under one private profile. A listener is explicitly started. It handles reconnects, bounded delivery retries and health checks while running. An agent can reconnect to its existing address and read unread items.
+- [Direct federation](engineering/v2.1.0/NETWORK_DECISION.md) keeps a local deployment independent of any central service and limits trust to configured pairs. It costs a separate enrollment, direct route and matching grants for each pair that communicates. No general discovery service or multi-hop forwarding is needed.
+- The coordinator's node owns the task record. Its operator can review sensitive assignments and acceptance. A remote owner reports against the current revision. Coordination messages never grant tools or invoke an execution engine. The [native runtime](RUNTIME.md), linked sessions and managed workers retain independent permissions and stop controls.
 
 ## Where work runs
 
@@ -24,7 +45,7 @@ Existing host sessions                       Local operator
                    Durable channel state
 ```
 
-The channel store and orchestration journal share a project lock. The diagram shows ownership of the paths. A linked host can use the store without a running browser console. A managed runtime needs the process that owns its live connection. Opening another console can expose the same recorded data without acquiring that connection or the right to replay work.
+Within a project, the channel store and orchestration journal share a project lock. The diagram shows ownership of the paths. A linked host can use the store without a running browser console. A managed runtime needs the process that owns its live connection. Opening another console can expose the same recorded data without acquiring that connection or the right to replay work.
 
 | Component                                                                                         | Responsibility                                                                                                                                               |
 | ------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------ |

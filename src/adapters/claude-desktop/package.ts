@@ -113,11 +113,14 @@ export function validateDesktopManifest(manifestPath: string): { ok: true } | { 
   }
 }
 
-function resources(): Record<string, string> {
+export function readDesktopManifest() {
   const source = readAdapterResource("claude-desktop-manifest")
-  const { manifest, env } = parseManifest(source)
+  return { source, ...parseManifest(source) }
+}
+
+function resources(): Record<string, string> {
+  const { source, manifest, env } = readDesktopManifest()
   const server = readAdapterResource("opencomms-mcp")
-  if (!server.trim()) throw new Error("Embedded Desktop MCP server is empty.")
   // Older build trees may lack this default. A Desktop tool call must never launch another host.
   const patched = env.OPENCOMMS_NO_SPAWN !== "1"
   env.OPENCOMMS_NO_SPAWN = "1"
@@ -142,7 +145,10 @@ function checkBundleContents(projectDir: string, folder: string) {
 }
 
 export function prepareDesktopBundle(projectDir: string, action: "detect" | "install" | "uninstall" = "install") {
-  const mapped = Object.entries(resources()).map(([path, text]) => [`${DESKTOP_BUNDLE_DIR}/${path}`, text])
+  let source = action === "detect" ? undefined : resources()
+  const mapped = [manifestFile, serverEntry].map(
+    (path) => [DESKTOP_BUNDLE_DIR + "/" + path, () => (source ??= resources())[path]!] as const,
+  )
   const plan = prepareOwnedFiles(projectDir, "claude-desktop", Object.fromEntries(mapped))
   if (action === "install" || (action === "detect" && plan.missing.length < mapped.length)) {
     checkBundleContents(projectDir, DESKTOP_BUNDLE_DIR)
@@ -157,9 +163,16 @@ export function packDesktopBundle(projectDir: string) {
   const version = FALLBACK_VERSION
   const file = "opencomms-desktop-" + version + ".mcpb"
   const fail = (message: string) => ({ ok: false as const, message })
+  let source: Record<string, string>
+  try {
+    source = resources()
+  } catch {
+    return fail(
+      "The packaged Claude Desktop files could not be verified. Rebuild or reinstall OpenComms before packing.",
+    )
+  }
   let bytes: Buffer
   try {
-    const source = resources()
     const manifest = source[manifestFile]!
     const server = source[serverEntry]!
     if (parseManifest(manifest).manifest.version !== version)

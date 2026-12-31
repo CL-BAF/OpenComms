@@ -7,7 +7,10 @@ import { LEGACY_STATE_DIR, MIGRATION_MARKER, STATE_FILE, STATE_DIR } from "../co
 import type { IntegrationManager } from "../integrations/manager.js"
 import { projectFile, readProjectFile } from "../integrations/owned-files.js"
 import { createDefaultManager } from "../integrations/registry.js"
+import { adapterPackageIssue } from "../integrations/package-health.js"
 import {
+  isMcpRegistrationIssue,
+  MCP_REGISTRATION_ADVICE,
   PLACEHOLDER_ISSUE,
   type IntegrationContext,
   type IntegrationDetection,
@@ -72,6 +75,7 @@ function issuesFor(result: IntegrationDetection): string[] {
   const issues = new Set<string>()
   for (const issue of result.issues) {
     if (issue === PLACEHOLDER_ISSUE) issues.add(PLACEHOLDER_ISSUE)
+    else if (isMcpRegistrationIssue(issue)) issues.add(MCP_REGISTRATION_ADVICE)
     else if (/missing|absent/i.test(issue)) issues.add("A required registration, hook or project file is missing.")
     else if (/modified|edited|foreign|unrecognized|local changes|conflict/i.test(issue))
       issues.add("Custom or conflicting files detected. Preserve them before repair.")
@@ -92,7 +96,8 @@ function projectActionState(
   const { status } = detection
   const installedVersion = diagnosticVersion(detection.installedVersion)
   const mismatch = !!detection.installedVersion && (!installedVersion || compareVersions(installedVersion, VERSION) > 0)
-  const mutable = !mismatch && !marker && projectScope
+  // A mismatched MCP registration blocks both adapter writes and removal.
+  const mutable = !mismatch && !marker && projectScope && !detection.issues.some(isMcpRegistrationIssue)
   const issues = issuesFor(detection)
   if (marker) issues.push(marker)
   if (mismatch)
@@ -113,42 +118,58 @@ function projectActionState(
   }
 }
 
-export async function integrationsOverview(projectDir: string, managedAgents?: unknown): Promise<IntegrationsOverview> {
+async function integrationScan(projectDir: string, managedAgents?: unknown) {
   const project = resolve(projectDir)
   const result = await inspectIntegrations(project, managedAgents)
   const marker = result.marker
-  const hosts = result.hosts.map(({ id, name, scope, detection, verification, uninstall }): IntegrationHostView => {
-    const state = projectActionState(detection, marker, scope === "project", uninstall)
-    // The adapter issue doubles as an instruction to register a member.
-    // Keep it out of the operator's next steps until the project is ready.
-    if (
-      state.issues.includes(PLACEHOLDER_ISSUE) &&
-      (!state.requires_member || ((id === "codex" || id === "claude-code") && !verification.binding_guidance))
-    ) {
-      state.requires_member = false
-      state.issues = state.issues.map((issue) =>
-        issue === PLACEHOLDER_ISSUE ? "Member registration pending. Review other integration issues first." : issue,
-      )
-    }
-    return {
-      id,
-      name,
-      scope,
-      ...state,
-      currentVersion: VERSION,
-      details: detection.details,
-      verification,
-      onboarding: {
-        application: verification.application,
-        configuration: verification.stages.configuration_validated === true ? "configured" : "needs_attention",
-        connection: "unknown",
-        authentication: "unknown",
-        round_trip: "unverified",
-        detail: verification.detail,
-      },
-    }
-  })
-  return { project, currentVersion: VERSION, hosts, metadata_issue: marker, connectors: result.connectors }
+  const affected = new Map<string, string>()
+  const hosts = result.hosts.map(
+    ({ id, name, scope, detection, verification, uninstall, packageIssue }): IntegrationHostView => {
+      const state = projectActionState(detection, marker, scope === "project", uninstall)
+      if (packageIssue) {
+        // Repair would copy from this broken package. Independent removal can
+        // still be safe, so let the selected adapter check it on request.
+        state.actions.repair = false
+        state.requires_member = false
+        state.issues = [packageIssue]
+        affected.set(id, name)
+      }
+      // The adapter issue doubles as an instruction to register a member.
+      // Keep it out of the operator's next steps until the project is ready.
+      if (
+        state.issues.includes(PLACEHOLDER_ISSUE) &&
+        (!state.requires_member || ((id === "codex" || id === "claude-code") && !verification.binding_guidance))
+      ) {
+        state.requires_member = false
+        state.issues = state.issues.map((issue) =>
+          issue === PLACEHOLDER_ISSUE ? "Member registration pending. Review other integration issues first." : issue,
+        )
+      }
+      return {
+        id,
+        name,
+        scope,
+        ...state,
+        currentVersion: VERSION,
+        details: detection.details,
+        verification,
+        onboarding: {
+          application: verification.application,
+          configuration: verification.stages.configuration_validated === true ? "configured" : "needs_attention",
+          connection: "unknown",
+          authentication: "unknown",
+          round_trip: "unverified",
+          detail: verification.detail,
+        },
+      }
+    },
+  )
+  const overview = { project, currentVersion: VERSION, hosts, metadata_issue: marker, connectors: result.connectors }
+  return { overview, affected }
+}
+
+export async function integrationsOverview(projectDir: string, managedAgents?: unknown): Promise<IntegrationsOverview> {
+  return (await integrationScan(projectDir, managedAgents)).overview
 }
 
 /** A marker alone cannot verify files, runtime reachability or sign-in. */
@@ -211,6 +232,10 @@ export async function integrationAction(
   }
   const ctx = ctxFor(projectDir)
   const verb = action as LifecycleAction
+  if (verb === "install" || verb === "update" || verb === "repair") {
+    const damaged = adapterPackageIssue(id)
+    if (damaged) return { ok: false, actions: [], warnings: [damaged], capabilities: {}, changedFiles: [] }
+  }
   const changed =
     "The selected integration changed. Refresh Integrations and review the current project files before continuing."
   const report = await manager.runProjectAction(ctx, id, verb, (detection) => {
@@ -220,8 +245,14 @@ export async function integrationAction(
       adapter.scope === "project",
       !!adapter.uninstall,
     )
-    if (!state.actions[verb]) return changed
-    // Older callers omit the optional projection. The allowlist still applies.
+    // Older callers could install when only a record survived. Keep this
+    // limited to those states under the same project and version checks.
+    const legacyInstall =
+      verb === "install" &&
+      expected === undefined &&
+      detection.recordOnly &&
+      detection.legacyInstall &&
+      state.actions.repair
     if (
       expected !== undefined &&
       (!expected ||
@@ -233,13 +264,18 @@ export async function integrationAction(
         expected.installed_version !== state.installedVersion)
     )
       return changed
+    if (!state.actions[verb] && !legacyInstall) return detection.issues.find(isMcpRegistrationIssue) ?? changed
     return null
   })
   if (report.ok) return report
+  // Some hosts can remove their entries even when the package is damaged.
+  // Check package health only after a failed removal and preserve the stale-view guard.
+  const packageIssue = verb === "uninstall" ? adapterPackageIssue(id) : null
   // Adapter failures may include parser excerpts, machine paths or arbitrary user configuration.
   const reason = report.warnings.includes(changed)
     ? changed
-    : issuesFor({ status: "broken", details: [], issues: report.warnings }).join(" ") ||
+    : packageIssue ||
+      issuesFor({ status: "broken", details: [], issues: report.warnings }).join(" ") ||
       "Check opencomms doctor before retrying."
   return { ok: false, actions: [], warnings: [reason], capabilities: {}, changedFiles: [] }
 }
@@ -297,7 +333,10 @@ function projectAdvice({ project, hosts, metadata_issue: marker }: IntegrationsO
       action: "continue",
       message: configured.name + " project files are current. " + configured.verification.detail,
     }
-  const attention = hosts.find((h) => h.status !== "absent")
+  // Prefer actionable registrations over an old record for a removed host.
+  const attention =
+    hosts.find((h) => h.status !== "absent" && h.verification.stages.configuration_detected) ??
+    hosts.find((h) => h.status !== "absent")
   if (!attention)
     return {
       provider: null,
@@ -324,6 +363,16 @@ function projectAdvice({ project, hosts, metadata_issue: marker }: IntegrationsO
 
 /** Offer provider-specific choices without installing, migrating or starting a coordinator. */
 export async function projectBootstrap(projectDir: string, managedAgents?: unknown): Promise<BootstrapDecision> {
-  const overview = await integrationsOverview(projectDir, managedAgents)
-  return { ...projectAdvice(overview), connectors: overview.connectors }
+  const { overview, affected } = await integrationScan(projectDir, managedAgents)
+  const advice = projectAdvice(overview)
+  // Keep a working choice available. Mention shared package damage once, without
+  // repeating the per-host diagnostics or hiding migration and version warnings.
+  if (affected.size && advice.provider && ["current", "broken", "outdated"].includes(advice.integration)) {
+    const selectedAffected = affected.has(advice.provider)
+    if (!selectedAffected || affected.size > 1) {
+      const notice = "Rebuild or reinstall OpenComms to restore setup for " + [...affected.values()].join(", ") + "."
+      advice.message = selectedAffected ? notice : advice.message + " " + notice
+    }
+  }
+  return { ...advice, connectors: overview.connectors }
 }

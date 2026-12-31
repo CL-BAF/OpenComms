@@ -12,7 +12,8 @@ export const CLAUDE_CAPABILITIES = {
   delivery: "SessionStart, UserPromptSubmit and Stop hook boundaries, subject to host trust and limits",
   pullInbox: "MCP tools in an approved project",
   existingSessionLinking: "Explicit pin and verified native session ID where provided",
-  pushIntoRunningSession: "UNSUPPORTED for idle or mid-turn injection",
+  pushIntoRunningSession: "Opt-in Claude channel or Monitor wake for the native-bound session. Confirm with a reply.",
+  midTurnInjection: "UNSUPPORTED. Claude controls when notifications reach the model.",
 }
 export interface ClaudeCodeInstallReport {
   ok: boolean
@@ -27,18 +28,25 @@ export function detectClaudeCode(): { detected: boolean; version: string | null 
   return { detected: executableOnPath("claude"), version: null }
 }
 
-export function claudeConfiguration(projectDir: string, bundleDir?: string) {
+/** A shared MCP server on its own is not evidence of a Claude Code installation. */
+export function claudeRegistration(projectDir: string, bundleDir?: string) {
   const dir = resolve(projectDir)
   const hooks = hooksConfiguration(dir)
   const server = serverConfiguration(dir)
   const runner = prepareOwnedFiles(dir, "claude-code", {
-    [RUNNER]: readAdapterResource(
-      "claude-hook",
-      bundleDir ? join(bundleDir, "adapters", "claude-code", "hook-cli.js") : undefined,
-    ),
+    [RUNNER]: () =>
+      readAdapterResource(
+        "claude-hook",
+        bundleDir ? join(bundleDir, "adapters", "claude-code", "hook-cli.js") : undefined,
+      ),
   })
-  const bundle = prepareMcpBundle(dir, bundleDir ? join(bundleDir, "mcp", "main.js") : undefined)
-  return { hooks, server, runner, bundle }
+  return { hooks, server, runner }
+}
+
+export function claudeConfiguration(projectDir: string, bundleDir?: string) {
+  const registration = claudeRegistration(projectDir, bundleDir)
+  const bundle = prepareMcpBundle(resolve(projectDir), bundleDir ? join(bundleDir, "mcp", "main.js") : undefined)
+  return { ...registration, bundle }
 }
 
 export function installClaudeCode(

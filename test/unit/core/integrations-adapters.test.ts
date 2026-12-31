@@ -558,7 +558,9 @@ test("capabilities stay honest: claude/codex never claim FULL push", async () =>
     for (const report of [cc, cx]) {
       assert.ok(!/:\s*"FULL"/i.test(JSON.stringify(report.capabilities)), "no FULL claims")
     }
-    assert.match(JSON.stringify(cc.capabilities), /UNSUPPORTED/)
+    assert.match(JSON.stringify(cc.capabilities), /opt-in Claude channel or Monitor/i)
+    assert.match(JSON.stringify(cc.capabilities), /midTurnInjection":"UNSUPPORTED/)
+    assert.match(JSON.stringify(cx.capabilities), /opt-in codex queue/i)
     assert.match(JSON.stringify(cx.capabilities), /PULL/)
   } finally {
     cleanup(dir)

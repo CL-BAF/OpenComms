@@ -1,6 +1,7 @@
 /** Local installer regressions. Every write and simulated host file belongs to the temporary fixture. */
 import assert from "node:assert/strict"
 import { spawnSync } from "node:child_process"
+import { createHash } from "node:crypto"
 import {
   copyFileSync,
   existsSync,
@@ -93,6 +94,44 @@ test("a late write failure rolls back earlier changes and preserves the original
   )
   assert.equal(readProjectFile(projectDir, "settings"), "original")
   assert.deepEqual(readdirSync(projectDir), ["settings"])
+})
+
+test("owned package sources are read once per plan and all resolve before publishing any writes", (t) => {
+  const { projectDir } = fixture(t)
+  let reads = 0
+  const prepare = () =>
+    prepareOwnedFiles(projectDir, "test-adapter", {
+      "files/program": () => "release " + ++reads,
+      "files/setup": "guide",
+    })
+  const pending = prepare()
+  assert.deepEqual(pending.missing, ["files/program", "files/setup"])
+  assert.equal(reads, 0)
+  const initial = pending.installChanges()
+  assert.equal(reads, 1)
+  assert.deepEqual(initial, pending.installChanges())
+  assert.deepEqual(pending.install(), ["files/program", "files/setup"])
+  assert.equal(reads, 1)
+  const upgrade = prepare()
+  assert.equal(reads, 2)
+  assert.deepEqual(upgrade.outdated, ["files/program"])
+  assert.deepEqual(upgrade.install(), ["files/program"])
+  assert.equal(reads, 2)
+  assert.equal(readProjectFile(projectDir, "files/program"), "release 2")
+})
+
+test("a missing packaged asset blocks the whole install before changing the project", (t) => {
+  const { projectDir } = fixture(t)
+  const pending = prepareOwnedFiles(projectDir, "test-adapter", {
+    "files/program": () => "program",
+    "files/setup": () => {
+      throw new Error("Unavailable asset")
+    },
+  })
+  const extra = [{ path: "settings", before: null, after: "enabled" }]
+  assert.throws(() => pending.install(extra), /Unavailable asset/)
+  assert.throws(() => pending.uninstall(extra), /Unavailable asset/)
+  assert.deepEqual(readdirSync(projectDir), [])
 })
 
 test("ownership records support verified upgrades, interrupted repairs and user edits", (t) => {
@@ -321,10 +360,18 @@ test("source installer delegates to the compiled installer in its own checkout",
   mkdirSync(source)
   writeProjectFile(source, "package.json", '{"name":"opencomms","type":"module"}')
   writeProjectFile(source, "dist/plugin.bundled.js", "// packaged fixture")
+  writeProjectFile(
+    source,
+    "dist/adapter-checksums.json",
+    JSON.stringify({
+      "opencode-plugin-bundle": createHash("sha256").update("// packaged fixture").digest("hex"),
+    }),
+  )
   const script = join(source, "install.mjs")
   copyFileSync(resolve(compiled, "../../install.mjs"), script)
   for (const relative of [
     "cli/install-opencode.js",
+    "cli/adapter-resources.js",
     "cli/paths.js",
     "core/atomic-file.js",
     "core/json-document.js",

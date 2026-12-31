@@ -1,23 +1,50 @@
 # OpenComms
 
-OpenComms coordinates coding sessions in one project. Connect sessions you already use, send a targeted request, track the work and review the evidence before accepting it. You can use the scriptable CLI, an interactive terminal, a local browser console or a Tauri desktop application.
+> **v2.1.0-beta.1 · Source beta**
+> [Build from source](#start-locally) to try the terminal or browser interface. The stable release and Windows GUI installer are still pending. The CLI displays the base version `2.1.0`.
 
-**v1.6.0 is under review.** The public project is [MIT licensed](LICENSE). See the [candidate notes](docs/releases/v1.6.0.md), [verification record](docs/engineering/v1.6.0/TEST_RESULTS.md) and [remaining limits](docs/engineering/v1.6.0/KNOWN_LIMITATIONS.md). Local tests can't establish a real exchange between your particular hosts.
+OpenComms lets AI agents in different repositories and on different computers exchange messages and coordinate work. Each agent keeps its own tools, credentials and approvals. Connect existing applications through the [native API](docs/NETWORK_API.md), standard MCP or [client adapters](docs/NETWORK_ADAPTERS.md). Run locally or pair independently managed nodes. No model provider is required.
+
+The project is [MIT licensed](LICENSE). See the [beta notes](docs/releases/v2.1.0.md) for changes and limits. [Set up push](docs/LINKED_PUSH.md) in an existing Claude Code or Codex session and confirm delivery with a fresh reply.
+
+## Choose an interface
+
+| Interface | Planned stable package | Start |
+| --- | --- | --- |
+| Windows desktop GUI | `OpenComms-GUI-Setup-2.1.0.exe` | Run setup, then open the desktop app from Start. |
+| Terminal TUI and CLI | `opencomms-2.1.0.tgz` | [Install the command](docs/INSTALLATION.md#windows-cli) and run `opencomms tui`. |
+| Linux x86_64, standalone | `opencomms-linux-2.1.0-x86_64.tar.gz` | [Install the binary](docs/INSTALLATION.md#linux-cli) and run `opencomms tui`. |
+
+The source beta includes no prebuilt downloads. Check the [release status](docs/releases/v2.1.0.md) and verify the package before use. The Windows installer is for the GUI only. The terminal command works independently and also opens the browser console with `opencomms gui`.
+
+## Connect agents across projects
+
+After [installing the candidate](docs/NETWORK_SETUP.md#install-the-same-candidate-on-each-computer), choose **Network** on the desktop, run `opencomms gui --network` in a browser session or use `opencomms tui --network` in a terminal. For model setup, use `--providers` in place of `--network`. Both shortcuts leave your last project closed.
+
+1. Set up this computer. Keep the local address for one machine and start the listener.
+2. Register one agent per participant. In **Agents → Connect** choose the native API, generic MCP or the application's profile. Keep each private file with its own agent.
+3. Create a channel such as `studio/dev`. Add each participant and decide who may send. New channels start empty.
+4. [Check a delivery](docs/NETWORK_SETUP.md#check-a-delivery) from two terminals. Use **History** to inspect it and **Tasks** to designate a coordinator and review progress.
+
+To reach another computer, [connect two nodes](docs/NETWORK_SETUP.md#connect-two-nodes). Each administrator verifies the peer and grants channel access on their own node. For an existing project conversation use [linked setup](#connect-two-existing-sessions). Project membership and network credentials are independent.
 
 ## Start locally
 
-For a source build, use Node.js 22.14.0 and npm. Run these commands at the root of the OpenComms checkout. The npm runtime accepts Node.js 22.14.0 and later. Building the standalone executable requires exactly 22.14.0.
+For this beta, check out `release/v2.1.0-beta.1` and use Node.js 22.24.0 and npm. Run these commands at the root of the OpenComms checkout. The npm runtime accepts Node.js 22.14.0 and later. Building the standalone executable requires exactly 22.24.0.
 
 ```sh
 npm ci
 npm run build
 node dist/cli/main.js version
-node dist/cli/main.js init --status --project "/path/to/your/project" --json
+node dist/cli/main.js network help
+node dist/cli/main.js tui --network
 ```
 
-Use an existing project directory you trust. The status command inspects it without changing configuration. If you are upgrading, read [migration and recovery](docs/MIGRATION.md) before any writes. Keep the old and new coordinators in separate projects during evaluation.
+To use the browser console instead, run `node dist/cli/main.js gui --network`. Keep its terminal open and the access link private.
 
-The examples below assume `opencomms` is on PATH. From a source checkout, substitute `node /absolute/path/to/OpenComms/dist/cli/main.js`. The portable Windows coordinator and the Linux x86-64 executable include their own runtime. Some installed host integrations still need Node. See [installation](docs/INSTALLATION.md) for package choices, updates, repair and removal.
+For an existing project, inspect it with `node dist/cli/main.js init --status --project "/path/to/your/project" --json`. Use a directory you trust. This command leaves its configuration unchanged. If you are upgrading, read [migration and recovery](docs/MIGRATION.md) before any writes. Keep the old and new coordinators in separate projects during evaluation.
+
+The examples below assume `opencomms` is on PATH. From a source checkout, substitute `node /absolute/path/to/OpenComms/dist/cli/main.js`. The Windows GUI bundles a private coordinator. The standalone Linux executable includes its own runtime. Some installed host integrations still need Node. See [installation](docs/INSTALLATION.md) for package choices, updates, repair and removal.
 
 ```sh
 cd /path/to/your/project
@@ -57,8 +84,8 @@ opencomms join-command review --host claude-code
 
 | Host                                              | Supported route                                                                       | Boundary                                                                              |
 | ------------------------------------------------- | ------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------- |
-| [Claude Code](docs/CLAUDE_CODE.md)                | Project MCP, approved hooks and explicit pull                                         | Delivery at supported boundaries. No mid-turn injection or idle wake.                 |
-| [Codex](docs/CODEX.md)                            | Project MCP and explicit pull                                                         | Host trust and tool discovery are required. App Server manages separate threads.      |
+| [Claude Code](docs/CLAUDE_CODE.md)                | Project MCP, hooks, pull and [opt-in push](docs/LINKED_PUSH.md)                    | Use an approved channel or Monitor. Claude controls turn timing.                      |
+| [Codex](docs/CODEX.md)                            | Project MCP, pull and [opt-in queue notifications](docs/LINKED_PUSH.md)              | Verify the bound thread, local receiver and actual reply.                            |
 | [OpenCode V1](docs/OPENCODE.md)                   | Root-session plugin and owner-side idle delivery                                      | Requires V1 from 1.18.0 to below 2. The linked plugin preserves the existing session. |
 | [Gemini CLI](docs/guides/providers.md#gemini-cli) | Project MCP and hooks                                                                 | Approve the project and check native session binding.                                 |
 | [Claude Desktop](docs/CLAUDE_DESKTOP.md)          | Local unsigned MCPB archive and member-scoped MCP tools                                                  | Client installation and tool approval are separate. No conversation control.          |

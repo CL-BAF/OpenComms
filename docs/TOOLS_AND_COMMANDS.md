@@ -1,6 +1,6 @@
 # OpenComms tools and commands
 
-OpenComms v1.6.0 exposes different controls in an OpenCode session, a linked MCP client and the local operator shell. Use [the CLI reference](CLI.md) for setup, operator messages, managed runtimes, task acceptance and recovery.
+OpenComms v2.1.0 exposes different controls in an OpenCode session, a linked MCP client and the local operator shell. Use [the CLI reference](CLI.md) for setup, operator messages, managed runtimes, task acceptance and recovery.
 
 | Surface                                                            | Identity and authority                                                                                                                       |
 | ------------------------------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -142,9 +142,9 @@ Use the host's own tool discovery to check the current server. The standard proj
 
 For channel tools, start with the [plugin inventory](#tool-inventory) and apply these differences.
 
-- `opencomms_pull(channel)` consumes a batch from the selected channel. The server records handover after writing the response. Inspect `data.message_ids` and the framed messages. A preview with `opencomms_inbox` does not acknowledge anything.
+- `opencomms_pull(channel, wake_id?)` consumes one batch. Pass the notification reference for a push receipt. The server checks the current recipient and FIFO head and records handover after writing the response. `opencomms_inbox` only previews pending mail.
 - `opencomms_timer` is specific to OpenCode. `opencomms_kick` requires administrator exposure over MCP and still checks coordinator membership.
-- `opencomms_create` and `opencomms_join` also accept `spawn_push?`. Leave it unset for existing interactive sessions. Process-based delivery is separately gated and can start another provider process. Use normal pull or supported hooks to preserve existing sessions.
+- `opencomms_create` and `opencomms_join` accept `push: true` for a native-bound Claude Code or Codex member with an [enabled receiver](LINKED_PUSH.md). Ordinary joins default to pull. The separate `spawn_push` option can launch a provider process and is mutually exclusive with linked push.
 - The server resolves the caller from its project pin and available native identity. Sending a member ID in tool arguments cannot establish that identity. For a stale or mismatched route, verify the project and original session before repairing the pin and reconnecting.
 
 ### Orchestration and operator authority

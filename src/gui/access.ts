@@ -46,6 +46,9 @@ export function validateClient(
   return null
 }
 
+/** What retiring a console's own discovery record actually did. Nothing is ever claimed that did not happen. */
+export type RecordOutcome = "removed" | "gone" | "changed" | "failed"
+
 /** CLI-only discovery. No cookies, query keys, registry values or public
  * project files. Authenticated scripts can read this per-process key file. */
 export function exposeConsoleKey(port: number, token: string) {
@@ -54,17 +57,30 @@ export function exposeConsoleKey(port: number, token: string) {
   const folder = join(base, "sessions")
   ensurePrivateDirectory(folder)
   const path = join(folder, "console-" + port + "-" + process.pid + ".key")
-  if (!createPrivateFile(path, token + "\n"))
+  if (!createPrivateFile(path, token + String.fromCharCode(10)))
     throw new Error("Console key file already exists. Inspect stale session files before starting.")
   const revision = documentRevision(path, 100)
+  /**
+   * Retires ONLY this exact record: the file must still be the one this console created (same revision). A missing file is
+   * "gone", a replaced or redirected one is "changed" and is never removed, and anything that cannot be established is "failed".
+   */
+  const retire = (): RecordOutcome => {
+    try {
+      const now = documentRevision(path, 100)
+      if (now === null) return "gone"
+      if (now !== revision) return "changed"
+      unlinkSync(path)
+      return "removed"
+    } catch {
+      return "failed" // never remove a changed or redirected file
+    }
+  }
   return {
     path,
-    close: () => {
-      try {
-        if (documentRevision(path, 100) === revision) unlinkSync(path)
-      } catch {
-        /* never remove a changed or redirected file */
-      }
+    retire,
+    /** The same retirement for callers that only need the record gone (an exit hook); it reports nothing. */
+    close: (): void => {
+      retire()
     },
   }
 }

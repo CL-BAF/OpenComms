@@ -82,6 +82,7 @@ function bridgeFixture(
       memberRole: async (args: unknown) => call("member_role", args),
       sessionLimits: async (args: unknown) => call("session_limits", args),
     } as NonNullable<BridgeDeps["channels"]>,
+    network: async (method, args) => call(method, args),
     workspaceChanges: async () => call("workspace_changes"),
     api: {
       scheduler: {
@@ -133,6 +134,7 @@ function bridgeFixture(
       diagnostics: () => call("diagnostics"),
       diagnosticExport: () => call("diagnostic_export"),
     },
+    runtime: async (cmd, args) => call(cmd, args),
     guiWrites: {
       sessionCreate: async (args) => call("session_create", args),
       sessionSave: async (args) => call("session_save", args),
@@ -450,8 +452,19 @@ test("bridge probe: packaged sidecar handshakes, acks, and serves runtimes_list"
     const initial = await send("initial", "workspace_state", {})
     assert.equal(initial.ok, true)
     assert.equal((initial.data as { current_project: unknown }).current_project, null)
+    const network = await send("before-selection", "network_status", {})
+    assert.equal(network.ok, true, "the protected node is independent of project selection")
+    assert.equal((network.data as { policy: string }).policy, "new")
+    const denied = await send("no-confirmation", "network_action", {
+      method: "node.init",
+      policy: "new",
+      params: { name: "sample" },
+    })
+    assert.equal(denied.ok, false)
+    assert.equal(denied.code, "permission_denied")
     const selected = await send("select", "workspace_select", { path: project })
     assert.equal(selected.ok, true, "the isolated project must be selected before reading nodes")
+    assert.deepEqual((await send("after-selection", "network_status", {})).data, network.data)
     const nodes = await send("t1", "nodes_list", {})
     assert.equal(nodes["id"], "t1")
     assert.equal(nodes["ok"], true, `nodes_list must succeed: ${JSON.stringify(nodes).slice(0, 300)}`)

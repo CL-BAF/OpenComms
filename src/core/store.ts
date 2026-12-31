@@ -57,6 +57,11 @@ function hexId(value: unknown, length: 32 | 64): boolean {
   return typeof value === "string" && value.length === length && !/[^a-f0-9]/.test(value)
 }
 
+/** A record with no field outside the approved ones. */
+function onlyKeys(value: Record<string, unknown>, allowed: readonly string[]): boolean {
+  return Object.keys(value).every((key) => allowed.includes(key))
+}
+
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value)
 }
@@ -70,6 +75,14 @@ export function isValidMember(m: unknown, legacy = false): boolean {
     typeof m["role_prompt"] === "string" &&
     Number.isFinite(m["joined_at"]) &&
     (m["membership_id"] === undefined || hexId(m["membership_id"], 32)) &&
+    (m.push_pairing === undefined || hexId(m.push_pairing, 64)) &&
+    (m.push_receiver === undefined || hexId(m.push_receiver, 32)) &&
+    (m.push_seen === undefined ||
+      (isRecord(m.push_seen) &&
+        onlyKeys(m.push_seen, ["at", "receiver"]) &&
+        Number.isSafeInteger(m.push_seen.at) &&
+        Number(m.push_seen.at) >= 0 &&
+        hexId(m.push_seen.receiver, 32))) &&
     (m.managed_handover === undefined || hexId(m.managed_handover, 32)) &&
     (m["stale"] === undefined || typeof m["stale"] === "boolean") &&
     (m["host_session_id"] == null || safeKey(m["host_session_id"])) &&
@@ -160,6 +173,38 @@ export function isValidEnvelope(msg: unknown, id: string): boolean {
     Number(msg.attempts) >= 0 &&
     typeof msg.delivery_status === "string" &&
     messageStatuses.has(msg.delivery_status) &&
+    (msg.push_notice === undefined ||
+      (isRecord(msg.push_notice) &&
+        onlyKeys(msg.push_notice, ["id", "at", "state", "receiver", "expires_at", "epoch", "route", "held"]) &&
+        hexId(msg.push_notice.id, 32) &&
+        Number.isSafeInteger(msg.push_notice.at) &&
+        Number(msg.push_notice.at) >= 0 &&
+        (msg.push_notice.state === "sending" ||
+          msg.push_notice.state === "sent" ||
+          msg.push_notice.state === "uncertain") &&
+        // Added later, so each is optional and a store without them stays valid. A deadline is a bounded
+        // moment after the notice was made, never earlier than it.
+        (msg.push_notice.receiver === undefined || hexId(msg.push_notice.receiver, 32)) &&
+        (msg.push_notice.expires_at === undefined ||
+          (Number.isSafeInteger(msg.push_notice.expires_at) &&
+            Number(msg.push_notice.expires_at) >= Number(msg.push_notice.at) &&
+            Number(msg.push_notice.expires_at) - Number(msg.push_notice.at) <= 24 * 3600_000)) &&
+        (msg.push_notice.epoch === undefined || msg.push_notice.epoch === null || hexId(msg.push_notice.epoch, 32)) &&
+        // A route says which receiver sent it, so it needs that receiver's id.
+        (msg.push_notice.route === undefined ||
+          ((msg.push_notice.route === "watch" || msg.push_notice.route === "mcp") &&
+            msg.push_notice.receiver !== undefined)) &&
+        // Held at the limit only for a sent notice on a head that has actually used all of its notices.
+        (msg.push_notice.held === undefined ||
+          (msg.push_notice.held === "limit" && msg.push_notice.state === "sent" && msg.push_issues === 4)))) &&
+    (msg.push_recorded === undefined ||
+      (Number.isSafeInteger(msg.push_recorded) &&
+        Number(msg.push_recorded) >= 1 &&
+        Number(msg.push_recorded) <= Number(msg.push_issues ?? 0))) &&
+    (msg.push_issues === undefined ||
+      (Number.isSafeInteger(msg.push_issues) &&
+        Number(msg.push_issues) >= (msg.push_notice === undefined ? 0 : 1) &&
+        Number(msg.push_issues) <= 4)) &&
     (msg.delivery_recovered === undefined || msg.delivery_recovered === true) &&
     (msg.delivery_retired === undefined ||
       (msg.delivery_retired === true &&
@@ -219,6 +264,26 @@ export function validateState(
     (parsed.emergency_pause_ids !== undefined &&
       (!Array.isArray(parsed.emergency_pause_ids) || !parsed.emergency_pause_ids.every(safeKey))) ||
     (parsed.coordination_epoch !== undefined && !hexId(parsed.coordination_epoch, 32)) ||
+    (parsed.push_audit !== undefined &&
+      (!Array.isArray(parsed.push_audit) ||
+        parsed.push_audit.length > 100 ||
+        !parsed.push_audit.every(
+          (entry: unknown) =>
+            // Closed and typed: no extra field (so no stray content), and nothing is coerced from another type.
+            isRecord(entry) &&
+            onlyKeys(entry, ["at", "channel", "member", "kind", "from", "issue"]) &&
+            Number.isSafeInteger(entry.at) &&
+            Number(entry.at) >= 0 &&
+            safeKey(entry.channel) &&
+            safeKey(entry.member) &&
+            typeof entry.kind === "string" &&
+            ["renewed", "held", "cleared"].includes(entry.kind) &&
+            typeof entry.from === "string" &&
+            ["none", "sending", "sent", "uncertain"].includes(entry.from) &&
+            Number.isSafeInteger(entry.issue) &&
+            Number(entry.issue) >= 0 &&
+            Number(entry.issue) <= 4,
+        ))) ||
     (parsed.coordination_stopped !== undefined && typeof parsed.coordination_stopped !== "boolean")
   )
     return { ok: false, reason: "invalid recovery or stop state" }

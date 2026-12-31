@@ -101,6 +101,37 @@ test("MCP refuses invalid input, notifications and oversized tails without runni
   assert.equal(state().queues.reader?.length, 2)
 })
 
+test("modern MCP distinguishes correctable input from protocol errors and resets negotiation at EOF", async (t) => {
+  const { request, state } = fixture(t)
+  const wrong = { name: "opencomms_pull", arguments: { channel: "beta", session_id: "untrusted-value" } }
+  const _meta = {
+    "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+    "io.modelcontextprotocol/clientCapabilities": {},
+  }
+  const rows = await request(
+    rpc(1, "initialize", {
+      protocolVersion: "2025-11-25",
+      clientInfo: { name: "test", version: "1" },
+      capabilities: {},
+    }),
+    '{"jsonrpc":"2.0","method":"notifications/initialized"}\n',
+    rpc(2, "tools/call", wrong),
+    rpc(3, "tools/call", { ...wrong, _meta }),
+    rpc(4, "tools/call", { ...wrong, arguments: null }),
+    rpc(5, "tools/call", { ...wrong, name: "unknown" }),
+  )
+  for (const row of rows.slice(1, 3)) {
+    assert.equal(row.error, undefined)
+    assert.equal(row.result.isError, true)
+    assert.equal(JSON.parse(row.result.content[0].text).code, "invalid_input")
+    assert.doesNotMatch(JSON.stringify(row), /untrusted-value/)
+  }
+  assert.equal(rows[2].result.resultType, "complete")
+  for (const row of rows.slice(3)) assert.equal(row.error.code, -32602)
+  assert.equal((await request(rpc(6, "tools/call", wrong)))[0].error.code, -32602)
+  assert.equal(state().queues.reader?.length, 2)
+})
+
 test("MCP receipts serialize with pipelined frames and preserve other channels through EOF", async (t) => {
   const { request, state } = fixture(t)
   const lines = await request(pull("unknown") + pull() + pull() + rpc(3, "ping"))

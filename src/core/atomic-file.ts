@@ -34,10 +34,11 @@ export function ensurePrivateDirectory(dir: string): void {
     throw new Error("OpenComms data directory disappeared during creation. Check the project and retry.")
 }
 
-export function documentRevision(file: string, limit = MAX_DOCUMENT_BYTES): string | null {
+export function documentRevision(file: string, limit = MAX_DOCUMENT_BYTES, singleLink = false): string | null {
   const stat = lstatSync(file, { bigint: true, throwIfNoEntry: false })
   if (!stat) return null
-  if (!stat.isFile()) throw new Error("OpenComms refuses a linked or non-regular data file. Inspect the project state.")
+  if (!stat.isFile() || (singleLink && stat.nlink !== 1n))
+    throw new Error("OpenComms refuses a linked or non-regular data file. Inspect the project state.")
   if (stat.size > limit)
     throw new Error("OpenComms data file exceeds the safe read limit. Back it up and inspect it offline.")
   return [stat.dev, stat.ino, stat.size, stat.mtimeNs, stat.ctimeNs].join("/")
@@ -52,7 +53,14 @@ function syncParent(file: string): void {
   } catch {
     // Some filesystems do not support directory sync. The data file itself is flushed.
   } finally {
-    if (fd !== undefined) closeSync(fd)
+    if (fd !== undefined) {
+      try {
+        closeSync(fd)
+      } catch {
+        // The rename or link already published the new file. Directory
+        // cleanup cannot turn that publication into a failed write.
+      }
+    }
   }
 }
 

@@ -2,6 +2,17 @@
 
 The [original proposal and milestone notes](https://github.com/CL-BAF/OpenComms/blob/8a6d8de7bffab21059ab4d63cfd0838ac074e361/docs/gui-ia.md) describe a previous layout and protocol. The old navigation labels, IPC command counts, remote controls and packaging targets are historical. Use the [current walkthrough](GUI.md), [operator inventory](GUI_ACTION_AUDIT.md), [API](orchestrator-api.md) and [desktop verification](../desktop/README.md) for supported behavior.
 
+## Current navigation (v2.1.0)
+
+By default the console opens on **Chat**. Start the browser with `opencomms gui --network` or `opencomms gui --providers` to enter a setup screen without restoring the last project. The left rail places profile-wide **Network** above the project controls.
+
+- **Network** includes Agents, Channels, Nodes, History and Tasks for the current messaging profile.
+- **Runtime** includes Chat, Runtime agents, Permissions, Runtime settings and Usage.
+- **Workspace** includes Overview, Agents, Channels, Tasks, Workflows, Project context and Git & ownership.
+- **Operations** includes Integrations, Activity, Approvals, Project nodes and Settings.
+
+**Go to** (Ctrl+K) lists navigation targets, Choose project and Diagnostics. With a project open it also offers New channel, Unresolved deliveries, Team templates and runtime controls for deployment and emergency stop. The [action inventory](GUI_ACTION_AUDIT.md) maps each view to the authenticated browser and native commands.
+
 <details>
 <summary>Original information architecture and v1.3 milestone report</summary>
 

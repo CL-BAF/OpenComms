@@ -20,7 +20,7 @@ function hiddenWorkflow(project, replacement, expectedOrigin) {
         // WebKit's custom scheme can report an opaque location.origin.
         if (location.protocol + "//" + location.host !== expectedOrigin) return step("failed-origin")
         if (sessionStorage.getItem(reloadMarker) === "yes") {
-          if (!find("#teamStrip")) return "reloading"
+          if (window.app.route !== "chat" || !find("#rtSetup")) return "reloading"
           if (window.app.workspace.current_project !== replacement || find("#accessDialog"))
             return step("failed-reload")
           if (find("#connectionText")?.textContent !== "Connected") return step("failed-status")
@@ -28,8 +28,46 @@ function hiddenWorkflow(project, replacement, expectedOrigin) {
           return step("passed")
         }
         if (window.app.workspace.current_project) return step("failed-origin")
-        step("project")
-        find("#projectBtn").click()
+        if (!find("#openNetwork")) break
+        step("network")
+        find("#openNetwork").click()
+        break
+      case "network":
+        if (!find("#net-create")) break
+        step("node")
+        find("#net-create").click()
+        break
+      case "node":
+        if (!find("#nf-name")) break
+        step("review")
+        fillAndSubmit("#nf-name", "hidden-check")
+        break
+      case "review":
+        if (!find("#netBack")) break
+        step("provision")
+        find("#modalForm").requestSubmit()
+        break
+      case "provision":
+        if (find(".form-error")?.textContent) return step("failed-provision")
+        if (find("#modalForm") || !find("#net-start")) break
+        step("inspect")
+        void invoke("network_status")
+          .then((result) => {
+            const node = result.data
+            if (
+              !result.ok ||
+              !node.initialized ||
+              node.name !== "hidden-check" ||
+              node.listening ||
+              node.host !== "127.0.0.1" ||
+              window.app.workspace.current_project
+            )
+              return step("failed-node")
+            window.openCommsTestNode = node.node
+            step("project")
+            find("#projectBtn").click()
+          })
+          .catch(() => step("failed-inspect"))
         break
       case "project":
         if (!find("#projectPathInput")) break
@@ -66,6 +104,9 @@ function hiddenWorkflow(project, replacement, expectedOrigin) {
           if (!denied) return step("failed-allowlist")
           const healthy = await invoke("sessions_list")
           if (!healthy.ok) return step("failed-recovery")
+          const network = await invoke("network_status")
+          if (!network.ok || !window.openCommsTestNode || network.data.node !== window.openCommsTestNode)
+            return step("failed-shared-node")
           // A second client selects another disposable root on this coordinator.
           // The visible application still holds the first workspace epoch.
           const previous = window.app.workspace.project_epoch

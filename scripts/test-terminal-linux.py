@@ -78,13 +78,15 @@ def exercise(cmd, project, env, interrupt):
             cwd=project, env=env, stdin=terminal, stdout=terminal, stderr=terminal,
             start_new_session=True,
         )
-        first = expect(b"1 Overview")
+        first = expect(b"0 Chat")
         if BANNER not in first or termios.tcgetattr(terminal)[3] & termios.ICANON:
             raise AssertionError("Missing alternate screen, bracketed paste or raw input")
         if interrupt:
             key(b"\x03", RESTORE)
             code = 130
         else:
+            # Digits are text while the draft has focus. Tab first leaves Chat.
+            key(b"\t", b"1 Overview")
             # No controlling terminal is shared with the calling user. Signal
             # the isolated child after changing its private terminal size.
             for width, height, marker in [(33, 9, b"enlarge"), (120, 32, b"1 Overview")]:

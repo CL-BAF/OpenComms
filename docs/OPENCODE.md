@@ -4,6 +4,12 @@ Use an OpenCode **V1 stable release from 1.18.0 up to, but excluding, 2.0.0**. T
 
 ## Link existing sessions
 
+Delivery waits for the receiving root to become idle. For reviews longer than five minutes, inspect the [per-member delivery window](CLI.md#give-a-busy-opencode-session-more-time) before sending work. The default age limit can otherwise expire while the recipient is still running.
+
+For a folder outside Git, [OpenCode V1.19.6](https://github.com/anomalyco/opencode/blob/v1.19.6/packages/opencode/src/project/project.ts) can report project `global` and worktree `/` for many unrelated sessions. In that case OpenComms uses the absolute plugin directory and checks it against the native root session. Keep the actual folder on the channel. A slash in the host metadata does not grant access to other folders.
+
+After replacing an older plugin on disk, save any work and exit the affected OpenCode process normally. From the original folder, use `opencode session list --format json` to identify the saved root and `opencode --session SESSION_ID` to reopen that exact conversation. Check the model before joining. Never start a second copy of a running chat, change a channel to `/`, or replace another member to fix a path error. A real project, directory or root-session mismatch still needs investigation.
+
 Inspect `opencomms init --status --json` from the intended project root. Use the commands below in an operator shell. Skip installation for a working project plugin and channel creation if `review` already exists.
 
 ```sh

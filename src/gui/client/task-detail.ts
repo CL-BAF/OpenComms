@@ -382,7 +382,8 @@ async function openTaskDetail(id, requested, refresh = false) {
     if (event.currentTarget.isConnected && projectEpoch === project && taskDetailId === id)
       renderRoute("tasks", boardOrigin?.id === id ? boardOrigin : null)
   }
-  if (!refresh || !$("#taskHistory")) {
+  const refreshFocus = refresh && $("#taskHistory") ? focusRevision : null
+  if (refreshFocus === null) {
     $("#view").innerHTML =
       back + '<p id="taskHistoryPending" role="status" class="loading">Reading task and execution history…</p>'
     $("#taskBack").onclick = leave
@@ -396,6 +397,7 @@ async function openTaskDetail(id, requested, refresh = false) {
     consoleLink.closed
   )
     return
+  if (refreshFocus !== null && deferViewRefresh(refreshFocus)) return
   const moveFocus = requested && !$("#modalForm") && !$("#accessDialog") && document.activeElement === document.body
   if (!result.ok) {
     const message =
@@ -528,15 +530,15 @@ async function openTaskDetail(id, requested, refresh = false) {
   // projects or submitting a task operation starts a fresh newest read.
   const panel = $("#taskHistory")
   if (history?.offset) panel.historyCursor = history
+  const currentPanel = () =>
+    panel.isConnected &&
+    projectEpoch === project &&
+    taskDetailId === id &&
+    app.route === "tasks" &&
+    !$("#modalForm") &&
+    !$("#accessDialog")
   const navigate = (cursor) => () => {
-    if (
-      panel.isConnected &&
-      projectEpoch === project &&
-      taskDetailId === id &&
-      app.route === "tasks" &&
-      !$("#modalForm")
-    )
-      openTaskDetail(id, cursor)
+    if (currentPanel()) openTaskDetail(id, cursor)
   }
   if ($("#historyNewest")) $("#historyNewest").onclick = navigate({ offset: 0 })
   if ($("#historyOlder"))
@@ -558,7 +560,12 @@ async function openTaskDetail(id, requested, refresh = false) {
   $("#taskContext").onclick = () => openTaskContext(id)
   if ($("#taskReassign")) $("#taskReassign").onclick = () => openTaskReassign(t)
   if ($("#taskRecover")) $("#taskRecover").onclick = () => recoverHandoff(recovery)
-  if ($("#dispatchRecover")) $("#dispatchRecover").onclick = () => recoverDispatch(dispatch, token)
+  if ($("#dispatchRecover"))
+    $("#dispatchRecover").onclick = () => {
+      // A pending read may already have advanced the token. Bind the
+      // decision to this click and still recheck the preview on submit.
+      if (currentPanel()) recoverDispatch(dispatch, viewToken)
+    }
   if ($("#taskOwner")) $("#taskOwner").onclick = () => visitAgent(t.agent_id)
   bindAll("[data-copy-ref]", (el) => copyText(el.previousElementSibling.textContent, "Reference copied"))
   $("#taskGraph").onclick = () => {

@@ -1,9 +1,8 @@
-import { join, resolve } from "node:path"
 import { parseProjectJson, readProjectFile, type ProjectFileChange } from "../../integrations/owned-files.js"
 import {
   MEMBER_PLACEHOLDER,
   ROLE_PLACEHOLDER,
-  MCP_BUNDLE_REL,
+  projectMcpArgs,
   validateMcpPin,
   type PinConfigPlan,
 } from "../../integrations/shared-artifacts.js"
@@ -81,13 +80,13 @@ export function serverConfiguration(dir: string) {
     throw new Error("Invalid mcpServers object in " + MCP)
   const servers = record(document.mcpServers) ? document.mcpServers : {}
   const old = servers.opencomms
-  const args = [join(resolve(dir), MCP_BUNDLE_REL), resolve(dir), "--host", "claude-code"]
+  const args = projectMcpArgs(dir, "claude-code", old)
   let member = MEMBER_PLACEHOLDER,
     role = ROLE_PLACEHOLDER,
     noSpawn = false
   if (old !== undefined) {
     const conflict = new Error(
-      "Custom or mismatched OpenComms entry in .mcp.json. Review its host, path, command and environment.",
+      "Custom or mismatched OpenComms entry in .mcp.json. Review its host, path, command and environment. A copied or moved project may still point to the original folder.",
     )
     if (
       !record(old) ||

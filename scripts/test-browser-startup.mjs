@@ -5,6 +5,7 @@ import { mkdirSync, mkdtempSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { pathToFileURL } from "node:url"
+import { rememberWorkspaceProject, loadWorkspacePreferences } from "../dist/gui/workspace.js"
 import { startGuiServer } from "../dist/gui/server.js"
 import { dispatchBridgeCommand } from "../dist/orchestrator/bridge.js"
 const pkg = process.env.OPENCOMMS_PLAYWRIGHT_PATH
@@ -133,7 +134,7 @@ async function exercise(native) {
         await blocked(/capabilit/i)
       }
       await retry()
-      await page.locator("#teamStrip").waitFor()
+      await page.waitForFunction(() => document.body.dataset.viewReady === "chat")
       assert.equal(await dialog.count(), 0)
       assert.equal(await page.evaluate(() => app.workspace.current_project), project)
       assert.equal(writes, 0)
@@ -164,7 +165,7 @@ async function exercise(native) {
     assert.equal(await page.locator("#modalForm").count(), 0)
     const before = reads
     await retry()
-    await page.locator("#teamStrip").waitFor()
+    await page.waitForFunction(() => document.body.dataset.viewReady === "chat")
     assert.ok(reads > before)
     assert.equal(await page.evaluate(() => app.workspace.current_project), next)
     assert.equal(writes, 1)
@@ -180,7 +181,7 @@ async function exercise(native) {
     assert.ok(!(await dialog.innerText()).includes(secret))
     await dialog.getByRole("button", { name: "Reload workspace" }).click()
     await page.waitForFunction((folder) => window.app?.workspace?.current_project === folder, project)
-    await page.locator("#teamStrip").waitFor()
+    await page.waitForFunction(() => document.body.dataset.viewReady === "chat")
     assert.equal(writes, 2)
     if (!native) {
       await page.goto("about:blank")
@@ -190,7 +191,7 @@ async function exercise(native) {
       assert.equal(await page.evaluate(() => sessionStorage.getItem("opencomms.console")), null)
       await dialog.locator("input").fill(server.token)
       await dialog.getByRole("button", { name: "Unlock" }).click()
-      await page.locator("#teamStrip").waitFor()
+      await page.waitForFunction(() => document.body.dataset.viewReady === "chat")
       assert.equal(await dialog.count(), 0)
       assert.equal(writes, 2)
     }
@@ -205,9 +206,56 @@ async function exercise(native) {
     await server.close()
   }
 }
+async function exerciseSetup() {
+  const saved = join(root, "last project")
+  mkdirSync(saved)
+  process.env.OPENCOMMS_CONFIG_DIR = join(root, "preferences-setup")
+  rememberWorkspaceProject(saved)
+  const local = { hostname: "127.0.0.1", port: 0 }
+  await assert.rejects(startGuiServer({ ...local, initialView: "chat" }), /Unknown console setup view/)
+  for (const [initialView, panel] of [
+    ["network", "#networkView"],
+    ["runtime-settings", "#rtProviderForm"],
+  ]) {
+    const server = await startGuiServer({ ...local, initialView })
+    let page
+    try {
+      page = await browser.newPage({ viewport: { width: 1100, height: 720 } })
+      page.setDefaultTimeout(8000)
+      const errors = []
+      page.on("pageerror", (e) => errors.push(e.message))
+      const origin = "http://127.0.0.1:" + server.port
+      if (initialView === "network") {
+        await page.route("**/api/capabilities", (route) => route.abort(), { times: 1 })
+        await page.goto(origin + "/#ticket=" + server.issueTicket())
+        await page.getByRole("button", { name: "Retry connection" }).click()
+      } else {
+        await page.goto(origin + "/#network")
+        const dialog = page.locator("#accessDialog")
+        await dialog.locator("input").fill(server.token)
+        await dialog.getByRole("button", { name: "Unlock" }).click()
+      }
+      for (const reload of [false, true]) {
+        if (reload) await page.reload()
+        await page.locator('body[data-view-ready="' + initialView + '"] ' + panel).waitFor()
+        assert.equal(await page.evaluate(() => app.workspace.current_project), null)
+        assert.equal(await page.locator('[data-nav][aria-current="page"]').count(), 1)
+        assert.equal(await page.locator('[data-nav][aria-current="page"]').getAttribute("data-nav"), initialView)
+        assert.equal(new URL(page.url()).hash, "")
+        assert.equal(loadWorkspacePreferences().last_project, saved)
+      }
+      assert.deepEqual(errors, [])
+      console.log(initialView, "opened and reloaded without restoring the last project")
+    } finally {
+      await page?.close()
+      await server.close()
+    }
+  }
+}
 try {
   browser = await chromium.launch({ channel: process.env.OPENCOMMS_BROWSER_CHANNEL || "chrome", headless: true })
   for (const native of [false, true]) await exercise(native)
+  await exerciseSetup()
 } finally {
   await browser?.close()
   rmSync(root, { recursive: true, force: true })

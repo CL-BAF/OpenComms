@@ -100,7 +100,7 @@ export function findSignTool(files, arch) {
 
 function prepareExecutable(staged, requireUnsigned) {
   // Always create the copy ourselves, even on a rebuild. Never pass the installed Node binary or the
-  // destination selected by the caller to SignTool. Node 22.14's SEA guide specifies remove /s.
+  // destination selected by the caller to SignTool. The Node SEA guide specifies remove /s.
   copyFileSync(process.execPath, staged, constants.COPYFILE_EXCL)
   if (process.platform !== "win32" || !hasCertificateTable(staged)) return
   const tool = findSignTool(process.env["ProgramFiles(x86)"] || process.env.ProgramFiles, process.arch)

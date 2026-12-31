@@ -1,11 +1,15 @@
 import type { BridgeCommand } from "../orchestrator/bridge.js"
 import { MAX_ORCHESTRATOR_EVENTS } from "../orchestrator/state.js"
+import { withheldRuntime } from "../runtime/startup-view.js"
 import type { Call, Fields } from "./backend.js"
 import { clean } from "./text.js"
 import { readBoard } from "./task-pages.js"
 import { recoveryPage, recoveryPageSize, unresolved } from "./recovery.js"
+import { readNetwork, type NetworkPage, type NetworkSelection } from "./network.js"
+import { providerFailure, readProviders, type ProviderPage } from "./providers.js"
 
 export const views = [
+  "Chat",
   "Overview",
   "Agents",
   "Channels",
@@ -16,7 +20,8 @@ export const views = [
   "Activity",
   "Settings",
 ] as const
-export type View = (typeof views)[number]
+export type ProjectView = (typeof views)[number]
+export type View = ProjectView | "Network" | "Providers"
 export type Selection = {
   view: View
   timeline?: string
@@ -25,8 +30,14 @@ export type Selection = {
   search: string
   /** History uses opaque message IDs. Context uses offsets into journal order. */
   pages?: Array<string | number>
+  network?: NetworkSelection
 }
-export type Snapshot = Partial<Record<BridgeCommand, Fields>> & { issues: string[] }
+export type Snapshot = Partial<Record<BridgeCommand, Fields>> & {
+  issues: string[]
+  runtimeMismatch?: true
+  network?: NetworkPage
+  providers?: ProviderPage
+}
 
 export function object(value: unknown): Fields {
   return value && typeof value === "object" && !Array.isArray(value) ? (value as Fields) : {}
@@ -76,9 +87,25 @@ export function pageInfo(selection: Selection, data: Snapshot) {
 }
 
 /** Bound the amount of work per refresh. Request details and transcripts only for the active view. */
-export async function snapshot(call: Call, selection: Selection) {
+export async function snapshot(call: Call, selection: Selection, project?: string) {
   const { view, timeline, search } = selection
   const result: Snapshot = { issues: [] }
+  if (view === "Providers") {
+    try {
+      result.providers = await readProviders(call)
+    } catch {
+      result.issues.push(providerFailure)
+    }
+    return result
+  }
+  if (view === "Network") {
+    try {
+      result.network = await readNetwork(call, selection.network)
+    } catch (error) {
+      result.issues.push(clean(error instanceof Error ? error.message : "Network unavailable. Refresh to try again."))
+    }
+    return result
+  }
   const read = async (cmd: BridgeCommand, args: Fields = {}) => {
     const response =
       cmd === "tasks_list" ? await readBoard(call, view === "Tasks" ? search : "") : await call(cmd, args)
@@ -142,7 +169,74 @@ export async function snapshot(call: Call, selection: Selection) {
       ...(typeof cursor === "string" ? { before_id: cursor } : {}),
       ...(search ? { search } : {}),
     })
+  // Runtime state drives the chat view and the runtime palette actions in every view.
+  result.runtime_state = await read("runtime_state")
+  if (typeof result.runtime_state.project === "string" && project && result.runtime_state.project !== project) {
+    result.runtimeMismatch = true
+    result.issues.push("The permission and runtime data belong to another project. Refresh the selection.")
+    result.runtime_state = {}
+  }
+  // The master's history exists only for a running runtime with a master: asking for one that is not there is an error
+  // that would be shown as if something had failed.
+  const runtime = object(result.runtime_state)
+  if (runtime.settings_unavailable !== undefined)
+    result.issues.push("Cannot read runtime-settings.json. Check the file and refresh.")
+  if (wanted("Chat") && !withheldRuntime(runtime) && runtime.available === true && runtime.configured === true)
+    result.runtime_transcript = await read("runtime_transcript", { agent_id: "master", limit: 500 })
   return result
+}
+
+/**
+ * What the project's native runtime is, from the facts the runtime reports (never from a bare `ok`). `idle` can be
+ * started deliberately; `stopped`, `owned` and `unreadable` cannot; `unknown` is an older answer that says nothing
+ * about activation, and `none` is no answer at all.
+ */
+export type RuntimeKind = "active" | "idle" | "stopped" | "owned" | "unreadable" | "unknown" | "none" | "withheld"
+export interface RuntimeFacts {
+  kind: RuntimeKind
+  /** A master is configured: from the running runtime when active, otherwise from the stored settings. */
+  configured: boolean
+  /** Messages stored from an earlier run that starting would hand to the agents (an idle project only). */
+  waiting: number
+  waitingUnknown: boolean
+  reason: string
+}
+
+export function runtimeFacts(data: Snapshot): RuntimeFacts {
+  const state = object(data.runtime_state)
+  const hidden = withheldRuntime(state)
+  if (hidden) return { kind: "withheld", configured: false, waiting: 0, waitingUnknown: true, reason: hidden.signal }
+  const settings = object(state.settings)
+  const master = object(settings.master)
+  const provider = entries(settings.providers).find((p) => p.id === master.provider)
+  const stored =
+    typeof master.provider === "string" && !!master.provider && (!!master.model || !!provider?.default_model)
+  const reason = text(state.reason, "")
+  const waiting = typeof state.queued_messages === "number" ? state.queued_messages : 0
+  const base = { waiting, waitingUnknown: state.queued_unknown === true, reason }
+  if (!Object.keys(state).length) return { kind: "none", configured: false, ...base }
+  if (state.available === true) return { kind: "active", configured: state.configured === true, ...base }
+  const stopped = state.emergency_stopped === true || state.project_stop === true
+  const activation = typeof state.activation === "string" ? state.activation : undefined
+  if (activation === "owned_elsewhere") return { kind: "owned", configured: stored, ...base }
+  if (activation === "unreadable") return { kind: "unreadable", configured: stored, ...base }
+  // Only a known inactive project can be started. An absent or unrecognized activation says nothing about it.
+  if (activation !== "inactive") return { kind: "unknown", configured: stored, ...base }
+  return { kind: stopped ? "stopped" : "idle", configured: stored, ...base }
+}
+
+/** Chat keeps a local draft even while a project cannot accept work.
+ * A send still goes through the runtime's authoritative queue checks. */
+export function chatHold(data: Snapshot, facts = runtimeFacts(data)): string | undefined {
+  const state = object(data.runtime_state)
+  if (facts.kind === "withheld") return "Runtime details withheld."
+  if (state.emergency_stopped === true || state.project_stop === true) return "Check the stop first."
+  if (facts.kind === "owned") return "Use the owning console."
+  if (facts.kind !== "idle" && facts.kind !== "active") return "Check runtime status."
+  if (state.settings_unavailable !== undefined) return "Check runtime settings."
+  if (!facts.configured) return "Set up the master first."
+  if (state.startup_pending === true) return "Review startup first."
+  if (facts.kind === "idle" && (facts.waiting || facts.waitingUnknown)) return "Review the queue first."
 }
 
 export function selectedDetail(view: View, record: Fields, data: Snapshot) {

@@ -26,14 +26,5 @@ export const claudeDesktopAdapter = generatedAdapter({
   ],
   removalAdvice:
     "Remove the installed extension separately under Settings > Desktop app > Extensions > Manage (or Settings > Extensions in older versions).",
-  prepare(projectDir, action) {
-    const plan = prepareDesktopBundle(projectDir, action)
-    // A normal uninstall also removes the receipt. With a surviving receipt,
-    // a lost directory is repairable even when no artifact remains to detect.
-    if (action === "detect" && plan.recorded && plan.missing.length === Object.keys(files).length)
-      throw new Error(
-        "The generated Desktop bundle is missing. Inspect the output folder before running opencomms install claude-desktop.",
-      )
-    return plan
-  },
+  prepare: prepareDesktopBundle,
 })

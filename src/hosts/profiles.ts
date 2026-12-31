@@ -17,16 +17,15 @@ export const OPENCODE_CAPABILITIES: HostCapabilities = {
 }
 
 /**
- * Hook context and explicit argv resume are distinct delivery paths. The host
- * has no busy-check API; resuming a live turn may interleave. MCP has no native
- * session identity, so lifecycle hooks bind the separate OpenComms member pin.
+ * The host schedules Monitor and approved channel notifications. The separate
+ * argv resume path has no busy check. Linked wakes need a native project pin.
  */
 export const CLAUDE_CODE_CAPABILITIES: HostCapabilities = {
   sessionIdentity: true, // hooks receive session_id; MCP tools do NOT
   sessionDiscovery: false, // no documented session enumeration API
   existingSessionLinking: true, // hooks bind a running session to OpenComms
   sessionResume: true, // claude --resume <id> (documented)
-  promptDelivery: true, // spawn_push: claude --resume <id> --print <msg>
+  promptDelivery: true, // Monitor or approved MCP channel, separate opt-in CLI resume
   idleDetection: false, // Stop hook fires per-turn, not idle transitions
   lifecycleEvents: true, // SessionStart/SessionEnd hooks
   roleInjection: "hook-boundary", // SessionStart additionalContext
@@ -56,7 +55,7 @@ export const CODEX_CLI_CAPABILITIES: HostCapabilities = {
   sessionDiscovery: false,
   existingSessionLinking: true, // hooks bind a session
   sessionResume: true, // codex exec resume <id> (documented)
-  promptDelivery: true, // spawn_push: codex exec resume <id> <msg> (exec-compatible sessions)
+  promptDelivery: true, // queue by native UUID, separate opt-in exec resume
   idleDetection: false,
   lifecycleEvents: true, // SessionStart/SessionEnd hooks
   roleInjection: "hook-boundary",

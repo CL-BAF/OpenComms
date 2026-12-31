@@ -178,10 +178,14 @@ async function prepare() {
   const binaries = join(tauri, "binaries")
   const name = windows ? "opencomms.exe" : "opencomms"
   const source = join(root, "dist-release", name)
-  const manifest = join(root, "dist-release", "SHA256SUMS")
+  // The Windows coordinator is private to the GUI. Its own build receipt
+  // remains valid after the public manifest is written or checked separately.
+  const manifest = windows ? source + ".sha256" : join(root, "dist-release", "SHA256SUMS")
   const destination = join(binaries, "opencomms-coordinator-" + target + (windows ? ".exe" : ""))
   if (!existsSync(source) || !existsSync(manifest))
-    throw new Error("Run npm run build:release before preparing the desktop coordinator.")
+    throw new Error(
+      "Run npm run build:coordinator on Windows or npm run build:release on Linux before preparing the desktop coordinator.",
+    )
   plain(source)
   plain(manifest)
   plain(binaries, true)

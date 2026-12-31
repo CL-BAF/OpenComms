@@ -21,7 +21,7 @@ pub struct BridgeError {
     request_id: String,
     operation: String,
     outcome: &'static str,
-    error: NativeErrorDetail,
+    error: Box<NativeErrorDetail>,
 }
 
 #[derive(Debug, Serialize)]
@@ -55,7 +55,7 @@ impl BridgeError {
             request_id: request_id.into(),
             operation: operation.into(),
             outcome,
-            error: NativeErrorDetail { state, recovery },
+            error: Box::new(NativeErrorDetail { state, recovery }),
         }
     }
 }
@@ -618,5 +618,79 @@ mod tests {
         assert!(queue.submit("read".into(), json!({})).is_err());
         assert!(!queue.shutdown());
         assert!(!queue.shutdown());
+    }
+
+    #[test]
+    fn bridge_error_serialization_contract() {
+        let unsupported = BridgeError::new(
+            "unsupported",
+            "Native operation is not supported.",
+            "native-1-unsupported",
+            "unsupported",
+            "not_executed",
+        );
+        let expected_unsupported = serde_json::json!({
+            "ok": false,
+            "code": "unsupported",
+            "message": "Native operation is not supported.",
+            "request_id": "native-1-unsupported",
+            "operation": "unsupported",
+            "outcome": "not_executed",
+            "error": {
+                "state": "unsupported",
+                "recovery": "Correct the request or repair the coordinator connection. The operation was not executed."
+            }
+        });
+        assert_eq!(
+            serde_json::to_value(&unsupported).unwrap(),
+            expected_unsupported
+        );
+
+        let refused = BridgeError::new(
+            "temporarily_unavailable",
+            "Coordinator did not return a confirmed outcome. Check persisted state before retrying.",
+            "native-2-read",
+            "read",
+            "not_executed",
+        );
+        let expected_refused = serde_json::json!({
+            "ok": false,
+            "code": "temporarily_unavailable",
+            "message": "Coordinator did not return a confirmed outcome. Check persisted state before retrying.",
+            "request_id": "native-2-read",
+            "operation": "read",
+            "outcome": "not_executed",
+            "error": {
+                "state": "temporarily_unavailable",
+                "recovery": "Correct the request or repair the coordinator connection. The operation was not executed."
+            }
+        });
+        assert_eq!(serde_json::to_value(&refused).unwrap(), expected_refused);
+
+        let unknown = BridgeError::new(
+            "temporarily_unavailable",
+            "Coordinator did not return a confirmed outcome. Check persisted state before retrying.",
+            "native-3-eval",
+            "eval",
+            "unknown",
+        );
+        let expected_unknown = serde_json::json!({
+            "ok": false,
+            "code": "temporarily_unavailable",
+            "message": "Coordinator did not return a confirmed outcome. Check persisted state before retrying.",
+            "request_id": "native-3-eval",
+            "operation": "eval",
+            "outcome": "unknown",
+            "error": {
+                "state": "temporarily_unavailable",
+                "recovery": "Check persisted operation state before retrying. Use this request ID in Diagnostics."
+            }
+        });
+        assert_eq!(serde_json::to_value(&unknown).unwrap(), expected_unknown);
+
+        assert!(
+            std::mem::size_of::<BridgeError>() < 128,
+            "BridgeError must be under 128 bytes on x64"
+        );
     }
 }

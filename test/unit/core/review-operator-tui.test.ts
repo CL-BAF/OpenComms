@@ -59,6 +59,7 @@ async function streams(t: TestContext, raw = false) {
     { isTTY: true, columns: 110, rows: 24 },
   )
   const running = runTui({
+    view: "Overview",
     projectDir,
     color: false,
     signal: abort.signal,

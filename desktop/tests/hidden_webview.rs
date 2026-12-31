@@ -21,6 +21,10 @@ fn isolated_profile() -> PathBuf {
         .starts_with("desktop-bridge-"));
     assert!(root.parent().unwrap().ends_with("test/output"));
     let profile = root.join("private profile");
+    assert_eq!(
+        std::env::var_os("OPENCOMMS_CONFIG_DIR").as_deref(),
+        Some(profile.join("settings").as_os_str())
+    );
     for name in ["LOCALAPPDATA", "APPDATA", "USERPROFILE", "HOME"] {
         assert_eq!(std::env::var_os(name).as_deref(), Some(profile.as_os_str()));
     }
@@ -160,13 +164,12 @@ fn bundled_workflow() {
                 .name("hidden-webview-test".into())
                 .spawn(move || {
                     eprintln!("Creating hidden webview.");
-                    #[cfg(target_os = "linux")]
                     let (loaded, ready) = sync_channel(1);
                     let window = tauri::WebviewWindowBuilder::from_config(&handle, &config)
                         .and_then(|builder| {
-                            // Wry queues a script submitted before WebKit's first
-                            // page commit without its evaluation callback.
-                            #[cfg(target_os = "linux")]
+                            // The builder returns a handle before the OS window
+                            // is necessarily ready. Wait for the first real page
+                            // before synchronous monitor queries or evaluation.
                             let builder = builder.on_page_load(move |_, event| {
                                 if matches!(event.event(), tauri::webview::PageLoadEvent::Finished) {
                                     let _ = loaded.try_send(());
@@ -184,7 +187,13 @@ fn bundled_workflow() {
                         handle.exit(2);
                         return Err("Webview creation failed".to_string());
                     };
-                    eprintln!("Hidden webview created.");
+                    eprintln!("Waiting for hidden document.");
+                    if ready.recv_timeout(Duration::from_secs(25)).is_err() {
+                        eprintln!("Hidden document did not load.");
+                        handle.exit(2);
+                        return Err("Hidden page load timeout".to_string());
+                    }
+                    eprintln!("Hidden document ready.");
                     // This test supplies its own setup hook. Exercise the same
                     // placement path, always with maximization disabled.
                     let normal = WindowState {
@@ -202,9 +211,6 @@ fn bundled_workflow() {
                                 return Err("Hidden window has no usable content area".to_string());
                             }
                             eprintln!("Hidden window placement applied.");
-                            #[cfg(target_os = "linux")]
-                            ready.recv_timeout(Duration::from_secs(25))
-                                .map_err(|_| "WebKit page load timeout".to_string())?;
                             run_workflow(&window, &selected)
                         });
                     eprintln!("Closing hidden webview.");

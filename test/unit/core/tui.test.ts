@@ -315,8 +315,9 @@ test("TUI picks up new local log entries without refreshing an unchanged view or
   assert.equal(await model.refresh(false), false)
 })
 
-function streams() {
+function streams(failScreenReset = false) {
   const captured: string[] = []
+  const rawAtScreenExit: boolean[] = []
   const input = Object.assign(new PassThrough(), {
     isTTY: true,
     isRaw: false,
@@ -328,6 +329,10 @@ function streams() {
   const output = Object.assign(
     new Writable({
       write(chunk, _encoding, done) {
+        if (chunk.toString().includes("\x1b[?1049l")) {
+          rawAtScreenExit.push(input.isRaw)
+          if (failScreenReset) throw new Error("terminal closed during screen reset")
+        }
         captured.push(chunk.toString())
         done()
       },
@@ -338,6 +343,7 @@ function streams() {
     input,
     output,
     captured,
+    rawAtScreenExit,
     io: {
       input: input as unknown as NodeJS.ReadStream,
       output: output as unknown as NodeJS.WriteStream,
@@ -356,7 +362,7 @@ async function eventually(predicate: () => boolean) {
 
 test("interactive streams handle typing, bracketed paste, resize and cleanup, including alternate screen and raw mode", async (t) => {
   const { project } = fixture(t)
-  const { input, output, captured, io, plain } = streams()
+  const { input, output, captured, rawAtScreenExit, io, plain } = streams()
   const abort = new AbortController()
   const before = process.listenerCount("SIGINT")
   const running = runTui({ projectDir: project, ...io, color: false, signal: abort.signal })
@@ -365,7 +371,12 @@ test("interactive streams handle typing, bracketed paste, resize and cleanup, in
     assert.match(plain(), /OPENCOMMS/)
     assert.doesNotMatch(captured.join(""), /\x1b\[1;36m/)
     input.write("\x1b[200~3nunsafe\r\r\r\ryes\rq\x1b[201~")
-    input.write("3n")
+    assert.match(plain(), /0 Chat/)
+    input.write("\t")
+    await eventually(() => plain().includes("1 Overview"))
+    input.write("3")
+    await eventually(() => plain().includes("3 Channels"))
+    input.write("n")
     await eventually(() => plain().includes("Channel name"))
     input.write("lab\x13")
     await eventually(() => plain().includes("Confirm"))
@@ -374,6 +385,9 @@ test("interactive streams handle typing, bracketed paste, resize and cleanup, in
     await eventually(() => plain().includes("Type yes then Enter"))
     assert.equal(new StateStore(project).load().channels.lab, undefined)
     input.write("yes\r")
+    await eventually(() => plain().includes("one key at a time"))
+    assert.equal(new StateStore(project).load().channels.lab, undefined)
+    for (const key of "yes\r") input.write(key)
     await eventually(() => !!new StateStore(project).load().channels.lab)
     assert.equal(new StateStore(project).load().channels.unsafe, undefined)
     output.columns = 31
@@ -390,6 +404,7 @@ test("interactive streams handle typing, bracketed paste, resize and cleanup, in
     assert.equal(input.listenerCount("data"), 0)
     assert.equal(output.listenerCount("resize"), 0)
     assert.equal(process.listenerCount("SIGINT"), before)
+    assert.deepEqual(rawAtScreenExit, [true], "Leave the alternate screen before restoring console input")
     assert.ok(captured.join("").includes("\x1b[?1049h"))
     assert.ok(captured.at(-1)!.endsWith("\x1b[?1049l"))
   } finally {
@@ -401,21 +416,41 @@ test("interactive streams handle typing, bracketed paste, resize and cleanup, in
 test("terminal restoration on input failure, abort and Ctrl+C", async (t) => {
   const { project } = fixture(t)
   for (const mode of ["failure", "abort", "interrupt"]) {
-    const { input, io, captured } = streams()
+    const { input, io, captured, rawAtScreenExit } = streams()
     const abort = new AbortController()
-    const running = runTui({ projectDir: project, ...io, signal: abort.signal })
+    const running = runTui({ projectDir: project, ...io, signal: abort.signal, view: "Overview" })
     try {
       await eventually(() => input.isRaw)
       if (mode === "failure") input.emit("error", new Error("fixture"))
       else if (mode === "abort") abort.abort()
       else input.write("\x03")
       assert.equal(await running, mode === "failure" ? 1 : 130)
+      assert.deepEqual(rawAtScreenExit, [true], mode)
       assert.equal(input.isRaw, false)
       assert.ok(captured.at(-1)!.endsWith("\x1b[?1049l"))
     } finally {
       abort.abort()
       await running
     }
+  }
+})
+
+test("an unwritable screen during shutdown still restores input and releases the terminal", async (t) => {
+  const { project } = fixture(t)
+  const { input, rawAtScreenExit, io } = streams(true)
+  const abort = new AbortController()
+  const running = runTui({ projectDir: project, ...io, signal: abort.signal, view: "Overview" })
+  try {
+    await eventually(() => input.isRaw)
+    input.write("q")
+    assert.equal(await running, 1)
+    assert.deepEqual(rawAtScreenExit, [true])
+    assert.equal(input.isRaw, false)
+    assert.equal(input.isPaused(), true)
+    assert.equal(input.listenerCount("data"), 0)
+  } finally {
+    abort.abort()
+    await running
   }
 })
 

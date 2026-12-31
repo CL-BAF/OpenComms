@@ -2,20 +2,12 @@
 import assert from "node:assert/strict"
 import { spawn, execFileSync } from "node:child_process"
 import { createHash } from "node:crypto"
-import {
-  existsSync,
-  lstatSync,
-  mkdirSync,
-  mkdtempSync,
-  readFileSync,
-  readdirSync,
-  realpathSync,
-  writeFileSync,
-} from "node:fs"
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, writeFileSync } from "node:fs"
 import { createServer } from "node:net"
 import { homedir } from "node:os"
 import { basename, join, relative, resolve } from "node:path"
 import { fileURLToPath } from "node:url"
+import { verifyGuiInstallation } from "./build-gui-installer.mjs"
 import { releaseChecks } from "./test-native-selectors.mjs"
 
 if (process.platform !== "win32") throw new Error("The native release smoke test requires Windows and WebView2.")
@@ -92,6 +84,8 @@ mkdirSync(env.APPDATA, { recursive: true })
 const checks = []
 let session = null
 let driverProcess = null
+const uninstaller = join(installDir, "uninstall.exe")
+let uninstallerHash = null
 let installed = false
 let failure = null
 let driverLog = ""
@@ -292,11 +286,33 @@ function closeApp(pid) {
   )
   assert.equal(closed, "True", "The installed GUI must expose a window that can close normally.")
 }
-function findUninstaller() {
-  return readdirSync(installDir).find((name) => /^uninstall.*\.exe$/i.test(name))
+// A child process cannot see registry PATH changes through process.env.
+// Return only fingerprints, never machine-specific directories in the evidence.
+function pathSignature() {
+  const value = powershell(`
+    $ErrorActionPreference = "Stop"
+    $sha = [Security.Cryptography.SHA256]::Create()
+    try {
+      foreach ($scope in "User", "Machine") {
+        $path = [Environment]::GetEnvironmentVariable("Path", $scope)
+        if ($scope -eq "Machine" -and [string]::IsNullOrEmpty($path)) { throw "Cannot inspect the system PATH" }
+        $bytes = [Text.Encoding]::Unicode.GetBytes(($null -eq $path).ToString() + $path)
+        [BitConverter]::ToString($sha.ComputeHash($bytes)).Replace("-", "")
+      }
+    } finally { $sha.Dispose() }
+  `)
+  assert.ok(/^[A-F0-9]{64}\r?\n[A-F0-9]{64}$/.test(value), "Could not verify the user and system PATH.")
+  return value
+}
+
+async function removeGui() {
+  const file = executable(uninstaller)
+  assert.equal(hash(file), uninstallerHash, "The installed uninstaller changed.")
+  await run(file, ["/S"])
 }
 
 try {
+  const originalPath = pathSignature()
   const installerHash = hash(installer)
   const coordinatorHash = hash(releaseCoordinator)
   const licenseHash = hash(join(repo, "LICENSE"))
@@ -306,7 +322,13 @@ try {
   check("native process inspector preflight succeeds before installation")
   // NSIS requires /D last and without quotes, even when the directory contains spaces.
   await run(resolve(installer), ["/S", `/D=${installDir}`], 120_000, true)
+  verifyGuiInstallation(installDir)
+  uninstallerHash = hash(uninstaller)
   installed = true
+  assert.equal(pathSignature(), originalPath, "The GUI installer changed PATH.")
+  check(
+    "GUI installation contains only the desktop app, private coordinator, license and uninstaller and preserves PATH",
+  )
   appPath = join(installDir, "opencomms-desktop.exe")
   const coordinator = join(installDir, "opencomms-coordinator.exe")
   const license = join(installDir, "LICENSE")
@@ -459,14 +481,14 @@ try {
   await webdriver("DELETE", `/session/${session}`).catch(() => {})
   session = null
 
-  const uninstaller = findUninstaller()
-  assert.ok(uninstaller, "NSIS package did not install an uninstaller.")
-  await run(executable(join(installDir, uninstaller)), ["/S"])
+  await removeGui()
   await waitFor(
     () => !existsSync(appPath) && !existsSync(coordinator) && !existsSync(license),
     "native uninstall completes",
   )
   installed = false
+  assert.equal(pathSignature(), originalPath, "The GUI uninstaller changed PATH.")
+  check("GUI uninstall preserves user and system PATH")
   assert.ok(
     JSON.parse(readFileSync(statePath, "utf8")).channels["native-release-smoke"],
     "Uninstall removed project state.",
@@ -494,8 +516,7 @@ try {
           execFileSync(taskkill, ["/PID", String(row.pid), "/T", "/F"], { windowsHide: true, stdio: "ignore" })
         } catch {}
       }
-      const uninstaller = findUninstaller()
-      if (uninstaller) await run(executable(join(installDir, uninstaller)), ["/S"]).catch(() => {})
+      await removeGui()
     }
   } catch {}
   writeFileSync(join(evidence, "native-release-driver.log"), driverLog)

@@ -41,14 +41,14 @@ The [MCPB manifest specification](https://github.com/modelcontextprotocol/mcpb/b
    opencomms pack claude-desktop --json
    ```
 
-   Inspect `file`, `version`, `bytes`, `sha256` and `signed` in the result. The command creates `opencomms-desktop-1.6.0.mcpb` in the project root. It requires the exact manifest and server from this build, packages only those two resources and preserves existing archives. No account, external packer or network access is needed. The digest identifies the bytes. It cannot authenticate their origin. The extension is unsigned.
+   Inspect `file`, `version`, `bytes`, `sha256` and `signed` in the result. The command creates `opencomms-desktop-2.1.0.mcpb` in the project root. It requires the exact manifest and server from this build, packages only those two resources and preserves existing archives. No account, external packer or network access is needed. The digest identifies the bytes. It cannot authenticate their origin. The extension is unsigned.
 
    For independent validation, use an approved [MCPB CLI](https://github.com/modelcontextprotocol/mcpb/blob/main/CLI.md) and a new output directory.
 
    ```sh
    mcpb validate opencomms-claude-desktop
-   mcpb info opencomms-desktop-1.6.0.mcpb
-   mcpb unpack opencomms-desktop-1.6.0.mcpb desktop-check
+   mcpb info opencomms-desktop-2.1.0.mcpb
+   mcpb unpack opencomms-desktop-2.1.0.mcpb desktop-check
    mcpb validate desktop-check
    ```
 

@@ -3,17 +3,24 @@ import { randomUUID } from "node:crypto"
 import { lstatSync } from "node:fs"
 import { dirname } from "node:path"
 import { startGuiServer } from "../gui/server.js"
+import { ConsoleNetwork, networkCommand } from "../gui/network.js"
+import { isUserCommand } from "../gui/contracts.js"
+import { RuntimeHost } from "../runtime/host.js"
+import { handleRuntimeCommand } from "../runtime/operations.js"
 import { isInsideInstallDirectory, normalizeProjectPath } from "../gui/workspace.js"
 import { parseProjectJson, projectFile, readProjectFile, writeProjectFile } from "../integrations/owned-files.js"
 import { dispatchBridgeCommand, type BridgeCommand } from "../orchestrator/bridge.js"
 import type { ApiResult } from "../orchestrator/api.js"
 import { clean } from "./text.js"
+import { copyConnection, type LocalClipboard } from "./network-clipboard.js"
 import { withProjectLockSync } from "../core/project-lock.js"
 
 export type Fields = Record<string, unknown>
 export type Call = (cmd: BridgeCommand, args?: Fields) => Promise<ApiResult & { messageNotQueued?: true }>
 export interface Coordinator {
   project: string
+  networkOnly?: boolean
+  copyConnection?: LocalClipboard
   call: Call
   canKeepMessage?(project: string, epoch: string, content: string): boolean
   close(): Promise<void>
@@ -26,11 +33,32 @@ export function existingProject(input: string): string {
   return project
 }
 
-export async function openCoordinator(projectDir: string): Promise<Coordinator> {
+export async function openCoordinator(projectDir: string | null): Promise<Coordinator> {
+  if (projectDir === null) {
+    // Never bootstrap a remembered project. Use the same user services as
+    // the console with no project selected. The terminal never takes a raw key.
+    const network = new ConsoleNetwork()
+    const user = new RuntimeHost()
+    return {
+      project: "",
+      networkOnly: true,
+      copyConnection,
+      async call(cmd, args = {}) {
+        if (networkCommand(cmd)) return network.request(cmd, args)
+        if (isUserCommand(cmd) && (cmd === "runtime_state" || cmd === "runtime_settings" || cmd === "runtime_provider"))
+          return handleRuntimeCommand(user, cmd, args)
+        return { ok: false, code: "not_configured", message: "Open a project to use this command." }
+      },
+      async close() {
+        await Promise.all([network.close(), user.close()])
+      },
+    }
+  }
   const project = existingProject(projectDir)
   const handle = await startGuiServer({ projectDir: project, listen: false, port: 0, hostname: "127.0.0.1" })
   return {
     project,
+    copyConnection,
     canKeepMessage(path, epoch, content) {
       try {
         const deps = handle.bridgeDeps()
@@ -55,6 +83,9 @@ export async function openCoordinator(projectDir: string): Promise<Coordinator> 
         // This TUI uses the local function interface, never the stdio wire protocol.
         const result = await dispatchBridgeCommand(deps, { id, cmd, args }, "tui")
         if (result.ok) return result
+        // These operations use the same local user service as projectless Network.
+        // A project correlation ID gives no recovery information for a refused change.
+        if (networkCommand(cmd)) return { ...result, message: clean(result.message) }
         // The local channel writer saves this send only on success. An
         // exception (including one after a save) never reaches this branch.
         const refused =
@@ -74,6 +105,12 @@ export async function openCoordinator(projectDir: string): Promise<Coordinator> 
           message: clean(result.message) + " · " + id,
         }
       } catch (error) {
+        if (cmd === "runtime_agent" && args.action === "deploy")
+          return {
+            ok: false,
+            code: "outcome_uncertain",
+            message: "Deployment unconfirmed. Check the agent list before trying again. " + id,
+          }
         if (cmd === "task_transition")
           return {
             ok: false,

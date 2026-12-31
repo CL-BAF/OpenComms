@@ -2,13 +2,16 @@
 import {
   CLAUDE_CAPABILITIES as capabilities,
   claudeConfiguration,
+  claudeRegistration,
   installClaudeCode,
 } from "../../adapters/claude-code/install.js"
 import { prepareIntegrationMarker, compareVersions, getInstalledVersion } from "../versioning.js"
-import { MEMBER_PLACEHOLDER, sharedMcpRemoval } from "../shared-artifacts.js"
+import { MEMBER_PLACEHOLDER, prepareMcpBundle, sharedMcpRemoval } from "../shared-artifacts.js"
 import {
   PLACEHOLDER_ISSUE,
   failureReport,
+  noArtifactRemoval,
+  missingInstallation,
   type HostIntegration,
   type IntegrationContext,
   type IntegrationDetection,
@@ -22,11 +25,10 @@ async function detect(ctx: IntegrationContext): Promise<IntegrationDetection> {
     issues: string[] = []
   const result: IntegrationDetection = { status: "broken", details, issues, currentVersion, installedVersion }
   try {
-    const { hooks, server, runner, bundle } = claudeConfiguration(projectDir)
-    if (!hooks.hasAny && !server.exists && runner.missing.length && !installedVersion) {
-      result.status = "absent"
-      return result
-    }
+    const { hooks, server, runner } = claudeRegistration(projectDir)
+    if (!hooks.hasAny && !server.exists && runner.missing.length)
+      return missingInstallation(result, runner.recorded, !installedVersion)
+    const bundle = prepareMcpBundle(projectDir)
     if (hooks.missing.length) issues.push("Missing Claude Code hooks for " + hooks.missing.join(", ") + ".")
     if (hooks.duplicates) issues.push("Repair duplicate lifecycle hooks.")
     if (!server.exists) issues.push("OpenComms is missing from .mcp.json.")
@@ -77,7 +79,7 @@ export function uninstallClaudeCode(projectDir: string): IntegrationReport {
       actions: [
         changes.length
           ? "Removed OpenComms hooks and project MCP registration."
-          : "No Claude Code integration to remove.",
+          : noArtifactRemoval(runner.recorded || marker.changes.length > 0),
       ],
     }
   } catch (error) {

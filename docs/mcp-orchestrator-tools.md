@@ -1,6 +1,8 @@
 # MCP developer reference
 
-OpenComms implements project-local MCP over stdio. One server process represents one configured member. It opens no network listener, starts no interactive host and receives no blanket access to conversations. For installations and existing-session limits, see [provider setup](guides/providers.md) and [generic MCP profiles](MCP_PROFILES.md). Use the [operator API](orchestrator-api.md) for managed host control, scheduling and delivery recovery.
+For cross-project agents, use the [v1 network MCP server](NETWORK_API.md#mcp-over-stdio). It binds one agent credential and translates calls to the native API. A network credential cannot act as a project member or an operator.
+
+This reference covers the project-local MCP server over stdio. One server process represents one configured member. It opens no network listener, starts no interactive host and receives no blanket access to conversations. For installations and existing-session limits, see [provider setup](guides/providers.md) and [generic MCP profiles](MCP_PROFILES.md). Use the [operator API](orchestrator-api.md) for managed host control, scheduling and delivery recovery.
 
 ## Transport
 
@@ -17,7 +19,7 @@ For a configured member, a read-only legacy request pair after initialisation lo
 {"jsonrpc":"2.0","id":"preview","method":"tools/call","params":{"name":"opencomms_inbox","arguments":{"channel":"team","limit":10}}}
 ```
 
-Check for a JSON-RPC `error` first. `-32700` covers malformed input and invalid frames, `-32600` invalid requests, `-32601` unknown methods, `-32602` unknown tools or invalid arguments, `-32022` unsupported stateless versions and `-32603` internal or oversized results. Tool-level refusals set `result.isError`. Parse the JSON string in `result.content[0].text` and check its `ok`, `message`, optional `code` and `data`. An interrupted response can follow a successful mutation. Inspect the original task or delivery before any retry.
+Check for a JSON-RPC `error` first. `-32700` covers malformed input and invalid frames, `-32600` invalid requests, `-32601` unknown methods, `-32602` unknown tools or malformed calls, `-32022` unsupported stateless versions and `-32603` internal or oversized results. Tool-level refusals set `result.isError`. For [MCP 2025-11-25](https://modelcontextprotocol.io/specification/2025-11-25/server/tools#error-handling) and the supported stateless protocol, this includes incorrect fields supplied to a known tool. Older negotiated sessions keep `-32602` for schema mismatches. Parse the JSON string in `result.content[0].text` and check its `ok`, `message`, optional `code` and `data`. An interrupted response can follow a successful mutation. Inspect the original task or delivery before any retry.
 
 ## Identity and authority
 

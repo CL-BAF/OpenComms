@@ -109,6 +109,31 @@ function keyboard(t: TestContext, overrides: Partial<Snapshot> = {}) {
   return { model, press, requests, show, action }
 }
 
+test("TUI retains the deployment revision and keeps emergency stop available during settings recovery", async (t) => {
+  const state: Fields = {
+    available: true,
+    configured: true,
+    settings_revision: "sr1_" + "1".repeat(64),
+    templates: [{ id: "general" }],
+  }
+  const { model, press } = keyboard(t, { runtime_state: state })
+  await press("0")
+  const deploy = () => model.palette.find((a) => a.title === "Deploy agent")
+  const original = deploy()
+  assert.ok(original?.args)
+  const revision = state.settings_revision
+  state.settings_revision = "sr1_" + "2".repeat(64)
+  await model.refresh()
+  assert.equal(original.args({ name: "first", template: "general" }).expected_revision, revision)
+  assert.equal(deploy()?.args?.({ name: "second", template: "general" }).expected_revision, state.settings_revision)
+  state.settings_unavailable = "Read failed"
+  delete state.settings_revision
+  await model.refresh()
+  assert.equal(deploy(), undefined)
+  assert.ok(model.palette.some((a) => a.title === "Stop all agents (runtime)"))
+  assert.match(model.notice, /runtime-settings/)
+})
+
 test("TUI displays actual managed capabilities and usage and gates lifecycle and permission commands", async (t) => {
   const { model, press, requests, show, action } = keyboard(t)
   await press("2")

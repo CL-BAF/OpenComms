@@ -14,7 +14,10 @@ import {
 } from "./data.js"
 import { clean, fit } from "./text.js"
 import { unresolved } from "./recovery.js"
+import { connectionLines } from "./session-setup.js"
 import { historyRange, type HistoryWindow } from "./task-pages.js"
+import { networkRows } from "./network.js"
+import { providerRows } from "./providers.js"
 
 export interface Row {
   id: string
@@ -23,6 +26,10 @@ export interface Row {
   badge: string
   value: Fields
   details: (detail: Fields) => string[]
+  /** Peer paragraphs. Their continuation lines must remain attributed at any terminal width. */
+  quoted?: ReadonlySet<number>
+  /** Only these data fields are searchable for records with operator guidance or internal IDs. */
+  searchValues?: readonly string[]
   jump?: string
 }
 const join = (input: unknown, fallback = "none") => strings(input).map(clean).join(", ") || fallback
@@ -219,7 +226,7 @@ function agentRows(data: Snapshot) {
           "Delivery · " + text(member.delivery_mode) + "   queued " + text(entry.queued_messages),
           "Endpoint · " + (caps.join(", ") || "unknown"),
           "Presence · " + text(entry.state),
-          "A linked member may be waiting for a hook or an explicit pull.",
+          ...connectionLines(entry.connection),
           ...(entry.role_prompt ? ["Role instructions · untrusted", text(entry.role_prompt)] : []),
         ]
       },
@@ -266,7 +273,15 @@ function channelRows(data: Snapshot) {
               "Delivery budget · " + text(object(detail.budgets).max_delivered_messages, "none"),
               "",
               "Members · " + agents.length,
-              ...agents.map((a) => [text(a.role), text(a.host), text(a.session_id), text(a.state)].join(" / ")),
+              ...agents.map((a) =>
+                [
+                  text(a.role),
+                  text(a.host),
+                  text(a.session_id),
+                  text(a.state),
+                  ...(object(a.connection).label ? [text(object(a.connection).label)] : []),
+                ].join(" / "),
+              ),
               ...(!agents.length
                 ? ["Use U for join instructions inside an existing host."]
                 : ["H opens message history. M sends a direct message."]),
@@ -696,5 +711,11 @@ export function buildRows(selection: Selection, data: Snapshot, prefs: Preferenc
           .filter((p) => p.path !== project && p.exists)
           .map((p) => row("recent/" + key(p, "path"), text(p.path), "Recent project", "", p, () => [text(p.path)])),
       ]
+    case "Chat":
+      return []
+    case "Providers":
+      return providerRows(data.providers)
+    case "Network":
+      return networkRows(data.network)
   }
 }

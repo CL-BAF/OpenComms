@@ -178,7 +178,7 @@ const digest = (value: string): string => createHash("sha256").update(value).dig
  * paths, executable content, or permission to touch anything else. It records
  * the previous build's hashes for upgrades, not a trusted release signature.
  */
-export function prepareOwnedFiles(projectDir: string, owner: string, files: Record<string, string>) {
+export function prepareOwnedFiles(projectDir: string, owner: string, files: Record<string, string | (() => string)>) {
   if (!/^[a-z][a-z0-9-]*$/.test(owner)) throw new Error("Invalid file owner.")
   const receipt = `.opencomms/owned-files/${owner}.json`
   const raw = readProjectFile(projectDir, receipt)
@@ -212,16 +212,18 @@ export function prepareOwnedFiles(projectDir: string, owner: string, files: Reco
   const missing: string[] = []
   const modified: string[] = []
   const outdated: string[] = []
-  const hashes: Record<string, string> = Object.create(null)
-  const changes = Object.entries(files).map(([path, after]) => {
+  const changes = Object.entries(files).map(([path, source]) => {
     const before = readProjectFile(projectDir, path)
-    hashes[path] = digest(after)
+    // Missing project files need no package reads during detection. Keep the
+    // bytes used for comparison and publication scoped to this single plan.
+    let loaded: string | undefined
+    const contents = () => (typeof source === "string" ? source : (loaded ??= source()))
     if (before === null) missing.push(path)
-    else if (before !== after) {
+    else if (before !== contents()) {
       if (digest(before) === previous[path]) outdated.push(path)
       else modified.push(path)
     }
-    return { path, before, after }
+    return { path, before, contents }
   })
   const plan = (remove: boolean, extra: ProjectFileChange[], nextVariant?: string): ProjectFileChange[] => {
     if (nextVariant !== undefined && !/^[a-z-]{1,32}$/.test(nextVariant))
@@ -230,7 +232,13 @@ export function prepareOwnedFiles(projectDir: string, owner: string, files: Reco
       throw new Error(
         `Foreign or edited files preserved: ${modified.join(", ")}. Move them aside or restore the original build before retrying.`,
       )
-    const artifacts = remove ? changes.map((change) => ({ ...change, after: null })) : changes
+    // Resolve the complete package before either operation can stage a write.
+    const hashes: Record<string, string> = Object.create(null)
+    const artifacts = changes.map(({ path, before, contents }) => {
+      const expected = contents()
+      if (!remove) hashes[path] = digest(expected)
+      return { path, before, after: remove ? null : expected }
+    })
     const after = remove
       ? null
       : JSON.stringify({ schema: 1, owner, variant: nextVariant, files: hashes }, null, 2) + "\n"

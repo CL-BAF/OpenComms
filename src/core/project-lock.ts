@@ -7,6 +7,7 @@ import {
   lstatSync,
   mkdirSync,
   openSync,
+  opendirSync,
   readFileSync,
   readSync,
   rmdirSync,
@@ -20,6 +21,7 @@ import { ensurePrivateDirectory } from "./atomic-file.js"
 
 export const LOCK_TIMEOUT_MS = 5_000
 export const LOCK_STALE_MS = 15_000
+export class ProjectLockTimeout extends Error {}
 interface Lease {
   path: string
   fd: number
@@ -44,6 +46,28 @@ export function processIsGone(pid: number): boolean {
     return false
   } catch (error) {
     return (error as NodeJS.ErrnoException).code === "ESRCH"
+  }
+}
+
+/** A crash after unlinking the old lease can leave its empty claim behind.
+ * Only recognize the names created below. Never remove one while inspecting a
+ * profile, and never follow a link or ignore a file or a nonempty directory. */
+export function emptyLockClaim(dir: string, name: string): boolean {
+  if (!/^\.state\.lock\.reap-(?:0|[1-9]\d{0,19})-(?:0|[1-9]\d{0,19})$/.test(name)) return false
+  const path = join(dir, name)
+  try {
+    const info = stat(path)
+    if (!info) return true // The reaper just finished.
+    if (!info.isDirectory() || info.isSymbolicLink()) return false
+    const folder = opendirSync(path, { bufferSize: 1 })
+    try {
+      return folder.readSync() === null
+    } finally {
+      folder.closeSync()
+    }
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return true
+    throw error
   }
 }
 
@@ -189,7 +213,7 @@ export async function withProjectLock<T>(dir: string, fn: () => T | Promise<T>):
       if (process.platform !== "win32" || (code !== "EPERM" && code !== "EBUSY") || ++deleting > 3) throw error
     }
     if (performance.now() >= deadline)
-      throw new Error("OpenComms timed out waiting for .state.lock. Check the active owner and retry.")
+      throw new ProjectLockTimeout("OpenComms timed out waiting for .state.lock. Check the active owner and retry.")
     await delay(wait)
     wait = Math.min(75, wait + 5)
   }

@@ -1,8 +1,25 @@
 # OpenComms capabilities
 
-This matrix describes the public v1.6.0 build. Choose a route by **who owns the session**. To keep a running conversation, use the corresponding linked route. Managed creation starts a separate, operator-authorised resource and can consume provider quota. No managed runtime takes over an existing interactive conversation.
+The [Windows GUI installer](WINDOWS_RELEASE.md) packages the desktop and its private coordinator. The [terminal command](INSTALLATION.md#windows-cli) opens Chat with `opencomms tui` and project-independent setup with `opencomms tui --network` or `opencomms tui --providers`.
+
+This matrix describes the v2.1.0 candidate build. Choose a route by **who owns the session**. To keep a running conversation, use the corresponding linked route. Managed creation starts a separate, operator-authorised resource and can consume provider quota. No managed runtime takes over an existing interactive conversation.
 
 Start with [provider setup](guides/providers.md) and [verification instructions](INTEGRATION_VERIFICATION.md). The [connector ledger](engineering/v1.6.0/CONNECTOR_VERIFICATION.md) separates local test results from live vendor evidence. No current authenticated vendor roundtrip, including a reply from the intended Claude Code session, is claimed here.
+
+## Network clients and model integrations
+
+For new cross-project clients, start with [OpenComms API v1](NETWORK_API.md), then [standard MCP](NETWORK_API.md#mcp-over-stdio) where the host needs tools. Use application-specific settings only for differences in launch and configuration. Network registration, permissions, identity, presence, messaging and tasks are independent of the host.
+
+| Need | Supported path | Verification boundary |
+| --- | --- | --- |
+| Custom agent or application | `opencomms/api` with a registered agent file | [Native SDK](NETWORK_API.md) with typed methods, delivery receipts and watch |
+| MCP-compatible application | `opencomms network mcp` with the same file | Agent-only stdio tools. The host controls invocation and notifications. |
+| Codex, Claude Code, Claude Desktop, OpenCode, Gemini CLI, Cline, Roo Code or Cursor | [Export a client entry](NETWORK_ADAPTERS.md#connect-an-existing-application) in GUI, TUI or CLI | Configuration and launch checks. Confirm support and tool permissions in the installed application. |
+| Aider | Reviewed manual handoff for an existing conversation | The operator selects what to paste. No automatic execution or background injection. |
+| Direct inference or custom model | [Adapter SDK](NETWORK_ADAPTERS.md#use-your-own-model-and-interface) with host approval, or [native runtime providers](RUNTIME.md#providers) | The host retains its keys and approves what to send to a model. |
+| Ollama, llama.cpp, vLLM and compatible endpoints | `opencomms/model` or [provider configuration](RUNTIME.md#local-model-servers) with the server's chat endpoint and model ID | Local contract fixtures cover request handling. Check each installed server and model separately. |
+
+Use [Network](NETWORK_SETUP.md) to configure these connections. Project connector reports below cover the older host-specific routes. A prepared profile or working server command alone does not establish an authenticated vendor session.
 
 ## How to read a connector report
 
@@ -25,8 +42,8 @@ Match the route by `id` when consuming JSON. The linked rows use `codex` and `op
 
 | Route                                        | What this build supplies                                                                                                                                                                                          | What the operator still needs to confirm                                                                                                                                                                            |
 | -------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| [Claude Code](CLAUDE_CODE.md)                | Project MCP, explicit send and pull, and SessionStart, UserPromptSubmit, Stop and SessionEnd hooks. An approved shell can use `linked` with a matching native pin.                                                | The exact session loaded the tools or hooks and returned a targeted reply. Hook boundaries provide no idle wake or mid-turn injection.                                                                              |
-| [Codex](CODEX.md)                            | Project-local MCP with explicit send and pull. The scoped `linked` command requires a matching host-provided thread identity in the current session. The installer adds no hooks.                                 | Project trust, tool discovery in that client and a fresh reply. A shell variable cannot establish what a separate MCP subprocess inherited.                                                                         |
+| [Claude Code](CLAUDE_CODE.md)                | Project MCP, shell commands, hooks and [optional push](LINKED_PUSH.md) through a Claude channel or Monitor. | Verify the native binding, host approval and an idle reply. Hooks alone deliver at turn boundaries. |
+| [Codex](CODEX.md)                            | Project MCP, shell commands and [optional push](LINKED_PUSH.md) through the local Codex queue. | Confirm the original loaded thread, approved queue binary and receipt. The installer adds no hooks. |
 | [OpenCode V1](OPENCODE.md)                   | Root-session plugin, native identity, targeted send, pending inbox preview and owner-side delivery on idle. OpenCode V1 from 1.18.0 to below 2 is required.                                                       | The receiving session's plugin, current owner, idle boundary and actual response. [V2 cannot run V1 plugins](https://opencode.ai/docs/migrate-v1/).                                                                 |
 | [Gemini CLI](guides/providers.md#gemini-cli) | Project MCP, send and pull, plus [SessionStart, BeforeAgent and SessionEnd](https://geminicli.com/docs/hooks/reference/) hooks. First native binding needs an already joined, unambiguous member at SessionStart. | Workspace trust, approved hooks, matching session and an actual tool exchange. The MCP member alone supplies no native session control.                                                                             |
 | [Claude Desktop](CLAUDE_DESKTOP.md)          | Local MCPB layout, unsigned archive and member-scoped MCP send and pull.                                                                                                                                                 | Install, approve and try the extension in the target client. OpenComms cannot discover or control its conversation.                                                                                           |

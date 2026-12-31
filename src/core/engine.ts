@@ -523,7 +523,15 @@ function registrationError(state: State, input: JoinInput): string | null {
           !matchesLiveWorktree(input.worktree, channel.worktree) ||
           m.host !== host ||
           m.surface !== (input.surface ?? "cli") ||
-          m.delivery_mode !== (input.delivery_mode ?? "push") ||
+          // A native-bound MCP inbox can opt in to wakeups per channel.
+          // Process-based and managed transports remain separate endpoints.
+          (m.delivery_mode !== (input.delivery_mode ?? "push") &&
+            !(
+              m.surface === "mcp" &&
+              m.host_session_id &&
+              (m.delivery_mode === "pull" || m.delivery_mode === "push") &&
+              (input.delivery_mode === "push" || input.delivery_mode === "pull")
+            )) ||
           m.host_session_id !== (input.host_session_id ?? null)
         )
           return "This member id belongs to a different endpoint. Verify its host session, delivery mode and worktree."
@@ -946,6 +954,7 @@ function queueRemovalNotices(
       sender_role: callerRole,
       recipient_session_id: remaining.session_id,
       recipient_role: remaining.role,
+      ...(remaining.host_session_id ? { delivery_recipient: handoverRecipient(remaining) } : {}),
       timestamp: now,
       message_type: "system",
       content: `${kickedRole} (${kickedSessionId}) was removed from the session by the ${callerSessionId === "operator" ? "operator" : "channel coordinator"}. Remaining members continue as before; rejoin is possible via Join.`,
@@ -1699,6 +1708,7 @@ export function drainQueue(
       continue
     }
 
+    delete msg.push_notice
     msg.delivery_status = "in_flight"
     msg.delivery_owner_pid = process.pid
     msg.delivery_recipient = endpoints ? endpoint : handoverRecipient(recipient)

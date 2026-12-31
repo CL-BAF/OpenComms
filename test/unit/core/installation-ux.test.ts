@@ -44,6 +44,25 @@ test("help and version aliases agree, and setup help takes precedence over setup
   assert.match(runCli(["uninstall-self", "--confirm", "--help"]).output, /Inno Setup/)
 })
 
+test("interface help keeps the desktop installer separate from the terminal and legacy wizard", () => {
+  const help = runCli(["help"]).output
+  assert.match(help, /opencomms gui --help/)
+  assert.match(help, /opencomms tui --help/)
+  assert.match(help, /install-wizard.*legacy Windows/i)
+  assert.doesNotMatch(help, /double-clicking the exe/i)
+  for (const command of ["gui", "tui"]) {
+    const long = runCli([command, "--help"])
+    assert.equal(long.code, 0)
+    assert.deepEqual(runCli([command, "-h"]), long)
+    assert.ok(long.output.includes("opencomms " + command + " --network"))
+    assert.ok(long.output.includes("opencomms " + command + " --providers"))
+  }
+  const wizard = runCli(["install-wizard", "--help"])
+  assert.match(wizard.output, /legacy/i)
+  assert.match(wizard.output, /GUI installer/)
+  assert.match(wizard.output, /opencomms tui/)
+})
+
 test("update guidance follows the installation type and rejects repeated options before any I/O", async () => {
   let calls = 0
   function forbidden(): never {
@@ -66,7 +85,8 @@ test("update guidance follows the installation type and rejects repeated options
   }
   const win = await updateCommand([], { ...deps, platform: "win32", packaged: true })
   assert.equal(win.code, 1)
-  assert.match(win.output, /OpenComms-Setup.*install-wizard.*portable/)
+  assert.match(win.output, /Windows.*desktop GUI only.*opencomms-<version>\.tgz.*opencomms tui/)
+  assert.doesNotMatch(win.output, /OpenComms-Setup|install-wizard/)
   for (const flag of ["--check", "--json"]) {
     const result = await updateCommand([flag, flag], { ...deps, platform: "linux", arch: "x64", packaged: true })
     assert.equal(result.code, 1)

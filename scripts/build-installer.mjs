@@ -35,16 +35,17 @@ export function verifyInstallerInput(exe, reviewedDigest) {
   return digest
 }
 
-export function stageInstaller(out, version, compile) {
+export function stageInstaller(out, version, compile, kind = "standalone") {
   if (!/^\d+\.\d+\.\d+$/.test(version)) throw new Error("Invalid release version.")
-  const name = `OpenComms-Setup-${version}.exe`
+  if (!["standalone", "gui"].includes(kind)) throw new Error("Unknown installer type.")
+  const name = (kind === "gui" ? "OpenComms-GUI-Setup-" : "OpenComms-Setup-") + version + ".exe"
   const target = join(out, name)
   const previous = lstatSync(target, { throwIfNoEntry: false })
   if (previous && (!previous.isFile() || previous.nlink !== 1))
     throw new Error("Choose an unlinked installer destination.")
-  const stage = mkdtempSync(join(out, ".opencomms-iscc-"))
+  const stage = mkdtempSync(join(out, ".opencomms-setup-"))
   try {
-    compile(stage)
+    compile(stage, name)
     const fresh = join(stage, name)
     if (!existsSync(fresh)) throw new Error("Compiler did not produce a fresh current-version installer.")
     plainFile(fresh)
@@ -58,7 +59,7 @@ export function stageInstaller(out, version, compile) {
 
 function buildInstaller(args) {
   if (process.platform !== "win32" || process.arch !== "x64")
-    throw new Error("Run npm run build:installer on Windows x64 or in Windows CI.")
+    throw new Error("Run npm run build:legacy-windows for compatibility testing on Windows x64.")
   if (args.length && (args.length !== 2 || args[0] !== "--signed-sha256" || !/^[0-9a-f]{64}$/.test(args[1])))
     throw new Error("Usage: node scripts/build-installer.mjs [--signed-sha256 <reviewed lowercase SHA-256>]")
   const out = join(repoRoot, "dist-release")

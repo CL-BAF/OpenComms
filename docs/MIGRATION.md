@@ -1,10 +1,61 @@
 # Upgrade and recover an OpenComms project
 
-This guide covers the public v1.5.0 build (`8a6d8de`) to v1.6.0, older single-host projects and a controlled return to an earlier installation. **Keep the original project directory, previous software and a complete private copy of the project state.** Upgrading a package and recovering a project are separate operations.
+This guide covers existing 2.0 development workspaces, the public v1.5.0 build (`8a6d8de`) to v2.1.0, older single-host projects and a controlled return to an earlier installation. **Keep the original project directory, previous software and a complete private copy of the project state.** Upgrading a package and recovering a project are separate operations.
+
+## Windows desktop and terminal
+
+Version 2.1.0 separates the Windows desktop installer from the terminal command. Check [the downloads and their checksums](WINDOWS_RELEASE.md) first.
+
+1. Close the old coordinator after accounting for pending work. Preserve the original installer, registration files and private project data.
+2. For the desktop, run `OpenComms-GUI-Setup-2.1.0.exe`. For terminal access, follow [Windows CLI setup](INSTALLATION.md#windows-cli) with `opencomms-2.1.0.tgz`. You can use either interface independently.
+3. In PowerShell, check the npm launcher directly before changing PATH or removing an older copy.
+
+```powershell
+$command = Join-Path (npm.cmd prefix --global) 'opencomms.cmd'
+& $command version
+& $command tui --help
+Get-Command opencomms -All
+```
+
+Inspect saved MCP configurations, hooks, service commands and shortcuts that use absolute paths to an older CLI. Update only entries you own. Keep any previous installation until you confirm the new path and a test delivery. Leave the desktop coordinator in its installation folder. To roll back, keep a separate copy of any new state and use the [recovery procedure](#return-to-an-earlier-build).
+
+## Upgrade an existing 2.0 development workspace
+
+1. Record the running build, absolute profile path, selected projects, active agents and pending work. Stop new dispatch. Resolve uncertain sends and tool actions with their owners. Stop foreground listeners and runtimes through their owning applications. Exit old consoles before opening the same stores with another build.
+2. Make private, consistent backups of each project’s `.opencomms` directory, any retained `.opencode-comms` migration directory and the operator profile. Include runtime settings, journals and credential references. Keys in an operating-system vault can remain tied to that account or machine. Keep backups outside repositories and separate from the active profile.
+3. Verify the installation with `opencomms version`. Use `opencomms init --status --project "/path/to/project" --json` to inspect the original project and `opencomms network status --json` under the intended operator account. These are different checks. Leave push receivers bound to their original host identities. Start or pair a receiver in the correct session if required.
+4. Review the [native runtime](RUNTIME.md) before startup. Recheck saved model destinations, provider keys, permission rules, tasks awaiting review and any held context. A fresh observation is safer than retrying an unconfirmed write. Use the current settings revision for a conditional edit. [Service registry](CLI.md#review-and-recover-the-workspace-registry) recovery remains a separate, explicit operation.
+5. Decide whether you want cross-project communication. The original project store remains usable on its own. No network node, peer trust or subscription is inferred from a project, service grant, model key, session pin, channel name or directory. There is no bulk conversion of project history into network messages.
+6. For a new node follow [Network setup](NETWORK_SETUP.md). If status shows a node, verify its ID before starting it. Register an identity for each intended participant, create each `domain/room` channel and review membership explicitly. Reconnect clients with their own credential paths. Verify both a permitted delivery and denial for an unrelated identity before expanding access.
+
+Existing native conversation files need no conversion. Earlier turns without evidence of the original request retain their visible answers and tool calls. The Anthropic adapter omits unverified native blocks. A master’s deployment notes are carried as data. Check the [runtime history rules](RUNTIME.md#runtime-status-and-conversation-history) before resuming a worker whose template has changed.
+
+### Check native runtime state before downgrading
+
+The native task file `.opencomms/runtime/state.json` has its own schema. Check it separately from `.opencomms/state.json` and `.opencomms/orchestrator.json`. New writes can advance the runtime format directly to the version they need. A later edit or cleanup does not lower it.
+
+| Native schema | What can advance the file to this version |
+| --- | --- |
+| 1 | Original native agent, message and task records |
+| 2 | A provider attempt reserves usage in the ledger |
+| 3 | An assignment, dispatch or assignment receipt is saved |
+| 4 | A task operation, note or instruction revision is recorded |
+| 5 | An operator or master cancels or fails a task |
+| 6 | A worker claims a dispatch |
+
+Review any held context and the actual provider destination before resuming. A saved assignment or cancellation may protect against repeating real work. Never change a schema number by hand, remove receipts or delete a `requires` entry. If an older build refuses the file, stop and follow [the rollback procedure](#return-to-an-earlier-build). The [upgrade rehearsal](DEVELOPMENT.md#rehearse-a-native-runtime-upgrade) uses only disposable projects.
+
+### Restore or roll back a network profile
+
+A profile is the identity of one node. Do not operate two copies of it or merge its files with a new node. Before recovery, isolate the old listener, preserve evidence and confirm any in-flight deliveries with the other administrator. For an interrupted initialization or stale listener use the [built-in recovery review](NETWORK_SETUP.md#troubleshooting-and-recovery) first.
+
+Use a consistent private backup only after reviewing its age, ownership and security implications. A restore can revive revoked permissions or omit delivery receipts. Keep the listener stopped while comparing grants and audit history. Retire exposed links on both nodes, rotate affected credentials and reconcile pending work with the receiving party before resuming. If the original node or its records cannot be trusted, use a fresh profile and identity, enroll again and review new grants. Earlier builds without API v1 should leave this profile offline. The project rollback steps below do not migrate network state.
 
 ## What changes on disk
 
-| Record                                    | v1.5.0                                                 | v1.6.0                                                                                                                                                                                                                 |
+If you used the v1.6.0 candidate, v2.1.0 keeps both journal schema numbers and existing membership modes. A member that opts into [linked push](LINKED_PUSH.md) can store a pending pairing, the selected foreground receiver and a notification reference on queued mail. Finish or inspect outstanding handovers before changing builds. Use `linked unwatch` in the original session to disable push before returning to a build that only understands pull.
+
+| Record                                    | v1.5.0                                                 | v2.1.0                                                                                                                                                                                                                 |
 | ----------------------------------------- | ------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `.opencomms/state.json`                   | Channel schema 2                                       | Still 2. Adds a project binding, membership and delivery identity, emergency stop tracking and the `uncertain` delivery state.                                                                                         |
 | `.opencomms/orchestrator.json`            | Orchestrator schema 1, task and team template schema 1 | Same version numbers. Adds project binding, optional scheduling, workflow stages, evidence history, assignment and transfer checkpoints and recovery records. Missing scheduling settings grant no automatic dispatch. |
@@ -24,9 +75,9 @@ Schema numbers describe a document format. They do **not** guarantee older reade
 
 **The original v1.5.0 CLI has no `backup` command.** Make the independent copy first. A Git checkout cannot recover ignored state, consumer-side actions or unsaved work.
 
-## Move a v1.5.0 project to v1.6.0
+## Move a v1.5.0 project to v2.1.0
 
-1. Use the reviewed v1.6.0 build for your installation method. Verify `opencomms version` and which executable the shell resolves. The npm build requires Node.js 22.14.0 or newer. Host-side Node scripts can still need Node when the coordinator is standalone. The public OpenCode plugin targets V1, `>=1.18.0 <2`. Keep a desktop shell and coordinator from the same build.
+1. Use the reviewed v2.1.0 build for your installation method. Verify `opencomms version` and which executable the shell resolves. The npm build requires Node.js 22.14.0 or newer. Host-side Node scripts can still need Node when the coordinator is standalone. The public OpenCode plugin targets V1, `>=1.18.0 <2`. Keep a desktop shell and coordinator from the same build.
 2. From the original project root, run the candidate's read-only checks before normal operation.
 
    ```sh
@@ -47,7 +98,7 @@ Schema numbers describe a document format. They do **not** guarantee older reade
 
 Some v1.5.0 files are structurally valid but contain no `project_binding`. Older orchestrator documents also have to match the local node derived from their original worktree. Unbound legacy state provides less evidence of origin than a bound file. Check its provenance separately.
 
-The `linked` command checks the native session, its member pin **and** the project document. Ordinary channel updates and member registration preserve the unbound state of an older document. A newly created v1.6.0 document receives its binding on first save. If `doctor` or `init --status` reports that the project needs review, the local operator can bind it without joining, pausing or recreating a channel.
+The `linked` command checks the native session, its member pin **and** the project document. Ordinary channel updates and member registration preserve the unbound state of an older document. A newly created v2.1.0 document receives its binding on first save. If `doctor` or `init --status` reports that the project needs review, the local operator can bind it without joining, pausing or recreating a channel.
 
 1. Confirm that this is the original checkout. Use the exact original path spelling, including capitalization on Windows, because older local node records can depend on it. Preserve the old files and keep linked conversations open. Stop competing writers. Check the original receiving hosts for outstanding deliveries.
 2. From the original root, run the read-only preview.

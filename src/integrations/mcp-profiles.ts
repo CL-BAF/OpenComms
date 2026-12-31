@@ -2,7 +2,7 @@
 import { accessSync, constants, lstatSync, statSync } from "node:fs"
 import { isAbsolute, relative, resolve } from "node:path"
 import { readAdapterResource } from "../cli/adapter-resources.js"
-import { isValidMemberId, matchesProjectPin, projectPinRegistry } from "../mcp/identity.js"
+import { DifferentProjectPinError, isValidMemberId, matchesProjectPin, projectPinRegistry } from "../mcp/identity.js"
 import { prepareOwnedFiles, projectFile } from "./owned-files.js"
 import { MCP_BUNDLE_REL, prepareMcpBundle } from "./shared-artifacts.js"
 
@@ -33,7 +33,6 @@ function literal(value: string): string {
 export function prepareProfileBundle(projectDir: string) {
   const project = literal(resolve(projectDir))
   const contents = readAdapterResource("opencomms-mcp")
-  if (!contents.trim()) throw new Error("Empty OpenComms MCP server. Reinstall this build before retrying.")
   return prepareOwnedFiles(project, "manual-mcp", { [PROFILE_BUNDLE_REL]: contents })
 }
 
@@ -57,11 +56,12 @@ function bundleStatus(
 
 type Registry = ReturnType<typeof projectPinRegistry>
 
-export function inspectProjectPins(projectDir: string): Registry | null {
+export function inspectProjectPins(projectDir: string): { registry: Registry | null; issue?: string } {
   try {
-    return projectPinRegistry(projectDir)
-  } catch {
-    return null
+    return { registry: projectPinRegistry(projectDir) }
+  } catch (error) {
+    if (error instanceof DifferentProjectPinError) return { registry: null, issue: error.message }
+    return { registry: null }
   }
 }
 
@@ -107,7 +107,7 @@ function profileMembers({ pins, legacy }: Registry) {
   return members
 }
 
-export function inspectProfilePreparation(projectDir: string, registry = inspectProjectPins(projectDir)) {
+export function inspectProfilePreparation(projectDir: string, registry = inspectProjectPins(projectDir).registry) {
   const { server, dedicated } = localServer(projectDir)
   const profiles = new Map<McpProfileHost, ProfilePreparation>()
   const members = registry && profileMembers(registry)

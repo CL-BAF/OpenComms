@@ -1,6 +1,18 @@
 # OpenComms documentation
 
-Choose an [installation](INSTALLATION.md) and follow [project setup](ONBOARDING.md) to register a member, create a channel and verify a two-way exchange. Use the [capability matrix](CAPABILITIES.md) to check whether an operation is available for a particular host. The v1.6.0 release branch contains work under review.
+**[v2.1.0-beta.1](releases/v2.1.0-beta.1.md) is a source beta.** [Build it locally](../README.md#start-locally) to try the [TUI](TUI.md) or [browser console](GUI.md). The [Windows GUI installer](WINDOWS_RELEASE.md) is planned for a later release.
+
+Choose an [installation](INSTALLATION.md) and follow [project setup](ONBOARDING.md) to register a member, create a channel and verify a two-way exchange. Use the [capability matrix](CAPABILITIES.md) to check whether an operation is available for a particular host. The v2.1.0 candidate adds [opt-in push for Claude Code and Codex](LINKED_PUSH.md).
+
+## Connect agents across projects
+
+| Goal | Guide |
+| --- | --- |
+| Set up the first node, pair a second or recover delivery | [Network setup](NETWORK_SETUP.md) |
+| Write a client or operator tool | [Native API v1](NETWORK_API.md) and [console routes](orchestrator-api.md#network-operations) |
+| Connect an MCP client, harness or model | [Settings and adapter SDK](NETWORK_ADAPTERS.md) |
+| Choose the trust boundary | [Architecture](ARCHITECTURE.md), [protocol](PROTOCOL.md) and [federation decision](engineering/v2.1.0/NETWORK_DECISION.md) |
+| Check release readiness | [Candidate notes](releases/v2.1.0.md), [test results](engineering/v2.1.0/VERIFICATION.md), [dependency review](engineering/v2.1.0/DEPENDENCIES.md) and [development checklist](engineering/v2.1.0/RESTART.md) |
 
 ## Operate a project
 
@@ -9,6 +21,7 @@ Choose an [installation](INSTALLATION.md) and follow [project setup](ONBOARDING.
 | Choose an interface                 | [CLI](CLI.md), [terminal interface](TUI.md), [browser console](GUI.md), [native desktop](../desktop/README.md) |
 | Connect an existing session         | [Provider setup](guides/providers.md), [verification and trust](INTEGRATION_VERIFICATION.md)                   |
 | Coordinate work                     | [Assignment, scheduling and review](TASK_EXECUTION.md), [operator actions](GUI_ACTION_AUDIT.md)                |
+| Run the native agent runtime        | [Native agent runtime](RUNTIME.md)                                                                             |
 | Upgrade or restore a project        | [Migration and recovery](MIGRATION.md), [Windows releases](WINDOWS_RELEASE.md)                                 |
 | Check permissions and data handling | [Security](SECURITY.md), [delivery and identity](PROTOCOL.md)                                                  |
 
@@ -28,12 +41,14 @@ Read the [development guide](DEVELOPMENT.md) for a clean build, local checks and
 | Project boundaries, storage and delivery | [Architecture](ARCHITECTURE.md), [protocol](PROTOCOL.md), [developer reference](API_REFERENCE.md)                                      |
 | Local coordinator and clients            | [Operator API](orchestrator-api.md), [orchestrator design](orchestrator-design.md)                                                     |
 | Host integrations                        | [Adapters](ADAPTERS.md), [OpenCode commands](TOOLS_AND_COMMANDS.md), [MCP tools and permissions](mcp-orchestrator-tools.md)            |
-| Build and packaging                      | [Windows installers](WINDOWS_RELEASE.md), [desktop build](../desktop/README.md), [release workflows](engineering/v1.6.0/RELEASE_CI.md) |
+| Build and packaging                      | [Windows GUI and terminal packages](WINDOWS_RELEASE.md), [desktop build](../desktop/README.md), [release workflows](engineering/v1.6.0/RELEASE_CI.md) |
 
 ## Check the evidence
+
+For the source beta, see the [release checklist](engineering/v2.1.0/RESTART.md) and [verification record](engineering/v2.1.0/VERIFICATION.md).
 
 The v1.6.0 [audit](engineering/v1.6.0/AUDIT.md) identifies the original v1.5.0 checkout. Follow the [task ledger](engineering/v1.6.0/TASK_LEDGER.md) to changes, [test results](engineering/v1.6.0/TEST_RESULTS.md), [benchmarks](engineering/v1.6.0/BENCHMARKS.md) and [open verification gates](engineering/v1.6.0/KNOWN_LIMITATIONS.md). Match each result to its source revision and platform.
 
 For specific evidence see [host interoperability](engineering/v1.6.0/CONNECTOR_VERIFICATION.md), [terminal tests](engineering/v1.6.0/TUI_VERIFICATION.md), [browser measurements](engineering/v1.6.0/BROWSER_BENCHMARKS.md), [Windows installer checks](engineering/v1.6.0/INNO.md), [native desktop checks](engineering/v1.6.0/NATIVE_VERIFICATION.md) and [Linux checks](engineering/v1.6.0/LINUX_VERIFICATION.md).
 
-See the [v1.6.0 candidate notes](releases/v1.6.0.md) and [changelog](../CHANGELOG.md). The [v1.5.0 release notes](releases/v1.5.0.md) and [v1.4.0 upgrade handoff](UPGRADE_HANDOFF.md) describe earlier versions. Use the current branch's evidence for release decisions.
+See the [v2.1.0 candidate notes](releases/v2.1.0.md) and [changelog](../CHANGELOG.md). The [v1.6.0 candidate](releases/v1.6.0.md), [v1.5.0 release](releases/v1.5.0.md) and [v1.4.0 upgrade handoff](UPGRADE_HANDOFF.md) describe earlier builds. Use evidence from the matching revision for release decisions.

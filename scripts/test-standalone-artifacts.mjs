@@ -16,6 +16,7 @@ import { createServer } from "node:net"
 import { join, resolve } from "node:path"
 import { fileURLToPath, pathToFileURL } from "node:url"
 import { verifyArchive } from "./check-desktop-archive.mjs"
+import { smokeNetwork } from "./smoke-network.mjs"
 import { smokeLinked } from "./smoke-linked.mjs"
 import { smokeConsoleHeaders } from "./console-access.mjs"
 import { createHash } from "node:crypto"
@@ -25,6 +26,8 @@ const packageVersion = JSON.parse(readFileSync(join(packageRoot, "package.json")
 const binaryName = process.platform === "win32" ? "opencomms.exe" : "opencomms"
 const source = resolve(process.argv[2] ?? join(packageRoot, "dist-release", binaryName))
 const npmMode = process.argv.includes("--npm")
+const windowsRecovery = process.argv.includes("--windows-linked-recovery")
+if (windowsRecovery) assert.ok(npmMode && process.platform === "win32", "Expected a Windows npm package.")
 assert.ok(existsSync(source), "Build the standalone executable first.")
 const root = mkdtempSync(join(tmpdir(), "opencomms-standalone-"))
 const install = join(root, "Install")
@@ -65,34 +68,111 @@ try {
       npmCli && existsSync(npmCli),
       "Set OPENCOMMS_NPM_CLI to npm/bin/npm-cli.js for the offline package smoke.",
     )
-    const installed = spawnSync(
-      process.execPath,
-      [
-        npmCli,
-        "install",
-        source,
-        "--prefix",
-        install,
-        "--ignore-scripts",
-        ...(process.argv.includes("--online")
-          ? ["--prefer-offline", "--fetch-retries=0", "--fetch-timeout=15000"]
-          : ["--offline"]),
-        "--no-audit",
-        "--fund=false",
-        "--cache",
-        resolve(".npm-cache"),
-      ],
-      { encoding: "utf8", timeout: 60000 },
-    )
+    const installPackage = (destination, omit = false) =>
+      spawnSync(
+        process.execPath,
+        [
+          npmCli,
+          "install",
+          source,
+          "--prefix",
+          destination,
+          ...(omit ? ["--omit=optional"] : []),
+          "--ignore-scripts",
+          ...(process.argv.includes("--online")
+            ? ["--prefer-offline", "--fetch-retries=0", "--fetch-timeout=15000"]
+            : ["--offline"]),
+          "--no-audit",
+          "--fund=false",
+          "--cache",
+          resolve(".npm-cache"),
+        ],
+        { encoding: "utf8", timeout: 60000 },
+      )
+    const defaults = join(root, "Default install")
+    mkdirSync(defaults)
+    const installed = installPackage(defaults)
     assert.equal(installed.status, 0, installed.stdout + installed.stderr)
+    const minimal = installPackage(install, true)
+    assert.equal(minimal.status, 0, minimal.stdout + minimal.stderr)
     const { verifyPublicInstall } = await import("./test-npm-package.mjs")
-    verifyPublicInstall(install, packageVersion)
+    for (const dir of [defaults, install]) {
+      verifyPublicInstall(dir, packageVersion)
+      const sdk = join(dir, "node_modules", "@anthropic-ai", "sdk")
+      assert.equal(existsSync(sdk), dir === defaults, "Unexpected provider installation")
+      const check = spawnSync(
+        process.execPath,
+        [
+          "--input-type=module",
+          "--eval",
+          `
+        import assert from "node:assert/strict"
+        import {buildAdapter} from "./node_modules/opencomms/dist/runtime/provider-check.js"
+        const settings={base_url:"https://example.invalid",credential:{source:"none"}}
+        const create=kind=>buildAdapter({...settings,kind},null)
+        assert.equal((await create("openai-compatible")).kind,"openai-compatible")
+        if(${dir === defaults})assert.equal((await create("anthropic")).kind,"anthropic")
+        else await assert.rejects(create("anthropic"),{code:"not_configured",message:/optional Anthropic adapter/})
+      `,
+        ],
+        {
+          cwd: dir,
+          encoding: "utf8",
+          timeout: 15000,
+          windowsHide: true,
+          env: { SystemRoot: process.env.SystemRoot, HOME: dir, USERPROFILE: dir },
+        },
+      )
+      assert.equal(check.status, 0, check.error?.message ?? check.stderr)
+    }
+    actions.push({
+      action:
+        "Verified default and provider-free installations. Running the remaining checks with optional packages omitted",
+      verified: true,
+    })
     actions.push({ action: "Run installed npm command and import opencomms by name", verified: true })
+    // Copy the test into the consumer. Its public imports and MCP command
+    // must resolve to the installed package, even when the checkout differs.
+    const cluster = join(install, "test-network-cluster.mjs")
+    copyFileSync(join(packageRoot, "scripts", "test-network-cluster.mjs"), cluster)
+    const checked = spawnSync(process.execPath, [cluster], {
+      cwd: install,
+      windowsHide: true,
+      timeout: 120000,
+      encoding: "utf8",
+      env: { ...env, TMPDIR: root, TEMP: root, TMP: root, HOME: root, USERPROFILE: root },
+    })
+    assert.equal(checked.status, 0, checked.error?.message ?? checked.stdout + checked.stderr)
+    actions.push({ action: "Three-node SDK and MCP isolation, approval, restart and revocation", verified: true })
     // Keep direct control of the Node process for the long-running GUI
     // smoke. Terminating a Windows command wrapper can leave its child alive.
     prefix = [join(install, "node_modules", "opencomms", "dist", "cli", "main.js")]
+    if (windowsRecovery) {
+      const recovery = spawnSync(
+        process.execPath,
+        [
+          join(packageRoot, "scripts", "test-windows-linked-recovery.mjs"),
+          "--npm",
+          join(install, "node_modules", "opencomms"),
+        ],
+        {
+          cwd: install,
+          encoding: "utf8",
+          windowsHide: true,
+          env: { ...env, TMPDIR: root, TEMP: root, TMP: root },
+          timeout: 360000,
+        },
+      )
+      assert.equal(recovery.status, 0, recovery.error?.message ?? recovery.stdout + recovery.stderr)
+      actions.push({ action: "Installed Windows npm push recovery for Codex and Claude Code fixtures", verified: true })
+    }
   }
   assert.equal(execute(["version"]).match(/^opencomms ([^\s]+)/)?.[1], packageVersion)
+  await smokeNetwork(executable, prefix, root)
+  actions.push({
+    action: "Verified CLI and MCP delivery, channel discovery and two-node recovery after an outage",
+    verified: true,
+  })
   const license = readFileSync(join(packageRoot, "LICENSE"), "utf8").replaceAll("\r\n", "\n").trimEnd()
   writeFileSync(join(project, "LICENSE"), "Unrelated project notice", { flag: "wx" })
   assert.equal(execute(["license"]).replaceAll("\r\n", "\n").trimEnd(), license)

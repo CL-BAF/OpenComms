@@ -31,6 +31,8 @@ For OpenCode, join from the root plugin session. For [Claude Desktop](CLAUDE_DES
 
 ## Confirm a real exchange
 
+To test [linked push](LINKED_PUSH.md), first arm the receiver and let the session become idle. Pass the notification’s `wake_id` to `opencomms_pull` or use `linked pull` with `--wake-id`. Inspect `exchange.request_method` and `exchange.reply_method` to distinguish push from ordinary retrieval.
+
 1. Run `opencomms join-command review --host codex` and `opencomms join-command review --host claude-code`. Have each intended session use its own `opencomms_join` tool with the channel, role and role instructions. Use `opencomms members review` to check roles, hosts and delivery modes. From each member's approved tools, use `opencomms_status` to check `members[].session_id` for exact targeting. These are the channel member IDs.
 2. Once both members have joined, run `opencomms init --status --channel review --host codex --id writer --json` in the project. Copy the fresh 24-character lowercase hexadecimal `challenge`. This read-only check can be repeated without reinstalling or registering the member again. If no challenge appears, check project binding, membership, delivery mode, channel pause and emergency stop.
 3. Ask the writer to use `opencomms_send` with `channel` set to `review`, `to` set to `reader` and exact content `OpenComms check <challenge>`. Substitute the printed value without brackets.

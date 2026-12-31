@@ -40,20 +40,68 @@ function availabilityPill(row) {
   if (!row.managed || ["stale", "failed", "stopped"].includes(row.status)) return statePill(row.status)
   return statePill(row.dispatch, "Dispatch " + row.dispatch)
 }
+// What the operator is looking at in the roster is kept by IDENTITY, outside any one render, so overlapping loads and
+// refreshes (each of which rebuilds the list from its own data) cannot lose it: the cards the operator has open, the
+// card that holds their focus, and a target they just asked to be taken to. None of it is a row position, none of it
+// belongs to another project (the project reset clears it), and none of it can outlive a deliberate close, a deleted
+// agent or a newer choice.
+const MAX_OPEN_AGENTS = 200
 let agentFocus = "",
   agentFilter = "",
-  agentMode = "all"
+  agentMode = "all",
+  agentOpen = new Set(),
+  focusedAgent = "",
+  rosterGen = 0
+// A card's own stable id (the one it already carries): a managed agent and a linked session can never share one.
+function cardKey(row) {
+  const id = row.managed ? row.a.id : row.a.session_id
+  return (
+    (row.managed ? "managed-" : "linked-") +
+    encodeURIComponent([id, row.managed ? "" : row.memberships[0].channel.id].join("/"))
+  )
+}
+// Remembering an open card is bounded for every way it can happen (a direct visit as well as a toggle): the oldest go first.
+function rememberOpen(key) {
+  agentOpen.delete(key)
+  agentOpen.add(key)
+  while (agentOpen.size > MAX_OPEN_AGENTS) agentOpen.delete(agentOpen.values().next().value)
+}
 projectResets.add(() => {
   agentFocus = ""
   agentFilter = ""
   agentMode = "all"
+  agentOpen = new Set()
+  focusedAgent = ""
 })
-function visitAgent(id) {
-  agentFocus = id
+function managedKey(id) {
+  return "managed-" + encodeURIComponent(id + "/")
+}
+/**
+ * The state of the cards on screen NOW, read from the page itself and not from toggle events (which arrive a task later):
+ * a close the operator has just made is remembered even if the list is rebuilt before its event is delivered. Only a roster
+ * drawn for this project counts, so a previous project's cards can never come back through it.
+ */
+function captureOpen() {
+  const panel = $("#agentRows")
+  if (!panel || panel.dataset.project !== String(projectEpoch)) return
+  for (const card of qAll("details[data-agent]", panel)) {
+    if (card.open) rememberOpen(card.id)
+    else agentOpen.delete(card.id)
+  }
+}
+// A visit names ONE card: the managed agent, or the exact linked entry (its card key), so two different entries that share
+// an identifier are never confused. It is resolved and remembered as open by the render that actually draws it.
+function visitAgent(id, key) {
+  agentFocus = typeof key === "string" && /^(managed|linked)-/.test(key) ? key : managedKey(id)
   agentFilter = ""
   agentMode = "all"
   return renderRoute("team")
 }
+// The operator's own focus decides which card is "theirs": focus anywhere else is a newer choice and clears it.
+document.addEventListener("focusin", (event) => {
+  const card = event.target?.closest?.("#view details[data-agent]")
+  focusedAgent = card ? card.id : ""
+})
 function agentLinks(row) {
   return (
     row.memberships
@@ -66,6 +114,7 @@ function agentLinks(row) {
             m.role +
               " · " +
               words(m.delivery_mode) +
+              (m.connection?.receiver || m.connection?.pairing_pending ? " · " + m.connection.label : "") +
               " · " +
               (m.stale ? "Stale" : plural(m.queued_messages || 0, "queued message")),
           ) +
@@ -99,7 +148,13 @@ function lifecycleFacts(op) {
     "</div>"
   )
 }
-function reviewLifecycle(a, button, token) {
+/**
+ * A review is bound to the roster DRAWING its row was opened on (not to the page-wide view counter, which a refresh that is
+ * not drawn under this dialog also advances). If that drawing is replaced, or the row is gone, or anything it was opened
+ * for changed, the decision fails closed exactly as before; a drawing that is still the current one goes through every
+ * check and is sent once.
+ */
+function reviewLifecycle(a, button, shown) {
   const choice = lifecycleChoice(a)
   if (!choice || !allowed("agent_recover")) return
   const op = a.lifecycle_recovery
@@ -127,7 +182,7 @@ function reviewLifecycle(a, button, token) {
         form.isConnected &&
         app.route === "team" &&
         projectEpoch === project &&
-        viewToken === token &&
+        rosterGen === shown &&
         allowed("agent_recover")
       // Re-read the reviewed identity. The coordinator still checks the
       // exact reservation and owner under its write lock.
@@ -298,9 +353,7 @@ function agentCard(row, i, channels) {
   const a = row.a,
     id = row.managed ? a.id : a.session_id
   const name = esc(row.name)
-  const detailId =
-    (row.managed ? "managed-" : "linked-") +
-    encodeURIComponent([id, row.managed ? "" : row.memberships[0].channel.id].join("/"))
+  const detailId = cardKey(row)
   return (
     '<details class="agent-inspect" id="' +
     esc(detailId) +
@@ -348,6 +401,13 @@ async function renderTeam() {
     loadCapabilities(),
   ])
   if (token !== viewToken || app.route !== "team") return
+  // A dialog that opened while these reads were in flight owns the screen. The list is not rebuilt under it (a review
+  // bound to one of its rows would find that row gone); it is refreshed once the dialog is closed.
+  if ($("#modalForm") || $("#accessDialog")) {
+    missedRefresh = true
+    return
+  }
+  captureOpen()
   const channels = sessions.ok ? sessions.data.live : []
   const rows = projectRoster(
     ag.ok ? ag.data.agents : [],
@@ -423,6 +483,9 @@ async function renderTeam() {
           .includes(q),
     )
     const panel = $("#agentRows")
+    captureOpen()
+    const shown = ++rosterGen
+    panel.dataset.project = String(projectEpoch)
     panel.innerHTML =
       filtered.map((r, i) => agentCard(r, i, channels)).join("") ||
       (rows.length
@@ -441,19 +504,45 @@ async function renderTeam() {
     rowButton("restart", (a) => confirmLifecycle(a, "restart"))
     bindAll(
       "[data-recover-agent]",
-      (el) => reviewLifecycle(filtered[Number(el.dataset.recoverAgent)].a, el, token),
+      (el) => reviewLifecycle(filtered[Number(el.dataset.recoverAgent)].a, el, shown),
       panel,
     )
     rowButton("host-permissions", (a) => openPermissions(a.id, a.identity_revision, a.name))
     rowButton("link-agent", (a) => openAgentLinkModal(a, channels))
-    if (agentFocus) {
-      const target = qAll("details[data-agent]", panel).find((el) => el.dataset.agent === agentFocus)
-      if (target) {
-        target.open = true
-        target.querySelector("summary").focus()
-      }
-      agentFocus = ""
+    // Restore what the operator had, by identity, in whatever order the loads finished.
+    const cardEls = qAll("details[data-agent]", panel)
+    const byKey = new Map(cardEls.map((el) => [el.id, el]))
+    const known = new Set(rows.map(cardKey))
+    const loaded = ag.ok
+    // A visit names one card by its key; if that card is drawn it becomes the remembered, opened target.
+    let visited = ""
+    if (agentFocus && byKey.has(agentFocus)) {
+      visited = agentFocus
+      rememberOpen(visited)
     }
+    for (const key of [...agentOpen]) {
+      const card = byKey.get(key)
+      if (card) card.open = true
+      else if (loaded && !known.has(key)) agentOpen.delete(key) // the agent is gone: it is not brought back
+    }
+    for (const card of cardEls)
+      card.addEventListener("toggle", () => {
+        if (!card.isConnected) return // a card that was replaced has no say: what is on screen was captured when it went
+        if (card.open) rememberOpen(card.id)
+        else agentOpen.delete(card.id) // a deliberate close is final
+      })
+    if (loaded && focusedAgent && !known.has(focusedAgent)) focusedAgent = ""
+    // The target of a fresh visit wins; otherwise focus goes back to the card that held it, but only if focus was lost to
+    // the replacement (nothing else has it now) and only while no dialog is up.
+    const lost = !document.activeElement || document.activeElement === document.body
+    const want = visited || (lost && !$("#modalForm") && !$("#accessDialog") ? focusedAgent : "")
+    const target = want ? byKey.get(want) : undefined
+    if (target) {
+      // Only a fresh visit opens its target; returning focus never reopens a card the operator closed.
+      if (want === visited) target.open = true
+      target.querySelector("summary").focus()
+    }
+    agentFocus = ""
   }
   $("#teamTemplatesBtn").onclick = () => renderRoute("team-templates")
   $("#createAgentBtn").onclick = openCreateAgentModal

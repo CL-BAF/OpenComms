@@ -10,6 +10,9 @@ import { diagnosticExport, logDiagnostic } from "../core/diagnostics.js"
 import { taskDetailPage, taskReceipt } from "./task-board.js"
 import { taskTranscriptFits } from "./task-transcript.js"
 import { VERSION } from "../version.js"
+import { isUserCommand } from "../gui/contracts.js"
+import { inSerialTransport } from "../runtime/operations.js"
+import { SerialProviderChecks } from "../runtime/serial-provider.js"
 import type { OrchestratorApi, ApiResult } from "./api.js"
 
 /** The identity string the Rust host expects in the handshake. */
@@ -46,6 +49,13 @@ export const BRIDGE_COMMANDS = [
   "workflows_list",
   "workspace_changes",
   "diagnostic_export",
+  "network_status",
+  "network_profile",
+  "network_history",
+  "network_tasks",
+  "runtime_state",
+  "runtime_events",
+  "runtime_transcript",
 
   "session_create",
   "session_save",
@@ -80,6 +90,15 @@ export const BRIDGE_COMMANDS = [
   "workflow_create",
   "member_role",
   "session_limits",
+  "runtime_chat",
+  "runtime_agent",
+  "runtime_task",
+  "runtime_permission",
+  "runtime_settings",
+  "runtime_credential",
+  "runtime_provider",
+  "runtime_control",
+  "network_action",
 ] as const
 
 export type BridgeCommand = (typeof BRIDGE_COMMANDS)[number]
@@ -108,6 +127,10 @@ export interface BridgeDeps {
   getCoreDeps?: () => BridgeCoreDeps | null
   /** Shared transport envelope/redaction supplied by the active project. */
   normalizeResult?: (result: ApiResult) => ApiResult
+  /** Native agent runtime operations for the selected project, when this coordinator hosts one. */
+  runtime?: (cmd: string, args: Record<string, unknown>) => Promise<ApiResult>
+  /** A local user profile, independent of the selected workspace. */
+  network?: (cmd: string, args: Record<string, unknown>) => Promise<ApiResult>
   /** Share mutation lifetime tracking with HTTP before project selection. */
   withMutation?: <T>(fn: () => Promise<T>) => Promise<T>
   /** Inject active GUI closures so both transports share project-bound state. */
@@ -213,8 +236,11 @@ export async function dispatchBridgeCommand(
       data: { reason: "workspace_changed" },
       message: "Workspace changed. Reload and inspect the target before retrying.",
     }
+  const network = req.cmd.startsWith("network_")
   if (
     deps.projectSelected === false &&
+    !network &&
+    !isUserCommand(req.cmd) &&
     !["workspace_state", "workspace_select", "capabilities", "diagnostics", "sessions_list"].includes(req.cmd)
   )
     return { ok: false, code: "not_configured", message: "Select a project before this operation." }
@@ -226,7 +252,7 @@ export async function dispatchBridgeCommand(
   // Stable caller identifiers are retained for durable task idempotency;
   // otherwise the originating transport request supplies the correlation.
   if (["task_plan", "workflow_create"].includes(req.cmd)) req = { ...req, args: { request_id: req.id, ...req.args } }
-  else if (!["scheduler_configure", "task_schedule"].includes(req.cmd))
+  else if (!network && !["scheduler_configure", "task_schedule"].includes(req.cmd))
     req = { ...req, args: { request_id: req.id, operation_id: req.args["request_id"] ?? req.id, ...req.args } }
   const dispatch = async () => {
     const result = await dispatchResolvedCommand(deps, req, component)
@@ -254,7 +280,7 @@ export async function dispatchBridgeCommand(
     ok = result.ok
     return result
   } finally {
-    if (deps.projectDir)
+    if (deps.projectDir && !network)
       logDiagnostic(deps.projectDir, {
         component,
         code: ok ? "request_completed" : "request_failed",
@@ -276,6 +302,12 @@ async function dispatchResolvedCommand(
   const api = deps.api
   const fullTaskBytes = component === "gui" ? 32 * 1024 * 1024 : BRIDGE_MAX_LINE_BYTES
   switch (req.cmd) {
+    case "network_status":
+    case "network_profile":
+    case "network_history":
+    case "network_tasks":
+    case "network_action":
+      return deps.network?.(req.cmd, req.args) ?? unavailable(req.cmd)
     case "messages_list":
       return deps.channels?.messagesList(req.args) ?? unavailable(req.cmd)
     case "message_send":
@@ -480,6 +512,18 @@ async function dispatchResolvedCommand(
       return deps.guiWrites.workspaceSelect(req.args)
     case "integration_action":
       return deps.guiWrites.integrationAction?.(req.args) ?? unavailable("integration_action")
+    case "runtime_state":
+    case "runtime_events":
+    case "runtime_transcript":
+    case "runtime_chat":
+    case "runtime_agent":
+    case "runtime_task":
+    case "runtime_permission":
+    case "runtime_settings":
+    case "runtime_credential":
+    case "runtime_provider":
+    case "runtime_control":
+      return deps.runtime ? deps.runtime(req.cmd, req.args) : unavailable(req.cmd)
     default:
       return { ok: false, message: `unknown command "${req.cmd}"` }
   }
@@ -568,9 +612,27 @@ export function boundedBridgeLines(input: NodeJS.ReadableStream): AsyncGenerator
   return boundedJsonFrames(input, { maxBytes: BRIDGE_MAX_LINE_BYTES - 1, maxUnits: BRIDGE_MAX_LINE_CHARS })
 }
 
+/**
+ * Serialized transport only. The stdio loop answers one request at a time, so a runtime_events long poll would hold
+ * every later request (an operator stop, an approval) in the pipe for the whole wait. Here the read is therefore
+ * immediate: whatever is available now, in order, from the requested cursor; the caller paces its own polls.
+ * HTTP and the TUI do not use this loop and keep their full long poll. No other command or argument changes.
+ */
+export function immediateSerialEvents(req: BridgeRequest): BridgeRequest {
+  if (req.cmd !== "runtime_events") return req
+  const wait = req.args["wait_ms"]
+  // Only a wait the runtime would accept (the same test its own argument reader applies) becomes immediate. A
+  // malformed one is passed through unchanged, so it is still refused with the same diagnostic.
+  if (wait === undefined || wait === null || wait === "") return req
+  const n = typeof wait === "number" ? wait : Number(wait)
+  if (!Number.isFinite(n)) return req
+  return { ...req, args: { ...req.args, wait_ms: 0 } }
+}
+
 export async function runBridge(deps: BridgeDeps, input: NodeJS.ReadableStream): Promise<void> {
   // HANDSHAKE FIRST: speak before listening (anti-spoofing; the Rust host
   // validates this line before writing any command).
+  const checks = new SerialProviderChecks()
   const announcement = deps.write(handshakeAnnouncement())
   let handshakeDone = false
   const handshakeTimer = setTimeout(() => {
@@ -621,7 +683,9 @@ export async function runBridge(deps: BridgeDeps, input: NodeJS.ReadableStream):
       }
       let result: ApiResult
       try {
-        result = await dispatchBridgeCommand(deps, req)
+        // One request at a time: a runtime settings change that finds the lock busy answers at once (see inSerialTransport).
+        result = await inSerialTransport(() => dispatchBridgeCommand(deps, immediateSerialEvents(req)), checks)
+        if (req.cmd === "workspace_select" && result.ok) checks.clear()
       } catch {
         deps.error("bridge dispatch failed for " + (COMMAND_SET.has(req.cmd) ? req.cmd : "unknown operation"))
         result = { ok: false, message: "Operation failed. Use the request identifier in diagnostics." }
@@ -631,6 +695,7 @@ export async function runBridge(deps: BridgeDeps, input: NodeJS.ReadableStream):
       await deps.write(boundedResponse(req, result))
     }
   } finally {
+    checks.clear()
     clearTimeout(handshakeTimer)
   }
 }

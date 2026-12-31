@@ -20,6 +20,9 @@ function inspectMember(m: Member) {
     host: clean(m.host),
     surface: m.surface,
     delivery_mode: m.delivery_mode,
+    ...(m.host === "opencode" && m.surface === "cli" && m.delivery_mode === "push" && m.stale_policy?.mode === "window"
+      ? { push_window_ms: m.stale_policy.window_ms }
+      : {}),
     role: clean(m.role),
     joined_at: m.joined_at,
     stale: m.stale,
@@ -64,6 +67,15 @@ export async function runSession(tokens: string[], projectDir: string) {
   const issue = channelSelectionIssue(channel_id, expected_roster, lifecycle)
   if (issue) return failure(issue, 2)
   const numeric = (key: string) => positiveDecimal(value(key))
+  if (
+    sub === "push-window" &&
+    (!channel_id || !expected_roster || !value("member") || !numeric("expected-window-ms") || !numeric("minutes"))
+  ) {
+    return failure(
+      "Use --member, --channel-id, --expected-roster and --expected-window-ms from session get --json and supply --minutes.",
+      2,
+    )
+  }
   for (const key of ["max-members", "max-hops", "rate-limit"]) {
     if (value(key) !== undefined && numeric(key) === undefined)
       return failure("Use a positive decimal integer for --" + key + ".", 2)
@@ -81,6 +93,14 @@ export async function runSession(tokens: string[], projectDir: string) {
       }
       let result
       switch (sub) {
+        case "push-window":
+          result = await channels.setPushWindow({
+            ...selected,
+            member_id: value("member"),
+            expected_window_ms: numeric("expected-window-ms"),
+            minutes: numeric("minutes"),
+          })
+          break
         case "create":
           result = await channels.sessionCreate({
             name,

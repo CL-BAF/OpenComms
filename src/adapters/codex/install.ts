@@ -107,7 +107,7 @@ export function codexConfiguration(projectDir: string) {
       return { path: file, before, after: before }
     let after = settings ? removeTables(source) : source
     if (install) {
-      const block = projectMcpServer(projectDir, "codex")
+      const block = projectMcpServer(settings?.root ?? projectDir, "codex")
       block.env.OPENCOMMS_MEMBER_ID = memberId ?? settings?.member ?? MEMBER_PLACEHOLDER
       block.env.OPENCOMMS_MEMBER_ROLE = role ?? settings?.role ?? ROLE_PLACEHOLDER
       const newline = source.includes("\r\n") ? "\r\n" : "\n"
@@ -176,7 +176,7 @@ export function installCodex(
           ? ["Run opencomms install-member for codex before connecting."]
           : []),
         "Codex reads project settings only for TRUSTED projects. Review the configuration before enabling it.",
-        "MCP tools provide pull delivery. No host hooks were installed. Check tool visibility and a targeted reply separately.",
+        "MCP defaults to pull. For opt-in push use linked watch and an approved native Codex queue binary. No host hooks were installed.",
       ],
     }
   } catch (error) {
@@ -187,7 +187,8 @@ export function installCodex(
 export const CODEX_CAPABILITIES: Record<string, string> = {
   installation: "Project-scoped MCP registration, subject to project trust",
   delivery: "PULL (explicit MCP tool calls)",
-  existingSessionPush: "UNSUPPORTED (no injection into interactive sessions)",
+  existingSessionPush:
+    "Opt-in codex queue wake for a native-bound thread. Requires a running receiver and a compatible local Codex session.",
   managedThreads: "UNSUPPORTED by this linked MCP connector",
   roleInjection: "UNSUPPORTED by the MCP installer",
   memberIdentity: "One default member per project configuration. Use separate explicit pins for concurrent sessions.",

@@ -26,7 +26,8 @@ import { healthLines } from "../../../src/tui/rows.js"
 import { render } from "../../../src/tui/screen.js"
 
 const channel = "review"
-const hidden = /private-|credential|host_session_id|delivery_recipient|delivery_error/
+// The capability list names the runtime_credential operation; that name is not a credential.
+const hidden = /private-|(?<!runtime_)credential|host_session_id|delivery_recipient|delivery_error/
 function project(t: TestContext) {
   const temp = realpathSync.native(tmpdir())
   const root = mkdtempSync(join(temp, "oc-tui-recovery-")),
@@ -519,6 +520,7 @@ test("Terminal input loop reconciles a missing channel, rejects pasted confirmat
   )
   const controller = new AbortController()
   const terminal = runTui({
+    view: "Overview",
     projectDir: store.projectDir,
     input: input as unknown as NodeJS.ReadStream,
     output: output as unknown as NodeJS.WriteStream,
@@ -543,6 +545,9 @@ test("Terminal input loop reconciles a missing channel, rejects pasted confirmat
     await seen("Type reject then Enter")
     assert.equal(store.load().messages[id]!.delivery_status, "uncertain")
     input.write("reject\r")
+    await seen("one key at a time")
+    assert.equal(store.load().messages[id]!.delivery_status, "uncertain")
+    for (const key of "reject\r") input.write(key)
     await seen("No unresolved deliveries")
     assert.equal(store.load().messages[id]!.delivery_status, "rejected")
     assert.doesNotMatch(frames.join(""), hidden)

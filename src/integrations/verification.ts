@@ -16,9 +16,15 @@ import { parseModel, resolveOpencodeBinary } from "../orchestrator/runtimes/open
 import { VERSION } from "../version.js"
 import { inspectProfilePreparation, type McpProfileHost, type ProfilePreparation } from "./mcp-profiles.js"
 import { projectFile } from "./owned-files.js"
+import { adapterPackageIssue } from "./package-health.js"
 import { createDefaultManager } from "./registry.js"
 import { executableOnPath } from "./shared-artifacts.js"
-import { PLACEHOLDER_ISSUE, type IntegrationDetection } from "./types.js"
+import {
+  isMcpRegistrationIssue,
+  MCP_REGISTRATION_ADVICE,
+  PLACEHOLDER_ISSUE,
+  type IntegrationDetection,
+} from "./types.js"
 import { compareVersions, INTEGRATION_FILE_NAME, readIntegrationMarkers } from "./versioning.js"
 
 /** null means unknown or not tested. Never infer authentication from a config file. */
@@ -103,14 +109,14 @@ const local: Record<string, Guide & { command?: string; files: string[]; support
   "claude-code": {
     name: "Claude Code",
     mode: "linked",
-    transport: "Project MCP over stdio and lifecycle hooks",
+    transport: "Project MCP, lifecycle hooks and opt-in channel or Monitor wakeups",
     command: "claude",
     files: [".mcp.json", ".claude/settings.json", ".opencomms/claude-code-hooks.mjs"],
-    supported: ["send", "pull", "hook_context", "hook_identity"],
+    supported: ["send", "pull", "push", "hook_context", "hook_identity"],
     requirements: ["Claude Code with project MCP and hooks enabled", "Node.js for the installed runners"],
     trust: "Review project trust, the MCP command and each hook in the intended Claude session.",
     guidance: [
-      "Check /mcp and /hooks. A current session may need host approval or explicit inbox polling.",
+      "Check /mcp and /hooks. For push, use a native-bound channel receiver or linked watch in Claude Monitor. Verify a wake and a reply.",
       "SessionStart is not replayed on installation. Preserve the existing conversation and confirm its native identity.",
     ],
     documentation: "https://code.claude.com/docs/en/mcp",
@@ -118,14 +124,14 @@ const local: Record<string, Guide & { command?: string; files: string[]; support
   codex: {
     name: "Codex",
     mode: "linked",
-    transport: "Project MCP over stdio",
+    transport: "Project MCP over stdio and opt-in Codex queue wakeups",
     command: "codex",
     files: [".codex/config.toml"],
-    supported: ["send", "pull"],
+    supported: ["send", "pull", "push"],
     requirements: ["Codex with project MCP enabled", "Node.js for the installed server"],
     trust: "Review .codex/config.toml and trust the selected project before enabling the server.",
     guidance: [
-      "Confirm the intended running client lists the tools. Pull the inbox and return a unique reply.",
+      "For push, use linked watch with an approved native OPENCOMMS_CODEX_QUEUE_BIN and the original thread. Verify a wake and a reply.",
       "An existing interactive thread retains its own lifecycle. Managed App Server checks apply only to managed threads.",
     ],
     documentation: "https://developers.openai.com/codex/mcp",
@@ -367,7 +373,7 @@ function localVerification(
   const row = verification(id, id, guide, [...supported])
   if (command) row.application = executableOnPath(command, env.PATH) ? "detected" : "not_detected"
   const { status } = result
-  const presence = status === "broken" ? foundExpectedFile(project, files) : status !== "absent"
+  const presence = !result.recordOnly && (status === "broken" ? foundExpectedFile(project, files) : status !== "absent")
   const version = diagnosticVersion(result.installedVersion)
   const mismatch = !!result.installedVersion && (!version || compareVersions(version, VERSION) > 0)
   const placeholder = result.issues.includes(PLACEHOLDER_ISSUE)
@@ -395,6 +401,19 @@ function localVerification(
   row.stages.configuration_detected = presence
   row.stages.configuration_validated =
     status === "absent" || status === "outdated" || mismatch ? null : status === "installed" && !inconsistent
+  if (result.issues.some(isMcpRegistrationIssue)) {
+    // Do not suggest enabling push or trusting a server for a different project.
+    row.requirements = ["Make a private backup of any custom settings."]
+    row.trust = "Keep this MCP server disabled until you verify its settings."
+    row.guidance = [
+      MCP_REGISTRATION_ADVICE,
+      ...(mismatch ? ["Use the matching OpenComms build. Do not downgrade this project."] : []),
+      "To keep the connection, restore the original path if needed and run opencomms doctor there.",
+      "For a separate project, start with a clean copy without the old OpenComms settings or member records.",
+    ]
+    row.detail = MCP_REGISTRATION_ADVICE + " Only project files were checked. The connection is unverified."
+    return row
+  }
   const scope =
     row.mode === "extension"
       ? "MCPB files only. Desktop installation is unknown."
@@ -592,6 +611,20 @@ export async function inspectConnectorHosts(
   const hosts = manager.list().map((adapter) => {
     const detection = detections[adapter.id]!
     const verification = localVerification(project, adapter.id, detection, env, adapter.scope === "project" && !marker)
+    // Check the package only when a comparison with an existing installation
+    // failed. Fresh projects and registrations waiting only for a member stay lazy.
+    const packageIssue =
+      !marker &&
+      detection.status === "broken" &&
+      verification.stages.configuration_detected === true &&
+      verification.stages.configuration_validated === false &&
+      !(detection.issues.length === 1 && detection.issues[0] === PLACEHOLDER_ISSUE)
+        ? adapterPackageIssue(adapter.id)
+        : null
+    if (packageIssue) {
+      verification.guidance = [packageIssue, "Run opencomms doctor again before changing the project."]
+      verification.detail = packageIssue
+    }
     if (marker) {
       verification.stages.configuration_validated = null
       verification.guidance = [marker, ...verification.guidance.slice(1)]
@@ -603,6 +636,7 @@ export async function inspectConnectorHosts(
       scope: adapter.scope,
       uninstall: !!adapter.uninstall,
       detection,
+      packageIssue,
       verification,
     }
   })

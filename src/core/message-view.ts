@@ -8,10 +8,10 @@ export function messageProvenance(m: MessageEnvelope) {
   return m.operator_origin ? "operator" : m.message_type === "system" ? "notice" : "untrusted_peer"
 }
 
-/** Invisible format characters and controls other than tab and newline (C0, DEL and C1). */
-const HIDDEN = /[\p{Cf}\x00-\x08\x0b-\x1f\x7f-\x9f]/gu
-const MARKER_SPAN =
-  /<[\p{Cf}\x00-\x08\x0b-\x1f\x7f-\x9f]*<[\p{Cf}\x00-\x08\x0b-\x1f\x7f-\x9f]*<[^<>]{0,96}>[\p{Cf}\x00-\x08\x0b-\x1f\x7f-\x9f]*>[\p{Cf}\x00-\x08\x0b-\x1f\x7f-\x9f]*>/gu
+/** Include selectors and other default-ignorable characters outside category Cf. */
+const HIDDEN = /[\p{Default_Ignorable_Code_Point}\p{Cf}\x00-\x08\x0b-\x1f\x7f-\x9f]/gu
+const gap = HIDDEN.source + "*"
+const MARKER_SPAN = new RegExp("<" + gap + "<" + gap + "<[^<>]*>" + gap + ">" + gap + ">", "gu")
 
 /** Prepare untrusted text for placement between framing markers. Hidden
  * characters can disguise a marker, including between its brackets, so they
@@ -20,7 +20,10 @@ const MARKER_SPAN =
  * markers and shell here-strings, is unchanged. */
 export function neutralizeFraming(text: string, markers: RegExp): string {
   return text
-    .replace(MARKER_SPAN, (span) => span.replace(HIDDEN, ""))
+    .replace(MARKER_SPAN, (span) => {
+      const plain = span.replace(HIDDEN, "")
+      return plain.length <= 102 ? plain : span
+    })
     .replace(markers, (v) => v.replaceAll("<", "\\u003c"))
     .replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f]/g, "�")
 }

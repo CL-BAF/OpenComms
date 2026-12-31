@@ -11,6 +11,8 @@ const LEGACY_PARTS = [String.fromCharCode(111, 112, 101, 110, 99, 111, 100, 101)
 const LEGACY_DIR_NAME = LEGACY_PARTS.join("-")
 /** Legacy v1 location (single-host plugin era); used for one-time migration. */
 export const LEGACY_STATE_DIR = `.${LEGACY_DIR_NAME}`
+/** State folders, including the retained migration backup, stay out of workspace reads. */
+export const PROJECT_STATE_DIRS: readonly string[] = [STATE_DIR, LEGACY_STATE_DIR]
 /** Host label stamped on v1-migrated member rows (data, not logic). */
 export const LEGACY_HOST_ID = LEGACY_DIR_NAME
 /** Marker file written after a successful v1 -> v2 migration. */
@@ -41,6 +43,28 @@ export type MessageType = SenderMessageType | "system"
 export const VALID_SENDER_MESSAGE_TYPES: readonly SenderMessageType[] = ["review_request", "review_response", "manual"]
 
 export interface MessageEnvelope {
+  /** One content-free wake for the head of a linked inbox. This is not
+   * delivery evidence. Only the bound recipient can redeem the notice. */
+  push_notice?: {
+    id: string
+    at: number
+    state: "sending" | "sent" | "uncertain"
+    /** The receiver that sent it: a foreground watch id, or a per-process id for an MCP receiver. Absent in older stores. */
+    receiver?: string
+    /** After this time a still-pending head may be given a fresh notice. Never expires the message. Absent in older stores. */
+    expires_at?: number
+    /** The coordination epoch when it was sent: a hex id, or null when the project had none. Absent in older stores. */
+    epoch?: string | null
+    /** Which kind of receiver sent it: a foreground watch or an MCP process. Absent in older stores. */
+    route?: "watch" | "mcp"
+    /** Automatic renewal stopped here (the per-head limit). The notice stays redeemable. */
+    held?: "limit"
+  }
+  /** How many automatic notices this head has had in total. It survives a replaced receiver and a retired notice. */
+  push_issues?: number
+  /** The highest issue whose renewal has been recorded for this head. The authority for "recorded once": the audit
+   * log is only a bounded display. Cleared with the count on an explicit reset. */
+  push_recorded?: number
   /** Only set by the trusted operator send path. Never copied from tool arguments. */
   operator_origin?: true
   /** Local delivery lease metadata. No PID or native session ID is a member ID. */
@@ -83,6 +107,13 @@ export interface Member {
   session_id: string
   /** Fresh on each join. A local membership marker, never a provider identity or credential. */
   membership_id?: string
+  /** Pending one-use pairing for an operator-hosted notification client. */
+  push_pairing?: string
+  /** A foreground watch owns this membership until replaced or disabled. */
+  push_receiver?: string
+  /** The last time an authenticated receiver was observed scanning while mail waited. It is an observation, not
+   * proof that anything is listening now, and it is dropped when the receiver changes. */
+  push_seen?: { at: number; receiver: string }
   /** Last managed submission reservation. Never reuse an older idle observation after another controller delivers. */
   managed_handover?: string
   /** Open vocabulary role label, unique within the channel. */
@@ -118,7 +149,7 @@ export interface Member {
 
 /**
  * How a member receives messages.
- *  - push: the host pushes into the live session in-process (idle wake).
+ *  - push: owner-side prompt delivery or a linked wake and scoped retrieval.
  *  - spawn_push: the host's documented non-interactive resume is invoked as
  *    a child process (see hosts/spawn-delivery.ts for the per-host argv) —
  *    real push without terminal keystroke automation.
@@ -273,6 +304,8 @@ export interface State {
   coordination_stopped?: boolean
   /** Changes on each emergency stop and resume, even within one millisecond. */
   coordination_epoch?: string
+  /** Bounded record of notification transitions. Holds no wake id, message id, content or native identity. */
+  push_audit?: PushAuditEntry[]
   /** Channel IDs paused by the stop. Names can be reused while stopped. */
   emergency_pause_ids?: string[]
   /** Written with the imported state, even if the separate migration marker was interrupted. */
@@ -451,4 +484,15 @@ export interface ToolResult {
   ok: boolean
   message: string
   data?: unknown
+}
+
+export interface PushAuditEntry {
+  at: number
+  channel: string
+  /** The logical member id. Never a native host session id. */
+  member: string
+  kind: "renewed" | "held" | "cleared"
+  from: "none" | "sending" | "sent" | "uncertain"
+  /** Notices this head had had when the transition happened. */
+  issue: number
 }

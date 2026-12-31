@@ -1,7 +1,7 @@
 /** Exercise the real CLI in isolated Node processes. No installed provider or account is needed. */
 import assert from "node:assert/strict"
 import { spawnSync } from "node:child_process"
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join, resolve } from "node:path"
 import { test, type TestContext } from "node:test"
@@ -60,10 +60,44 @@ function fixture(t: TestContext) {
   return { root, project, run, guard: ["--import", pathToFileURL(register).href] }
 }
 
+test("GUI help explains browser and desktop setup without starting a console or selecting a project", (t) => {
+  const { root, project, run, guard } = fixture(t)
+  const initial = readdirSync(root).sort()
+  for (const flag of ["--help", "-h"]) {
+    const { stdout, stderr } = run([...guard, main, "gui", flag])
+    assert.equal(stderr, "")
+    assert.match(stdout, /opencomms gui --network/)
+    assert.match(stdout, /opencomms gui --providers/)
+    assert.match(stdout, /opencomms gui --server/)
+    assert.match(stdout, /without a project/)
+    assert.match(stdout, /Ctrl\+C/)
+    assert.match(stdout, /Windows GUI installer/)
+    assert.match(stdout, /opencomms tui/)
+    assert.doesNotMatch(stdout, /Starting OpenComms|Private access key file|https?:\/\//)
+  }
+  for (const flags of [
+    ["--help", "--typo"],
+    ["--server", "-h"],
+    ["--providers", "--help"],
+  ]) {
+    run([...guard, main, "gui", ...flags], 2)
+  }
+  assert.deepEqual(readdirSync(root).sort(), initial)
+  assert.deepEqual(readdirSync(project), [])
+})
+
 test("status, help and the synchronous JS interface work without loading the optional command handlers", (t) => {
   const { run, guard, project } = fixture(t)
   assert.match(run([...guard, main, "--project", project, "status"]).stdout, /Channels: 0, messages: 0/)
   assert.match(run([...guard, main, "help"]).stdout, /opencomms tui/)
+  for (const flag of ["--help", "-h"]) {
+    const help = run([...guard, main, "tui", flag])
+    assert.match(help.stdout, /interactive terminal/)
+    assert.match(help.stdout, /opencomms tui --network/)
+    assert.match(help.stdout, /opencomms tui --providers/)
+    assert.match(help.stdout, /Ctrl\+C/)
+  }
+  run([...guard, main, "tui", "--help", "--typo"], 2)
   const imported = run([
     ...guard,
     "--input-type=module",

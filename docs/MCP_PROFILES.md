@@ -1,6 +1,8 @@
 # Manual MCP profiles
 
-OpenComms can print a configuration fragment for an existing MCP client. Select the exact worktree first. The fragment passes an **absolute** project path, so a global editor entry continues to point at that project when you open a different folder. Use a separate OpenComms member ID per active client. Never reuse a pin between conversations.
+For a persistent agent across repositories use the [network MCP profiles](NETWORK_ADAPTERS.md#connect-an-existing-application). Their agent connection file and channel grants are independent of the working directory. Export the connection in [Network](NETWORK_SETUP.md#connect-an-application) and verify the agent address on startup.
+
+This page covers project-scoped configuration for an existing MCP client. Select the exact worktree first. The fragment passes an **absolute** project path, so a global editor entry continues to point at that project when you open a different folder. Use a separate OpenComms member ID per active client. Never reuse a pin between conversations.
 
 ## Export from npm or the standalone CLI
 

@@ -218,7 +218,7 @@ function setupGuide(row, host, project) {
   let detail = row.detail
   if (host && guide[0] && detail.startsWith(guide[0])) {
     detail = detail.slice(guide[0].length).trim()
-    if (row.stages.configuration_validated === true) guide.shift()
+    if (row.stages.configuration_validated === true || host.issues?.includes(guide[0])) guide.shift()
   }
   if (host?.requires_member)
     guide[0] = "Register a distinct project member. Prepare the command below and check the configuration again."
@@ -258,9 +258,7 @@ function setupGuide(row, host, project) {
     setupMember(row, host) +
     (buttons ? '<div class="detail-actions">' + buttons + "</div>" : "") +
     "</div>" +
-    '<p class="setup-info">' +
-    esc(detail) +
-    "</p>" +
+    (detail ? '<p class="setup-info">' + esc(detail) + "</p>" : "") +
     '<details id="setupReference"><summary>Provider reference and project</summary><p>' +
     esc(row.documentation) +
     "</p><p>" +
@@ -384,9 +382,11 @@ function drawIntegrations(data, moveFocus = false) {
 }
 async function renderIntegrations() {
   const token = viewToken,
-    read = ++setupRead
+    read = ++setupRead,
+    refreshFocus = $("#setupGuide") ? focusRevision : null
   const r = await api("/api/integrations")
-  if (token !== viewToken || read !== setupRead || app.route !== "settings-integrations" || $("#modalForm")) return
+  if (token !== viewToken || read !== setupRead || app.route !== "settings-integrations") return
+  if (deferViewRefresh(refreshFocus)) return
   if (!r.ok || !Array.isArray(r.data?.hosts) || !Array.isArray(r.data.connectors)) {
     $("#view").innerHTML = settingsTabs("integrations") + unavailable("Integrations", r)
     wireSettingsTabs()

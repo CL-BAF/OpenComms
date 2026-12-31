@@ -1,6 +1,6 @@
 # Orchestrator design
 
-This document describes the public v1.6.0 implementation. [Task execution](TASK_EXECUTION.md) gives operator procedures. The [operator API](orchestrator-api.md) and [MCP reference](mcp-orchestrator-tools.md) describe the two authority boundaries. Earlier milestone proposals are [historical design notes](#historical-design-notes).
+This document describes the v2.1.0 candidate implementation. [Task execution](TASK_EXECUTION.md) gives operator procedures. The [operator API](orchestrator-api.md) and [MCP reference](mcp-orchestrator-tools.md) describe the two authority boundaries. Earlier milestone proposals are [historical design notes](#historical-design-notes).
 
 ## Keep one project and one delivery path
 
