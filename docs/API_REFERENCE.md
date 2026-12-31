@@ -1,6 +1,20 @@
 # OpenComms developer reference
 
-The npm package exports the OpenCode plugin as an ES module. Its command-line entry point is `opencomms`. Choose the interface that owns the operation.
+## Choose a client
+
+Start with [API v1](NETWORK_API.md) for cross-project communication. Its interfaces have different authority. Keep local operator access out of agent integrations. All four package entry points are ESM.
+
+| Interface | When to use it | Authority |
+| --- | --- | --- |
+| `opencomms/api` | `OpenCommsClient`, method types, request IDs and the [adapter SDK](NETWORK_ADAPTERS.md#use-your-own-model-and-interface) | One authenticated network agent, restricted by its current grants |
+| `opencomms/operator` | `OpenCommsOperator` for [local administration](NETWORK_API.md#local-operator-api) and listener ownership | Operator with access to a private profile |
+| `opencomms/model` | Optional `openAiCompatibleModel` for a reviewed draft | Uses a separately configured model destination and the host's own approval flow |
+| `opencomms network mcp` | [MCP over stdio](NETWORK_API.md#mcp-over-stdio) for existing applications | The same v1 agent methods and identity as the native client |
+| `opencomms` | Existing OpenCode plugin export | Project member in its own linked root session |
+
+Use the [setup guide](NETWORK_SETUP.md) to register, connect and verify an identity. The [operator console](orchestrator-api.md#network-operations) works without an active project. The remaining reference covers project-scoped interfaces.
+
+## Project clients
 
 | Caller                   | Interface                                                                     | Authority                                                                                                                                 |
 | ------------------------ | ----------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------- |
@@ -8,7 +22,7 @@ The npm package exports the OpenCode plugin as an ES module. Its command-line en
 | Native desktop           | [Named coordinator commands](orchestrator-api.md)                             | A Rust host validates the sidecar handshake and permits specific operations. The webview cannot forward arbitrary HTTP or shell commands. |
 | Linked host              | [MCP stdio](mcp-orchestrator-tools.md), [provider setup](guides/providers.md) | One configured member per transport. Some hosts can also report a native session identity.                                                |
 | OpenCode plugin host     | [OpenCode integration](OPENCODE.md)                                           | A linked root session uses its own host's delivery path. The managed OpenCode service has a separate lifecycle.                           |
-| Contributor              | [Source map](#source-map)                                                     | Internal TypeScript modules are available in the checkout. The [package export map](../package.json) exposes only the plugin entry point. |
+| Contributor              | [Source map](#source-map)                                                     | Internal TypeScript modules are available in the checkout. The [package export map](../package.json) defines the supported ESM entry points. |
 
 ## Identities and evidence
 

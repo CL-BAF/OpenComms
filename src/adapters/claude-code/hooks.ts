@@ -116,7 +116,8 @@ function locateMember(
       (m) =>
         m.host !== host ||
         m.surface !== "mcp" ||
-        !["pull", "spawn_push"].includes(m.delivery_mode) ||
+        (!["pull", "spawn_push"].includes(m.delivery_mode) &&
+          !(host === "claude-code" && m.delivery_mode === "push" && m.host_session_id === native)) ||
         (m.host_session_id && m.host_session_id !== native),
     ) ||
     all.some((c) => c.members.some((m) => m.session_id === id) && !sameWorktree(dir, c.worktree))
@@ -182,12 +183,20 @@ export async function hookFromInput(
       const recovered = recoverAbandonedDeliveries(state)
       const before = state.queues[id]?.length ?? 0
       const names = new Map(Object.values(state.channels).map((c) => [c.id, c.name]))
+      // A hook boundary must not race the receiver for a push channel or
+      // accidentally turn a wake into an unrelated pull receipt.
+      const pushed = new Set(
+        Object.values(state.channels)
+          .filter((c) => c.members.some((m) => m.session_id === id && m.delivery_mode === "push"))
+          .map((c) => c.id),
+      )
       const parts: string[] = []
       let bytes = 0
       let oversized = false
       const drained = drainQueue(state, id, {
         limit: 20,
         canDeliver: (msg) => {
+          if (pushed.has(msg.channel_id)) return false
           const frame = formatUntrustedMessage(msg, names.get(msg.channel_id)!)
           // Reserve space for framing. Large messages stay available via explicit MCP pull.
           const cost = Buffer.byteLength(JSON.stringify(frame)) + 16

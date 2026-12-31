@@ -5,15 +5,19 @@ import { openCoordinator } from "./backend.js"
 import { fieldLimit, TuiController, type Stroke } from "./controller.js"
 import { render, tooSmall } from "./screen.js"
 import { clean } from "./text.js"
+import type { View } from "./data.js"
 
 export interface TuiOptions {
-  projectDir: string
+  /** null allows only user-level setup screens. Never infer a project in that mode. */
+  projectDir: string | null
   refreshMs?: number
   color?: boolean
   input?: NodeJS.ReadStream
   output?: NodeJS.WriteStream
   error?: NodeJS.WritableStream
   signal?: AbortSignal
+  /** The view shown first. The conversation with the master by default. */
+  view?: View
 }
 
 const enterScreen = "\x1b[?1049h\x1b[?25l\x1b[?2004h\x1b[2J\x1b[H"
@@ -35,14 +39,16 @@ export async function runTui(options: TuiOptions): Promise<number> {
   let backend: Awaited<ReturnType<typeof openCoordinator>> | undefined
   let controller: TuiController | undefined
   let entered = false,
+    awaitingNetwork = false,
+    ignoreEscape = false,
     rawSet = false,
     done = false,
     blocked = false,
-    pasting = false,
-    pasteOverflow = false,
     scheduled = false,
     dirty = false
-  let pasted = ""
+  // A bracketed paste belongs to the screen where it began. Keep the boundary
+  // even after discarding its contents, so a late tail cannot act as shortcuts.
+  let paste: "discard" | { text: string; overflow: boolean } | undefined
   let previous: string[] = []
   let timer: NodeJS.Timeout | undefined
   let active: Promise<void> | undefined
@@ -71,6 +77,7 @@ export async function runTui(options: TuiOptions): Promise<number> {
       blocked = true
       output.once("drain", drain)
     }
+    if (!blocked && !controller.networkPending) awaitingNetwork = false
   }
   const drain = () => {
     blocked = false
@@ -84,6 +91,8 @@ export async function runTui(options: TuiOptions): Promise<number> {
     previous = []
     if (!blocked) drain()
   }
+  const needsReview = (modal: TuiController["modal"]) =>
+    modal?.kind === "policy" || modal?.kind === "permission" || modal?.kind === "confirm"
   function startWork() {
     if (done || active || !controller) return
     const model = controller
@@ -91,11 +100,21 @@ export async function runTui(options: TuiOptions): Promise<number> {
       while (!done && (queue.length || dirty)) {
         const stroke = queue.shift()
         if (stroke) {
+          const before = model.modal
+          const previewing = before?.kind === "connections" && !!before.picker.profile
+          const reviewing = needsReview(before)
+          const more = before?.kind === "confirm" && before.reviewNext !== undefined
+          if (blocked && (reviewing || previewing) && !stroke.rejected && stroke.name !== "escape") continue
           if (!stroke.rejected && tooSmall(columns(), rows())) {
             if (stroke.name === "q") finish(0)
           } else if (await model.key(stroke, Math.max(1, rows() - 6))) finish(0)
-          if (model.inputIssue) queue.length = 0
-          if (!queue.length) draw()
+          const review = needsReview(model.modal)
+          // A burst opening a decision cannot also answer it. The terminal must
+          // draw the review and its page controls before accepting confirmation.
+          if (model.inputIssue || (review && before !== model.modal)) queue.length = 0
+          if (!previewing && model.modal?.kind === "connections" && model.modal.picker.profile) queue.length = 0
+          if (!queue.length || review) draw()
+          if (more && model.modal?.kind === "confirm" && model.modal.reviewNext === undefined) queue.length = 0
         } else {
           dirty = false
           if (await model.refresh(false)) draw()
@@ -112,12 +131,12 @@ export async function runTui(options: TuiOptions): Promise<number> {
           timer = setTimeout(() => {
             dirty = true
             startWork()
-          }, model.prefs.refreshMs)
+          }, model.refreshInterval())
         }
       })
   }
   function enqueue(stroke: Stroke) {
-    if (queue[0]?.rejected) return
+    if (awaitingNetwork || queue[0]?.rejected) return
     if (queue.length >= 256) {
       queue.length = 0
       queue.push({ rejected: "buffer" })
@@ -133,39 +152,69 @@ export async function runTui(options: TuiOptions): Promise<number> {
   }
   const keypress = (character: string | undefined, key: Key) => {
     if (done) return
+    const delayedEscape = ignoreEscape && key.name === "escape"
+    ignoreEscape = false
+    if (delayedEscape) return
     if (key.ctrl && key.name === "c") {
       interrupt()
       return
     }
     if (key.name === "paste-start") {
-      pasting = true
-      pasteOverflow = false
-      pasted = ""
+      paste = awaitingNetwork || paste === "discard" ? "discard" : { text: "", overflow: false }
+      return
+    }
+    if (paste === "discard") {
+      if (key.name === "paste-end") paste = undefined
       return
     }
     if (key.name === "paste-end") {
-      if (pasting && pasteOverflow) enqueue({ rejected: "paste" })
-      else if (pasting && pasted) enqueue({ paste: true, character: pasted })
-      pasting = false
-      pasted = ""
+      if (paste?.overflow) enqueue({ rejected: "paste" })
+      else if (paste?.text) enqueue({ paste: true, character: paste.text })
+      paste = undefined
       return
     }
-    if (pasting) {
-      if (!pasteOverflow && character && !key.ctrl && !key.meta) {
-        if (pasted.length + character.length > fieldLimit) pasteOverflow = true
-        else pasted += character.replace(/[\r\n\t]/g, " ")
+    if (paste) {
+      if (!paste.overflow && character && !key.ctrl && !key.meta) {
+        if (paste.text.length + character.length > fieldLimit) paste.overflow = true
+        else paste.text += character.replace(/[\r\n\t]/g, " ")
       }
       return
     }
     // Node's readline decoder marks even a standalone Escape as Meta.
     // Keep Alt chords out of forms while allowing the cancel key through.
     const escape = key.name === "escape" && key.sequence === "\x1b"
-    if (key.meta && !escape) return
-    enqueue({ name: key.name === "enter" ? "return" : key.name, character, ctrl: key.ctrl, shift: key.shift })
+    // Alt+Enter is the one meta chord kept: it starts a new line in the chat input.
+    const newline = key.meta && (key.name === "return" || key.name === "enter")
+    if (key.meta && !escape && !newline) return
+    enqueue({
+      name: key.name === "enter" ? "return" : key.name,
+      character: newline ? undefined : character,
+      ctrl: key.ctrl,
+      shift: key.shift,
+      ...(newline ? { meta: true } : {}),
+    })
   }
   const data = (chunk: Buffer | string) => {
     try {
+      // Keep decoding paste boundaries even while input is paused. The tail of a
+      // paste can arrive with the next screen already visible.
+      const start = queue.length
       decoder.write(chunk)
+      // Some consoles strip bracketed-paste markers. One read containing
+      // several printable keys cannot establish a deliberately typed answer.
+      // Count decoded keys so navigation sequences still act as one key.
+      const modal = controller?.modal
+      if (modal?.kind === "confirm" && modal.reviewNext === undefined && queue.length > start + 1) {
+        const keys = queue.slice(start)
+        const rejected = keys.find((key) => key.rejected)
+        const letters = keys.filter((key) => !key.paste && !key.ctrl && key.character && /^[ -~]$/.test(key.character))
+        // Keep an existing error ahead of any Enter from the same read.
+        if (rejected || letters.length > 1) queue.splice(start, keys.length, rejected ?? { rejected: "confirmation" })
+      }
+      // readline delays a bare Escape until its prefix timeout. Charge it to the
+      // screen it was typed on, even when the result arrives first.
+      if (awaitingNetwork && (typeof chunk === "string" ? chunk.endsWith("\x1b") : chunk.at(-1) === 27))
+        ignoreEscape = true
     } catch {
       failed()
     }
@@ -181,9 +230,22 @@ export async function runTui(options: TuiOptions): Promise<number> {
     output.on("close", failed)
     input.on("close", close)
     backend = await openCoordinator(options.projectDir)
-    controller = new TuiController(backend, {
-      ...(options.refreshMs !== undefined ? { refreshMs: options.refreshMs } : {}),
-    })
+    controller = new TuiController(
+      backend,
+      {
+        ...(options.refreshMs !== undefined ? { refreshMs: options.refreshMs } : {}),
+      },
+      () => {
+        // A submitted decision has left this process. Do not offer cancellation or
+        // let a second Enter in the same input burst dismiss the eventual receipt.
+        awaitingNetwork = true
+        if (paste) paste = "discard"
+        queue.length = 0
+        draw()
+      },
+    )
+    controller.selection.view =
+      options.view === "Providers" ? "Providers" : backend.networkOnly ? "Network" : (options.view ?? "Chat")
     await controller.refresh()
     if (!done) {
       emitKeypressEvents(decoder)
@@ -222,6 +284,18 @@ export async function runTui(options: TuiOptions): Promise<number> {
     output.off("drain", drain)
     decoder.off("keypress", keypress)
     decoder.destroy()
+    // Switching out of raw input while still on the alternate screen can break the
+    // next command in a Windows pseudoconsole. Always attempt input cleanup even
+    // if the terminal can no longer accept the screen reset.
+    try {
+      if (entered && !output.destroyed) {
+        output.write(leaveScreen)
+        if (code === 130 && controller?.networkPending)
+          output.write("Waiting for the current request to finish. Check its outcome before retrying.\n")
+      }
+    } catch {
+      code = 1
+    }
     try {
       if (rawSet) input.setRawMode(raw)
     } catch {
@@ -229,11 +303,6 @@ export async function runTui(options: TuiOptions): Promise<number> {
     }
     try {
       if (paused) input.pause()
-    } catch {
-      code = 1
-    }
-    try {
-      if (entered && !output.destroyed) output.write(leaveScreen)
     } catch {
       code = 1
     }

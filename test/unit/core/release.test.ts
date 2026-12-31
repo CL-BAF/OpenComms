@@ -3,6 +3,7 @@ import assert from "node:assert/strict"
 import { existsSync, readFileSync } from "node:fs"
 import { dirname, join } from "node:path"
 import { fileURLToPath } from "node:url"
+import { FALLBACK_VERSION } from "../../../src/version-constants.js"
 import { ICON_ICO_BASE64, iconIcoBytes } from "../../../src/cli/icon-base64.js"
 
 function repositoryRoot(start: string): string {
@@ -13,6 +14,45 @@ function repositoryRoot(start: string): string {
   throw new Error("Cannot find the OpenComms release sources.")
 }
 const repoRoot = repositoryRoot(dirname(fileURLToPath(import.meta.url)))
+
+test("all standalone and GUI release jobs use the reviewed Node build pin", () => {
+  const read = (file: string) => readFileSync(join(repoRoot, file), "utf8")
+  const { engines } = JSON.parse(read("package.json"))
+  assert.equal(engines.buildNode, "22.24.0", "review the security release before changing this pin")
+  assert.deepEqual(JSON.parse(read("package-lock.json")).packages[""].engines, engines)
+  for (const name of ["publish-release", "windows-release", "linux-release"]) {
+    const workflow = read(".github/workflows/" + name + ".yml")
+    const pins = [...workflow.matchAll(/^\s*node-version:\s+([^\s]+)\s*$/gm)].map((match) => match[1])
+    assert.ok(pins.length, name)
+    assert.equal(pins.length, workflow.match(/uses: actions\/setup-node@/g)?.length, name)
+    for (const version of pins) assert.equal(version, engines.buildNode, name)
+  }
+})
+
+test("package, desktop, locks, extension and manual installer agree on the release version", () => {
+  const raw = (path: string) => readFileSync(join(repoRoot, path), "utf8")
+  const json = (path: string) => JSON.parse(raw(path))
+  const version = json("package.json").version
+  assert.equal(FALLBACK_VERSION, version, "standalone fallback")
+  for (const path of [
+    "desktop/package.json",
+    "desktop/src-tauri/tauri.conf.json",
+    "adapters/claude-desktop/manifest.json",
+  ])
+    assert.equal(json(path).version, version, path)
+  for (const path of ["package-lock.json", "desktop/package-lock.json"]) {
+    const lock = json(path)
+    assert.equal(lock.version, version, path)
+    assert.equal(lock.packages[""].version, version, path + " root")
+  }
+  const desktop = raw("desktop/src-tauri/Cargo.toml").split("[package]")[1]!.split("[")[0]!
+  assert.equal(desktop.match(/^version\s*=\s*"([^"]+)"/m)?.[1], version, "Cargo manifest")
+  const lock = raw("desktop/src-tauri/Cargo.lock")
+    .split("[[package]]")
+    .find((p) => /^name = "opencomms-desktop"$/m.test(p))
+  assert.equal(lock?.match(/^version = "([^"]+)"/m)?.[1], version, "locked desktop crate")
+  assert.equal(raw("installer/OpenComms.iss").match(/^#define AppVersion "([^"]+)"/m)?.[1], version, "Inno fallback")
+})
 
 test("compressed embedded installer icon preserves the packaged ICO bytes", () => {
   const packagedIcon = readFileSync(join(repoRoot, "assets", "opencomms.ico"))
@@ -96,6 +136,11 @@ test("publishing is an explicit opt-in bound to the reviewed main commit and pac
     /\n  prepare:\n    if: github\.event_name == 'workflow_dispatch' && github\.repository == 'CL-BAF\/OpenComms' && github\.ref == 'refs\/heads\/main'\n/,
   )
   assert.doesNotMatch(verify, /contents: write|gh release|gh api --method/)
+  for (const phase of [verify, publish.slice(boundary)]) {
+    const checked = phase.indexOf('node scripts/test-npm-package.mjs --check-source-links "$CONFIRMED_SHA"')
+    const head = phase.indexOf('test "$(git rev-parse HEAD)" = "$CONFIRMED_SHA"')
+    assert.ok(head > 0 && checked > head && checked < phase.indexOf("node scripts/release-downloads.mjs notes"))
+  }
   assert.match(
     publish.slice(boundary),
     /needs: \[prepare, windows, linux\]\n    if: github\.event_name == 'workflow_dispatch' && github\.repository == 'CL-BAF\/OpenComms' && github\.ref == 'refs\/heads\/main' && inputs\.publish == true && needs\.prepare\.outputs\.pending == 'true'/,
@@ -120,9 +165,9 @@ test("publishing is an explicit opt-in bound to the reviewed main commit and pac
     "npm run format:check",
     "npm run test:unit",
     "npm run test:contract",
-    "npm run test:package -- --online",
-    "npm run build:release",
-    "npm run test:windows-release",
+    "npm run test:package -- --online --windows-linked-recovery",
+    "npm run build:coordinator",
+    "node scripts/build-gui-installer.mjs",
     "node scripts/test-standalone-artifacts.mjs dist-release/opencomms.exe",
     "node scripts/test-native-assets.mjs",
   ]) {
@@ -131,11 +176,46 @@ test("publishing is an explicit opt-in bound to the reviewed main commit and pac
       "Windows must check each exit code independently for " + command,
     )
   }
-  for (const job of [windows, workflow("windows-release")]) {
-    const npmConsumer = job.indexOf("\n        run: npm run test:package -- --online\n")
+  assert.match(verify, /I reviewed the GUI and TUI on this commit/)
+  assert.doesNotMatch(
+    publish,
+    /OpenComms-Setup-|test:windows-release|build:legacy-windows|Inno Setup|OPENCOMMS_TEST_INNO_PATH/,
+  )
+  assert.ok(windows.indexOf("run: npm run test:package") < windows.indexOf("run: npm run build:coordinator"))
+  assert.equal(
+    publish.split("--windows-linked-recovery").length,
+    2,
+    "only the Windows npm build runs the recovery probe",
+  )
+  const smoke = windows.indexOf("test-native-release.mjs --installer $installer --native-driver")
+  assert.ok(smoke > windows.indexOf("run: node scripts/build-gui-installer.mjs"))
+  assert.ok(smoke < windows.indexOf("Upload the verified Windows GUI installer"))
+  const artifact = windows.slice(windows.indexOf("name: release-windows"))
+  assert.match(artifact, /path: dist-release\/OpenComms-GUI-Setup-\$\{\{ needs\.prepare\.outputs\.version \}\}\.exe/)
+  assert.doesNotMatch(artifact, /opencomms\.exe|\*\.exe/)
+  const linuxJob = verify.slice(verify.indexOf("\n  linux:"))
+  assert.match(linuxJob, /npm run test:package -- --online --retain/)
+  assert.match(linuxJob, /dist-release\/opencomms-\$\{\{ needs\.prepare\.outputs\.version \}\}\.tgz/)
+  assert.match(publish, /gh release create .*--verify-tag --draft/)
+  assert.match(publish, /gh release upload "\$tag" "\$\{uploads\[@\]\}"/)
+  assert.ok(publish.indexOf("release-downloads.mjs prepare") > boundary)
+  assert.ok(publish.indexOf("release-downloads.mjs prepare") < publish.indexOf("gh release create"))
+  assert.equal((publish.match(/release-downloads\.mjs verify/g) ?? []).length, 2)
+  assert.match(
+    publish,
+    /node scripts\/release-downloads\.mjs notes "\$RELEASE_VERSION" "\$CONFIRMED_SHA" > reviewed-notes.md/,
+  )
+  assert.match(publish, /gh release create .*--notes-file \.\.\/reviewed-notes\.md/)
+  assert.ok(publish.indexOf("cmp ../expected ../rechecked") > publish.indexOf("sha256sum -c -"))
+  assert.ok(publish.indexOf("cmp ../expected ../rechecked") < publish.indexOf("-F draft=false"))
+  {
+    const job = workflow("windows-release")
+    assert.match(job, /path: dist-release\/opencomms-\*\.tgz/)
+    assert.doesNotMatch(job.slice(job.indexOf("Upload release artifacts")), /\.exe/)
+    const npmConsumer = job.indexOf("\n        run: npm run test:package -- --online --retain\n")
     assert.ok(
-      npmConsumer > 0 && npmConsumer < job.indexOf("\n        run: npm run build:release\n"),
-      "Verify Windows npm command shims and bare plugin imports before packaging Windows installers",
+      npmConsumer > 0 && npmConsumer < job.indexOf("\n        run: npm run build:legacy-windows\n"),
+      "Verify Windows npm command shims and bare plugin imports before testing legacy Windows upgrades",
     )
     assert.match(job, /OPENCOMMS_DISPOSABLE_WINDOWS_PROFILE: "1"\n        run: npm run test:windows-release/)
     assert.match(

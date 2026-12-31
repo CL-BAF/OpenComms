@@ -52,6 +52,12 @@ const notice = (title, copy, action = "") =>
 const hasProject = () => !!app.workspace?.current_project
 const projectLabel = () => app.workspace?.current_project || "Choose a project"
 const views = {
+  network: renderNetwork,
+  chat: renderRuntimeChat,
+  "runtime-agents": renderRuntimeAgents,
+  "runtime-permissions": renderRuntimePermissions,
+  "runtime-settings": renderRuntimeSettings,
+  "runtime-usage": renderRuntimeUsage,
   overview: renderOverview,
   team: renderTeam,
   sessions: renderSessions,
@@ -80,7 +86,7 @@ function updateCounter(route, count) {
 }
 function renderShell() {
   const route = app.route
-  const title = titles[route] || titles.overview
+  const title = !hasProject() && route === "chat" ? "Get started" : titles[route] || titles.overview
   $("#projectPath").textContent = cleanName(projectLabel())
   $("#projectBtn").title = projectLabel()
   $("#projectBtn").setAttribute("aria-label", "Choose project. " + projectLabel())
@@ -96,13 +102,13 @@ function renderShell() {
   })
   const stopped = capabilityData.coordination_stopped === true
   const stop = $("#emergencyBtn")
-  stop.hidden = !hasProject()
+  stop.hidden = !hasProject() || route === "network"
   stop.classList.toggle("resuming", stopped)
   const text = stopped ? "Resume coordination" : "Stop coordination"
   stop.setAttribute("aria-label", text)
   stop.innerHTML = icon(stopped ? "play" : "pause") + "<span>" + text + "</span>"
   const banner = $("#emergencyStatus")
-  banner.hidden = !stopped || !hasProject()
+  banner.hidden = !stopped || !hasProject() || route === "network"
   banner.innerHTML = stopped
     ? icon("pause") +
       "<div><strong>Coordination paused</strong> Delivery and scheduling are suspended. Existing host sessions may still be running.</div>"
@@ -118,13 +124,59 @@ async function loadWorkspace(initial) {
   return r
 }
 function emptyProject() {
+  const start = app.route === "chat"
+  const choice = (id, symbol, label, detail) =>
+    '<button type="button" id="' +
+    id +
+    '" aria-labelledby="' +
+    id +
+    'Label" aria-describedby="' +
+    id +
+    'Detail"><span class="net-emblem">' +
+    icon(symbol) +
+    '</span><span><strong id="' +
+    id +
+    'Label">' +
+    esc(label) +
+    '</strong><span id="' +
+    id +
+    'Detail">' +
+    esc(detail) +
+    "</span></span>" +
+    icon("arrow") +
+    "</button>"
+  const network = choice(
+    "openNetwork",
+    "network",
+    "Open network",
+    "Start without a project. Connect local agents or link trusted nodes.",
+  )
+  const project = choice(
+    "chooseProject",
+    "context",
+    "Choose Project",
+    "Open a folder for Chat, project channels, tasks and history.",
+  )
+  const settings = choice(
+    "openRuntimeSettings",
+    "settings",
+    "Runtime settings",
+    "Choose a local or hosted model for the built-in runtime.",
+  )
   $("#view").innerHTML =
-    '<div class="start"><div class="start-emblem">' +
-    icon("context") +
-    '</div><div class="eyebrow">OpenComms workspace</div><h2>Choose a project</h2><p>Open an existing coding folder to see its channels, tasks and agent connections. Each project keeps its own history.</p><button class="primary" id="chooseProject">' +
-    icon("context") +
-    "Choose Project</button></div>"
+    '<section class="entry-options" aria-labelledby="entryTitle"><h2 id="entryTitle">' +
+    (start ? "Set up OpenComms" : "Choose a project") +
+    "</h2><p>" +
+    (start
+      ? "Agent messaging works without a model or cloud account."
+      : "This view needs a project folder. Network and model settings are available independently.") +
+    "</p>" +
+    (start ? network + project : project + network) +
+    settings +
+    "</section>"
   $("#chooseProject").onclick = openProjectModal
+  $("#openNetwork").onclick = () => renderRoute("network")
+  $("#openRuntimeSettings").onclick = () => renderRoute("runtime-settings")
 }
 // Use entity IDs for repeated controls. A row number may refer to a different
 // agent, request or message by the time the next snapshot arrives.
@@ -136,10 +188,14 @@ const focusKeys = [
   "data-channel-id",
   "data-hold-key",
   "data-stab",
+  "data-agent-card", // the exact entry, before the agent identifier that two different entries can share
   "data-agent-ref",
   "data-connector",
   "data-layout",
   "data-agent-mode",
+  "data-net-copy",
+  "data-net-tab",
+  "data-net-filter", // Counts can change while the filter is focused.
   "data-tab",
   "id",
 ]
@@ -218,17 +274,41 @@ function busy() {
     $("#modalForm") ||
     $("#accessDialog") ||
     $("#taskHistoryPending,#taskHistoryUnavailable") ||
+    $("#joinSteps[aria-busy],.join-panel :active") ||
     pendingWrites.size ||
-    focused?.closest("#view input,#view select,#view textarea") ||
+    (focused?.id === "netRoom" && netDetectPicker
+      ? netRoomPickerOpen()
+      : focused?.closest("#view input,#view select,#view textarea")) ||
     (focused?.matches("#view :focus-visible") && !focusKey(focused)) ||
     $("#view [data-unsaved]")
   )
 }
 let refreshQueued = false,
-  missedRefresh = false
+  missedRefresh = false,
+  pendingManualRefresh = null,
+  retryTimer
+// HTTP channels receive change events without a periodic poll. Retry one missed
+// read after the interaction finishes, once the click has had a chance to run.
+function retryMissedRefresh() {
+  if (!missedRefresh || refreshQueued || document.hidden) return
+  const token = viewToken,
+    epoch = projectEpoch
+  clearTimeout(retryTimer)
+  retryTimer = setTimeout(() => {
+    if (token === viewToken && epoch === projectEpoch && missedRefresh && !refreshQueued && !document.hidden && !busy())
+      refreshCurrent()
+  }, 100)
+}
+// A late response must not replace a control that gained focus after the
+// shell saved its focus snapshot, or remove a dialog's return target.
+function deferViewRefresh(revision) {
+  if ((revision === null || revision === focusRevision) && !$("#modalForm") && !$("#accessDialog")) return false
+  missedRefresh = true
+  return true
+}
 let renderedProject
-const routeUtilities = new Set(["settings", "settings-diagnostics"])
-async function display(route, manual) {
+const routeUtilities = new Set(["settings", "settings-diagnostics", "runtime-settings", "network"])
+async function display(route, manual, backgroundChannel = false) {
   if (renderedProject !== app.workspace?.project_epoch) {
     renderedProject = app.workspace?.project_epoch
     taskFilter = ""
@@ -243,9 +323,13 @@ async function display(route, manual) {
   }
   const token = viewToken
   try {
+    let restoreSelection
     if (taskDetailId && route === "tasks") await openTaskDetail(taskDetailId, undefined, true)
-    else if (app.detail && route === "sessions") await openDetail(app.detail)
+    else if (app.detail && route === "sessions")
+      restoreSelection = await openDetail(app.detail, undefined, backgroundChannel)
     else await views[route]()
+    document.body.dataset.viewReady = route
+    return restoreSelection
   } catch (error) {
     if (app.route !== route) return
     const message = "This view could not be refreshed. Inspect Diagnostics or retry."
@@ -267,9 +351,13 @@ async function renderRoute(route, returningTask) {
   if ($("#view [data-unsaved]") && app.route !== route && typeof rememberDraft === "function") rememberDraft()
   taskDetailId = null
   boardOrigin = null
+  const changedNetwork = (app.route === "network") !== (route === "network")
   app.route = route
+  missedRefresh = false
+  if (changedNetwork) consoleLink.configureRefresh()
   app.detail = null
   const token = ++viewToken
+  delete document.body.dataset.viewReady
   toggleNavigation(false)
   const view = $("#view")
   view.innerHTML = '<div role="status" class="loading">Loading ' + esc(titles[route]) + "…</div>"
@@ -288,7 +376,37 @@ async function renderRoute(route, returningTask) {
   )
     restoreBoardTask(returningTask.id)
 }
+// While the view is waiting for data, the operator can still scroll. Record
+// movement in the original page and panes only. A new, temporarily shorter
+// view must not reset the saved positions while it builds its contents.
+function retainViewScroll() {
+  const previous = $("#view").firstElementChild
+  let scroll = window.scrollY
+  const positions = new Map()
+  const save = (el) => positions.set(el, [el.scrollLeft, el.scrollTop])
+  qAll("#view [data-scroll]").forEach(save)
+  const moved = ({ target }) => {
+    if (target === document && previous?.isConnected) scroll = window.scrollY
+    if (positions.has(target)) save(target)
+  }
+  document.addEventListener("scroll", moved, true)
+  return {
+    stop: () => document.removeEventListener("scroll", moved, true),
+    restore() {
+      const panes = qAll("#view [data-scroll]")
+      for (const [el, [left, top]] of positions)
+        panes.find((pane) => pane.dataset.scroll === el.dataset.scroll)?.scrollTo(left, top)
+      window.scrollTo(0, scroll)
+    },
+  }
+}
 async function refreshCurrent(force = false) {
+  if (force && refreshQueued) {
+    // Check again must survive an older response even when polling is off.
+    // Coalesce clicks and drop the request if the operator changes context.
+    pendingManualRefresh = { view: viewToken, project: projectEpoch }
+    return
+  }
   if ((document.hidden && !force) || refreshQueued || (busy() && !force)) {
     missedRefresh = true
     return
@@ -301,14 +419,9 @@ async function refreshCurrent(force = false) {
   if (force && $("#view [data-unsaved]") && typeof rememberDraft === "function") rememberDraft()
   refreshQueued = true
   missedRefresh = false
-  const scroll = window.scrollY,
-    route = app.route,
+  const route = app.route,
     detail = app.detail,
     before = viewToken
-  const savedDetails = qAll("#view details[open]")
-    .map((el) => el.id)
-    .filter(Boolean)
-  const positions = qAll("#view [data-scroll]").map((el) => [el.dataset.scroll, el.scrollLeft, el.scrollTop])
   $("#refreshBtn").classList.add("rotating")
   try {
     const caps = await loadCapabilities()
@@ -317,29 +430,51 @@ async function refreshCurrent(force = false) {
       return
     }
     if (!app.workspace) await loadWorkspace()
-    if (app.route !== route || app.detail !== detail || before !== viewToken || (busy() && !force)) return
+    if (app.route !== route || app.detail !== detail || before !== viewToken) return
+    if (!force && busy()) {
+      missedRefresh = true
+      return
+    }
+    // A dialog that opened while the reads were in flight owns the screen: the view is not replaced under it (a review
+    // bound to a row would otherwise find that row gone). The refresh is only deferred, and runs once the dialog is closed.
+    if ($("#modalForm") || $("#accessDialog")) {
+      missedRefresh = true
+      return
+    }
+    const savedDetails = qAll("#view details[open]")
+      .map((el) => el.id)
+      .filter(Boolean)
     const restoreFocus = retainViewFocus()
-    ++viewToken
-    await display(route, false)
+    // The channel view advances its token when an automatic roster read
+    // can replace the form, so a still-visible Copy button stays usable.
+    const backgroundChannel = !force && route === "sessions" && !!detail
+    if (!backgroundChannel) ++viewToken
+    const position = retainViewScroll()
+    let restoreSelection
+    try {
+      restoreSelection = await display(route, false, backgroundChannel)
+    } finally {
+      position.stop()
+    }
     if (app.route === route && app.detail === detail) {
       for (const id of savedDetails) {
         const el = document.getElementById(id)
-        if (el?.tagName === "DETAILS") el.open = true
+        // The roster restores its own cards from what the operator has NOW (including a close made while this refresh was
+        // in flight); an earlier snapshot taken here must not overrule it. Every other details element is as before.
+        if (route !== "network" && el?.tagName === "DETAILS" && !el.matches("details[data-agent]")) el.open = true
       }
-      for (const [id, left, top] of positions)
-        qAll("#view [data-scroll]")
-          .find((el) => el.dataset.scroll === id)
-          ?.scrollTo(left, top)
-      window.scrollTo(0, scroll)
+      position.restore()
       restoreFocus()
+      restoreSelection?.()
     }
   } finally {
     refreshQueued = false
     $("#refreshBtn").classList.remove("rotating")
-    if (missedRefresh && !busy() && !document.hidden)
-      setTimeout(() => {
-        if (missedRefresh) refreshCurrent()
-      }, 120)
+    const manual = pendingManualRefresh
+    pendingManualRefresh = null
+    if (manual?.view === viewToken && manual.project === projectEpoch && !document.hidden && !busy()) {
+      await refreshCurrent(true)
+    } else retryMissedRefresh()
   }
 }
 const commandPalette = () => {
@@ -355,6 +490,8 @@ const commandPalette = () => {
       { name: "New channel", action: openNewModal },
       { name: "Unresolved deliveries", action: visitHolds },
       { name: "Team templates", action: () => renderRoute("team-templates") },
+      { name: "Runtime: deploy agent", action: openRuntimeDeploy },
+      { name: "Runtime: emergency stop", action: openRuntimeStop },
     )
   const choose = (item) => {
     if (!item) return
@@ -446,10 +583,13 @@ document.addEventListener("keydown", (e) => {
 document.addEventListener("visibilitychange", () => {
   if (!document.hidden && missedRefresh) refreshCurrent()
 })
-document.addEventListener("focusout", () => {
-  if (missedRefresh)
-    setTimeout(() => {
-      if (!busy() && missedRefresh && !document.hidden) refreshCurrent()
-    }, 100)
-})
+document.addEventListener("focusout", retryMissedRefresh)
+for (const event of ["pointerup", "pointercancel", "dragend", "keyup"])
+  document.addEventListener(
+    event,
+    () => {
+      if (app.route === "sessions" && app.detail) retryMissedRefresh()
+    },
+    true,
+  )
 `

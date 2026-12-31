@@ -28,13 +28,80 @@ export const CHANNEL_STYLES = String.raw`
 .member .tech-grid {
   grid-template-columns: minmax(0, 1fr);
 }
-.join-panel .join-controls select {
-  width: auto;
-  flex: 1;
+.member-connection {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  margin-top: 6px;
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1.5;
+}
+.member-connection .badge {
+  flex: none;
+}
+.join-panel .field {
+  margin-bottom: 10px;
+}
+.setup-steps {
+  list-style: none;
+  counter-reset: setup;
+  margin: 12px 0 0;
+  padding: 0;
+}
+.setup-steps > li {
+  border-top: 1px solid var(--line);
+  padding: var(--row) 0;
+}
+.setup-step-head {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.setup-step-head strong::before {
+  counter-increment: setup;
+  content: counter(setup) ". ";
+}
+.setup-steps summary {
+  position: relative;
+  padding-right: 18px;
+  cursor: pointer;
+}
+.setup-steps summary::-webkit-details-marker {
+  display: none;
+}
+.setup-steps summary::after {
+  content: "›";
+  position: absolute;
+  top: 2px;
+  right: 2px;
+  color: var(--muted);
+  font-size: 17px;
+  line-height: 1;
+}
+.setup-steps details[open] > summary::after {
+  transform: rotate(90deg);
+}
+.join-prompt {
+  margin-top: 12px;
+}
+.join-prompt .primary {
+  width: 100%;
+}
+.join-prompt h4 {
+  margin: 16px 0 0;
+}
+.join-prompt pre {
+  max-height: 280px;
+  overflow: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
 }
 .join-panel .command {
   font-size: 12px;
   margin: 9px 0;
+  overflow-wrap: anywhere;
 }
 .join-panel .cap-warning {
   font-size: 12px;

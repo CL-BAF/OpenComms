@@ -1,6 +1,25 @@
 # Security and operator permissions
 
-OpenComms coordinates work in a local checkout. Anyone able to change its executable files, host configuration or private coordination records can affect what agents receive or run. Use a project and operating-system account you trust. Review the exact working directory and generated commands before enabling an integration or granting a provider permission.
+OpenComms supports local projects and an optional network across independently administered profiles. Anyone able to change its executable files, host configuration or private coordination records can affect what agents receive or run. Use a project and operating-system account you trust. Review the exact working directory and generated commands before enabling an integration or granting a provider permission.
+
+## Protect the network profile
+
+[Network setup](NETWORK_SETUP.md) is opt-in. Initialization creates a private profile. Starting the listener is a separate operator action. Keep a local node on loopback unless you intend to accept connections elsewhere. Allow only the necessary agent and peer addresses at the network boundary. Keep the browser console and service endpoints private.
+
+| Authority | Minimum access | Recovery or withdrawal |
+| --- | --- | --- |
+| Local operator | Protected configuration directory and the trusted local control interface | Review `node.audit`, pause, inspect trust and revoke affected credentials. Treat readable copies of a profile as sensitive. |
+| Agent | Its own private connection file and explicit grants in the intended channels | Rotate the credential and restart clients, or revoke the agent to remove its memberships. A later reissue requires new grants after revocation. |
+| Peer operator | Independent identity confirmation, private enrollment and an active link | Disconnect on both sides. Check revoked memberships and pending work before enrolling again. |
+| Coordinator | An explicit appointment and write access in the channel | Inspect pending work and cancellation consequences before changing or clearing the coordinator. |
+
+The [network transport](NETWORK_API.md#wire-compatibility) uses TLS 1.3 with per-agent or directional peer keys and a fresh request challenge. The listener checks the authenticated identity, selected protocol, current grants, connection bounds and rate limits. A peer can assert its own local addresses. It cannot grant access on your node. Review intended recipients and endpoint changes with the administrator through a trusted channel. The [trust decision](engineering/v2.1.0/NETWORK_DECISION.md) describes the limits of direct federation.
+
+- Give the application one agent file. Keep the node profile, invitations and other agents’ credentials inaccessible to it. A participant with independent account-level filesystem or shell access may be able to bypass an application-level restriction. Separate untrusted processes at the operating-system boundary.
+- Network files rely on local ownership and access controls. Message bodies and keys can be readable to authorized local administrators and to anyone who obtains a backup. Use protected storage and private backups. A recipient's node can retain accepted messages. Revocation cannot recall disclosed information.
+- On Windows the listener can check permissions for up to 64 registered files in one PowerShell call. It checks each result separately and reads a key only when that credential is needed. A positive check is tied to the file and directory and can be reused for up to 30 seconds. After changing file permissions, restart the listener to discard those checks immediately. To withdraw access, revoke the credential or peer. The listener checks the current registration and grants on every request.
+- The network MCP server exposes agent methods only. Message contents, objectives and progress reports remain untrusted. Never interpret an alert, peer request, delivery receipt or approval record as an instruction from a host or as permission to use a credential, open a file or execute a command.
+- Pause delivery separately from stopping an executing worker. To contain an incident pause the node, stop affected workers using their own controls, inspect the audit trail, replace compromised credentials, then verify grants and outstanding deliveries before resuming.
 
 ## Protect the project
 
@@ -28,7 +47,33 @@ A member ID, native conversation ID, managed agent ID, process ID and task ID se
 
 ## Operator interfaces
 
+For [native runtime credentials](RUNTIME.md#quick-start-with-the-cli), the helper receives the secret through standard input. The macOS Keychain writer limits values to 1,900 UTF-8 bytes. Its command format was tested with a simulated helper. Live macOS verification is pending. Use a named environment reference only in a trusted process environment. Review [stored context](RUNTIME.md#when-stored-context-needs-review) before continuing an agent against a different destination. An approved command runs with the account's access.
+
 The [browser console](../src/gui/server.ts) listens on loopback. It checks the host and applies same-origin checks to browser writes. Treat the launch URL as private. It contains a one-use ticket exchanged for the console key. Keep the key out of URLs, logs and peer messages. Local automation should use the [console proof and workspace checks](orchestrator-api.md) before sending credentials or acting. Re-read the workspace after a project switch. Do not forward the port or publish the console.
+
+### Service connections
+
+The experimental [per-user service](CLI.md#per-user-service) uses a private user profile. Its original loopback endpoint authenticates the connection and carries lifecycle information in plain text. Access to the profile credential permits an owner stop. Keep the profile out of project directories and worker environments. [Built-in file and Git tools](RUNTIME.md) exclude the current profile and project state folders, including retained migration state. A shell, another application or an old copy in source history can still expose secrets. Rotate affected credentials and check your repository history if a private file was ever staged or committed.
+
+The optional [protected connection](CLI.md#check-a-protected-operator-connection) uses a second loopback port and TLS 1.3. Each service instance creates its own operator credential. Discovery records identify where to connect and convey no authority. Do not copy credentials between profiles, forward them to a model or restore an earlier credential to recover access.
+
+An operator using the programmatic interface can grant a separate client access to its own service status. With the registry enabled, the operator can also issue a grant with `workspace` scope. Each client grant lasts eight hours by default and at most 24 hours. A new grant for the same client replaces the earlier one. Revocation, expiry and service restart end access. The CLI does not distribute grants. A status grant alone permits neither project access nor a registry review.
+
+Starting the service with both `--secure` and `--registry` enables [operator recovery](CLI.md#review-and-recover-the-workspace-registry). The operator must review and confirm the exact set on the same protected connection. Another review replaces that decision. The fresh code in the prompt helps prevent accidental input. It does not authenticate a person or restrict a process that already has operator access. Treat evidence archives like the original private records. Reopening the registry retires earlier grants and leaves project work inactive.
+
+A workspace-scoped connection also needs a current registry assignment to see a particular registration. Clients attach explicitly and can select only for themselves. The service derives their identity from the full public grant selector. The newest connection for a client ID supersedes earlier connections. Reissuing access under the same display ID creates a new grant with a different selector and no inherited workspace permissions. A client disconnect alone leaves the grant in place until expiry, revocation, replacement or owner shutdown.
+
+The operator can see folder paths and grant metadata. A client sees only permitted registration IDs, labels, generations and availability. Choose labels that can be shared with the assigned clients. Selecting a workspace grants no authority to read its files, run tools, approve work or export context.
+
+See [grant and withdrawal commands](CLI.md#grant-and-withdraw-workspace-access) for the difference between a transport grant and a workspace assignment.
+
+Starting with `--secure`, `--registry` and `--agents` adds an [agent catalog](CLI.md#register-and-review-agents) to the protected service. It records stable agent IDs, one endpoint per agent and memberships in registrations. It does not start an agent, contact a provider, hold a credential, dispatch work or read a project, and an agent ID is not a credential. An `agent_report` grant lets the bound endpoint report its own activity and nothing else. An `agent_discover` grant is useful only together with `workspace` and a current assignment for that registration, and workspace access alone shows no agent. A client page carries no catalog revision or count and never another registration's memberships, evidence or busy state. Only the operator on a live protected connection can edit the catalog or record evidence that a capability works. A report or a claim never proves a capability. A fresh report from the connected endpoint is required, and together with independently verified and authorized evidence it can change an unknown agent to ready. A report can also lower availability. Ready here means only that evidence, a connection and a root agree. It involves no real provider authentication, scheduler or launch.
+
+Every new owner holds the catalog, and it reads `released` only while the registry is also released and unchanged. The operator reviews the exact stored set on one connection before releasing it. A restart keeps agent IDs but ends endpoints, readiness and membership grants, and a fresh reader must be granted again. A restored older catalog and mark can look coherent, so compare the revision and digest in the review. Presence, evidence and delivery facts live in memory and end with the service. A reconnect of the same grant brings no earlier readiness. Treat the catalog files and archive slots like the registry's private records. A lost reply after a write is an unknown outcome and is never repeated automatically.
+
+Software that can read the operator profile can act with the same authority as the operator. A role description does not restrict a process that already has this access. Use a separate operating system account or an independently enforced sandbox when isolating an untrusted worker.
+
+### Desktop and provider processes
 
 The TUI and desktop coordinator use the [named bridge](../src/orchestrator/bridge.ts) without a console HTTP listener. Rust checks the [sidecar protocol](../desktop/src-tauri/src/bridge_io.rs). The [main-window permissions](../desktop/src-tauri/capabilities/default.json) cover the named dispatcher and project picker. Keep the bundled [content security policy](../desktop/src-tauri/tauri.conf.json) and operation allowlist intact.
 

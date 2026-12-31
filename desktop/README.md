@@ -106,22 +106,21 @@ coordinator binary. A missing or linked executable fails closed.
 ## Packaging
 
 The sidecar builder targets Windows x64 and Linux x86_64. The manual release
-workflow targets NSIS on Windows and a standalone CLI archive on Linux.
-The release builder prepares the platform executable and SHA256SUMS.
+workflow targets a Windows x64 GUI installer, an npm terminal archive and a Linux x86_64 command archive. The Windows installer includes its private coordinator. Use the separate [terminal package](../docs/INSTALLATION.md#windows-cli) to run `opencomms tui`.
 The native packaging hook compiles the
 shared offline frontend, then verifies the release checksum, version,
 protocol, operation list and clean shutdown in an isolated temporary profile.
 It replaces the generated target-specific binary only after successful checks.
 
-```sh
-npm run build
-npm run build:release
-node scripts/build-shell-asset.mjs
-node scripts/test-native-assets.mjs
-node scripts/build-desktop-sidecar.mjs
+On Windows x64, use the [Windows prerequisites and checks](../docs/WINDOWS_RELEASE.md). From the repository root after installing both sets of dependencies, run the following.
+
+```powershell
+npm.cmd run build:gui-installer
 cargo test --locked --manifest-path desktop/src-tauri/Cargo.toml
-npm run tauri --prefix desktop -- build -- --locked
+node scripts/test-desktop-bridge.mjs --coordinator dist-release/opencomms.exe
 ```
+
+This stages `dist-release/OpenComms-GUI-Setup-2.1.0.exe` without installing it. The Windows sidecar builder checks `dist-release/opencomms.exe.sha256`. Keep both the internal executable and its receipt out of the public release. On Linux, follow the platform-specific steps below.
 
 The sidecar target can also be supplied explicitly with
 `--target x86_64-pc-windows-msvc` or `--target x86_64-unknown-linux-gnu`.
@@ -137,7 +136,7 @@ SignTool in the versioned Windows Kits directory. To verify a standalone
 build in a fresh directory without invoking an installer, run
 `node scripts/build-exe.mjs --out test/output/unsigned-check --require-unsigned`.
 
-The builder follows the [Node SEA procedure](https://nodejs.org/download/release/v22.14.0/docs/api/single-executable-applications.html)
+The builder follows the [Node SEA procedure](https://nodejs.org/download/release/v22.24.0/docs/api/single-executable-applications.html)
 on a new private copy of Node. It removes the inherited signature using
 [SignTool](https://learn.microsoft.com/en-us/windows/win32/seccrypto/signtool#remove-command-options)
 before injection, checks the resulting executable for a remaining certificate
@@ -259,7 +258,10 @@ After the standalone build, include the adjacent coordinator test on Windows
 with `node scripts/test-desktop-bridge.mjs --coordinator dist-release/opencomms.exe`.
 Use a trusted local executable and matching compiled JavaScript. The harness
 checks startup, project switches, stale requests, restart and clean shutdown
-in a temporary profile. It never runs an installer.
+in a temporary profile. Before selecting a project it also verifies node
+creation, registration, API settings, channel creation, history and task
+access. It checks the same node survives a coordinator restart and neither
+project acquires network state. It never runs an installer.
 
 ### Hidden Windows workflow
 
@@ -274,9 +276,11 @@ node.exe scripts/test-desktop-bridge.mjs --coordinator dist-release/opencomms.ex
 
 Both the flag and environment variable are required. The ignored Rust test
 uses the actual named IPC handlers, a hidden window, an adjacent coordinator
-and a disposable browser profile. It exercises the project and channel forms,
-diagnostics, refusal of an unknown command, recovery, window settings and
-shutdown. The launcher allows 65 seconds for the test process, checks for
+and a disposable browser profile. It provisions a loopback node in the Network
+view without starting a listener, verifies its identity after project selection,
+and exercises the channel form, diagnostics, refusal of an unknown command,
+recovery, window settings and shutdown.
+The launcher allows 65 seconds for the test process, checks for
 exactly one passing workflow and checks cleanup. Keep normal WebView2
 permissions and sandboxing enabled. The test requires desktop access even
 though no window is displayed.

@@ -24,7 +24,33 @@ The tables below follow [ACTION_ROUTES](../src/gui/contracts.ts). Replace each `
 
 Native startup validates the sidecar announcement with `hello` set to `opencomms-coordinator`, `protocol: 1`, `version` and the `api` allowlist. The host acknowledges with `{"hello_ok":true}` before issuing commands. The sidecar accepts sequential UTF-8 JSON lines with a nonempty string `id` up to 128 characters, a named `cmd` and an `args` object. Requests allow 1,000,000 UTF-16 code units before LF and 4,000,000 bytes including LF. Include `args.__workspace_epoch`. A large read can return `response_unavailable`. An oversized mutation reply can return `outcome_uncertain` with `outcome: "unknown"`.
 
+On the serial bridge, `runtime_provider` can acknowledge a slow check with `data.provider_check_pending`. Collect that ID once on the same connection using `runtime_provider` with `{"action":"check_result","check_id":"<id>"}`. While still pending, the same ID is returned. A worker `runtime_agent` control can return `data.control_pending` with the value `stop` or `restart`. Inspect `runtime_state` for that agent and its notifications. Never repeat the operation to collect its result. See [desktop checks and worker controls](RUNTIME.md#desktop-checks-and-worker-controls) for time limits and recovery.
+
 The native webview can request only approved operations. The TUI dispatches [the same commands](../src/orchestrator/bridge.ts) in process. Neither needs an HTTP listener. Use the path variable names below as direct fields of `args`. Two additional bridge reads are `session_detail` with `name` and optional `channel_id`, and `integrations_list` for marker information. HTTP-only endpoints are noted separately.
+
+## Network operations
+
+The [network routes](../src/gui/contracts.ts) are authenticated local operator functions. They work before project selection. They share [one operator per console](../src/gui/network.ts) across project changes. A remote agent should instead use the [agent SDK](NETWORK_API.md#agent-operations) or its MCP bridge. Keep the console key private.
+
+| Local HTTP | Desktop and TUI command | v1 operation |
+| --- | --- | --- |
+| `GET /api/network` | `network_status` | `node.status` with agent credential paths withheld |
+| `GET /api/network/profile` | `network_profile` | `profiles.export` for the specified `agent` and `client` |
+| `GET /api/network/history` | `network_history` | `node.history` for a channel with optional `after` and `limit` |
+| `GET /api/network/tasks` | `network_tasks` | `node.tasks` for a channel with optional `filter`, `after` and `limit` |
+| `POST /api/network` | `network_action` | An allowlisted owner change with `method` and `params` |
+
+Read `data.policy` from status. For every other route include `policy` as a query parameter on reads or in the JSON body on writes. Send no query parameters on the POST. Every change needs `params.confirm: true` after a review. The following example assumes an independently reviewed, initialized node.
+
+```json
+{
+  "policy": "REPLACE_WITH_CURRENT_POLICY",
+  "method": "channels.create",
+  "params": { "channel": "studio/dev", "confirm": true }
+}
+```
+
+If a change conflicts, refresh and review membership and policy again. Request identifiers correlate responses. They cannot authorize or safely replay a mutation. A targeted profile export can include a private credential path. Only the owning process stops its listener. See [operator methods and recovery](NETWORK_API.md#local-operator-api) for details.
 
 ## Project and diagnostics
 
@@ -45,6 +71,7 @@ The native webview can request only approved operations. The TUI dispatches [the
 
 - Select an existing project with `path`. Selection affects the whole console and can be refused while it owns managed runtimes. HTTP also supports `POST /api/workspace/browse` for the Windows picker. Git changes are advisory. Check `partial` before relying on coverage.
 - Select an integration's allowed `install`, `update`, `repair`, `verify` or `uninstall` action. Pass `expected: {status, installed_version}` from the last observation to guard against intervening changes. Review [project installation scope](guides/providers.md).
+- A surviving host record with missing project files can report `broken` and offer `repair`. Refresh the view if a previously selected `install` is refused. Older callers that omit `expected` can still install in cases previously treated as absent when only a record survives. Project, version and file ownership checks still apply. A shared MCP server alone does not establish which host was configured.
 - Export redacted diagnostics locally. Do not share project state or raw runtime output. Use `{}` to stop coordination durably, `{"interrupt_managed":true}` to additionally request best-effort managed interruption or `{"resume":true}` to resume. Stopping cannot recall work already accepted by a host.
 
 ## Channels

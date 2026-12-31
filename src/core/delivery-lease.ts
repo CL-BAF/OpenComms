@@ -82,6 +82,7 @@ export function settlePullReceipt(
   receipt: PullReceipt,
   written: boolean,
   interruption: string,
+  method: "pull" | "push" = "pull",
 ): PullSettlement {
   if (state.recovery_required) throw new Error("Recover the original state before recording delivery.")
   const { member, leases } = receipt
@@ -107,7 +108,7 @@ export function settlePullReceipt(
       retired.push(lease.message_id)
     } else original.push(lease.message_id)
   }
-  if (written) commitDelivery(state, member, original, "pull")
+  if (written) commitDelivery(state, member, original, method)
   else markDeliveryUncertain(state, member, original, interruption)
   if (retired.length)
     markDeliveryUncertain(

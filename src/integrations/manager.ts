@@ -225,6 +225,7 @@ export class IntegrationManager {
       if (
         (expected !== "broken" && expected !== "outdated") ||
         current.status !== expected ||
+        current.recordOnly ||
         current.issues.includes(PLACEHOLDER_ISSUE) ||
         [...current.issues, ...current.details].some((s) => /placeholder/i.test(s)) ||
         (current.installedVersion && compareVersions(current.installedVersion, ctx.currentVersion) > 0)

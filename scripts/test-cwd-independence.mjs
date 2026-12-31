@@ -115,4 +115,4 @@ if (failures > 0) {
   process.exit(1)
 }
 console.log("\nCONTRACT: PASS — binary is cwd-independent with 5-location separation.")
-console.log("Built with pinned Node 22.14.0? (verify the builder's pin log before trusting this pass)")
+console.log("Confirm the Node version in the build log matches engines.buildNode in package.json.")

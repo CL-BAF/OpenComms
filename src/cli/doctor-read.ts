@@ -9,6 +9,7 @@ import { capacityWarnings, orchestrationCapacity, type OrchestrationCapacity } f
 import { LEGACY_STATE_DIR, MIGRATION_MARKER, STATE_DIR, STATE_FILE, type State } from "../core/types.js"
 import { hasNativeMcpIdentity } from "../mcp/identity.js"
 import { inspectProfilePreparation, inspectProjectPins } from "../integrations/mcp-profiles.js"
+import { adapterPackageIssue } from "../integrations/package-health.js"
 import { codexConfiguration, detectCodex } from "../adapters/codex/install.js"
 import { detectClaudeCode } from "../adapters/claude-code/install.js"
 import { serverConfiguration } from "../adapters/claude-code/config.js"
@@ -127,9 +128,9 @@ function capacityCheck(capacity: OrchestrationCapacity | null): DoctorCheck {
   return { ...check(id, label, warnings.length ? "warn" : "ok", detail), capacity }
 }
 
-type Registry = ReturnType<typeof inspectProjectPins>
+type PinInspection = ReturnType<typeof inspectProjectPins>
 
-function pinsCheck(projectDir: string, registry: Registry, state?: State): DoctorCheck {
+function pinsCheck(projectDir: string, { registry, issue }: PinInspection, state?: State): DoctorCheck {
   const label = "Member pins"
   const id = "pins"
   const invalid = () =>
@@ -142,7 +143,7 @@ function pinsCheck(projectDir: string, registry: Registry, state?: State): Docto
       false,
     )
   try {
-    if (!registry) return invalid()
+    if (!registry) return issue ? failOf(id, label, issue, false) : invalid()
     const pins = new Map(registry.pins.map((p) => [p.member_id, p]))
     const pin = registry.legacy
     if (pin) {
@@ -443,8 +444,9 @@ export function inspectDoctor(projectDir: string) {
       ],
     }
   const state = docs.state.value
-  const registry = inspectProjectPins(target)
-  const preparation = inspectProfilePreparation(target, registry)
+  const pins = inspectProjectPins(target)
+  const preparation = inspectProfilePreparation(target, pins.registry)
+  const packageIssue = adapterPackageIssue()
   const checks = [
     check("project", "Project root", "ok", "Selected an existing project directory."),
     state && state.project_binding === undefined
@@ -452,10 +454,18 @@ export function inspectDoctor(projectDir: string) {
       : documentCheck("state", "Project state", docs.state.status),
     documentCheck("orchestrator", "Orchestration state", docs.orchestration.status),
     capacityCheck(orchestrationCapacity(docs.orchestration)),
-    pinsCheck(target, registry, state),
+    pinsCheck(target, pins, state),
     ...profileChecks(preparation),
     permsCheck(target),
     ...environmentChecks(),
+    packageIssue
+      ? failOf("package:adapters", "Adapter package", packageIssue, false)
+      : check(
+          "package:adapters",
+          "Adapter package",
+          "ok",
+          "Adapter files match the build checksums and the Desktop manifest is valid.",
+        ),
   ]
   if (!currentVersion)
     checks.push(failOf("version", "OpenComms version", "Invalid build stamp. Check the installed build.", false))
@@ -504,6 +514,7 @@ export function inspectDoctor(projectDir: string) {
   }
   const safeToRepair =
     !!currentVersion &&
+    !packageIssue &&
     [docs.state.status, docs.orchestration.status].every((s) => s === "ok" || s === "absent") &&
     !checks.some((c) => c.status === "fail" && ["pins", "perms", "migration", "runtime:node"].includes(c.id))
   if (existsSync(integrationFilePath(target)) && !readIntegrationMarkers(target))

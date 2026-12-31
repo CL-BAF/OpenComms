@@ -1,11 +1,17 @@
 /** Declarative operator forms. There is no shell or free-form bridge dispatch in the palette. */
+import { randomUUID } from "node:crypto"
 import { MCP_PROFILE_HOSTS } from "../integrations/mcp-profiles.js"
 import { lifecycleChoice } from "../gui/lifecycle-receipt.js"
 import { dispatchAvailability } from "../gui/contracts.js"
 import { dispatchView } from "../gui/dispatch-view.js"
 import { handoffView } from "../gui/handoff-view.js"
-import { cleanDisplayLine } from "../core/display.js"
+import { cleanDisplayLine, showFormatting } from "../core/display.js"
 import { WORKFLOW_TEMPLATES } from "../orchestrator/workflows.js"
+import { isReworkRevision, reworkView } from "../runtime/rework-view.js"
+import { SETTING_RANGES, type AgentLimits } from "../runtime/settings.js"
+import { WORKER_TEXT_LIMITS } from "../runtime/tool-policy.js"
+import { deploymentEffect } from "../runtime/deployment-view.js"
+import { startupRetry, withheldRuntime } from "../runtime/startup-view.js"
 import type { BridgeCommand } from "../orchestrator/bridge.js"
 import type { Fields, Preferences } from "./backend.js"
 import {
@@ -13,6 +19,7 @@ import {
   entries,
   object,
   pageInfo,
+  runtimeFacts,
   strings,
   stateOf,
   text,
@@ -23,7 +30,12 @@ import {
 } from "./data.js"
 import type { Row } from "./rows.js"
 import { unresolved } from "./recovery.js"
-import { clean } from "./text.js"
+import { setupRequest } from "./session-setup.js"
+import { networkActions } from "./network.js"
+import type { NetworkChange } from "./network-change.js"
+import { clean, clip, clusterStart } from "./text.js"
+import { deploymentContext, type Deployment } from "./deployment.js"
+import { providerActions, type ProviderChange } from "./provider-actions.js"
 
 export interface Field {
   name: string
@@ -31,16 +43,29 @@ export interface Field {
   initial?: string
   optional?: boolean
   options?: string[]
-  integer?: [number, number]
+  labels?: string[]
+  help?: string
+  hints?: string[]
+  numeric?: readonly [min: number, max: number, step: 1 | "any"]
   list?: boolean
   toggle?: boolean
 }
 export interface Action {
   title: string
+  network?: NetworkChange
+  provider?: ProviderChange
+  deployment?: Deployment
   key?: string
   command?: BridgeCommand
   target?: View
   local?:
+    | "providerSettings"
+    | "connect"
+    | "openRoom"
+    | "closeRoom"
+    | "taskFilter"
+    | "copyNode"
+    | "copyNodePath"
     | "help"
     | "refresh"
     | "filter"
@@ -54,11 +79,22 @@ export interface Action {
     | "older"
     | "newer"
     | "latest"
+    | "toggle_panel"
+    | "decide_permission"
+    | "inspect_permissions"
   fields?: Field[]
   warning?: string
   review?: string[]
-  confirm?: "yes" | "delete" | "authorize" | "accept" | "reject" | "retry" | "recover"
+  reviewQuote?: string[]
+  confirm?: "yes" | "delete" | "authorize" | "accept" | "reject" | "retry" | "recover" | "approve" | "cancel task"
   args?: (values: Fields) => Fields
+  /**
+   * For a settings edit: the settings revision and the stored values this form was opened with. They are taken once, when
+   * the action is built for the form, and carried to its save: a refresh behind the form never changes them.
+   */
+  opened?: { revision: string; stored: Fields }
+  /** For a rework: the version of the task this form was opened with. A changed task is never sent. */
+  version?: string
 }
 export const input = (name: string, label: string, optional = false, initial = ""): Field => ({
   name,
@@ -79,29 +115,57 @@ export const toggle = (name: string, label: string, current = false): Field => (
 const number = (name: string, label: string, min: number, max: number, initial?: number): Field => ({
   name,
   label,
-  integer: [min, max],
+  numeric: [min, max, 1],
   optional: initial === undefined,
   initial: initial === undefined ? "" : String(initial),
 })
 const list = (name: string, label: string): Field => ({ name, label, list: true, optional: true })
+const workerLimit = (key: keyof AgentLimits, label: string): Field => ({
+  ...input("limits_" + key, label, true),
+  numeric: SETTING_RANGES[key],
+})
 
-export function formValues(action: Action, raw: string[]): Fields {
+export function formValues(action: Action, raw: string[], focus?: (index: number) => void): Fields {
   const values: Fields = {}
   for (const [index, field] of (action.fields ?? []).entries()) {
+    const invalid = (message: string): never => {
+      focus?.(index)
+      throw new Error(message)
+    }
     const typed = raw[index] ?? ""
+    if (action.deployment && Object.hasOwn(WORKER_TEXT_LIMITS, field.name)) {
+      const limit = WORKER_TEXT_LIMITS[field.name as keyof typeof WORKER_TEXT_LIMITS]
+      if (typed.length > limit) invalid(field.label + " limit " + limit + ". Shorten the entry. Nothing was sent.")
+    }
+    if (action.deployment && showFormatting(typed) !== typed)
+      invalid("Invisible formatting in " + field.label + ". Remove it before deploying.")
     const trimmed = typed.trim()
+    if ((action.provider?.kind === "master" || action.provider?.kind === "price-id") && typed !== trimmed)
+      invalid("Remove surrounding spaces from the model ID.")
+    if (action.deployment && field.name === "model" && typed !== trimmed)
+      invalid("Use a model ID without surrounding spaces or clear the field to inherit.")
     if (!trimmed && field.optional) continue
-    if (!trimmed) throw new Error(field.label + " is required.")
-    const value = action.command === "message_send" && field.name === "content" ? typed : trimmed
+    if (!trimmed) invalid(field.label + " is required.")
+    const preserve =
+      (action.command === "message_send" && field.name === "content") ||
+      (action.deployment && field.name === "instructions")
+    const value = preserve ? typed : trimmed
+    if (action.deployment && clean(value) !== value)
+      invalid(field.label + " hidden. Rephrase ordinary text or remove credentials and control characters.")
     if (/[\x00-\x1f\x7f-\x9f]/.test(value) || clean(value) !== value)
-      throw new Error("Remove credentials or control characters from " + field.label + ".")
-    if (field.options && !field.options.includes(value))
-      throw new Error("Choose a listed value for " + field.label + ".")
-    if (field.integer) {
-      const [min, max] = field.integer
+      invalid("Remove credentials or control characters from " + field.label + ".")
+    if (field.options && !field.options.includes(value)) invalid("Choose a listed value for " + field.label + ".")
+    if (field.numeric) {
+      const [min, max, step] = field.numeric
       const n = Number(value)
-      if (!/^\d+$/.test(value) || !Number.isSafeInteger(n) || n < min || n > max)
-        throw new Error(`${field.label} must be ${min}–${max}.`)
+      // Match decimal form inputs. Do not let a non-zero cost underflow to zero.
+      const valid =
+        step === 1
+          ? /^\d+$/.test(value) && Number.isSafeInteger(n)
+          : /^(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$/.test(value) &&
+            Number.isFinite(n) &&
+            (n !== 0 || !/[1-9]/.test(value.split(/[eE]/, 1)[0]!))
+      if (!valid || n < min || n > max) invalid(`${field.label} must be ${min}–${max}.`)
       values[field.name] = n
     } else if (field.toggle) values[field.name] = value === "yes"
     else if (field.list)
@@ -588,6 +652,271 @@ function taskActions(scope: Scope, channel?: Field): Action[] {
   return actions
 }
 
+/** Runtime palette actions. Available in every view while the native runtime is up. */
+const blankable = (name: string, label: string, options: string[]): Field => ({
+  ...choose(name, label, options, ""),
+  optional: true,
+})
+
+const masterAction = (state: Fields = {}): Action => {
+  const revision = typeof state.settings_revision === "string" ? state.settings_revision : ""
+  const stored = object(object(state.settings).master)
+  const opened = {
+    revision,
+    stored: { provider: text(stored.provider, ""), model: text(stored.model, "") } as Fields,
+  }
+  return {
+    title: "Set master provider and model",
+    command: "runtime_settings",
+    fields: [input("provider", "Provider", true), input("model", "Model", true)],
+    opened,
+    args: (v) => {
+      // The revision the form was opened at is what the change is based on. Without one there is nothing to base it on.
+      if (!opened.revision) throw new Error("The settings revision is not known. Refresh and open this form again.")
+      const master: Fields = {}
+      if (typeof v.provider === "string" && v.provider) master.provider = v.provider
+      if (typeof v.model === "string" && v.model) master.model = v.model
+      return { master, expected_revision: opened.revision }
+    },
+  }
+}
+
+function runtimeActions(scope: Scope): Action[] {
+  const state = object(scope.data.runtime_state)
+  const stop: Action = {
+    title: "Stop all agents (runtime)",
+    command: "runtime_control",
+    confirm: "delete",
+    args: () => ({ action: "emergency_stop" }),
+  }
+  const hidden = withheldRuntime(state)
+  if (hidden) return hidden.canStop ? [stop] : []
+  const facts = runtimeFacts(scope.data)
+  const agents = entries(state.agents)
+  const pending = entries(object(state.permissions).pending)
+  const actions: Action[] = []
+  const interrupted = startupRetry(state)
+  if (interrupted) {
+    actions.push({
+      title: "Start native runtime",
+      command: "runtime_control",
+      args: () => ({ action: "activate", expected_startup: interrupted }),
+      warning:
+        (facts.waiting
+          ? facts.waiting + " queued message" + (facts.waiting === 1 ? "" : "s") + " may be delivered. "
+          : "Nothing is queued. ") + "Provider charges may apply. Check workers before retrying startup.",
+    })
+  }
+  if (facts.kind !== "active") {
+    // Not running here. Only deliberate, valid routes are offered, and nothing starts by itself. Starting is its own
+    // action. Deploying an agent is an intent to use the runtime, so for an idle project with nothing waiting it is
+    // offered too (the backend opens it for that request); with something waiting, Start comes first.
+    if (facts.kind === "idle" && state.settings_unavailable === undefined) {
+      actions.push({
+        title: "Start native runtime",
+        command: "runtime_control",
+        args: () => ({ action: "activate" }),
+        warning:
+          "Opens this project's native runtime. " +
+          (facts.waitingUnknown
+            ? "Some stored messages from an earlier run (the count is not known) will be delivered to its agents. "
+            : facts.waiting
+              ? facts.waiting +
+                " stored message" +
+                (facts.waiting === 1 ? "" : "s") +
+                " from an earlier run will be delivered to its agents. "
+              : "") +
+          "Provider charges may apply.",
+      })
+      if (!facts.waiting && !facts.waitingUnknown && entries(state.templates).length) actions.push(deployAction(state))
+    }
+    if (facts.kind !== "none" && state.settings_unavailable === undefined) actions.push(masterAction(state))
+    return actions
+  }
+  if (state.settings_unavailable === undefined && state.startup_pending !== true) actions.push(deployAction(state))
+  for (const agent of agents) {
+    const id = text(agent.id, "")
+    if (!id) continue
+    const name = text(agent.name, id)
+    actions.push({ title: "Pause " + name, command: "runtime_agent", args: () => ({ action: "pause", agent_id: id }) })
+    if (!agent.control_pending)
+      actions.push({
+        title: "Resume " + name,
+        command: "runtime_agent",
+        ...(agent.command_exit_unconfirmed === true
+          ? { confirm: "yes" as const, warning: "A command may still be running. Check the workspace before resuming." }
+          : {}),
+        args: () => ({ action: "resume", agent_id: id }),
+      })
+    if (!agent.control_pending && !agent.command_exit_unconfirmed)
+      actions.push({
+        title: "Restart " + name,
+        command: "runtime_agent",
+        args: () => ({ action: "restart", agent_id: id }),
+      })
+    // The backend refuses stopping the master ("Pause it instead"), and the
+    // browser console hides the same control. Never offer a dead-end action.
+    if (agent.is_master !== true && agent.control_pending !== "stop")
+      actions.push({
+        title: "Stop " + name,
+        command: "runtime_agent",
+        confirm: "delete",
+        args: () => ({ action: "stop", agent_id: id, reason: "Stopped by the operator." }),
+      })
+  }
+  if (pending.length) actions.push({ title: "Decide pending permission", local: "decide_permission" })
+  actions.push({ title: "Inspect runtime permissions", local: "inspect_permissions" })
+  if (state.settings_unavailable === undefined) actions.push(masterAction(state))
+  actions.push({ title: "Toggle side panel", local: "toggle_panel" })
+  actions.push(stop)
+  // After every fixed action: a task's title is written by an agent and must not come before a control it imitates.
+  const labels = new Map<string, string>()
+  for (const task of entries(state.tasks).reverse()) {
+    const action = reworkAction(task, agents, labels)
+    if (action) actions.push(action)
+  }
+  return actions
+}
+
+const noteLimit = 4000
+/** A new assignment for failed, cancelled or rejected work. The earlier task stays closed. `labels` keeps cleaned worker labels. */
+function reworkAction(task: Fields, agents: Fields[], labels: Map<string, string>): Action | undefined {
+  const view = reworkView(task, agents)
+  const revision = task.rework_revision
+  if (!isReworkRevision(revision)) return
+  if (!view?.workers.length) return
+  const workers = new Map(
+    view.workers.map((worker) => {
+      const raw = [clip(worker.name, 40), worker.note, clip(worker.role, 40), worker.status, worker.id]
+        .filter(Boolean)
+        .join(" · ")
+      let label = labels.get(raw)
+      if (label === undefined) {
+        label = clean(raw).trim()
+        // The form refuses text that cleaning would change again. The ID alone always identifies the worker.
+        if (clean(label) !== label || !label.endsWith(worker.id)) label = worker.id
+        labels.set(raw, label)
+      }
+      return [label, worker.id]
+    }),
+  )
+  const title = clip(text(view.title), 60)
+  return {
+    title: "Rework: " + title + " · " + view.id,
+    command: "runtime_task",
+    version: view.version,
+    fields: [
+      choose("worker", "Worker", [...workers.keys()]),
+      input("note", "What needs to change"),
+      ...(view.effects ? [toggle("checked", "I checked what the earlier work already did")] : []),
+    ],
+    warning:
+      "Runtime task " +
+      view.id +
+      " (" +
+      view.state +
+      ") · " +
+      title +
+      ". This creates a new task. The earlier task and its evidence stay closed. Waiting tasks move to the new one only if they have not started. The new result needs an independent review." +
+      (view.effects === "none"
+        ? " The earlier work was stopped before it started."
+        : view.effects
+          ? " The earlier work was stopped. What it already did is not confirmed or undone."
+          : "") +
+      " Provider charges may apply. Scroll to check the worker, note and earlier evidence.",
+    review: view.evidence.map((item) => {
+      // This list is rebuilt on every key, and a result can hold 40,000 characters.
+      const shown = text(item.text.slice(0, 2000))
+      const long = shown.length > 600
+      const excerpt = long ? shown.slice(0, clusterStart(shown.slice(0, 700), 601)) : shown
+      return item.label + " (untrusted) · " + excerpt + (long || item.text.length > 2000 ? " … (shortened)" : "")
+    }),
+    args: (values) => {
+      const note = String(values.note)
+      if (note.length > noteLimit) throw new Error(`The note is ${note.length} characters. Shorten it to ${noteLimit}.`)
+      if (view.effects && values.checked !== true)
+        throw new Error("Check what the earlier work already did, then choose yes.")
+      return {
+        action: "rework",
+        task_id: view.id,
+        expected_task: revision,
+        agent_id: workers.get(String(values.worker)),
+        note,
+        ...(view.effects ? { confirm_stopped: true } : {}),
+        // Belongs to the reviewed request. Repeating that request after an unclear answer cannot assign the work twice.
+        operation_id: "tui_rework_" + randomUUID(),
+      }
+    },
+  }
+}
+
+function deployAction(state: Fields): Action {
+  const current = deploymentContext(state)
+  const templates = current.templates.map((t) => text(t.id, ""))
+  const revision = current.revision
+  return {
+    title: "Deploy agent",
+    deployment: { current },
+    key: "d",
+    command: "runtime_agent",
+    warning: deploymentEffect(state.available !== true),
+    // The directive's order. A blank optional field keeps the template's default.
+    fields: [
+      input("name", "Name"),
+      choose("template", "Template", templates),
+      input("role", "Role", true),
+      input("provider", "Provider", true),
+      input("model", "Model", true),
+      blankable("reasoning_effort", "Reasoning effort", ["low", "medium", "high"]),
+      input("instructions", "Instructions", true),
+      toggle("isolated", "Isolated workspace", false),
+      list("tools", "Tools (comma separated)"),
+      blankable("permission_profile", "Permission profile", ["read_only", "supervised", "standard", "trusted"]),
+      blankable("communication", "Communication", ["master_only", "team", "none"]),
+      workerLimit("max_tokens", "Max tokens"),
+      workerLimit("max_cost", "Max cost"),
+      workerLimit("max_tool_calls", "Max tool calls"),
+      workerLimit("max_runtime_ms", "Max runtime ms"),
+      workerLimit("max_steps_per_turn", "Max steps per turn"),
+      blankable("execution_mode", "Execution mode", ["autonomous", "supervised"]),
+      input("objective", "Objective", true),
+      {
+        ...toggle("listed", "Only listed tools"),
+        help: "Yes grants only the named tools. A blank list then grants none.",
+      },
+    ],
+    args: (v) => {
+      const args: Fields = { action: "deploy", name: v.name, template: v.template }
+      if (typeof revision === "string" && revision) args.expected_revision = revision
+      for (const [name, value] of [
+        ["role", v.role],
+        ["objective", v.objective],
+        ["instructions", v.instructions],
+        ["provider", v.provider],
+        ["model", v.model],
+        ["reasoning_effort", v.reasoning_effort],
+        ["permission_profile", v.permission_profile],
+        ["communication", v.communication],
+        ["execution_mode", v.execution_mode],
+      ] as Array<[string, unknown]>)
+        if (typeof value === "string" && value) args[name] = value
+      if (v.listed === true) {
+        args.tools_mode = "listed"
+        args.tools = Array.isArray(v.tools) ? v.tools : []
+      } else if (Array.isArray(v.tools) && v.tools.length) args.tools = v.tools
+      const limits: Fields = {}
+      if (v.limits_max_tokens !== undefined) limits.max_tokens = v.limits_max_tokens
+      if (v.limits_max_cost !== undefined) limits.max_cost = v.limits_max_cost
+      if (v.limits_max_tool_calls !== undefined) limits.max_tool_calls = v.limits_max_tool_calls
+      if (v.limits_max_runtime_ms !== undefined) limits.max_runtime_ms = v.limits_max_runtime_ms
+      if (v.limits_max_steps_per_turn !== undefined) limits.max_steps_per_turn = v.limits_max_steps_per_turn
+      if (Object.keys(limits).length) args.limits = limits
+      if (v.isolated === true) args.isolated = true
+      return args
+    },
+  }
+}
+
 function operations(scope: Scope): Action[] {
   const { selection, data, row, filters, prefs } = scope
   const current = row?.value
@@ -608,8 +937,11 @@ function operations(scope: Scope): Action[] {
         hostOptions,
         hostOptions.includes(text(current?.host)) ? text(current?.host) : undefined,
       ),
+      input("member_id", "Member ID for Claude or Codex", true),
+      input("role", "Role", true),
+      input("instructions", "Role instructions", true),
     ],
-    args: ({ channel: name, host }) => ({ name, host }),
+    args: setupRequest,
   }
   switch (selection.view) {
     case "Overview":
@@ -816,6 +1148,7 @@ function operations(scope: Scope): Action[] {
       ]
     case "Settings":
       return [
+        { title: "Provider settings", key: "p", local: "providerSettings" },
         {
           title: "Select project",
           key: "o",
@@ -839,11 +1172,26 @@ function operations(scope: Scope): Action[] {
         ...(channel ? [limits(channel)] : []),
         { title: "Inspect diagnostic export", command: "diagnostic_export" },
       ]
+    case "Chat":
+      return runtimeActions(scope)
+    case "Providers":
+      return [
+        ...providerActions(data.providers, row?.value.provider),
+        { title: "Refresh", key: "r", local: "refresh" },
+        { title: "Keyboard help", key: "?", local: "help" },
+        { title: "Open Network", target: "Network" },
+      ]
+    case "Network":
+      const options = networkActions(data.network, row)
+      if (!data.network || data.network.section === "Setup")
+        options.push({ title: "Provider settings", key: "p", local: "providerSettings" })
+      return options
   }
 }
 
 export function actions(scope: Scope): Action[] {
   const selected = operations(scope)
+  if (scope.selection.view === "Network" || scope.selection.view === "Providers") return selected
   const page = pageInfo(scope.selection, scope.data)
   if (page?.next !== undefined) selected.push({ title: "Older page", key: "[", local: "older" })
   if (page && page.number > 1)
@@ -874,10 +1222,26 @@ export function actions(scope: Scope): Action[] {
     const state = stateOf(scope.data, a.command).state
     return state === "supported"
   })
+  // Runtime actions are offered in every view; outside Chat they have no shortcut key
+  // so they never shadow a view's own keys.
+  const runtime =
+    scope.selection.view === "Chat"
+      ? []
+      : runtimeActions(scope)
+          .filter(
+            (a) =>
+              a.local !== "toggle_panel" && stateOf(scope.data, a.command ?? "runtime_state").state === "supported",
+          )
+          .map(({ key: _key, ...action }) => action)
   return [
     ...active,
+    ...runtime,
     { title: "Refresh", key: "r", local: "refresh" },
     { title: "Keyboard help", key: "?", local: "help" },
+    { title: "Open Network · shared across projects", target: "Network" },
+    ...(scope.selection.view === "Settings"
+      ? []
+      : [{ title: "Provider settings · shared across projects", target: "Providers" as const }]),
     ...views.filter((view) => view !== scope.selection.view).map((target) => ({ title: "Go to " + target, target })),
   ]
 }

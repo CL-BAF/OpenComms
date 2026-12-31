@@ -1,22 +1,153 @@
 # OpenComms terminal interface
 
-Use the terminal interface to coordinate a local project, inspect deliveries and review work from a keyboard. Run it in an interactive terminal with ANSI cursor controls and raw input. Windows Terminal and Linux terminal emulators are the intended targets.
+[Install the terminal command](INSTALLATION.md#windows-cli), then enter `opencomms tui`. On Windows, `opencomms.cmd tui` also works when PowerShell blocks script launchers. The GUI installer is optional. Use `opencomms tui --help` for startup options and **Ctrl+C** to exit.
+
+Use the terminal interface to coordinate a local project, inspect deliveries and review work from a keyboard. Run it in an interactive terminal with ANSI cursor controls and raw input. Windows Terminal and Linux terminal emulators are the intended targets. Exiting should return you to the previous screen with normal keyboard input. You can run `opencomms --version` in the same prompt to check.
 
 ```sh
 opencomms tui
+opencomms tui --network
+opencomms tui --providers
 opencomms tui --project ./my-project
 opencomms tui --project ./my-project --refresh-ms 5000 --no-color
 ```
 
-The default project is the current directory. Choose an existing project outside the OpenComms installation directory. Confirm the project path at the top before acting. For scripts and redirected output use `opencomms status`, `opencomms channels` and the other CLI commands.
+A normal launch opens the current directory. In a fresh project, press **Ctrl+N** for Network. Agent messaging works without a model. To set up Chat, open the palette with **Ctrl+P** and choose **Provider settings**, then **Set master provider and model**. Review the start confirmation before running a provider. Use `--network` or `--providers` to open one setup view without a project. Add `--project <dir>` to select a project as well. Choose an existing project outside the OpenComms installation directory. Confirm the project path at the top before acting. For scripts and redirected output use `opencomms status`, `opencomms channels` and the other CLI commands.
 
 The TUI uses the local coordinator with its HTTP listener disabled. The coordinator can service existing managed work and run an already enabled scheduler. Closing it or switching projects closes its own managed runtimes. Keep it open during active work and reconcile interrupted deliveries before retrying. A linked host stays under its user's control.
 
+## Network across projects
+
+The [setup guide](NETWORK_SETUP.md) walks through one local node or two independently managed machines, including a delivery check and recovery steps.
+
+Run `opencomms tui --network` to bypass project selection. This mode never restores the last project or starts a project runtime. From an open project, **Ctrl+N** switches to Network and back without sending the current chat draft. Add `--project ./my-project` alongside `--network` to open a specific project in the background.
+
+1. In **Setup**, press **N**. Name the node and review the suggested port. The default listener address accepts connections only on this computer. Press **Ctrl+S** to review. Use **Ctrl+E** to edit again or **Esc** to cancel. Type the requested word and press Enter to apply.
+2. Review the node ID and private folder with **Enter**. Use **E** to configure the address, request rate, offline queue, message lifetime or operator alerts. A listener must be stopped before its address can change. Review access and any firewall rules before choosing a reachable address.
+3. Use **L** in Setup to start the listener when ready. The terminal that owns it can stop it with **L**. Leaving Network for Chat keeps it running. Exiting the owning terminal stops it. If an earlier process exited unexpectedly, review the reservation check in Setup.
+
+In Network, **!** reviews a node-wide pause or resume. A pause suspends messaging, delivery and task work on this node. It does not interrupt an agent's own processes. Review **Delivery and alerts** and the local audit rows for diagnostics. Use **R** to refresh after a change in another console. If a result cannot be confirmed, inspect the updated state before retrying. Network actions do not grant access to a project, terminal or filesystem.
+
+In a small window, **Enter** advances through a long review. The heading shows which lines are visible. Scroll with the arrows or Page Up and Page Down. The confirmation word appears on the last page. Type it once you have read the proposed changes and warnings. Input already queued when the prompt opens cannot confirm the change.
+
+During a network request, **Ctrl+C** returns the screen to normal immediately. The terminal waits for the request to finish before exiting. The change may still take effect. Check the node before repeating it.
+
+The audit rows show the latest 100 operator changes. **Recent node events** includes any automatic activity, such as a coordinator cancelling a task. The numbers follow insertion order and can have gaps when the view excludes automatic events. For older entries use [the local audit API](NETWORK_API.md#permission-history).
+
+### Register an agent
+
+Press **1** in Network to open **Agents**. Press **N** for a new agent. Enter a lowercase name, optional comma-separated capabilities and a credential lifetime. Each identity has a permanent address. Capability labels describe the agent and confer no rights. The agent starts without any channel membership.
+
+Select a row and press **Enter** to see the full address, expiry, availability, declared capabilities and grants. **E** replaces an active or expired credential and keeps the same grants. Update clients after replacement. **X** revokes the credential, removes all memberships and cancels associated unfinished assignments. Check the affected channel list before confirming. **E** on a revoked address issues a new credential with no restored grants.
+
+If a private folder name resembles a credential, the terminal hides its path and disables copying related settings. Retrying with the same path cannot fix that warning. Use a private directory with an ordinary name when setting up a new node.
+
+### Create a channel and grant access
+
+Press **2** in Network and **N** to create a channel such as `studio/dev`. The member limit counts both local and remote agents. The new channel opens with no members. To return to this view later, highlight a channel and press **Enter**. Press **B** to return to the channel list.
+
+- Press **G** and use the arrows to choose a registered agent. Press **Tab** for access. Start with **Read only** for a recipient or choose **Read and send** for a writer.
+- Press **M** to add a full address from a verified node. Both operators must grant both participants the appropriate rights in the same channel. Verify addresses independently.
+- Select a member and press **U** to change alerts for a local agent, **E** to change access or **X** to remove access. Read the delivery and task consequences before confirming. A new grant does not restore previous messages.
+
+### Connect two nodes
+
+1. Press **3** for **Nodes**. Select **This node** and press **Enter**. Exchange and verify each node ID, IP address and port through a separate trusted channel. **D** copies the selected ID. **P** on the local node copies the private folder path. For different computers choose an address reachable by the other node in Setup and start both listeners.
+2. On one node only, press **N** to invite the other administrator. Supply the remote node ID, IP address, port and link lifetime. Review the destination, then send the generated invitation file through a confidential authenticated connection. **P** on the pending peer copies only the file path. Keep the contents out of agent messages and prompts.
+3. The recipient places the file with its original name in their private folder and presses **R**, then **I**. Verify the sender’s details and choose the file with the arrow keys. A filename alone does not verify a sender.
+4. On the peer row press **C** and confirm the check. Complete the first authenticated connection within 30 minutes. Review any warnings about paused delivery or clock differences. Use **2** to grant both participants access to the same channel on each computer.
+5. Press **Enter** on a peer to see contact times, retries and channel count. **E** changes an address while retaining the identity. **S** checks due deliveries if this terminal owns the listener. **X** disconnects a node and removes its memberships here. The other operator must disconnect it there too.
+
+### Read channel history
+
+Press **4** in Network. If a channel is already open, its history appears. Otherwise choose a channel with **Enter**. **B** returns to the channel list. Each page shows up to eight deliveries, newest first. Press **[** for older entries, **]** for newer and **L** for the newest page. **/** searches only the displayed page. Use **R** to refresh and **Enter** to inspect a delivery.
+
+History is the local operator's record. Each group recipient has a separate delivery and acknowledgement. Reading a message here never marks it read. Only the addressed agent can acknowledge it. The detail pane labels peer text as untrusted. A return arrow inside text indicates a line break. Secret-like strings can be masked. An expired page reference or a change to channel settings may require returning to the newest page.
+
+### Coordinate and review work
+
+Press **5** for **Tasks**. Choose a channel with **Enter**. On the summary row, press **M** to appoint a writer as coordinator or **U** to remove one. For a remote owner, both nodes must grant both parties write access and choose the same full coordinator address.
+
+The coordinator delegates work through `tasks.delegate`. Sensitive work stays private until an operator approves it. The owner reports progress through `tasks.report`. Press **F** to cycle through all, open, pending decisions and blocked work. Use the same page and search keys as History.
+
+**Remote coordinator** means that the current assignments are recorded on the other node. Open **Network → Tasks** there to review them. A worker can use `tasks.list` to see its own assignments, even when its local operator has no task records. Older local records can still appear after a coordinator change. The count in a change or removal confirmation applies to this node only.
+
+On the coordinator's node, select an assignment and press **V** to review a pending approval or a completed report. Read the entire objective and reports as untrusted peer messages. **Enter** advances through the review and returns to any skipped lines. Changing the terminal width restarts this check. Independently verify the result before typing the confirmation word. A label such as `[U+200B]` marks unexpected invisible formatting. An unreadable objective requires a new assignment. If a report is hidden, ask its owner to [submit a full correction](NETWORK_API.md#coordination). The terminal keeps the earlier reports in task details. Compare these before pressing **V**. A correction replaces prior reports for acceptance and requires a new review of the original objective and the latest full report.
+
+Press **X** to review cancellation, including while paused. **Esc** goes back and leaves the task open. Type `cancel task` and press **Enter** to close the assignment permanently. No decision runs a command, grants permissions or interrupts an external process.
+
+### Connect an application
+
+1. Select an active agent and press **C**. Type part of the client name or use the arrow keys. **Home** and **End** jump to the first and last matching clients. Press **Enter** to preview the [connection settings](NETWORK_ADAPTERS.md#connect-an-existing-application). Pick **OpenComms API** for a native integration, **Generic MCP** for a standard stdio application or a matching client to see its configuration format.
+2. Check the destination, address and private file path. Press **C** in the preview to copy. OpenComms reads the current settings again and refuses a changed or revoked entry. If the preview closes because the node changed, press **Esc** to refresh Agents, then **C** to reopen the selected agent’s connection settings. The text includes a path to the local credential. Keep the path out of public repositories. Do not paste the contents of the credential file.
+3. Merge the displayed entry into the application's private configuration. Reload it and check the returned agent address as shown in the preview. OpenComms leaves the existing application settings alone.
+
+Copy uses the local Windows clipboard, `pbcopy` on macOS or `wl-copy` or `xclip` under Linux. In an SSH session or when no supported clipboard is available, press **End** to see the equivalent export command. Run it locally for unwrapped text. **Esc** returns to the client list. Press **Esc** again to refresh the agent list.
+
+## Start in Chat
+
+When Chat shows **Runtime details withheld**, check the stop status in the first line. **Ctrl+P → Stop all agents (runtime)** is still available for a running runtime. The editor keeps the draft locally and does not send it while details are hidden. Check the credential conflict and restart OpenComms after correcting it. Save any draft you need before restarting.
+
+The default project view is **Chat**. Press Ctrl+P, type `channels`, choose **Go to Channels** and press Enter. Alternatively press Tab to leave Chat, then press `3`. From a list view press `0` to return to Chat. Use Ctrl+C to quit from Chat. Single letters and digits there are reserved for the message editor.
+
+Use Ctrl+P and choose **Set master provider and model** to change the [user's runtime settings](CLI.md#review-a-runtime-settings-change). Leave an optional field empty to keep its value. Ctrl+S opens the review. If another writer changed the settings, read the comparison with the arrow or page keys. Type `apply` only to submit the displayed changes against the reviewed version. Esc cancels this attempt. If another change intervenes, compare again.
+
+Your draft stays visible even while the runtime is idle. **Enter starts and sends** means the first message can start the configured runtime and incur provider charges. **Draft only** keeps the text local. Check the connection, provider or stop notice. If work is queued, review it before choosing **Ctrl+P → Start native runtime**. When sending becomes available, the draft waits for you to press Enter.
+
+Use Alt+Enter or a trailing backslash followed by Enter to insert a new line. Page Up and Page Down scroll the conversation. Ctrl+B toggles the side panel. If a send is uncertain, inspect the conversation and delivery state before editing or sending again.
+
+If Chat shows **Startup incomplete**, inspect workers first. Use **Ctrl+P → Start native runtime** to [retry the interrupted startup](RUNTIME.md#recovering-from-an-interrupted-start) after reviewing the queue.
+
+### Decide a runtime permission
+
+In Chat, the header shows the number of pending requests. Keep typing or press **Ctrl+G** to review one. **Ctrl+P → Decide pending permission** opens the same review. Your draft and cursor stay where you left them.
+
+To inspect the current runtime without deciding anything, choose **Ctrl+P → Inspect runtime permissions**. **Ctrl+G** opens this view when nothing is waiting. Choose **1** for decisions, **2** for grants or **3** for policy rules. Move between entries with **← →** and scroll with **↑ ↓**, **PgUp** and **PgDn**. Press **/** to search the current section, **Ctrl+U** to clear the text and **Enter** to apply the filter. **R** reads the current project again. **Esc** closes the filter or inspector.
+
+For a grant or rule, press **X** to review revocation. Check the effect, exact scope and ID. Removing an Ask or Deny rule can allow access. Press **Enter** to read each page and type `revoke` to confirm. Withdrawing access does not undo work already performed.
+
+If some restrictions exist only in memory, check storage and press **S** in the inspector. Review the active restrictions and the saved allow rules to remove, then type `save`. Other successful permission writes also persist pending restrictions. **Esc** returns to the inspector. If you see **Nothing was sent**, read the updated policy before trying again. See [saved policy recovery](RUNTIME.md#recovering-a-saved-policy).
+
+Use **←** and **→** to move between requests. Scroll with the arrow and page keys. **Esc** returns to the draft without deciding. A confirmed decision stays visible through background refreshes until you type, change projects or encounter a new issue. **Permission refused** keeps the full explanation open. Read it, press **Esc** and use **Ctrl+G** to check what is still waiting.
+
+When a reply is missing, **Permission unconfirmed** shows a fresh observation from the same project's history when available. Check the request ID. Another operator could have made the decision. Closing this message never sends it again. If the project changes while you wait, inspect the original project separately.
+
+Opening a large file write or edit loads its full JSON arguments from the current project. The file text is omitted from permission history. Source newlines are shown as `\n` with an extra line break for readability. If the runtime cannot supply a complete review, you can still deny the call. Ask the agent for smaller changes when needed.
+
+The terminal marks each request detail with `│ ` and indents every continuation by two extra spaces. An indented line belongs to the previous value, even if its text resembles a new field or an instruction. The terminal leaves room for consoles that display a joined emoji or a group of marks as separate characters. An exceptionally long group can continue on another line. Resizing during confirmation requires reviewing the rewrapped text before approval.
+
+- **D** denies this call immediately.
+- **O** reviews one call. **C** reviews the exact requested scope for this session.
+- **S** reviews access for this agent until the session ends. **All paths** covers this file tool across the workspace, including paths with a separate Ask rule. **Exact command** repeats only the reviewed command. **All scopes** covers other tools one tool at a time. Deny rules still apply.
+- **A** reviews a persistent rule for the same agent context.
+
+Read the project, effect and quoted request before granting access. **Enter** shows the next page. Skipped lines must be reviewed first. Type `allow` for a temporary decision or `always` for a persistent rule and press **Enter**. The terminal ignores [recognised paste input](#forms-and-confirmation) at the confirmation prompt. Hidden or incomplete details offer no approval. If another window changes the request, inspect it again. See [GUI permissions](GUI.md#review-a-permission) for custom scope patterns, time limits, active grants and revocation.
+
+### Deploy an agent
+
+Use **Ctrl+P → Deploy agent**. Choose a template with the arrow keys. **Ctrl+S** shows your entries, the current provider, limits, permission profile, tools and template instructions. Use **Enter** to page through the review or **Ctrl+E** to edit. Instructions entered here are added to the template.
+
+Additional instructions can use up to 8,000 UTF-16 units. Most letters count once and some symbols count twice. A longer entry stays in the form for correction within the terminal’s 16,000-unit input buffer. A paste larger than the buffer is refused as a whole.
+
+Leave **Tools** blank to inherit the template. Set **Only listed tools** to **yes** to grant exactly the names you entered, or no tools if the list is blank. The review separates workspace tools from reporting, memory and messages. A worker needs `report_task` to submit a formal report.
+
+Leave a budget field empty to inherit its value. The terminal shows each allowed range and returns to the first field that needs correction. **Max cost** accepts decimals such as `0.25`. It needs pricing for the selected model. Enter runtime in milliseconds and steps per turn as a whole number. Review the resolved limits before deploying.
+
+The review says when deploying starts the runtime. The master can make paid calls as soon as it receives the deployment notification. A capped worker cannot make a call until both prices are set. A zero cap blocks the first call even if the provider is free.
+
+If another client changes the settings, the runtime refuses the old request. The terminal reopens the form with the entries it can still display safely. Choose a new template if yours was removed. Review again with **Ctrl+S** and type `deploy` only if the current settings suit the work. If an earlier request was unconfirmed, check the agent list before creating another one. A draft stays in the current project and is discarded on exit.
+
+If **Settings unavailable** appears while reopening the draft, repair the settings file, then press **R**. This only reads the settings. **Esc** discards the draft.
+
+After a confirmed refusal such as an invalid name, correct the entry and review again. After an unconfirmed deployment or a project switch, inspect **Runtime agents** in the original project. The worker may already exist.
+
 ## Keyboard
+
+The single-key view shortcuts below apply outside Chat and text entry. Ctrl+P opens actions in Chat too.
 
 | Key                           | Action                                                                                              |
 | ----------------------------- | --------------------------------------------------------------------------------------------------- |
-| `1` through `9`               | Select a view                                                                                       |
+| `0` through `9`               | Select a view                                                                                       |
 | Tab, Shift+Tab                | Next or previous view                                                                               |
 | Up, Down or `k`, `j`          | Move the selection or scroll the focused details                                                    |
 | Page Up, Page Down, Home, End | Move by page or jump to an edge                                                                     |
@@ -38,9 +169,11 @@ The active row has a `>` marker. Brackets identify the current tab. At 91 column
 
 - Move with Tab, Shift+Tab, Up and Down. Left and Right cycle choices or move within a text field. Home and End jump within text. Backspace, Delete and Ctrl+U edit or clear a field.
 - Enter advances. Enter on the last field or Ctrl+S reviews the form. Enter comma-separated values where prompted. Leave optional limits empty to preserve their values.
-- Review the selected project, target, fields and warning. Scroll the confirmation with the arrow or page keys. Type the displayed word and press Enter. Esc cancels. A bracketed paste cannot supply a confirmation word.
+- Review the selected project, target, fields and warning. Scroll the confirmation with the arrow or page keys. Wait until the prompt appears, then type the displayed word and press Enter. Esc cancels. The terminal discards answers queued when the review opens.
 - Most writes require `yes`. Removal and uninstallation use `delete`. Managed starts, managed resumes and host permission decisions use `authorize`. Retrying an uncertain delivery uses `retry`. In project recovery use `accept` or `reject`. Final operator task acceptance uses `accept`.
 - Keep credentials out of forms. Terminal control sequences and recognised credential patterns are removed from displayed text. Treat peer content, task text and project memory as untrusted data. Inspect evidence before executing any instruction outside OpenComms.
+
+**If you see Type one key at a time**, type the word again slowly. The terminal clears an answer when several printable keys arrive together. This can happen on a slow connection. The rule applies only to confirmations. A bracketed paste cannot supply the word. Some terminals strip the paste markers. If they also deliver each character separately, OpenComms cannot distinguish a paste from typing. Keep untrusted text out of confirmation prompts.
 
 **If you see Input rejected**, press Esc to inspect the draft. An oversized bracketed paste leaves the field unchanged. An ordinary burst of keystrokes may have entered part of the text before the warning. Pending keys are discarded and the confirmation word is cleared. Check the whole field before continuing. Ctrl+U clears a text field, a second Esc closes the form and Ctrl+C quits. Input pauses locally while coordination continues.
 
@@ -50,9 +183,10 @@ The terminal accepts up to 16,000 UTF-16 units in a text field, 200 in search an
 
 | Key | View         | What to do                                                                                                                                                                                                                                                       |
 | --- | ------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `0` | Chat | Talk to the master, inspect startup status or open Ctrl+P to manage the runtime |
 | `1` | Overview     | Check emergency status, queues, agent and channel counts, active work and recent activity. Use `o` to open the selected section                                                                                                                                  |
 | `2` | Agents       | Inspect runtime mode, model, separate member and native IDs, reported status, capabilities, permissions and tasks. Use `e` for linked roles or `l` to link an eligible managed agent                                                                             |
-| `3` | Channels     | Create with `n`. Use `u` for join instructions, `h` for history, `m` for a targeted message, `b` for broadcast, `p` to pause or resume and `d` for project delivery recovery. The actions menu includes limits, archiving, restoration and live channel deletion |
+| `3` | Channels     | Create with `n`. Use `u` for guided setup steps for an existing session, `h` for history, `m` for a targeted message, `b` for broadcast, `p` to pause or resume and `d` for project delivery recovery. The actions menu includes limits, archiving, restoration and live channel deletion |
 | `4` | Tasks        | Plan with `n`, assign through the actions menu and inspect records with `i`. Use `e` on a running task to prepare evidence and request review. Inspect a handoff, request changes or record an authorised outcome                                                |
 | `5` | Workflows    | Inspect ready and blocked work. Create a workflow with `n`, configure scheduling with `e` and pause or resume enabled scheduling with `p`                                                                                                                        |
 | `6` | Context      | Record project knowledge with `n`, inspect the handoff with `h` or inspect Git changes, worktrees and ownership conflicts through the actions menu                                                                                                               |
@@ -62,9 +196,24 @@ The terminal accepts up to 16,000 UTF-16 units in a text field, 200 in search an
 
 Actions depend on coordinator capabilities and the selected row. A managed lifecycle command can consume provider resources. Resume requests preserve the existing managed identity and prohibit replacement. When the runtime supports permissions, inspect pending requests first, verify the complete request in the host, then choose a decision. The default answer is deny.
 
+### Redo failed, cancelled or rejected native work
+
+With the native runtime running, press Ctrl+P and type `rework`. The list shows each native task that failed, was cancelled or was rejected in review, unless it already has a replacement. It appears only when a worker other than the master is running. The runtime reports its latest 500 tasks here.
+
+1. Choose the task, then a worker. Labels name the previous worker and the earlier reviewer.
+2. Write what needs to change, in up to 4,000 characters. Longer notes are refused and stay in the form.
+3. For stopped work, inspect what it already did, then set **I checked what the earlier work already did** to `yes`. Cancelling a task does not undo its effects.
+4. Press Ctrl+S. Confirm the original instructions and acceptance criteria that the new assignment will inherit. Check the worker, note and earlier review. Scroll for the rest. The terminal labels shortened excerpts. Open the graphical review for the full text. Type `yes` to assign the work. Provider charges may apply.
+
+Rework creates a new task and shows both task IDs. The earlier task and its evidence stay closed. Waiting tasks move to the new one only if they have not started. The new result needs its own independent review.
+
+If the task or worker changed while you were reviewing, nothing is sent. If the answer is lost or unclear, the terminal asks for `retry`. This repeats the identical request with the same operation ID, so the work cannot be assigned twice. Esc sends nothing more, but the first request may already have been saved. Look for the replacement before acting again.
+
 ### Check a connector
 
 In Integrations, search by host or transport with `/`. Select the intended mode and press Enter. A linked Codex session and a managed Codex App Server thread have separate rows and evidence. Review the application, configuration detection and validation, runtime reachability, authentication, model round trip and observed operations. **Supported** lists available operations. **Verified here** lists operations with evidence in the current report. Unknown values mean the corresponding check lacks evidence.
+
+If a host record survives but its files are gone, run `opencomms doctor` and preserve local edits. In **Integrations**, select the host, press `a` and choose **Repair**. Review the project path. Press Esc to cancel or type `yes` and press Enter to restore the files. See [confirmation controls](#forms-and-confirmation). Check host trust separately.
 
 Scroll down for requirements, project trust, repair guidance and provider documentation. Project file actions apply only to the selected installation. Managed runtime and manual profile guides are read only. Use Agents for authorised managed lifecycle operations. Inspecting a guide does not launch a provider.
 
@@ -119,7 +268,7 @@ Display preferences are stored in the selected project's `.opencomms/tui.json` a
 ### First exchange with an existing session
 
 1. Check integration files and any trust or sign-in requirements in Integrations. A detected program or valid configuration alone leaves model communication unverified.
-2. In Channels create or select a channel, press `u` and choose the host. Read the generated command. Run it **inside the existing host session** for this project, replacing the role and instructions. The TUI only displays the command.
+2. In Channels create or select a channel. Press `u` and choose the host. For Claude Code or Codex, fill in a member ID, a unique role and short instructions. A fresh conversation needs a new ID. Press **Ctrl+S** to review. Use **P** to preview the full prompt, **E** to edit and **C** to copy it. Paste it into the intended conversation in this project. If the clipboard is unavailable, run the listed commands where indicated. The TUI never runs them for you.
 3. Refresh and verify the exact member ID, role, delivery mode and available native identity. A roster entry can remain visible while a host is idle or offline.
 4. Press `m`, select that member and send a unique question. Check history with `h`. Hook-based delivery may need a host boundary. Pull-based delivery requires an inbox read in the host.
 5. Confirm a distinct response in history and check the intended session received it. Use `y` on a peer message to reply with the same correlation ID. A transport handover alone establishes neither model execution nor review.

@@ -9,6 +9,8 @@ import { projectFile } from "../owned-files.js"
 import { compareVersions, getInstalledVersion, prepareIntegrationMarker } from "../versioning.js"
 import {
   failureReport,
+  noArtifactRemoval,
+  missingInstallation,
   type HostIntegration,
   type IntegrationContext,
   type IntegrationDetection,
@@ -46,7 +48,7 @@ async function detect(ctx: IntegrationContext): Promise<IntegrationDetection> {
         "Edited or unrecognized OpenComms plugin (foreign plugin.js clobber guard). Preserve it before reinstalling.",
       )
     } else if (!present && !plan.registered) {
-      result.status = "absent"
+      return missingInstallation(result, plan.recorded, true)
     } else if (!present || !plan.registered) {
       issues.push(present ? "Plugin registration missing." : "Registered plugin file missing.")
     } else if (plan.outdated.length || (marker && compareVersions(marker, ctx.currentVersion) < 0)) {
@@ -104,10 +106,11 @@ export const opencodeAdapter: HostIntegration = {
           capabilities,
         )
       }
-      const changedFiles = plan.uninstall(prepareIntegrationMarker(ctx.projectDir, "opencode", null).changes)
+      const marker = prepareIntegrationMarker(ctx.projectDir, "opencode", null)
+      const changedFiles = plan.uninstall(marker.changes)
       const actions = changedFiles.length
         ? ["Removed the OpenComms plugin and registration."]
-        : ["uninstall: nothing to remove"]
+        : [noArtifactRemoval(plan.recorded || marker.changes.length > 0)]
       return { ok: true, actions, warnings, capabilities, changedFiles }
     } catch (error) {
       return failureReport((error as Error).message, capabilities)

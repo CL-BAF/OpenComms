@@ -11,13 +11,14 @@ import {
   readFileSync,
   readdirSync,
   realpathSync,
+  rmdirSync,
   rmSync,
   symlinkSync,
   writeFileSync,
 } from "node:fs"
-import { dirname, join } from "node:path"
+import { basename, dirname, join } from "node:path"
 import { fileURLToPath, pathToFileURL } from "node:url"
-import { crc32, inflateSync } from "node:zlib"
+import { crc32, gzipSync, inflateSync } from "node:zlib"
 
 function repositoryRoot(start: string): string {
   for (let current = start; current !== dirname(current); current = dirname(current)) {
@@ -35,6 +36,7 @@ const tauri = join(root, "desktop", "src-tauri")
 const license = readFileSync(join(root, "LICENSE"), "utf8").replaceAll("\r\n", "\n")
 const builder = await import(pathToFileURL(join(scripts, "build-exe.mjs")).href)
 const installer = await import(pathToFileURL(join(scripts, "build-installer.mjs")).href)
+const gui = await import(pathToFileURL(join(scripts, "build-gui-installer.mjs")).href)
 
 function fixture(t: TestContext): string {
   const dir = join(root, "test", "output")
@@ -180,6 +182,85 @@ test("installer staging requires a fresh compiler output and leaves the previous
   assert.deepEqual(readdirSync(scratch).sort(), [name, "scripts"])
 })
 
+test("GUI setup accepts just the matching fresh NSIS output and preserves a previous installer on failure", (t) => {
+  const out = fixture(t)
+  const bundle = join(out, "nsis")
+  mkdirSync(bundle)
+  const config = { productName: "Demo Desktop GUI", version: "2.1.0" }
+  const source = join(bundle, "Demo Desktop GUI_2.1.0_x64-setup.exe")
+  const target = join(out, "OpenComms-GUI-Setup-2.1.0.exe")
+  const inert = headerFixture()
+  inert.writeUInt32LE(16, 64 + 24 + 112 - 4)
+  writeFileSync(target, "previous")
+  writeFileSync(join(bundle, "Demo Desktop GUI_2.0.0_x64-setup.exe"), inert)
+  writeFileSync(join(bundle, "Demo Desktop GUI_2.1.0_arm64-setup.exe"), inert)
+  const build = (compile: () => void) => gui.stageGuiInstaller(out, bundle, config, compile)
+  assert.throws(() => build(() => {}), /fresh Windows x64/)
+  writeFileSync(source, inert)
+  assert.throws(() => build(() => {}), /fresh Windows x64/)
+  assert.throws(() => build(() => writeFileSync(source, "invalid")), /Truncated/)
+  assert.throws(
+    () =>
+      build(() => {
+        writeFileSync(source, inert)
+        throw new Error("build interrupted")
+      }),
+    /interrupted/,
+  )
+  assert.equal(readFileSync(target, "utf8"), "previous")
+  const current = Buffer.concat([inert, Buffer.from("GUI payload")])
+  assert.equal(
+    build(() => writeFileSync(source, current)),
+    target,
+  )
+  assert.deepEqual(readFileSync(target), current)
+  assert.deepEqual(
+    readdirSync(out).filter((name) => name.endsWith(".exe")),
+    [basename(target)],
+  )
+})
+
+test("GUI setup refuses linked input and output without replacing either file", (t) => {
+  const out = fixture(t)
+  const bundle = join(out, "nsis")
+  mkdirSync(bundle)
+  const config = { productName: "Demo", version: "2.1.0" }
+  const source = join(bundle, "Demo_2.1.0_x64-setup.exe")
+  const original = join(out, "keep")
+  writeFileSync(original, "unchanged")
+  assert.throws(() => gui.stageGuiInstaller(out, bundle, config, () => linkSync(original, source)), /unlinked NSIS/)
+  assert.throws(() => gui.stageGuiInstaller(out, bundle, { ...config, version: "../x" }, () => {}), /Invalid release/)
+  assert.throws(
+    () => gui.stageGuiInstaller(out, bundle, { ...config, productName: "../other" }, () => {}),
+    /product name/,
+  )
+  linkSync(original, join(out, "OpenComms-GUI-Setup-2.1.0.exe"))
+  assert.throws(() => gui.stageGuiInstaller(out, bundle, config, () => {}), /unlinked installer destination/)
+  assert.equal(readFileSync(original, "utf8"), "unchanged")
+})
+
+test("the installed GUI contains only its private components and cannot add a terminal launcher", (t) => {
+  const dir = join(fixture(t), "GUI with spaces")
+  mkdirSync(dir)
+  const names = ["opencomms-desktop.exe", "opencomms-coordinator.exe", "LICENSE", "uninstall.exe"]
+  for (const name of names) writeFileSync(join(dir, name), "fixture")
+  gui.verifyGuiInstallation(dir)
+  for (const name of ["opencomms.exe", "OpenComms-TUI.exe", "opencomms.cmd", "OpenComms.ps1", "tui.lnk"]) {
+    const extra = join(dir, name)
+    writeFileSync(extra, "fixture")
+    assert.throws(() => gui.verifyGuiInstallation(dir), /Unexpected GUI installation/)
+    rmSync(extra)
+  }
+  const stub = join(dir, "uninstall.exe")
+  rmSync(stub)
+  assert.throws(() => gui.verifyGuiInstallation(dir), /Unexpected GUI installation/)
+  mkdirSync(stub)
+  assert.throws(() => gui.verifyGuiInstallation(dir), /regular file/)
+  rmdirSync(stub)
+  linkSync(join(dir, "opencomms-desktop.exe"), stub)
+  assert.throws(() => gui.verifyGuiInstallation(dir), /regular file/)
+})
+
 test("native and standalone installers include the same project notice without a new release asset", () => {
   const config = JSON.parse(readFileSync(join(tauri, "tauri.conf.json"), "utf8"))
   assert.equal(config.bundle.resources["../../LICENSE"], "LICENSE")
@@ -271,6 +352,26 @@ test("SDK discovery requires an absolute versioned Windows Kits directory and ma
   assert.equal(builder.findSignTool(undefined, "x64"), undefined)
 })
 
+test("a different Node version cannot stage a standalone coordinator", (t) => {
+  const scratch = fixture(t)
+  const build = join(scratch, "scripts", "build-exe.mjs")
+  copyFileSync(join(scripts, "build-exe.mjs"), build)
+  const target = join(scratch, "empty output")
+  const expected = "0.0.0"
+  writeFileSync(join(scratch, "package.json"), JSON.stringify({ engines: { buildNode: expected } }))
+  const result = spawnSync(process.execPath, [build, "--out", target], {
+    cwd: scratch,
+    encoding: "utf8",
+    windowsHide: true,
+    timeout: 15000,
+  })
+  assert.ifError(result.error)
+  assert.equal(result.status, 1)
+  assert.match(result.stderr, /SEA builds require Node 0\.0\.0 exactly/)
+  assert.ok(result.stderr.includes(process.version))
+  assert.equal(existsSync(target), false)
+})
+
 test("linked executable or README outputs stop a build before copying Node", (t) => {
   const scratch = fixture(t)
   const build = join(scratch, "scripts", "build-exe.mjs")
@@ -347,6 +448,7 @@ test("the npm package inventory rejects missing, stale, duplicate and unrelated 
     "LICENSE",
     "README.md",
     "package.json",
+    "dist/adapter-checksums.json",
     "dist/adapters/claude-desktop/manifest.json",
     "dist/plugin.bundled.js",
     "dist/cli/main.js",
@@ -382,6 +484,231 @@ test("the npm package inventory rejects missing, stale, duplicate and unrelated 
     { license: undefined },
   ])
     assert.throws(() => read(paths, changes), /npm package/)
+})
+
+test("the terminal package keeps operator help offline and distinguishes source references", async (t) => {
+  const { renderGuide, verifyInstalledGuides } = await import(pathToFileURL(join(scripts, "test-npm-package.mjs")).href)
+  const pkg = JSON.parse(readFileSync(join(root, "package.json"), "utf8"))
+  const installed = fixture(t)
+  const guides = ["README.md", ...pkg.files.filter((name: string) => name.endsWith(".md"))]
+  for (const name of ["TUI", "GUI", "INSTALLATION", "MIGRATION", "LINKED_PUSH", "WINDOWS_RELEASE", "NETWORK_SETUP"]) {
+    assert.ok(guides.includes("docs/" + name + ".md"), name + " must be available offline")
+  }
+  assert.ok(!guides.includes("AGENTS.md"))
+  assert.ok(!guides.includes("docs/engineering/v2.1.0/RESTART.md"))
+  for (const name of guides) {
+    const text = readFileSync(join(root, name), "utf8")
+    const body = renderGuide(name, text, pkg.version)
+    const target = join(installed, name)
+    mkdirSync(dirname(target), { recursive: true })
+    writeFileSync(target, body)
+  }
+  verifyInstalledGuides(installed, pkg.version)
+  const intro = readFileSync(join(installed, "README.md"), "utf8")
+  assert.match(intro, /\[Terminal\]\(docs\/TUI\.md\)/)
+  assert.match(intro, /\[Browser\]\(docs\/GUI\.md\)/)
+  assert.ok(intro.includes("](docs/INSTALLATION.md#windows-cli)"))
+  assert.ok(intro.includes("](LICENSE)"))
+  assert.ok(intro.includes("https://github.com/CL-BAF/OpenComms/blob/v" + pkg.version + "/AGENTS.md)"))
+  const setup = readFileSync(join(installed, "docs", "NETWORK_SETUP.md"), "utf8")
+  assert.ok(setup.includes("](WINDOWS_RELEASE.md)"))
+  const guide = join(installed, "docs", "TUI.md")
+  writeFileSync(guide, "A stale guide")
+  assert.throws(() => verifyInstalledGuides(installed, pkg.version), /TUI\.md/)
+  rmSync(guide)
+  assert.throws(() => verifyInstalledGuides(installed, pkg.version), /TUI\.md/)
+})
+
+test("release checks require guides and their source links to be regular files in the reviewed commit", async () => {
+  const { renderGuide, verifyGuideTree } = await import(pathToFileURL(join(scripts, "test-npm-package.mjs")).href)
+  const pkg = JSON.parse(readFileSync(join(root, "package.json"), "utf8"))
+  const guides = ["README.md", ...pkg.files.filter((name: string) => name.endsWith(".md"))]
+  const sources = new Set<string>()
+  for (const name of guides) renderGuide(name, readFileSync(join(root, name), "utf8"), pkg.version, sources)
+  assert.ok(sources.has("AGENTS.md"))
+  assert.ok(!sources.has("docs/TUI.md"))
+  const records = [...guides, ...sources].map((name) => "100644 blob " + "a".repeat(40) + "\t" + name + "\0")
+  const tree = records.join("")
+  assert.equal(verifyGuideTree(tree, pkg.version), sources.size)
+  const agent = records.find((record) => record.endsWith("\tAGENTS.md\0"))!
+  assert.equal(verifyGuideTree(tree.replace(agent, agent.replace("100644", "100755")), pkg.version), sources.size)
+  for (const other of [
+    "",
+    agent.replace("AGENTS", "agents"),
+    agent.replace("100644", "120000"),
+    agent.replace("100644 blob", "160000 commit"),
+  ])
+    assert.throws(() => verifyGuideTree(tree.replace(agent, other), pkg.version), /AGENTS\.md/)
+  assert.throws(() => verifyGuideTree(tree.replace(records[0]!, ""), pkg.version), /README\.md/)
+})
+
+test("the checkout directs unstaged npm packs to the verified terminal build", () => {
+  const pkg = JSON.parse(readFileSync(join(root, "package.json"), "utf8"))
+  assert.equal(pkg.scripts.prepack, "node scripts/test-npm-package.mjs --unstaged")
+  const command = spawnSync(process.execPath, [join(scripts, "test-npm-package.mjs"), "--unstaged"], {
+    cwd: root,
+    encoding: "utf8",
+    windowsHide: true,
+  })
+  assert.equal(command.status, 1)
+  assert.match(command.stderr, /npm run build:terminal/)
+})
+
+test("terminal guide links keep fragments and reject missing or out-of-tree references", async () => {
+  const { renderGuide } = await import(pathToFileURL(join(scripts, "test-npm-package.mjs")).href)
+  const doc = (text: string, version = "2.1.0") => renderGuide("docs/NETWORK_SETUP.md", text, version)
+  const stable = "[here](#section) [local](../docs/GUI.md) [site](https://example.org/)"
+  assert.equal(doc(stable), stable)
+  assert.equal(
+    doc("[source](../README.md#start-locally) [review](engineering/v2.1.0/RESTART.md#verification-log)"),
+    "[source](../README.md#start-locally) [review](https://github.com/CL-BAF/OpenComms/blob/v2.1.0/docs/engineering/v2.1.0/RESTART.md#verification-log)",
+  )
+  for (const target of ["MISSING.md", "../docs/", "/LICENSE", "../../LICENSE", "file:///LICENSE", "a%2fb"]) {
+    assert.throws(() => doc("[link](" + target + ")"), /link/i)
+  }
+  assert.throws(() => doc("[source](../AGENTS.md)", "../main"), /version/)
+})
+
+test("reviewed downloads have one GUI executable, a cross-platform command, Linux and exact checksums", async (t) => {
+  const distribution = await import(pathToFileURL(join(scripts, "release-downloads.mjs")).href)
+  const dir = join(fixture(t), "release downloads")
+  mkdirSync(dir)
+  const version = "2.1.0"
+  const commit = "a".repeat(40)
+  const names = ["OpenComms-GUI-Setup-2.1.0.exe", "opencomms-2.1.0.tgz", "opencomms-linux-2.1.0-x86_64.tar.gz"]
+  const path = (name: string) => join(dir, name)
+  const prepare = () => distribution.prepareDownloads(dir, version)
+  for (const name of names) writeFileSync(path(name), "fixture for " + name)
+  const specs = prepare()
+  assert.deepEqual(specs, [
+    names[0] + "#Windows x64 GUI installer (.exe)",
+    names[1] + "#Terminal command and SDK (.tgz)",
+    names[2] + "#Linux x64 terminal command (.tar.gz)",
+    "SHA256SUMS#SHA-256 checksums",
+  ])
+  assert.throws(prepare, /inventory/, "refuse a preexisting checksum file")
+  const hash = (name: string) =>
+    createHash("sha256")
+      .update(readFileSync(path(name)))
+      .digest("hex")
+  assert.equal(readFileSync(path("SHA256SUMS"), "utf8"), names.map((name) => hash(name) + "  " + name + "\n").join(""))
+  const assets = (specs as string[]).map((spec, i) => {
+    const [name = "", label] = spec.split("#")
+    return {
+      name,
+      label,
+      state: "uploaded",
+      id: i + 1,
+      size: readFileSync(path(name)).length,
+      digest: "sha256:" + hash(name),
+    }
+  })
+  const notes = execFileSync(process.execPath, [join(scripts, "release-downloads.mjs"), "notes", version, commit], {
+    cwd: dir,
+    encoding: "utf8",
+  })
+  const blob = "https://github.com/CL-BAF/OpenComms/blob/" + commit + "/"
+  assert.ok(notes.includes(blob + "docs/WINDOWS_RELEASE.md#check-a-download-and-upgrade)"))
+  assert.ok(notes.includes(blob + "test/unit/core/linked-push.test.ts)"))
+  assert.ok(notes.includes(blob + "docs/releases/v1.6.0.md)"))
+  assert.doesNotMatch(notes, /\]\(\.\.?\//)
+  assert.throws(() => distribution.releaseNotes(version, "main"), /reviewed commit/)
+  assert.throws(() => distribution.releaseNotes("../2.1.0", commit), /Invalid release version/)
+  const draft = {
+    body: notes.trimEnd().replaceAll("\n", "\r\n"),
+    draft: true,
+    prerelease: false,
+    name: "OpenComms v" + version,
+    tag_name: "v" + version,
+    target_commitish: commit,
+    assets,
+  }
+  const verify = (overrides: object = {}) => distribution.verifyDraft(dir, version, commit, { ...draft, ...overrides })
+  const expected = assets.map(({ name, id }) => hash(name) + " " + name + " " + id)
+  assert.deepEqual(verify({ assets: assets.slice().reverse() }), expected)
+  assert.equal(
+    execFileSync(process.execPath, [join(scripts, "release-downloads.mjs"), "verify", version, commit], {
+      cwd: dir,
+      input: JSON.stringify(draft),
+      encoding: "utf8",
+    })
+      .trim()
+      .replaceAll("\r\n", "\n"),
+    expected.join("\n"),
+  )
+  for (const change of [
+    { name: "opencomms.exe" },
+    { name: "OpenComms-Setup-2.1.0.exe" },
+    { name: "OpenComms-GUI-Setup-2.0.0.exe" },
+    { label: "Terminal installer" },
+    { size: 1 },
+    { digest: "sha256:" + "0".repeat(64) },
+    { state: "new" },
+    { id: 2 },
+    { id: "1" },
+  ])
+    assert.throws(() => verify({ assets: [{ ...assets[0], ...change }, ...assets.slice(1)] }))
+  for (const invalid of [
+    { draft: false },
+    { prerelease: true },
+    { name: "Unreviewed" },
+    { body: "Edited after review" },
+    { body: undefined },
+    { tag_name: "v2.0.0" },
+    { target_commitish: "main" },
+    { assets: assets.slice(1) },
+    { assets: [...assets, assets[0]] },
+  ])
+    assert.throws(() => verify(invalid))
+  writeFileSync(path(names[1]!), "different")
+  assert.throws(() => verify(), /checksums changed/)
+})
+
+test("a release folder containing another installer, a link or a missing archive is refused", async (t) => {
+  const { prepareDownloads } = await import(pathToFileURL(join(scripts, "release-downloads.mjs")).href)
+  const dir = join(fixture(t), "release downloads")
+  mkdirSync(dir)
+  const version = "2.1.0"
+  const prepare = () => prepareDownloads(dir, version)
+  const terminal = join(dir, "opencomms-2.1.0.tgz")
+  writeFileSync(terminal, "test archive")
+  const gui = join(dir, "OpenComms-GUI-Setup-2.1.0.exe")
+  writeFileSync(gui, "test installer")
+  assert.throws(prepare, /inventory/)
+  linkSync(terminal, join(dir, "opencomms-linux-2.1.0-x86_64.tar.gz"))
+  assert.throws(prepare, /Invalid release file/)
+  writeFileSync(join(dir, "opencomms.exe"), "internal coordinator")
+  assert.throws(prepare, /inventory/)
+  assert.ok(!existsSync(join(dir, "SHA256SUMS")))
+})
+
+test("the retained terminal package is the exact tested archive and never another Windows executable", async (t) => {
+  const { retainTerminalPackage } = await import(pathToFileURL(join(scripts, "test-npm-package.mjs")).href)
+  const folder = fixture(t)
+  const out = join(folder, "release downloads")
+  const version = "2.1.0"
+  const bytes = gzipSync("verified fixture")
+  const integrity = "sha512-" + createHash("sha512").update(bytes).digest("base64")
+  const write = (data = bytes, release = version) => retainTerminalPackage(out, release, data, integrity)
+  assert.throws(() => write(bytes, "../2.1.0"), /version/)
+  assert.throws(() => write(gzipSync("different")), /integrity/)
+  assert.throws(() => write(Buffer.from("invalid")), /gzip/)
+  assert.ok(!existsSync(out))
+  const target = write()
+  assert.equal(basename(target), "opencomms-2.1.0.tgz")
+  assert.deepEqual(readFileSync(target), bytes)
+  writeFileSync(target, "old data")
+  assert.equal(write(), target)
+  assert.deepEqual(readFileSync(target), bytes)
+  assert.deepEqual(readdirSync(out), [basename(target)])
+  const other = join(folder, "other")
+  linkSync(target, other)
+  assert.throws(() => write(), /unlinked/)
+  assert.deepEqual(readFileSync(other), bytes)
+  const alias = join(folder, "linked output")
+  symlinkSync(out, alias, process.platform === "win32" ? "junction" : "dir")
+  assert.throws(() => retainTerminalPackage(alias, "2.1.1", bytes, integrity), /unlinked/)
+  assert.deepEqual(readdirSync(out), [basename(target)])
 })
 
 test("the npm consumer check uses the public executable and bare plugin import", async (t) => {

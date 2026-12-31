@@ -1,7 +1,7 @@
 {
   "name": "opencomms",
-  "version": "1.6.0",
-  "description": "Project-local channels, delivery receipts and task coordination for user-owned coding sessions. Operate from the CLI, TUI or offline console. Explicitly managed runtimes support OpenCode V1, Codex App Server and configured ACP agents.",
+  "version": "2.1.0",
+  "description": "Local and federated agent messaging, delivery receipts and task coordination. Use the native API, MCP, CLI, TUI or operator console with your own agents and models.",
   "type": "module",
   "license": "MIT",
   "main": "./dist/plugin.js",
@@ -11,23 +11,66 @@
   "exports": {
     ".": {
       "import": "./dist/plugin.js"
+    },
+    "./api": {
+      "types": "./dist/api.d.ts",
+      "import": "./dist/api.js"
+    },
+    "./operator": {
+      "types": "./dist/operator.d.ts",
+      "import": "./dist/operator.js"
+    },
+    "./model": {
+      "types": "./dist/integrations/network-model.d.ts",
+      "import": "./dist/integrations/network-model.js"
     }
   },
   "files": [
+    "desktop/README.md",
+    "docs/CAPABILITIES.md",
+    "docs/CHATGPT.md",
+    "docs/CLAUDE_CODE.md",
+    "docs/CLAUDE_DESKTOP.md",
+    "docs/CLI.md",
+    "docs/CODEX.md",
+    "docs/GUI.md",
+    "docs/INSTALLATION.md",
+    "docs/INTEGRATION_VERIFICATION.md",
+    "docs/LINKED_PUSH.md",
+    "docs/MCP_PROFILES.md",
+    "docs/MIGRATION.md",
+    "docs/NETWORK_ADAPTERS.md",
+    "docs/NETWORK_API.md",
+    "docs/NETWORK_SETUP.md",
+    "docs/ONBOARDING.md",
+    "docs/OPENCODE.md",
+    "docs/RUNTIME.md",
+    "docs/SECURITY.md",
+    "docs/TASK_EXECUTION.md",
+    "docs/TUI.md",
+    "docs/WINDOWS_RELEASE.md",
+    "docs/engineering/v2.1.0/NETWORK_DECISION.md",
+    "docs/guides/providers.md",
+    "docs/releases/v2.1.0.md",
     "dist/",
     "!dist/cli/cli-bundle.cjs"
   ],
   "engines": {
     "opencode": ">=1.18.0 <2",
-    "buildNode": "22.14.0",
+    "buildNode": "22.24.0",
     "node": ">=22.14.0"
   },
   "scripts": {
     "install:plugin": "node install.mjs",
-    "build": "tsc -p tsconfig.build.json && npm run build:bundle",
+    "prepack": "node scripts/test-npm-package.mjs --unstaged",
+    "build": "tsc -p tsconfig.build.json && node scripts/build-sdk.mjs && npm run build:bundle",
     "build:bundle": "node scripts/build-bundles.mjs",
     "build:exe": "node scripts/build-exe.mjs",
-    "build:installer": "node scripts/build-installer.mjs",
+    "build:installer": "npm run build:gui-installer",
+    "build:legacy-windows": "node scripts/build-release.mjs --legacy-windows",
+    "build:terminal": "npm run test:package -- --retain",
+    "build:coordinator": "node scripts/build-release.mjs --coordinator-only",
+    "build:gui-installer": "npm run build:coordinator && node scripts/build-shell-asset.mjs && node scripts/test-native-assets.mjs && node scripts/build-gui-installer.mjs",
     "build:release": "node scripts/build-release.mjs",
     "test:windows-release": "node scripts/test-windows-release.mjs",
     "build:test": "tsc -p tsconfig.test.json",
@@ -43,20 +86,23 @@
     "test:all": "npm run build && npm run build:test && node --test --test-concurrency=1 --test-timeout=300000 \"dist-test/test/unit/**/*.test.js\" \"dist-test/test/contract/*.test.js\" dist-test/test/live/live.test.js dist-test/test/live/managed-vendor.test.js",
     "audit": "npm audit --omit=dev",
     "test:package": "npm run build && node scripts/test-npm-package.mjs",
-    "test:browser": "npm run build && node scripts/test-browser-startup.mjs && node scripts/test-browser-workflows.mjs && node scripts/test-browser-focus.mjs && node scripts/test-browser-workspace.mjs && node scripts/test-native-selectors.mjs"
+    "test:browser": "npm run build && node scripts/test-browser-startup.mjs && node scripts/test-browser-workflows.mjs && node scripts/test-browser-session-setup.mjs && node scripts/test-browser-session-setup.mjs --invoke && node scripts/test-browser-network.mjs && node scripts/test-browser-focus.mjs && node scripts/test-browser-workspace.mjs && node scripts/test-native-selectors.mjs && node scripts/test-browser-runtime.mjs && node scripts/test-browser-permissions.mjs && node scripts/test-browser-rework.mjs && node scripts/test-browser-runtime-passive.mjs && node scripts/test-browser-projectless-settings.mjs && node scripts/test-browser-model-choice.mjs && node scripts/test-browser-provider-presets.mjs && node scripts/test-browser-runtime-switch.mjs"
   },
   "dependencies": {
     "toml": "5.0.1"
+  },
+  "optionalDependencies": {
+    "@anthropic-ai/sdk": "1.22.0"
   },
   "devDependencies": {
     "@opencode-ai/plugin": "1.18.23",
     "@opencode-ai/sdk": "1.18.23",
     "@types/node": "^22.10.0",
     "esbuild": "^0.28.2",
+    "playwright": "1.66.0",
     "postject": "^1.0.0-alpha.6",
     "prettier": "^3.9.6",
-    "typescript": "^5.7.0",
-    "playwright": "1.66.0"
+    "typescript": "^5.7.0"
   },
   "overrides": {
     "@opencode-ai/sdk": {

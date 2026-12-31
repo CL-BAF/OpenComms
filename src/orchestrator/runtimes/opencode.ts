@@ -11,13 +11,16 @@ import { existsSync } from "node:fs"
 import { isAbsolute, join, relative } from "node:path"
 import { createHash, randomBytes } from "node:crypto"
 import { projectBinding } from "../../core/document.js"
-import { RuntimeClaim, type RuntimeOwnership } from "../runtime.js"
+import { RuntimeClaim, RuntimeUnavailable, type RuntimeOwnership } from "../runtime.js"
 import type { AgentHandle, AgentRuntime, RuntimeDetectResult, SpawnRequest, SpawnResult } from "../runtime.js"
 import type { AgentRecord } from "../state.js"
 
 export const OPENCODE_NATIVE_BIN_ENV = "OPENCOMMS_OPENCODE_BIN"
 
 export const SERVE_READY_TIMEOUT_MS = 30_000
+/** How long a failed launch waits to SEE its own child end after asking it to. Capped, so the whole failure path stays bounded. */
+export const SERVE_EXIT_WAIT_MS = 3_000
+const SERVE_EXIT_WAIT_CAP_MS = 10_000
 
 /** Resolve a native executable: Windows npm shims cannot be spawned directly. */
 export function resolveOpencodeBinary(env: NodeJS.ProcessEnv = process.env): string {
@@ -331,6 +334,11 @@ interface OwnedServe {
   digest: string
   lifetime: AbortController
   version?: string
+  /** An exit or close event of THIS child was observed (kept from the spawn on, so one that already happened is not missed). */
+  ended: boolean
+  whenEnded: Promise<void>
+  /** How many times this launch asked its child to end. A request is made once per launch. */
+  asked: number
 }
 const serveOwners = new Map<string, OwnedServe>()
 const serveDigest = (password: string) => createHash("sha256").update(password).digest("hex")
@@ -353,6 +361,100 @@ export interface ServeLaunchResult {
   child: ChildProcess | null
   /** Memory-only serve auth header; never persist, log or return it through an API. */
   authHeader: string | null
+  /**
+   * INTERNAL, for the owner console only (never part of an API response, a log or telemetry). Set only on a failure, and only when
+   * the child THIS call launched was asked to end and has not been SEEN to end: a signal is not an exit. The owner keeps it until
+   * its exit or close is observed and does not start another launch or switch project meanwhile.
+   */
+  retiring?: ChildProcess | null
+}
+
+/**
+ * The state of the claim file of this process's serve launch for one project, as this process knows it. Nothing here is a
+ * guarantee about a record another claim wrote. `releasing` is a release in flight, `unconfirmed` a release that failed in a way a
+ * later try may repair, `review` one that failed because the record could not be confirmed as this launch's (missing, malformed, unreadable or someone
+ * else's: the claim cannot tell which, so it is preserved untouched and needs an operator).
+ */
+type ClaimPhase = "releasing" | "unconfirmed" | "review"
+interface ClaimState {
+  owner: RuntimeClaim
+  phase: ClaimPhase
+  done: Promise<void>
+}
+const claimStates = new Map<string, ClaimState>()
+
+/** Release a claim and remember the outcome. A callback from an older release never changes a state a newer one owns. */
+function releaseClaim(key: string, owner: RuntimeClaim): Promise<void> {
+  const state: ClaimState = { owner, phase: "releasing", done: Promise.resolve() }
+  state.done = owner.release().then(
+    () => {
+      if (claimStates.get(key) === state) claimStates.delete(key)
+    },
+    (error: unknown) => {
+      // RuntimeUnavailable covers a record that is missing, malformed, unreadable or someone else's, so it proves none of them. The
+      // record is preserved untouched and is not retried: it stays unknown until an operator has reviewed it.
+      if (claimStates.get(key) === state) state.phase = error instanceof RuntimeUnavailable ? "review" : "unconfirmed"
+    },
+  )
+  claimStates.set(key, state)
+  return state.done
+}
+
+/** Whether this process still has serve-claim work for a project: none, in flight, retryable, or needing review. */
+export function serveClaimState(projectDir: string): "none" | ClaimPhase {
+  return claimStates.get(projectBinding(projectDir))?.phase ?? "none"
+}
+
+/**
+ * Settle this process's serve claim for a project: wait for a release in flight and try an unconfirmed one again, once. Returns
+ * the state afterwards. It never touches a record that is not this process's own launch.
+ */
+export async function settleServeClaim(projectDir: string): Promise<"none" | ClaimPhase> {
+  const key = projectBinding(projectDir)
+  let state = claimStates.get(key)
+  if (!state) return "none"
+  if (state.phase === "releasing") await state.done // a release in flight is waited for, not repeated
+  state = claimStates.get(key)
+  if (!state) return "none"
+  // A failed release that a later try may repair is tried again ONCE per settle: the explicit retry. An unknown record never is.
+  if (state.phase === "unconfirmed") await releaseClaim(key, state.owner)
+  return claimStates.get(key)?.phase ?? "none"
+}
+
+/** Exit is evidence only when the child says so with a real value: undefined or null fields (older fakes, a running child) are not. */
+const exitObserved = (child: ChildProcess): boolean =>
+  typeof child.exitCode === "number" || typeof child.signalCode === "string"
+const endObserved = (launch: OwnedServe): boolean => launch.ended || exitObserved(launch.child)
+
+/**
+ * Ask the child THIS launch created to end, once per launch, and wait a bounded time to SEE it end. Evidence is the exit or close
+ * event observed since the spawn (so one that already happened, or a close that arrives alone, counts) or the child's own exit
+ * fields. It returns the child when its end was not observed (the request was refused or threw, or it did not end in time) and null
+ * only on observed evidence. No listener is added here, and the timer is always cleared. The exact child object is the only thing
+ * acted on: no PID, name or other project is ever involved.
+ */
+async function retireOwnChild(launch: OwnedServe, waitMs: number): Promise<ChildProcess | null> {
+  if (endObserved(launch)) return null
+  if (launch.asked === 0) {
+    launch.asked++
+    try {
+      launch.child.kill("SIGTERM") // a request: whatever it returns or throws says nothing about the process
+    } catch {
+      /* refused: the child stays accounted for */
+    }
+  }
+  let timer: NodeJS.Timeout | undefined
+  try {
+    await Promise.race([
+      launch.whenEnded,
+      new Promise<void>((resolve) => {
+        timer = setTimeout(resolve, waitMs)
+      }),
+    ])
+  } finally {
+    if (timer) clearTimeout(timer)
+  }
+  return endObserved(launch) ? null : launch.child
 }
 
 /** Reuse the project serve or launch one with bounded readiness and failure cleanup. */
@@ -366,6 +468,8 @@ export async function ensureServe(opts: {
   existing?: ChildProcess | null
   existingPort?: number
   readyTimeoutMs?: number
+  /** How long a failed launch waits to see its own child end (default 3000, at most 10000). */
+  exitWaitMs?: number
   /** Local fixtures inject a response without opening a host connection. */
   healthFetch?: typeof fetch
 }): Promise<ServeLaunchResult> {
@@ -402,6 +506,9 @@ export async function ensureServe(opts: {
     return { ok: false, port: 0, detail: "Select a valid local port.", child: null, authHeader: null }
   if (opts.readyTimeoutMs !== undefined && (!Number.isFinite(opts.readyTimeoutMs) || opts.readyTimeoutMs <= 0))
     return { ...unavailable, detail: "Select a positive startup timeout." }
+  if (opts.exitWaitMs !== undefined && (!Number.isFinite(opts.exitWaitMs) || opts.exitWaitMs <= 0))
+    return { ...unavailable, detail: "Select a positive exit wait." }
+  const exitWait = Math.min(opts.exitWaitMs ?? SERVE_EXIT_WAIT_MS, SERVE_EXIT_WAIT_CAP_MS)
   const name = resolveOpencodeBinary(env)
   const exe = opts.spawnFn ? name : runtimeExecutable(name, env)
   if (!exe)
@@ -416,6 +523,20 @@ export async function ensureServe(opts: {
   const username = "orchestrator"
   let child: ChildProcess
   if (local) return unavailable
+  // A release still in flight or one that failed earlier is settled first. A failed one is tried again here, and a record that is
+  // not this launch's is never touched: nothing new starts while this process still has release work for the project.
+  const earlier = claimStates.get(key)
+  if (earlier) {
+    const settled = await settleServeClaim(opts.projectDir)
+    if (settled !== "none")
+      return {
+        ...unavailable,
+        detail:
+          settled === "review"
+            ? "OpenCode serve ownership could not be confirmed as this console's. The record was preserved. An operator must review it. Nothing was started."
+            : "OpenCode serve ownership release is unconfirmed. Nothing new was started.",
+      }
+  }
   try {
     owner.claim()
   } catch {
@@ -431,11 +552,14 @@ export async function ensureServe(opts: {
       },
     )
   } catch (error) {
-    await owner.release().catch(() => {})
+    // No process was created (spawn threw): the slot is freed, and if freeing it fails that stays visible for the next try.
+    await releaseClaim(key, owner)
+    const released = !claimStates.has(key)
     return {
       ok: false,
       port: 0,
       detail:
+        (released ? "" : "Ownership release is unconfirmed. ") +
         "serve spawn failed: " +
         (String((error as Error)?.message).match(/\b(?:ENOENT|EACCES|EINVAL|EPERM)\b/)?.[0] ?? "unavailable") +
         ". Check the executable and permissions.",
@@ -443,26 +567,43 @@ export async function ensureServe(opts: {
       authHeader: null,
     }
   }
-  // Prevent unhandled child errors; readiness fails on exit or timeout.
+  // Prevent unhandled child errors; readiness fails on exit or timeout. The end of this child is observed from here on.
   const lifetime = new AbortController()
-  const launched: OwnedServe = { owner, child, port: opts.preferredPort, digest: serveDigest(password), lifetime }
-  child.on?.("error", () => lifetime.abort())
-  child.on?.("exit", () => lifetime.abort())
-  serveOwners.set(key, launched)
-  child.on?.("close", () => {
+  let markEnded!: () => void
+  const whenEnded = new Promise<void>((resolve) => (markEnded = resolve))
+  const launched: OwnedServe = {
+    owner,
+    child,
+    port: opts.preferredPort,
+    digest: serveDigest(password),
+    lifetime,
+    ended: false,
+    whenEnded,
+    asked: 0,
+  }
+  // An error alone is not an end. An exit or a close event is, whichever comes first. The claim is released ONCE per launch, from
+  // the first of them: the process is gone at the exit, and waiting for a close that may lag would leave the record held while
+  // everything else reports the child as ended. A later event of the same launch only repeats the evidence and releases nothing,
+  // so it can never touch a newer owner's record.
+  let released = false
+  const onEnd = (): void => {
+    launched.ended = true
+    markEnded()
     lifetime.abort()
-    if (serveOwners.get(key)?.child === child) serveOwners.delete(key)
-    void owner.release().catch(() => {})
-  })
+    if (released) return
+    released = true
+    if (serveOwners.get(key) === launched) serveOwners.delete(key)
+    void releaseClaim(key, owner)
+  }
+  child.on?.("error", () => lifetime.abort())
+  child.on?.("exit", onEnd)
+  child.on?.("close", onEnd)
+  serveOwners.set(key, launched)
   try {
     owner.claim(child.pid)
   } catch {
-    try {
-      child.kill("SIGTERM")
-    } catch {
-      /* retain ownership until the child actually closes */
-    }
-    return unavailable
+    // Ownership could not be attached to the child: it is asked to end and its end is waited for, never assumed.
+    return { ...unavailable, retiring: await retireOwnChild(launched, exitWait) }
   }
 
   const timeout = Math.min(opts.readyTimeoutMs ?? SERVE_READY_TIMEOUT_MS, SERVE_READY_TIMEOUT_MS)
@@ -492,15 +633,10 @@ export async function ensureServe(opts: {
       if (error instanceof OpenCodeHealthError) unavailable.detail = error.message
     }
   }
-  // Only the child spawned by this invocation can be retired on startup failure.
-  if (serveOwners.get(key) === launched && !child.killed && child.exitCode === null && !child.signalCode) {
-    try {
-      child.kill("SIGTERM")
-    } catch {
-      /* Retain the process claim until the corresponding close event. */
-    }
-  }
-  return ready.ok ? unavailable : { ...unavailable, detail: ready.detail }
+  // Only the child spawned by this invocation can be retired on startup failure, and its end is seen, not assumed. The claim stays
+  // until its close event; whatever is not seen to end is handed back to the owner.
+  const retiring = serveOwners.get(key) === launched ? await retireOwnChild(launched, exitWait) : null
+  return { ...(ready.ok ? unavailable : { ...unavailable, detail: ready.detail }), retiring }
 }
 
 function defaultServeSpawn(cmd: string, args: string[], spOpts: { cwd: string; env: NodeJS.ProcessEnv }): ChildProcess {

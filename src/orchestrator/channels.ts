@@ -2,6 +2,8 @@
  * identity-scoped APIs. All writes use the same project lock and engine. */
 import { createHash, randomBytes } from "node:crypto"
 import { messageProvenance } from "../core/message-view.js"
+import { matchesLiveWorktree } from "../core/project-path.js"
+import { projectBinding } from "../core/document.js"
 import { MAX_MEMBERS_CEILING, type Channel } from "../core/types.js"
 import { managedAgentIssue } from "./runtime.js"
 import type { ApiResult } from "./api.js"
@@ -428,6 +430,58 @@ export function channelOperations(store: StateStore, archives: ArchiveStore, orc
         }),
       ),
     sessionLimits: (body: Args) => write(body, (state, channel) => changeSessionLimits(state, channel, body)),
+    // Change the expiry of future pushes only. The stale-event window on
+    // the channel also governs deduplication and must remain untouched.
+    setPushWindow: (body: Args) =>
+      write(body, (state, channel) => {
+        const live = retainedChannel(state, channel)
+        if (
+          !body.channel_id ||
+          !body.expected_roster ||
+          !live ||
+          live.lifecycle !== "active" ||
+          state.project_binding !== projectBinding(store.projectDir) ||
+          !matchesLiveWorktree(store.projectDir, live.worktree)
+        )
+          return fail("Review the current channel and native roster in the original project.")
+        if (state.coordination_stopped || live.paused || managedStopped())
+          return fail("Cannot change push delivery while coordination is stopped or paused.")
+        const matches = live.members.filter((m) => m.session_id === body.member_id)
+        const m = matches[0]
+        if (
+          matches.length !== 1 ||
+          !m?.membership_id ||
+          m.stale ||
+          m.host !== "opencode" ||
+          m.surface !== "cli" ||
+          m.host_session_id !== m.session_id ||
+          m.delivery_mode !== "push" ||
+          m.stale_policy?.mode !== "window"
+        )
+          return fail("Select a current native OpenCode push member with a bounded window.")
+        const minutes = body.minutes
+        if (typeof minutes !== "number" || !Number.isInteger(minutes) || minutes < 5 || minutes > 1440)
+          return fail("Choose a whole number of minutes between 5 and 1440.")
+        const prior = m.stale_policy.window_ms
+        if (!prior || prior !== body.expected_window_ms)
+          return fail("The push window changed. Check the current member before continuing.")
+        if (
+          Object.values(state.messages).some(
+            (msg) =>
+              msg.channel_id === live.id &&
+              msg.recipient_session_id === m.session_id &&
+              ["pending", "in_flight", "uncertain"].includes(msg.delivery_status),
+          )
+        )
+          return fail("Resolve outstanding messages for this member before changing the push window.")
+        const window_ms = minutes * 60_000
+        m.stale_policy = { mode: "window", window_ms }
+        return {
+          ok: true,
+          message: `Future OpenCode pushes expire after ${minutes} minutes.`,
+          data: { previous_window_ms: prior, push_window_ms: window_ms },
+        }
+      }),
     sessionSave: (body: Args) =>
       write(body, (state, channel) => {
         const built = buildSessionArchive(state, { channel, session_id: null, summary: text(body.summary) })

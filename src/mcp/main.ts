@@ -2,7 +2,9 @@
 
 import { resolve } from "node:path"
 import { pathToFileURL } from "node:url"
-import { McpStdioServer } from "./server.js"
+import { McpStdioServer, type McpPush } from "./server.js"
+import { codexQueue } from "../adapters/codex/queue.js"
+import { pushOwner, watchLinkedPush } from "../hosts/linked-push.js"
 import { buildMcpToolDefs } from "./opencomms-tools.js"
 import { orchestratorTools } from "./orchestrator-tools.js"
 import {
@@ -29,6 +31,29 @@ export function serve(opts: { projectDir: string; host: string; admin: boolean }
     matchesProjectPin(opts.projectDir, pin.member_id, opts.host, hostSessionId(opts.host))
   const routingAllowed = trusted()
   const admin = opts.admin && routingAllowed && !["claude-desktop", "chatgpt"].includes(opts.host)
+  const owner = routingAllowed ? pushOwner(store.projectDir, opts.host, process.env) : null
+  const claudeChannel = owner?.host === "claude-code" && process.env.OPENCOMMS_CLAUDE_CHANNEL === "1"
+  const queue = owner?.host === "codex" ? codexQueue(store.projectDir, owner.native, process.env) : undefined
+  let listening = false
+  const push: McpPush | undefined =
+    owner && (claudeChannel || queue)
+      ? {
+          claudeChannel,
+          start: (notify) => {
+            listening = true
+            return watchLinkedPush({
+              store,
+              owner,
+              notify: queue ?? notify,
+              onStop: (failed) => {
+                listening = false
+                if (failed)
+                  server.log("Push stopped. Check this session's binding and pending messages before reconnecting.")
+              },
+            })
+          },
+        }
+      : undefined
   const spawnDelivery =
     !["claude-code", "codex"].includes(opts.host) ||
     process.env.OPENCOMMS_ALLOW_SPAWN !== "1" ||
@@ -54,6 +79,8 @@ export function serve(opts: { projectDir: string; host: string; admin: boolean }
         admin,
         projectId,
         worktree: resolve(opts.projectDir),
+        pushReady: () =>
+          listening && !!owner && pushOwner(store.projectDir, opts.host, process.env)?.revision === owner.revision,
         spawnDelivery,
         archives: new ArchiveStore(resolve(opts.projectDir)),
       },
@@ -104,9 +131,9 @@ export function serve(opts: { projectDir: string; host: string; admin: boolean }
       },
     })),
   ]
-  const server = new McpStdioServer({ name: "opencomms", version: FALLBACK_VERSION, tools })
+  const server = new McpStdioServer({ name: "opencomms", version: FALLBACK_VERSION, tools, push })
   server.log(
-    `ready (member: ${pin ? "configured" : "missing"}, routing checks: ${routingAllowed ? "passed" : "failed"}, native ID: ${invalidSessionEnvironment(opts.host) ? "invalid" : hostSessionId(opts.host) ? "supplied" : "unavailable"}, admin: ${admin ? "yes" : "no"}, spawn opt-in: ${spawnDelivery ? "requested" : "off"}, provider authentication: unverified)`,
+    `ready (member: ${pin ? "configured" : "missing"}, routing checks: ${routingAllowed ? "passed" : "failed"}, native ID: ${invalidSessionEnvironment(opts.host) ? "invalid" : hostSessionId(opts.host) ? "supplied" : "unavailable"}, admin: ${admin ? "yes" : "no"}, spawn opt-in: ${spawnDelivery ? "requested" : "off"}, linked push: ${push ? "configured" : "off"}, provider authentication: unverified)`,
   )
   server.listen()
 }

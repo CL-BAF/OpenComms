@@ -19,6 +19,8 @@ import {
 import {
   PLACEHOLDER_ISSUE,
   failureReport,
+  noArtifactRemoval,
+  missingInstallation,
   type HostIntegration,
   type IntegrationContext,
   type IntegrationDetection,
@@ -174,7 +176,7 @@ export function prepareGeminiPin(projectDir: string, memberId: string, role?: st
   if (server.member !== MEMBER_PLACEHOLDER)
     return { status: server.member === memberId ? "already-bound" : "other-member" }
   checkLiterals(projectDir, role ?? server.role)
-  const config = projectMcpServer(projectDir, "gemini-cli")
+  const config = projectMcpServer(server.root, "gemini-cli")
   config.env.OPENCOMMS_MEMBER_ID = memberId
   config.env.OPENCOMMS_MEMBER_ROLE = role ?? server.role ?? config.env.OPENCOMMS_MEMBER_ROLE
   servers.opencomms = config
@@ -182,9 +184,9 @@ export function prepareGeminiPin(projectDir: string, memberId: string, role?: st
 }
 
 function hookPlan(projectDir: string) {
-  const runner = readAdapterResource("gemini-hook")
-  if (!runner.trim()) throw new Error("The packaged Gemini hook is empty. Repair the OpenComms installation.")
-  return prepareOwnedFiles(projectDir, "gemini-cli", { [hookFile]: runner })
+  return prepareOwnedFiles(projectDir, "gemini-cli", {
+    [hookFile]: () => readAdapterResource("gemini-hook"),
+  })
 }
 
 async function install(ctx: IntegrationContext): Promise<IntegrationReport> {
@@ -193,7 +195,7 @@ async function install(ctx: IntegrationContext): Promise<IntegrationReport> {
     const { config, hooks, servers, server, change } = settings(projectDir)
     checkSettings(projectDir, config, server)
     if (!server || !server.noSpawn) {
-      const fresh = projectMcpServer(projectDir, "gemini-cli")
+      const fresh = projectMcpServer(server?.root ?? projectDir, "gemini-cli")
       if (server) {
         fresh.env.OPENCOMMS_MEMBER_ID = server.member
         fresh.env.OPENCOMMS_MEMBER_ROLE = server.role ?? fresh.env.OPENCOMMS_MEMBER_ROLE
@@ -244,10 +246,8 @@ async function detect({ projectDir, currentVersion }: IntegrationContext): Promi
     const { config, hooks, server } = settings(projectDir)
     const { present, legacy } = editHooks(hooks, "inspect")
     const runner = hookPlan(projectDir)
-    if (!installedVersion && !server && !present && runner.missing.length) {
-      result.status = "absent"
-      return result
-    }
+    if (!server && !present && runner.missing.length)
+      return missingInstallation(result, runner.recorded, !installedVersion)
     checkSettings(projectDir, config, server)
     const bundle = prepareMcpBundle(projectDir)
     if (!server) result.issues.push("Missing Gemini MCP registration.")
@@ -300,10 +300,15 @@ export const geminiCliAdapter: HostIntegration = {
       if (server) delete servers.opencomms
       editHooks(hooks, "remove")
       const marker = prepareIntegrationMarker(projectDir, "gemini-cli", null)
-      const changedFiles = hookPlan(projectDir).uninstall([change(), ...marker.changes])
+      const runner = hookPlan(projectDir)
+      const changedFiles = runner.uninstall([change(), ...marker.changes])
       return {
         ok: true,
-        actions: [changedFiles.length ? "Removed Gemini OpenComms entries." : "uninstall: nothing to remove"],
+        actions: [
+          changedFiles.length
+            ? "Removed Gemini OpenComms entries."
+            : noArtifactRemoval(runner.recorded || marker.changes.length > 0),
+        ],
         warnings: ["Project state, pins, archives and shared MCP adapter bundle were preserved."],
         capabilities,
         changedFiles,

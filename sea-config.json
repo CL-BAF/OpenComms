@@ -4,6 +4,7 @@
   "disableExperimentalSEAWarning": true,
   "assets": {
     "opencomms-license": "LICENSE",
+    "opencomms-adapter-checksums": "dist/adapter-checksums.json",
     "opencode-plugin-bundle": "dist/plugin.bundled.js",
     "opencomms-mcp": "dist/mcp/main.js",
     "claude-hook": "dist/adapters/claude-code/hook-cli.js",

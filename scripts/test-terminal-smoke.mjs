@@ -57,7 +57,7 @@ const env = {
   ...(process.platform === "win32" ? { SystemRoot: process.env.SystemRoot, WINDIR: process.env.WINDIR } : {}),
 }
 console.log("Isolated project in " + relative(root, scratch))
-console.log("Use 3, n, type lab, Ctrl+S, type yes and press Enter.")
+console.log("From Chat, press Tab for Overview. Press 3, then n. Type lab and press Ctrl+S. Type yes and press Enter.")
 console.log("Pause lab with p, type yes and press Enter. Visit Activity with 8. Quit with q.")
 console.log("Use Ctrl+C to abort. The exercise times out after three minutes.")
 const viewport = { columns: stdout.columns, rows: stdout.rows }

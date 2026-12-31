@@ -10,12 +10,15 @@ import { validNativeSession } from "../core/identity.js"
 import { StateStore } from "../core/store.js"
 import type { Channel, Member, MessageEnvelope, State } from "../core/types.js"
 import { linkedEndpoint } from "../hosts/opencode/delivery.js"
+import { linkedPushMember, MAX_NOTICES } from "../hosts/linked-push.js"
+import { linkedPushFacts } from "../hosts/member-connection.js"
 import { registerProjectMember } from "../integrations/member-registration.js"
 import { isMcpProfileHost } from "../integrations/mcp-profiles.js"
 import { createDefaultManager } from "../integrations/registry.js"
 import { inspectIntegrations } from "../integrations/verification.js"
 import { compareVersions } from "../integrations/versioning.js"
 import {
+  boundNativePin,
   hasNativeMcpIdentity,
   isValidMemberId,
   loadMemberPin,
@@ -84,7 +87,9 @@ function observedExchange(projectDir: string, state: State, channel: Channel, ar
     if (!matched.has(member.session_id))
       matched.set(
         member.session_id,
-        matchesProjectPin(projectDir, member.session_id, member.host, member.host_session_id),
+        linkedPushMember(member)
+          ? !!boundNativePin(projectDir, member.host, member.host_session_id!, member.session_id)
+          : matchesProjectPin(projectDir, member.session_id, member.host, member.host_session_id),
       )
     return matched.get(member.session_id)
   }
@@ -92,10 +97,10 @@ function observedExchange(projectDir: string, state: State, channel: Channel, ar
   // A separate process completing a resume does not establish this exchange.
   const matchingRoute = (msg: MessageEnvelope, member: Member) =>
     msg.delivery_method === "push"
-      ? linkedEndpoint(member, member.session_id)
+      ? linkedEndpoint(member, member.session_id) || (linkedPushMember(member) && pinned(member))
       : msg.delivery_method === "pull" &&
         member.surface === "mcp" &&
-        (member.delivery_mode === "pull" || member.delivery_mode === "spawn_push") &&
+        (member.delivery_mode === "pull" || member.delivery_mode === "spawn_push" || linkedPushMember(member)) &&
         pinned(member)
   const received = (msg: MessageEnvelope, member: Member) =>
     msg.channel_id === channel.id &&
@@ -173,6 +178,8 @@ function observedExchange(projectDir: string, state: State, channel: Channel, ar
       correlation_id: question.correlation_id,
       request_delivered_at: question.delivered_at,
       reply_delivered_at: reply.delivered_at,
+      request_method: question.delivery_method,
+      reply_method: reply.delivery_method,
       native_ids_recorded: !!sender.host_session_id && !!responder.host_session_id,
       challenge_matched: !!challenge,
     }
@@ -262,20 +269,25 @@ function setupGuidance(
       lines.push(
         `opencomms linked join ${channel} --host ${host} --role "${normalizeRole(role ?? "") ?? "YOUR_ROLE"}" --role-prompt "YOUR_INSTRUCTIONS"`,
       )
+    lines.push(
+      host === "codex"
+        ? `For opt-in queue notifications, use opencomms linked pair ${channel} --host codex and run its one-use command in the local Codex terminal.`
+        : `For opt-in notifications, run opencomms linked watch ${channel} --host claude-code in Claude Monitor or use a configured MCP channel.`,
+    )
   }
   if (channel && challenge) {
     const sender = id ?? "SENDER_ID"
     lines.push(
       "After both members join " +
         channel +
-        ", choose a peer using MCP pull or native OpenCode push. Avoid process-based delivery.",
+        ", choose a peer using MCP pull, a linked push receiver or native OpenCode push. Avoid legacy spawn delivery.",
       "This fresh challenge requires its own receipts. Previous exchanges cannot verify it.",
       "Use the actual member IDs for PEER_ID and SENDER_ID. The sender uses opencomms_send to target PEER_ID with the exact text OpenComms check " +
         challenge,
       "Have the second host receive the message and use opencomms_send with reply_to set to its message ID. Send OpenComms reply " +
         challenge +
         " <fresh-hex> using a distinct 8–64 character lowercase hex value.",
-      "Use opencomms_pull in each MCP host as needed. A preview cannot confirm delivery.",
+      "For linked push pass the notification's wake_id to opencomms_pull. A preview cannot confirm delivery.",
     )
     if (shell)
       lines.push(
@@ -494,6 +506,7 @@ async function initialize(projectDir: string, args: Options): Promise<CommandRes
   const existingRoute =
     !member ||
     (member.surface === "mcp" && member.delivery_mode === "pull") ||
+    (linkedPushMember(member) && pin?.host_session_id === member.host_session_id) ||
     linkedEndpoint(member, member.session_id)
   const challenge =
     (!readOnly || scopedStatus) && active && existingRoute && host !== "chatgpt"
@@ -582,6 +595,36 @@ async function initialize(projectDir: string, args: Options): Promise<CommandRes
       ? "Earlier records show a delivered message and a correlated reply. This new challenge is unverified."
       : "Local records confirm a delivered message and a correlated reply."
     : "No matching two-way delivery recorded."
+  const now = Date.now()
+  const facts = state && selected && member && !conflict ? linkedPushFacts(state, selected, member, now) : undefined
+  const { head, health, receiver } = facts ?? {}
+  const notice = head?.push_notice
+  // Only what was observed, never what is configured: a receiver that scanned while mail waited, and when. The
+  // observation is dropped when the receiver changes. Nothing here says a receiver is online.
+  const observation = receiver
+    ? facts?.seen !== undefined
+      ? { status: "last_observed" as const, at: facts.seen, age_ms: Math.max(0, now - facts.seen) }
+      : { status: "unverified" as const }
+    : undefined
+  const pairing = facts?.pairing ? true : undefined
+  if (pairing) guidance.push("Codex pairing is pending. Run the one-use command in the intended local profile.")
+  if (receiver)
+    guidance.push("Configured push receiver " + receiver + ". Confirm it is running with a new challenge and a reply.")
+  if (head && health && health !== "none")
+    guidance.push(
+      health === "in_progress"
+        ? "A push notification is being handed to the receiver. The original mail is still pending."
+        : health === "sent"
+          ? "The push notification was sent. The original mail is still pending. Verify the receiver before any retry."
+          : health === "due"
+            ? "The push notification is past its renewal time. A running receiver renews it once; the original mail is still pending."
+            : (health === "uncertain"
+                ? "The notification outcome is uncertain, so it is not sent again automatically."
+                : `Automatic notices stopped (limit ${MAX_NOTICES} per message, or the message already has delivery evidence).`) +
+              " The original mail is still pending. Check the original session, then retrieve it there with its own linked pull, or deliberately reset this member's notices in this channel with linked unwatch followed by linked watch. That reset is broad, not a repair of one alert, and it refuses while delivery is in flight or uncertain.",
+    )
+  if (receiver && observation?.status === "unverified")
+    guidance.push("No receiver has been observed yet. Configuration alone does not show that anything is listening.")
   const ok = !conflict && (!verify || !!exchange)
   return result(
     json,
@@ -596,6 +639,20 @@ async function initialize(projectDir: string, args: Options): Promise<CommandRes
       membership:
         id && channel ? (!member ? "absent" : conflict ? "conflict" : member.stale ? "stale" : "joined") : null,
       pin: id ? pinStatus(pin, conflict) : null,
+      delivery_mode: !conflict ? member?.delivery_mode : undefined,
+      configured_receiver: receiver,
+      pairing_pending: pairing,
+      pending_notice:
+        head && health && health !== "none"
+          ? {
+              ...(notice ? { state: notice.state, at: notice.at } : {}),
+              ...(notice?.expires_at !== undefined ? { expires_at: notice.expires_at } : {}),
+              ...(head.push_issues !== undefined ? { issues: head.push_issues } : {}),
+              health,
+              pending_age_ms: Math.max(0, now - head.timestamp),
+            }
+          : undefined,
+      receiver_observation: observation,
       channel: channel ? { name: channel, status: channelStatus, members: selected?.members.length ?? 0 } : null,
       coordination_stopped: stopped,
       exchange,

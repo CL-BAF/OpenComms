@@ -16,13 +16,16 @@ import {
   newMessageId,
   newChannelId,
   newCorrelationId,
+  createChannel,
   drainQueue,
   joinChannel,
   markDeliveryUncertain,
+  removeMember,
   sendMessage,
 } from "../dist/core/engine.js"
 import { dispatchBridgeCommand } from "../dist/orchestrator/bridge.js"
 import { registerProjectMember } from "../dist/integrations/member-registration.js"
+import { updateIntegrationMarker } from "../dist/integrations/versioning.js"
 import { VERSION } from "../dist/version.js"
 
 const packagePath = process.env.OPENCOMMS_PLAYWRIGHT_PATH
@@ -113,6 +116,34 @@ async function refresh(page) {
   })
 }
 
+// Deliver the real response only after the operator has started interacting.
+// Limit the delay to the first matching read, including on the native bridge.
+async function holdRefresh(page, path) {
+  await page.evaluate(async (path) => {
+    while (refreshQueued) await new Promise((resolve) => setTimeout(resolve, 20))
+    const read = api
+    let resume
+    const gate = new Promise((resolve) => (resume = resolve))
+    api = async (...args) => {
+      if (!String(args[0]).startsWith(path)) return read(...args)
+      api = read
+      const response = await read(...args)
+      window.testRefreshWaiting = true
+      await gate
+      return response
+    }
+    const finished = refreshCurrent(true)
+    window.resumeTestRefresh = async () => {
+      resume()
+      await finished
+      delete window.testRefreshWaiting
+      delete window.resumeTestRefresh
+    }
+  }, path)
+  await page.waitForFunction(() => window.testRefreshWaiting)
+  return () => page.evaluate(() => window.resumeTestRefresh())
+}
+
 // Exercise only our CLI against fixture files. Never execute content from the DOM,
 // inherit a real native ID or start a provider.
 async function bindingWorkflow(page, host, member, variable) {
@@ -168,6 +199,25 @@ async function integrationWorkflow(page, prefix) {
   const action = async (id) => page.locator('[data-iact="' + id + '"]').click()
   const apply = async () => page.locator('#modalForm [type="submit"]').click()
   const close = async () => page.locator("#modalForm").waitFor({ state: "detached" })
+  // A lost plugin with a surviving version record requires an explicit repair.
+  const plugin = join(project, ".opencode", "plugins", "plugin.js")
+  updateIntegrationMarker(project, "opencode", { version: VERSION })
+  await choose("opencode")
+  await page.locator("#recheckIntegrations").click()
+  await action("repair")
+  assert.equal(await page.locator('[data-iact="install"]').count(), 0)
+  await page.locator("#modalCancel").click()
+  assert.equal(existsSync(plugin), false)
+  await action("repair")
+  await apply()
+  await close()
+  await page.locator('[data-iact="verify"]').waitFor()
+  assert.ok(existsSync(plugin))
+  await action("uninstall")
+  await apply()
+  await close()
+  await page.locator('[data-iact="install"]').waitFor()
+  assert.equal(existsSync(plugin), false)
   await choose("claude-code")
   assert.match(await page.locator("#setupGuide").innerText(), /SessionStart/)
   await action("install")
@@ -250,7 +300,10 @@ async function integrationWorkflow(page, prefix) {
   await page.locator('[data-setup-mode="profile"]').click()
   await choose("cursor")
   assert.equal(await page.locator("#bindCurrent, #memberBindingHelp").count(), 0)
-  await page.locator("#memberExample").fill("reviewer")
+  const resumeRefresh = await holdRefresh(page, "/api/integrations")
+  await page.locator("#memberExample").focus()
+  await resumeRefresh()
+  await page.keyboard.type("reviewer")
   const profile = await page.locator("#preparedCommand").innerText()
   assert.match(profile, /install-member --host cursor --id reviewer --with-mcp/)
   assert.match(profile, /mcp-profile cursor --id reviewer/)
@@ -273,19 +326,69 @@ async function integrationWorkflow(page, prefix) {
   const client = page.locator("#setupGuide .setup-evidence dd")
   assert.equal(await local.locator("dd").nth(1).innerText(), "absent")
   const prepare = () => registerProjectMember(project, { host: manualHost, memberId: manualId, withMcp: true })
-  assert.equal(prepare().ok, true)
-  const inspect = async (expected) => {
-    // The background refresh intentionally leaves focused text fields alone.
-    // Exercise the operator's explicit recheck after editing a member example.
-    await page.waitForFunction(() => !refreshQueued)
-    await page.locator("#recheckIntegrations").click()
+  const verifyPreparation = async (expected) => {
     await page.waitForFunction(() => !refreshQueued)
     assert.deepEqual(await local.locator("dd").allInnerTexts(), expected)
     assert.deepEqual(await client.allInnerTexts(), Array(6).fill("Unknown"))
     assert.equal(await page.locator("[data-iact]").count(), 0)
   }
+  const recheck = page.locator("#recheckIntegrations")
+  const inspect = async (expected) => {
+    await page.waitForFunction(() => !refreshQueued)
+    await recheck.click()
+    await verifyPreparation(expected)
+  }
   const ready = ["ready", "registered", "staged"]
-  await inspect(ready)
+  // Hold a real pre-registration response. A manual check must still read the
+  // new registration when the operator has disabled automatic refresh.
+  const previousInterval = await page.evaluate(() => {
+    const saved = prefs.refresh
+    prefs.refresh = 0
+    return saved
+  })
+  try {
+    const release = await holdRefresh(page, "/api/integrations")
+    const first = await page.evaluate(() => viewToken)
+    try {
+      assert.equal(prepare().ok, true)
+      await recheck.click()
+      await recheck.click()
+    } finally {
+      await release()
+    }
+    await verifyPreparation(ready)
+    assert.equal(await page.evaluate(() => viewToken), first + 1, "two clicks coalesce into one fresh read")
+    assert.ok(await recheck.evaluate((el) => el === document.activeElement))
+
+    const editing = await holdRefresh(page, "/api/integrations")
+    const beforeEdit = await page.evaluate(() => viewToken)
+    const example = page.locator("#memberExample")
+    try {
+      await recheck.click()
+      await example.fill("work-in-progress")
+    } finally {
+      await editing()
+    }
+    assert.equal(await page.evaluate(() => viewToken), beforeEdit)
+    assert.ok(await example.evaluate((el) => el === document.activeElement))
+    assert.equal(await example.inputValue(), "work-in-progress")
+
+    // A selection invalidates both local generations before it loads the new project.
+    const switching = await holdRefresh(page, "/api/integrations")
+    let afterSwitch
+    try {
+      await recheck.click()
+      afterSwitch = await page.evaluate(() => {
+        ++projectEpoch
+        return ++viewToken
+      })
+    } finally {
+      await switching()
+    }
+    assert.equal(await page.evaluate(() => viewToken), afterSwitch, "no check transfers to a new project")
+  } finally {
+    await page.evaluate((saved) => (prefs.refresh = saved), previousInterval)
+  }
   await page.locator("#memberExample").fill(manualId)
   assert.equal(
     await page.locator("#preparedCommand").innerText(),
@@ -891,6 +994,435 @@ async function rosterWorkflow(page, fixture, prefix, orchestrator) {
   await page.getByRole("button", { name: "View join instructions", exact: true }).click()
   await page.locator("#hostSel").waitFor()
 }
+/**
+ * A request parked BEFORE it is sent, released by the test when the page has reached a state it names (never a sleep).
+ * It wraps the page's own api(), so the regular HTTP form and the native-contract form are held identically.
+ */
+async function installHolds(page) {
+  await page.evaluate(() => {
+    if (window.__holds) return
+    const original = api
+    window.__holds = new Map()
+    // Only the refreshes this test starts may run: the page's own timed and event-driven ones are switched off meanwhile.
+    const automatic = prefs.refresh
+    prefs.refresh = 0
+    window.__unhold = () => {
+      api = original
+      prefs.refresh = automatic
+      delete window.__holds
+      delete window.__unhold
+    }
+    api = async (path, options) => {
+      for (const hold of window.__holds.values())
+        if (!hold.reached && String(path).startsWith(hold.path) && (options?.method || "GET") === "GET") {
+          hold.reached = true
+          await new Promise((resolve) => (hold.release = resolve))
+          break
+        }
+      return original(path, options)
+    }
+  })
+  // Disabling polling stops new reads. A refresh already in flight may still
+  // request the roster, so let it finish before intercepting the team's load.
+  await page.waitForFunction(() => !refreshQueued)
+}
+const holdNext = (page, name, path) =>
+  page.evaluate(([n, p]) => window.__holds.set(n, { path: p, reached: false, release: null }), [name, path])
+const reached = (page, name) => page.waitForFunction((n) => window.__holds.get(n)?.reached === true, name)
+const release = (page, name) => page.evaluate((n) => window.__holds.get(n).release(), name)
+
+/**
+ * Overlapping loads of the Team roster. The operator's target (selected card, focus, open state) is kept by identity
+ * through an initial load and a refresh that finish in either order, and only a newer operator action, a deletion, a
+ * filter or a project reset changes it. The overlap is made deterministic by parking the page's own reads.
+ */
+async function rosterRaceWorkflow(page, fixture, prefix, orchestrator) {
+  const id = fixture.id
+  const target = () => page.locator('details[data-agent="' + id + '"]')
+  const openIds = () =>
+    page.evaluate(() =>
+      [...document.querySelectorAll("details[data-agent][open]")].map((el) => el.dataset.agent).sort(),
+    )
+  const summaryFocused = (agent) =>
+    page.evaluate(
+      (a) => document.activeElement === document.querySelector('details[data-agent="' + a + '"] > summary'),
+      agent,
+    )
+  const start = async () => {
+    await page.evaluate(() => renderRoute("overview")) // the navigation menu is hidden on a narrow screen
+    await page.waitForFunction(() => document.body.dataset.viewReady === "overview")
+    await page.locator('[data-agent-ref="' + id + '"]').waitFor()
+    await installHolds(page)
+  }
+  /** Click the agent from Overview while its initial agent read is parked, start a refresh that parks its capabilities read, then let the initial load finish and show the target. */
+  const overlap = async () => {
+    await start()
+    await holdNext(page, "initial", "/api/orchestrator/agents")
+    await page.locator('[data-agent-ref="' + id + '"]').click()
+    await reached(page, "initial")
+    await holdNext(page, "refresh", "/api/capabilities")
+    await page.waitForFunction(() => !refreshQueued)
+    await page.evaluate(() => {
+      window.__refresh = refreshCurrent(true)
+    })
+    await reached(page, "refresh")
+    await release(page, "initial")
+    await page.locator('details[data-agent="' + id + '"][open]').waitFor()
+    assert.equal(await summaryFocused(id), true, "the target is open and focused when its own load finishes")
+  }
+  const settle = async () => {
+    await release(page, "refresh")
+    await page.evaluate(() => window.__refresh)
+    await page.waitForFunction(() => !refreshQueued)
+  }
+  const finish = async () => {
+    await page.evaluate(() => window.__unhold?.())
+  }
+  for (const [label, width, height] of [
+    ["wide", 1400, 900],
+    ["mobile", 382, 800],
+  ]) {
+    await page.setViewportSize({ width, height })
+    // 1. The observed race: the refresh was started during the initial load and replaces the list after the target opened.
+    await overlap()
+    const opened = await openIds()
+    assert.ok(opened.includes(id))
+    await settle()
+    assert.equal(await target().evaluate((el) => el.open), true, label + ": the selected details stay open")
+    assert.equal(await summaryFocused(id), true, label + ": focus stays on the selected agent")
+    assert.deepEqual(await openIds(), opened, label + ": exactly what was open before the refresh is open after it")
+    await noPageOverflow(page, "roster race " + label)
+    await finish()
+
+    // 2. A deliberate close made before the refresh lands stays closed, even when the refresh is released at once, before the
+    //    browser has delivered the close's own (asynchronous) toggle event. Repeated, because that is a race.
+    for (let attempt = 0; attempt < 6; attempt++) {
+      await overlap()
+      await target().locator("> summary").press("Enter")
+      await settle() // no wait for the toggle event in between
+      assert.equal(
+        await target().evaluate((el) => el.open),
+        false,
+        label + ": a deliberate close is final (" + attempt + ")",
+      )
+      await finish()
+    }
+
+    // 2b. The agent is already open and nothing is loading; a refresh is then started and parked on its capabilities read, the
+    //     operator closes the card with the keyboard, and the refresh is released: the close stands (the refresh began with the
+    //     card open, and its earlier snapshot of the open details must not win over what the operator did since).
+    for (let attempt = 0; attempt < 3; attempt++) {
+      await start()
+      await page.locator('[data-agent-ref="' + id + '"]').click()
+      await page.locator('details[data-agent="' + id + '"][open]').waitFor()
+      await page.waitForFunction(() => !refreshQueued)
+      await holdNext(page, "refresh", "/api/capabilities")
+      await page.evaluate(() => {
+        window.__refresh = refreshCurrent(true)
+      })
+      await reached(page, "refresh")
+      assert.equal(await target().evaluate((el) => el.open), true, label + ": open when the refresh began")
+      await target().locator("> summary").press("Enter")
+      assert.equal(await target().evaluate((el) => el.open), false)
+      await settle()
+      assert.equal(
+        await target().evaluate((el) => el.open),
+        false,
+        label + ": the close made during the refresh stands (" + attempt + ")",
+      )
+      await finish()
+    }
+
+    // 3. A newer choice of another agent is never overridden by the older target.
+    await overlap()
+    // Another agent whose card is CLOSED now (an open one would be closed by the click, which is a different case).
+    const otherId = await page.evaluate(
+      (mine) =>
+        [...document.querySelectorAll("details[data-agent]")].find((el) => el.dataset.agent !== mine && !el.open)
+          ?.dataset.agent,
+      id,
+    )
+    assert.ok(otherId, "there is another, closed agent to choose")
+    await page.locator('details[data-agent="' + otherId + '"] > summary').click()
+    assert.equal(await summaryFocused(otherId), true)
+    await settle()
+    assert.equal(
+      await page.locator('details[data-agent="' + otherId + '"]').evaluate((el) => el.open),
+      true,
+      label + ": the newer choice stays open",
+    )
+    assert.equal(await summaryFocused(otherId), true, label + ": and keeps the focus")
+    await finish()
+
+    // 4. The operator's own filter decides what is shown: the older target is not forced back, and focus is not taken.
+    await overlap()
+    await page.locator("#agentSearch").fill("no-agent-has-this-text")
+    await page.locator("#agentSearch").focus()
+    await settle()
+    assert.equal(await page.locator("details[data-agent]").count(), 0, label + ": the filter still applies")
+    assert.equal(
+      await page.evaluate(() => document.activeElement?.id),
+      "agentSearch",
+      label + ": focus stays where the operator put it",
+    )
+    await page.locator("#agentSearch").fill("")
+    await finish()
+
+    // 5. A project reset between the loads restores nothing of the previous project's selection.
+    await overlap()
+    await page.evaluate(() => {
+      ++projectEpoch
+      ++viewToken
+      projectResets.forEach((reset) => reset())
+    })
+    await settle()
+    assert.equal(await page.evaluate(() => agentOpen.size), 0, label + ": the previous project's selection is gone")
+    // The new project's own render (the refresh above was dropped as obsolete, as it should be) restores nothing.
+    await page.evaluate(() => renderRoute("team"))
+    await page.waitForFunction(() => document.body.dataset.viewReady === "team")
+    assert.equal(
+      await page.locator("details[data-agent][open]").count(),
+      0,
+      label + ": nothing is restored in the new project",
+    )
+    await finish()
+  }
+
+  // 6. A deleted agent is not brought back, and its disappearance is not an error.
+  await page.setViewportSize({ width: 1400, height: 900 })
+  const record = orchestrator.load().agents.find((a) => a.id === id)
+  assert.ok(record)
+  try {
+    await overlap()
+    await orchestrator.update((s) => {
+      s.agents = s.agents.filter((a) => a.id !== id)
+    })
+    await settle()
+    assert.equal(await page.locator('details[data-agent="' + id + '"]').count(), 0)
+    assert.equal(
+      await page.evaluate((a) => [...agentOpen].some((key) => key.includes(encodeURIComponent(a))), id),
+      false,
+      "the deleted agent is forgotten",
+    )
+    await finish()
+  } finally {
+    if (!orchestrator.load().agents.some((a) => a.id === id)) await orchestrator.update((s) => s.agents.unshift(record))
+    await page.evaluate(() => window.__unhold?.())
+  }
+  await page.evaluate(() => renderRoute("overview")) // the navigation menu is hidden on a narrow screen
+  await page.waitForFunction(() => document.body.dataset.viewReady === "overview")
+  await page.locator('[data-agent-ref="' + id + '"]').waitFor()
+}
+/**
+ * Two different entries that share an identifier: a managed worker and a linked participant whose session id is the
+ * worker's id. Each is selected, focused and kept open on its own, from Overview and by a direct visit, across a refresh.
+ */
+async function sameIdWorkflow(page, store, fixture, prefix) {
+  const channelName = prefix + "-same-id"
+  await store.withLock(() => {
+    const state = store.load()
+    const result = createChannel(state, {
+      channel: channelName,
+      role: "Linked twin",
+      role_prompt: "Browser fixture only.",
+      session_id: fixture.id,
+      project_id: "gui-local-project",
+      worktree: project,
+      host: "claude-code",
+      surface: "cli",
+      host_session_id: "host_twin_" + prefix,
+      delivery_mode: "pull",
+      stale_policy: { mode: "none", window_ms: null },
+    })
+    assert.equal(result.ok, true, result.message)
+    // A queued message makes the twin sort to the top of Overview's short list, so both entries are always shown there.
+    const sender = joinChannel(state, {
+      channel: channelName,
+      role: "Twin sender",
+      role_prompt: "Browser fixture only.",
+      session_id: prefix + "-twin-sender",
+      project_id: "gui-local-project",
+      worktree: project,
+      host: "opencode",
+      surface: "cli",
+      host_session_id: "host_" + prefix + "-twin-sender",
+      delivery_mode: "pull",
+      stale_policy: { mode: "none", window_ms: null },
+    })
+    assert.equal(sender.ok, true, sender.message)
+    for (let i = 0; i < 3; i++) {
+      const sent = sendMessage(
+        state,
+        { channel: channelName, to: fixture.id, content: "twin fixture " + i },
+        prefix + "-twin-sender",
+      )
+      assert.ok(sent.ok, sent.message)
+    }
+    store.save(state)
+  })
+  try {
+    const entry = (kind) => '[data-agent-ref="' + fixture.id + '"][data-agent-card^="' + kind + '-"]'
+    const cards = () =>
+      page.evaluate(
+        (id) =>
+          [...document.querySelectorAll('details[data-agent="' + id + '"]')].map((el) => [
+            el.id.split("-")[0],
+            el.open,
+            document.activeElement === el.querySelector("summary"),
+          ]),
+        fixture.id,
+      )
+    for (const [width, height] of [
+      [1400, 900],
+      [382, 800],
+    ]) {
+      await page.setViewportSize({ width, height })
+      for (const kind of ["managed", "linked"]) {
+        const other = kind === "managed" ? "linked" : "managed"
+        for (const how of ["overview", "visit"]) {
+          await page.evaluate(() => {
+            agentOpen = new Set()
+          })
+          await page.evaluate(() => renderRoute("overview"))
+          await page.locator("#teamStrip").waitFor()
+          assert.equal(
+            await page.locator('[data-agent-ref="' + fixture.id + '"]').count(),
+            2,
+            "both entries are shown on Overview",
+          )
+          if (how === "overview") await page.locator(entry(kind)).click()
+          else {
+            const key = await page.locator(entry(kind)).getAttribute("data-agent-card")
+            await page.evaluate(([id, k]) => visitAgent(id, k), [fixture.id, key])
+          }
+          await page.waitForFunction(() => document.body.dataset.viewReady === "team")
+          const expect = async (when) => {
+            const state = Object.fromEntries((await cards()).map(([k, open, focused]) => [k, { open, focused }]))
+            assert.deepEqual(
+              state[kind],
+              { open: true, focused: true },
+              kind + " " + how + " " + when + ": the clicked entry is open and focused",
+            )
+            assert.deepEqual(
+              state[other],
+              { open: false, focused: false },
+              kind + " " + how + " " + when + ": the other entry is untouched",
+            )
+          }
+          await expect("on arrival")
+          await page.evaluate(() => refreshCurrent(true))
+          await page.waitForFunction(() => !refreshQueued)
+          await expect("after a refresh")
+        }
+      }
+    }
+    // Keyboard: the exact entry that holds the focus keeps it through a refresh (with its outline), and Enter then opens that
+    // entry, not its namesake; if the exact entry really disappears, focus falls back safely and never moves to the namesake.
+    await page.setViewportSize({ width: 1400, height: 900 })
+    const tabTo = async (kind) => {
+      const wanted = await page.locator(entry(kind)).getAttribute("data-agent-card")
+      for (let presses = 0; presses < 80; presses++) {
+        await page.keyboard.press("Tab")
+        if (await page.evaluate((card) => document.activeElement?.getAttribute("data-agent-card") === card, wanted))
+          return wanted
+      }
+      throw new Error("Tab never reached the " + kind + " entry")
+    }
+    const focusedCard = () =>
+      page.evaluate(() => ({
+        card: document.activeElement?.getAttribute("data-agent-card"),
+        visible: document.activeElement?.matches(":focus-visible") === true,
+        id: document.activeElement?.id,
+      }))
+    for (const kind of ["managed", "linked"]) {
+      await page.evaluate(() => {
+        agentOpen = new Set()
+        return renderRoute("overview")
+      })
+      await page.locator("#teamStrip").waitFor()
+      const wanted = await tabTo(kind)
+      assert.deepEqual(await focusedCard(), { card: wanted, visible: true, id: "" })
+      await page.evaluate(() => refreshCurrent(true))
+      await page.waitForFunction(() => !refreshQueued)
+      assert.deepEqual(
+        await focusedCard(),
+        { card: wanted, visible: true, id: "" },
+        kind + ": the keyboard focus stays on its own entry after a refresh",
+      )
+      await page.keyboard.press("Enter")
+      await page.waitForFunction(() => document.body.dataset.viewReady === "team")
+      const opened = Object.fromEntries((await cards()).map(([k, open]) => [k, open]))
+      assert.equal(opened[kind], true, kind + ": Enter opened the entry that was focused")
+      assert.equal(opened[kind === "managed" ? "linked" : "managed"], false)
+    }
+    await page.evaluate(() => {
+      agentOpen = new Set()
+      return renderRoute("overview")
+    })
+    await page.locator("#teamStrip").waitFor()
+    await tabTo("linked")
+    await store.withLock(() => {
+      const state = store.load()
+      const channel = state.channels[channelName]
+      removeMember(state, channel, fixture.id)
+      store.save(state)
+    })
+    await page.evaluate(() => refreshCurrent(true))
+    await page.waitForFunction(() => !refreshQueued)
+    const gone = await focusedCard()
+    assert.notEqual(
+      gone.card,
+      await page.locator(entry("managed")).getAttribute("data-agent-card"),
+      "focus did not move to the namesake",
+    )
+    assert.equal(gone.id, "view", "the safe fallback when the exact entry has disappeared")
+    // A caller that really means the managed identity (no card named) still reaches the managed entry.
+    await store.withLock(() => {
+      const state = store.load()
+      const channel = state.channels[channelName]
+      const back = joinChannel(state, {
+        channel: channelName,
+        role: "Linked twin",
+        role_prompt: "Browser fixture only.",
+        session_id: fixture.id,
+        project_id: "gui-local-project",
+        worktree: project,
+        host: "claude-code",
+        surface: "cli",
+        host_session_id: "host_twin_" + prefix,
+        delivery_mode: "pull",
+        stale_policy: { mode: "none", window_ms: null },
+      })
+      assert.equal(back.ok, true, back.message)
+      void channel
+      store.save(state)
+    })
+    await page.evaluate(() => {
+      agentOpen = new Set()
+    })
+    await page.evaluate((id) => visitAgent(id), fixture.id)
+    await page.waitForFunction(() => document.body.dataset.viewReady === "team")
+    const bare = Object.fromEntries((await cards()).map(([k, open]) => [k, open]))
+    assert.deepEqual(bare, { managed: true, linked: false })
+  } finally {
+    await store.withLock(() => {
+      const state = store.load()
+      const channel = state.channels[channelName]
+      if (channel) {
+        removeMember(state, channel, fixture.id)
+        removeMember(state, channel, prefix + "-twin-sender")
+        delete state.channels[channelName]
+      }
+      store.save(state)
+    })
+    await page.evaluate(() => {
+      agentOpen = new Set()
+    })
+  }
+  await page.setViewportSize({ width: 1400, height: 900 })
+  await page.evaluate(() => renderRoute("overview"))
+  await page.locator('[data-agent-ref="' + fixture.id + '"]').waitFor()
+}
 async function lifecycleWorkflow(page, store, orchestrator, fixture, prefix) {
   // This process exits without touching a host. Its PID allows the real
   // coordinator to distinguish an interrupted booking from a live one.
@@ -929,6 +1461,12 @@ async function lifecycleWorkflow(page, store, orchestrator, fixture, prefix) {
   const current = (a) => orchestrator.load().agents.find((x) => x.id === a.id)
   const row = (a) => page.locator('details[data-agent="' + a.id + '"]')
   const inspect = async (a) => {
+    // The page's own timed refreshes are not what is under test here (a card the roster now remembers as open can be found
+    // already open, with no key press to slow the step down).
+    await page.evaluate(() => {
+      window.__automaticRefresh ??= prefs.refresh
+      prefs.refresh = 0
+    })
     const summary = row(a).locator("summary").first()
     if ((await row(a).getAttribute("open")) === null) await summary.press("Enter")
     await row(a).locator(".agent-detail").waitFor()
@@ -937,6 +1475,8 @@ async function lifecycleWorkflow(page, store, orchestrator, fixture, prefix) {
     assert.ok(details.includes(a.lifecycle_operation?.id ?? a.operation_id))
     return details
   }
+  /** A refresh that is already running finishes first, so the row that is found is the row that is acted on. */
+  const quiet = () => page.waitForFunction(() => document.body.dataset.viewReady === "team" && !refreshQueued)
   const review = (a) => row(a).locator("[data-recover-agent]")
   const modal = page.getByRole("dialog")
   const agree = modal.getByRole("checkbox")
@@ -950,6 +1490,16 @@ async function lifecycleWorkflow(page, store, orchestrator, fixture, prefix) {
     assert.equal(await agree.evaluate((el) => document.activeElement === el), true)
   }
   try {
+    // Every recovery decision that is really sent is counted, in both transport forms.
+    await page.evaluate(() => {
+      const original = postJson
+      window.__recoverPosts = 0
+      postJson = async (path, body) => {
+        if (path === "/api/orchestrator/agents/recover") window.__recoverPosts++
+        return original(path, body)
+      }
+    })
+    const posts = () => page.evaluate(() => window.__recoverPosts)
     await page.evaluate(() => {
       const original = api
       api = async (...args) => {
@@ -973,7 +1523,15 @@ async function lifecycleWorkflow(page, store, orchestrator, fixture, prefix) {
       delete window.restoreRecoveryCapability
     })
     await page.locator('[data-nav="team"]').click()
+    await quiet()
     await inspect(interrupted)
+    // Before the screenshot and the review: the restored Team view is the one on screen, and the control for the intended
+    // operation is really there, attached and enabled (the capability was restored).
+    await page.waitForFunction((agent) => {
+      const control = document.querySelector('details[data-agent="' + agent + '"] [data-recover-agent]')
+      return document.body.dataset.viewReady === "team" && !!control && control.isConnected && !control.disabled
+    }, interrupted.id)
+    assert.equal(await review(interrupted).isEnabled(), true)
     await row(interrupted).scrollIntoViewIfNeeded()
     await page.screenshot({ path: ".verification/" + prefix + "-lifecycle-review.png" })
     await open(interrupted)
@@ -992,9 +1550,42 @@ async function lifecycleWorkflow(page, store, orchestrator, fixture, prefix) {
       .waitFor()
     assert.equal(await submit.isDisabled(), true)
     assert.equal(current(interrupted).status, "idle")
+    assert.equal(await posts(), 0, "the changed reservation sent nothing")
     await page.locator("#modalCancel").click()
     await page.locator('[data-nav="team"]').click()
+    // Opening the same review and cancelling it, over and over, holds nothing and sends nothing.
+    await installHolds(page)
+    await inspect(interrupted)
+    for (let i = 0; i < 12; i++) {
+      await open(interrupted)
+      await page.locator("#modalCancel").click()
+    }
+    assert.equal(await posts(), 0, "twelve reviews opened and cancelled sent nothing")
+    // The remembered open state is bounded however it is filled (a direct visit and a toggle alike), oldest first.
+    const overflow = await page.evaluate(() => {
+      const before = [...agentOpen]
+      for (let i = 0; i < 300; i++) rememberOpen("synthetic-" + i)
+      const result = [agentOpen.size, agentOpen.has("synthetic-299"), agentOpen.has("synthetic-0")]
+      agentOpen = new Set(before)
+      return result
+    })
+    assert.deepEqual(overflow, [200, true, false])
+    // A forced refresh whose agents read is still in flight, and a review opened on the row that is still shown. The list is
+    // not rebuilt under the review, so the review stays bound to the real row: it passes every check and is decided once.
+    await holdNext(page, "agents", "/api/orchestrator/agents")
+    await page.evaluate(() => {
+      window.__refresh = refreshCurrent(true)
+    })
+    await reached(page, "agents")
     await open(interrupted)
+    await release(page, "agents")
+    await page.evaluate(() => window.__refresh)
+    await page.waitForFunction(() => !refreshQueued)
+    await page.evaluate(() => window.__unhold())
+    assert.equal(await modal.count(), 1, "the review is still open")
+    assert.equal(await review(interrupted).evaluate((el) => el.isConnected), true, "and still bound to the real row")
+    assert.equal(await submit.isDisabled(), false, "and it is a real, current control, not a stale one")
+    assert.equal(await posts(), 0, "the refresh sent nothing and decided nothing")
     await page.setViewportSize({ width: 382, height: 800 })
     await noPageOverflow(page, "interrupted operation")
     await page.screenshot({ path: ".verification/" + prefix + "-lifecycle-mobile.png" })
@@ -1004,6 +1595,7 @@ async function lifecycleWorkflow(page, store, orchestrator, fixture, prefix) {
     await row(interrupted)
       .getByText(/Interrupted stop marked failed/)
       .waitFor()
+    assert.equal(await posts(), 1, "the valid decision is exactly one real request")
     assert.equal(current(interrupted).status, "failed")
     assert.equal(current(interrupted).lifecycle_operation, undefined)
     assert.equal(current(interrupted).host_session_id, interrupted.host_session_id)
@@ -1035,6 +1627,7 @@ async function lifecycleWorkflow(page, store, orchestrator, fixture, prefix) {
       .filter({ hasText: /receipt could not be verified/ })
       .waitFor()
     assert.equal(await submit.isDisabled(), true)
+    assert.equal(await posts(), 2, "the unrelated receipt followed exactly one more real request")
     await page.locator("#modalCancel").click()
     assert.equal(current(launch).status, "failed")
     assert.equal(current(launch).host_session_id, null)
@@ -1043,6 +1636,10 @@ async function lifecycleWorkflow(page, store, orchestrator, fixture, prefix) {
     assert.deepEqual(store.load().messages, before.messages)
     assert.deepEqual(orchestrator.load().tasks, initial.tasks)
   } finally {
+    await page.evaluate(() => {
+      if (window.__automaticRefresh !== undefined) prefs.refresh = window.__automaticRefresh
+      delete window.__automaticRefresh
+    })
     await orchestrator.update((s) => {
       s.agents = s.agents.filter((a) => !records.some((r) => r.id === a.id))
     })
@@ -1097,7 +1694,15 @@ async function diagnosticsWorkflow(page, orchestrator, prefix, fixture) {
       .evaluate((el) => el.getBoundingClientRect().top < innerHeight),
   )
   await page.screenshot({ path: ".verification/" + prefix + "-errors.png" })
-  await strip.evaluate((el) => (el.scrollLeft = el.scrollWidth))
+  const finishActivity = await holdRefresh(page, "/api/diagnostics/export")
+  const queueOffset = await strip.evaluate(async (el) => {
+    el.scrollLeft = el.scrollWidth
+    await new Promise(requestAnimationFrame)
+    return el.scrollLeft
+  })
+  await finishActivity()
+  assert.ok(queueOffset > 0)
+  assert.equal(await strip.evaluate((el) => el.scrollLeft), queueOffset)
   await refresh(page)
   assert.ok(await strip.evaluate((el) => el.scrollLeft > 0))
   assert.equal(await page.locator("#logRows details[open]").count(), 1)
@@ -1620,7 +2225,9 @@ async function dispatchRecoveryWorkflow(page, store, orchestrator, channel, sour
     if (phase === "reserved") {
       // The preview becomes unsafe while the dialog is open, even when the
       // original task revision and dispatch ID have not changed.
+      const staleRefresh = await holdRefresh(page, "/api/orchestrator/tasks/")
       await review.click()
+      await staleRefresh()
       await confirmation.check()
       const role = orchestrator.load().agents.find((a) => a.id === source.id).role
       const setRole = (value) =>
@@ -1647,7 +2254,10 @@ async function dispatchRecoveryWorkflow(page, store, orchestrator, channel, sour
       }
       await page.locator("#refreshBtn").click()
     }
+    await review.waitFor()
+    const refreshAssignment = await holdRefresh(page, "/api/orchestrator/tasks/")
     await review.click()
+    await refreshAssignment()
     if (phase === "staged") {
       await page.setViewportSize({ width: 375, height: 800 })
       await noPageOverflow(page, "initial assignment on mobile")
@@ -1656,7 +2266,11 @@ async function dispatchRecoveryWorkflow(page, store, orchestrator, channel, sour
     } else if (published) await page.screenshot({ path: ".verification/" + prefix + "-dispatch.png" })
     await confirmation.check()
     await confirm.click()
-    await modal.waitFor({ state: "detached" })
+    await page.waitForFunction(
+      () => !document.querySelector("#modalForm") || !!document.querySelector("#modalForm .form-error")?.textContent,
+    )
+    assert.deepEqual(await modal.locator(".form-error").allTextContents(), [])
+    assert.equal(await modal.count(), 0)
     await page
       .getByText(published ? "Queued assignment confirmed" : "Unpublished assignment cancelled", { exact: true })
       .waitFor()
@@ -1975,7 +2589,15 @@ async function evidenceDraftWorkflow(page, prefix, task) {
   await page.keyboard.press("Escape")
   await form.waitFor({ state: "detached" })
   await focused(opener)
+  const resumeRefresh = await holdRefresh(page, "/api/orchestrator/tasks/")
   await opener.click()
+  const trigger = await opener.elementHandle()
+  await trigger.evaluate((button) => {
+    button.addEventListener("focus", () => (window.evidenceFocusReturned = true), { once: true })
+  })
+  await resumeRefresh()
+  const deferred = await page.evaluate(() => missedRefresh && modalFocus === document.querySelector("#taskUpdate"))
+  assert.ok(deferred, "An in-flight task read must leave the review and its opener intact")
   await form.locator('[name="state"]').selectOption("verified_complete")
   await form.locator("#operatorDecision").check()
   await summary.fill(draft)
@@ -2010,7 +2632,17 @@ async function evidenceDraftWorkflow(page, prefix, task) {
   await focused(keep)
   await discard.click()
   await form.waitFor({ state: "detached" })
-  await focused(opener)
+  // Verify both the original trigger on dismissal and its replacement
+  // after the deferred read. A locator can go stale between these events.
+  await trigger.waitForElementState("hidden")
+  await trigger.dispose()
+  await page.waitForFunction(() => !refreshQueued)
+  const returned = await page.evaluate(() => {
+    const focused = window.evidenceFocusReturned && document.activeElement === document.querySelector("#taskUpdate")
+    delete window.evidenceFocusReturned
+    return focused
+  })
+  assert.ok(returned, "Dismissal and refresh must both preserve focus on Update task")
   assert.deepEqual(task(), before)
   assert.equal(
     await page.evaluate(
@@ -2067,7 +2699,7 @@ try {
     }
     const prefix = native ? "native-contract" : "browser"
     await page.goto(native ? base : base + "/#ticket=" + server.issueTicket())
-    await page.locator("#teamStrip").waitFor()
+    await page.waitForFunction(() => document.body.dataset.viewReady === "chat")
     assert.equal(workspaceReads, native ? 0 : 1, "Only one authenticated browser workspace read at startup")
     // Substitute only the response to a test write. An uncorrelated
     // success must not be displayed or automatically repeated.
@@ -2129,8 +2761,9 @@ try {
     await page.locator("#joinWhere").filter({ hasText: "MCP profile" }).waitFor()
     assert.match(await page.locator("#joinCommand").innerText(), /opencomms_join/)
     await page.locator("#hostSel").selectOption("codex")
-    await page.locator("#joinWhere").filter({ hasText: "Codex" }).waitFor()
-    await page.locator("#joinCommand").filter({ hasText: "opencomms_join" }).waitFor()
+    await page.locator('[data-join-step="receive"]').filter({ hasText: "Codex" }).waitFor()
+    await page.locator("#join-step-join").click()
+    await page.locator("#joinCommand").filter({ hasText: "opencomms linked join" }).waitFor()
     assert.match(await page.locator("#joinCommand").innerText(), new RegExp(prefix))
     const store = new StateStore(project),
       state = store.load()
@@ -2420,6 +3053,8 @@ try {
     assert.equal(await page.locator('#taskSearch input[name="query"]').inputValue(), taskTitle)
     await channelWorkflow(page, store, channel, fixture, prefix)
     await rosterWorkflow(page, fixture, prefix, orchestrator)
+    await rosterRaceWorkflow(page, fixture, prefix, orchestrator)
+    await sameIdWorkflow(page, store, fixture, prefix)
     await permissionWorkflow(page, fixture, prefix)
     await planningBoardWorkflow(page, store, orchestrator, channel, prefix, assigned)
     await handoffWorkflow(page, store, orchestrator, channel, prefix, fixture, completed)
@@ -2511,7 +3146,7 @@ try {
           page.waitForEvent("domcontentloaded"),
           page.getByRole("button", { name: "Reload workspace" }).click(),
         ])
-        await page.locator("#teamStrip").waitFor()
+        await page.waitForFunction(() => document.body.dataset.viewReady === "chat")
         assert.equal(await page.evaluate(() => app.workspace.current_project), other)
         assert.equal(await page.locator("#connectionText").innerText(), "Connected")
         assert.equal(await page.locator("#accessDialog").count(), 0)
@@ -2540,11 +3175,13 @@ try {
         "diagnostics navigation",
         "unsupported GUI Updates visibly provides CLI recovery",
         "integration onboarding stages and unverified round trip",
+        "cancel, confirm and remove a plugin repair after the project files were lost",
         "Claude Code and Codex explicit session binding with and without fixture identity",
         "reviewed install cancellation and project configuration preservation",
         "member registration rejects stale removal and verifies local files only",
         "uninstall keeps member pin and unrelated settings",
         "managed and manual setup modes remain separate on mobile",
+        "a connector refresh preserves keyboard input and prepares the selected member command",
         "manual project files progress through ready, review and repair while client stages stay unknown",
         "manual profile join instructions require explicit client approval",
         "missing-catalog disabled",
@@ -2556,6 +3193,7 @@ try {
         "running and review transitions",
         "unverified completion rejected",
         "reverted edits close directly and unsaved evidence retains keyboard selection by default",
+        "in-flight refresh preserves the evidence dialog and restores the same action after discard",
         "mobile Close, Escape and backdrop preserve refused evidence until explicit discard",
         "reviewed completion retry keeps feedback while locked policy review stays read-only",
         "criterion evidence and independent review completion",
@@ -2592,6 +3230,7 @@ try {
         "old artifact and failed proof visible in execution history",
         "explicit handoff validates the selected agent, workspace and destination channel",
         "restore original assignment after interruption without publishing a second message",
+        "a late refresh permits unchanged assignment recovery and still rejects a changed preview",
         "confirm an exact queued replacement while preserving delivery state",
         "recovery preview, required confirmation, cancellation and narrow layout",
         "paginated multi-megabyte multilingual evidence read",

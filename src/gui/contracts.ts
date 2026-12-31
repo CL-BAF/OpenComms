@@ -1,6 +1,11 @@
 /** Named, bounded actions shared by the browser and native transport. */
 export const ACTION_ROUTES = [
   { method: "GET", path: "/api/capabilities", command: "capabilities" },
+  { method: "GET", path: "/api/network", command: "network_status" },
+  { method: "GET", path: "/api/network/profile", command: "network_profile" },
+  { method: "GET", path: "/api/network/history", command: "network_history" },
+  { method: "GET", path: "/api/network/tasks", command: "network_tasks" },
+  { method: "POST", path: "/api/network", command: "network_action" },
   { method: "GET", path: "/api/workspace", command: "workspace_state" },
   { method: "POST", path: "/api/workspace", command: "workspace_select" },
   { method: "GET", path: "/api/sessions", command: "sessions_list" },
@@ -48,6 +53,17 @@ export const ACTION_ROUTES = [
   { method: "GET", path: "/api/integrations/bootstrap", command: "integration_bootstrap" },
   { method: "POST", path: "/api/integrations/:id/:action", command: "integration_action" },
   { method: "GET", path: "/api/diagnostics", command: "diagnostics" },
+  { method: "GET", path: "/api/runtime", command: "runtime_state" },
+  { method: "GET", path: "/api/runtime/events", command: "runtime_events" },
+  { method: "GET", path: "/api/runtime/transcript", command: "runtime_transcript" },
+  { method: "POST", path: "/api/runtime/chat", command: "runtime_chat" },
+  { method: "POST", path: "/api/runtime/agents", command: "runtime_agent" },
+  { method: "POST", path: "/api/runtime/tasks", command: "runtime_task" },
+  { method: "POST", path: "/api/runtime/permissions", command: "runtime_permission" },
+  { method: "POST", path: "/api/runtime/settings", command: "runtime_settings" },
+  { method: "POST", path: "/api/runtime/credentials", command: "runtime_credential" },
+  { method: "POST", path: "/api/runtime/providers", command: "runtime_provider" },
+  { method: "POST", path: "/api/runtime/control", command: "runtime_control" },
   { method: "POST", path: "/api/emergency-stop", command: "emergency_stop" },
   { method: "GET", path: "/api/sessions/:channel/messages", command: "messages_list" },
   { method: "POST", path: "/api/sessions/:channel/messages", command: "message_send" },
@@ -65,6 +81,22 @@ export const ACTION_ROUTES = [
 ] as const
 
 export type ActionCommand = (typeof ACTION_ROUTES)[number]["command"]
+
+/**
+ * Model settings, credentials and provider checks belong to the user, so they work before a project is selected. Exact
+ * names only: every other runtime command acts on a project.
+ */
+const USER_COMMANDS: ReadonlySet<string> = new Set<ActionCommand>([
+  "runtime_state",
+  "runtime_settings",
+  "runtime_credential",
+  "runtime_provider",
+])
+export const isUserCommand = (command: string) => USER_COMMANDS.has(command)
+/** The user command an exact route names, or null. Nothing in the path is decoded. */
+export const userCommandAt = (method: string, path: string): ActionCommand | null =>
+  ACTION_ROUTES.find((r) => r.method === method && r.path === path && isUserCommand(r.command))?.command ?? null
+
 export type CapabilityState =
   | "supported"
   | "unsupported"
@@ -118,6 +150,19 @@ export function resolveAction(
       }
     }
     if (!match) continue
+    if (route.command.startsWith("network_")) {
+      if (method === "POST") return url.search ? null : { command: route.command, args }
+      for (const [key, value] of url.searchParams) {
+        if (
+          (!(route.command === "network_tasks" && key === "filter") &&
+            !["policy", "channel", "agent", "client", "after", "limit"].includes(key)) ||
+          Object.hasOwn(args, key)
+        )
+          return null
+        args[key] = key === "limit" ? Number(value) : value
+      }
+      return { command: route.command, args }
+    }
     for (const key of [
       "host",
       "view",
@@ -141,7 +186,7 @@ export function resolveAction(
       if (method === "GET" && !(key in args) && url.searchParams.has(key)) args[key] = url.searchParams.get(key)
     }
     if (method === "GET")
-      for (const key of ["since", "limit", "before", "offset"])
+      for (const key of ["since", "limit", "before", "offset", "wait_ms"])
         if (url.searchParams.has(key)) args[key] = Number(url.searchParams.get(key))
     if (method === "GET" && route.command === "task_get") {
       const offset = url.searchParams.getAll("history_offset")

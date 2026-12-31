@@ -246,11 +246,13 @@ async function trial(browser, app, pair) {
     page.on("response", (response) => {
       if (response.status() >= 400) errors.push(response.status() + " " + new URL(response.url()).pathname)
     })
-    const candidate = app.version === "1.6.0"
+    const candidate = app.version === "2.1.0"
     const url = candidate ? origin + "/#ticket=" + server.issueTicket() : origin
     await page.addInitScript(watch, { selector: "#teamStrip", count: 1, expected: "Worker 0", navigation: true })
     await page.goto(url, { waitUntil: "domcontentloaded" }).catch(() => assert.fail("Local console navigation failed"))
-    result.overview = await visible(page)
+    // v2.1.0 boots into the runtime chat; measure the overview render after an
+    // explicit navigation so both builds are timed the same way.
+    result.overview = await visible(page, "#teamStrip", 1, "Worker 0", '[data-nav="overview"]')
     result.startupWorkspaceReads = workspaceReads
     const open = '[data-open="' + channel + '"]'
     result.channels = await visible(page, open, 1, channel, '[data-nav="sessions"]')
@@ -314,7 +316,7 @@ async function benchmark() {
   })
   try {
     process.env = env
-    const builds = [await build(before, "1.5.0"), await build(after, "1.6.0")]
+    const builds = [await build(before, "1.5.0"), await build(after, "2.1.0")]
     const results = []
     for (let pair = smoke ? 1 : 0; pair <= (smoke ? 1 : 4); pair++) {
       for (const app of pair % 2 ? builds : builds.toReversed()) {

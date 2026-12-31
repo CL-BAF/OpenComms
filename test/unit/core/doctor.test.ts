@@ -15,6 +15,7 @@ import {
 } from "../../../src/integrations/versioning.js"
 import { listMemberPins } from "../../../src/mcp/identity.js"
 import { VERSION } from "../../../src/version.js"
+import { CHATGPT_SCAFFOLD_DIR } from "../../../src/adapters/chatgpt/install.js"
 import type { HostIntegration } from "../../../src/integrations/types.js"
 
 const HOST_IDS = ["opencode", "claude-code", "codex", "claude-desktop", "chatgpt"]
@@ -223,6 +224,26 @@ test("doctor: placeholder member env is unfixable with install-member guidance (
   } finally {
     cleanup(dir)
   }
+})
+
+test("doctor: repairing a partial scaffold must not restore a removed plugin", async (t) => {
+  const dir = mkTmp("oc-doc-mixed-")
+  t.after(() => cleanup(dir))
+  const ctx = { projectDir: dir, currentVersion: VERSION }
+  const manager = createDefaultManager()
+  for (const id of ["opencode", "chatgpt"]) assert.ok((await manager.install(ctx, id)).ok)
+  const plugin = join(dir, ".opencode", "plugins", "plugin.js")
+  const config = join(dir, "opencode.json")
+  const readme = join(dir, CHATGPT_SCAFFOLD_DIR, "README.md")
+  for (const path of [plugin, config, readme]) unlinkSync(path)
+  const result = await doctorReport(dir, { fix: true })
+  assert.equal(result.fixed.length, 1)
+  assert.match(result.fixed[0]!, /^repaired chatgpt/)
+  assert.ok(existsSync(readme))
+  assert.ok(!existsSync(config) && !existsSync(plugin))
+  const after = await doctorReport(dir, { fix: false })
+  assert.equal(hostCheck(after, "opencode"), "warn")
+  assert.equal(after.ok, true)
 })
 
 test("doctor: absent integrations are never installed implicitly by --fix", async () => {

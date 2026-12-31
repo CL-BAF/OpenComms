@@ -41,6 +41,19 @@ async function sidebarLayout(browser) {
     await page.goto(origin + "/#ticket=" + server.issueTicket()).catch(() => assert.fail("Console navigation failed"))
     await page.locator("#chooseProject").waitFor()
     await page.locator("#version").filter({ hasText: /^v\d/ }).waitFor()
+    // Getting started must not imply that a repository or provider is required.
+    const choices = page.locator("#view button")
+    assert.deepEqual(await choices.evaluateAll((buttons) => buttons.map((b) => b.id)), [
+      "openNetwork",
+      "chooseProject",
+      "openRuntimeSettings",
+    ])
+    assert.match(await page.locator("#openNetwork").innerText(), /without a project/i)
+    await choices.first().focus()
+    for (const id of ["chooseProject", "openRuntimeSettings"]) {
+      await page.keyboard.press("Tab")
+      assert.equal(await page.evaluate(() => document.activeElement.id), id)
+    }
     // Wider system fonts exposed a broken wordmark and clipped project choice in WebKitGTK.
     for (const family of ["", 'Verdana, "DejaVu Sans", sans-serif']) {
       await page.evaluate((family) => (document.body.style.fontFamily = family), family)
@@ -64,6 +77,12 @@ async function sidebarLayout(browser) {
             issues.push("wordmark or version wrapped")
           if (project.textContent !== "Choose a project" || !fits(project)) issues.push("project label clipped")
           if (find("#sidebar").scrollWidth > find("#sidebar").clientWidth) issues.push("sidebar overflow")
+          for (const choice of document.querySelectorAll("#view button")) {
+            if (choice.scrollWidth > choice.clientWidth || choice.scrollHeight > choice.clientHeight)
+              issues.push(choice.id + " content clipped")
+            const description = document.getElementById(choice.getAttribute("aria-describedby"))
+            if (!description?.textContent.trim()) issues.push(choice.id + " needs a description")
+          }
           for (const selector of ["#projectBtn", "#chooseProject", "#healthBtn"]) {
             if (getComputedStyle(find(selector)).fontFamily !== getComputedStyle(document.body).fontFamily)
               issues.push(selector + " changed font")
@@ -124,7 +143,7 @@ async function run(browser, native) {
     await page
       .goto(native ? origin : origin + "/#ticket=" + server.issueTicket())
       .catch(() => assert.fail("Console navigation failed"))
-    await page.locator("#teamStrip").waitFor()
+    await page.waitForFunction(() => document.body.dataset.viewReady === "chat")
     const active = async (selector) =>
       assert.equal(
         await page.evaluate((s) => document.activeElement.matches(s), selector),
@@ -305,10 +324,14 @@ async function run(browser, native) {
     const filter = page.getByRole("combobox", { name: "Find a view or command" })
     await active("#commandSearch")
     const initial = await filter.getAttribute("aria-activedescendant")
-    await key("ArrowDown")
     const option = page.getByRole("listbox", { name: "Commands" }).getByRole("option", { selected: true })
-    assert.equal(await option.innerText(), "Agents")
-    assert.equal(await filter.getAttribute("aria-activedescendant"), await option.getAttribute("id"))
+    // The first commands follow the sidebar, including profile-wide Network above the runtime group.
+    for (const name of ["Network", "Chat", "Runtime agents"]) {
+      if (name !== "Network") await key("ArrowDown")
+      await active("#commandSearch")
+      assert.equal(await option.innerText(), name)
+      assert.equal(await filter.getAttribute("aria-activedescendant"), await option.getAttribute("id"))
+    }
     assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true)
     await filter.fill("no such command")
     assert.equal(await filter.getAttribute("aria-activedescendant"), null)

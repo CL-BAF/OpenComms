@@ -19,7 +19,7 @@ import { projectArguments, invalidArguments } from "./arguments.js"
 import { initialWorkspaceProject, workspaceConfigDir } from "../gui/workspace.js"
 import { SCHEMA_VERSION, type ChannelSummary, type StatusReport } from "../core/types.js"
 import { hasNativeMcpIdentity } from "../mcp/identity.js"
-import { JOIN_HOSTS, joinCommandFor } from "./join-command.js"
+import { JOIN_HOSTS, joinCommandFor, joinCommandText } from "./join-command.js"
 import { launchWindowsWizard } from "./wizard.js"
 import { readAdapterResource } from "./adapter-resources.js"
 import { VERSION } from "../version.js"
@@ -304,7 +304,7 @@ function runJoinCommand(sessionName: string | undefined, host: string | undefine
   if (!sessionName) return fail(`Usage: opencomms join-command <session> [--host <${JOIN_HOSTS.join("|")}>]`)
   const result = joinCommandFor(sessionName, host ?? "opencode")
   if ("error" in result) return fail(result.error)
-  return ok(`Run ${result.where}:\n  ${result.command}`)
+  return ok(joinCommandText(result))
 }
 
 /** Loopback-only console; provider credentials never pass through it. */
@@ -337,14 +337,26 @@ function openGuiUrl(url: string): void {
   }
 }
 
-function startGui(projectDir: string | undefined, portFlag: string | undefined, openBrowser = true): CliResult {
+function startGui(
+  projectDir: string | undefined,
+  portFlag: string | undefined,
+  openBrowser = true,
+  initialView?: import("../gui/server.js").GuiDeps["initialView"],
+): CliResult {
   const port = portFlag ? Number(portFlag) : 4919
   if (!Number.isInteger(port) || port < 1 || port > 65_535) return fail(`Invalid --port "${portFlag}".`)
   void (async () => {
-    const selectedProject = initialWorkspaceProject(projectDir)
+    const selectedProject = initialWorkspaceProject(projectDir, !initialView)
     if (projectDir && !selectedProject) throw new Error("Choose an existing project outside the install directory.")
     const { startGuiServer } = await import("../gui/server.js")
-    const handle = await startGuiServer({ projectDir: selectedProject ?? undefined, port, hostname: "127.0.0.1" })
+    // This console owns its process: it alone registers the stop contract and ends the process once it has closed.
+    const handle = await startGuiServer({
+      projectDir: selectedProject ?? undefined,
+      initialView,
+      port,
+      hostname: "127.0.0.1",
+      lifecycle: { onStopped: (result) => process.exit(result.clean ? 0 : 1) },
+    })
     const url = `http://127.0.0.1:${handle.port}`
     let key: ReturnType<typeof exposeConsoleKey>
     try {
@@ -353,15 +365,17 @@ function startGui(projectDir: string | undefined, portFlag: string | undefined, 
       await handle.close()
       throw error
     }
+    handle.attachRecord(key.retire)
     process.once("exit", key.close)
     process.stdout.write(
       `OpenComms console: ${url}\n${selectedProject ? `Project: ${selectedProject}\n` : "No project selected yet.\n"}Private access key file: ${key.path}\nLoopback only. Ctrl+C to stop.\n`,
     )
     if (openBrowser) openGuiUrl(consoleLaunchUrl(handle.port, handle.issueTicket()))
     const shutdown = (): void => {
-      key.close()
-      void handle.close().then(
-        () => process.exit(0),
+      // A signal joins the same teardown as a stop command (one drain, one retirement of the exact record).
+      // The exit status says how the shutdown really went: a failed drain or an unretired record is never reported as success.
+      void handle.shutdown().then(
+        (result) => process.exit(result.clean ? 0 : 1),
         () => process.exit(1),
       )
     }
@@ -430,7 +444,36 @@ function shouldLaunchWizard(argv: string[]): boolean {
   )
 }
 
+const tuiUsage = "opencomms tui [--network | --providers] [--project <dir>] [--refresh-ms <500..60000>] [--no-color]"
+const guiUsage = "opencomms gui [--network | --providers] [--project <dir>] [--port <port>] [--server]"
+
 const installationHelp = {
+  gui: [
+    guiUsage,
+    "",
+    "  opencomms gui                  Open the local browser console",
+    "  opencomms gui --project <dir>  Choose a project",
+    "  opencomms gui --network        Set up agents, channels and trusted nodes",
+    "  opencomms gui --providers      Configure providers and models",
+    "  opencomms gui --server         Start without opening a browser",
+    "  opencomms gui --port <port>    Choose a loopback port (default 4919)",
+    "",
+    "Network and provider setup work without a project.",
+    "Keep the access key private. Press Ctrl+C to stop the console.",
+    "Use the Windows GUI installer for the desktop app.",
+    "Run opencomms tui for the terminal interface.",
+  ].join("\n"),
+  tui: [
+    tuiUsage,
+    "",
+    "Run opencomms tui in an interactive terminal. Press Ctrl+C to exit.",
+    "  opencomms tui                  Open Chat in the current project",
+    "  opencomms tui --project <dir>  Choose a project",
+    "  opencomms tui --network        Set up agents, channels and trusted nodes",
+    "  opencomms tui --providers      Configure providers and models",
+    "",
+    "Network and provider setup work without a project. The desktop GUI is optional.",
+  ].join("\n"),
   pack:
     "opencomms pack claude-desktop [--project <dir>] [--json]\n" +
     "Review the layout from opencomms install claude-desktop first. Create an unsigned .mcpb in the project root without overwriting an existing file.",
@@ -439,14 +482,14 @@ const installationHelp = {
     "Configures a project integration. Use opencomms init --status before installation and opencomms doctor afterward.",
   uninstall:
     "opencomms uninstall <host> [--project <dir>]\n" +
-    "Remove an integration's owned files. Project history and member pins are retained. Use the original installer to remove the CLI.",
+    "Remove an integration's owned files. Project history and member pins are retained. For the terminal package, run npm uninstall opencomms locally or npm uninstall -g opencomms for a global install.",
   "install-member":
     "opencomms install-member --host <id> --id <member> [--role <label>] [--bind-current | --session <nativeId>] [--project <dir>]\n" +
     "Use --with-mcp for a manual profile. Changing an existing native binding also requires --previous-session <oldId> --confirm.",
   "install-wizard":
-    "opencomms install-wizard\nOpen setup from the standalone Windows executable. Use the same installer for upgrades.",
+    "opencomms install-wizard\nOpen the legacy standalone Windows wizard. Use the Windows GUI installer for the desktop app. For terminal access, install the npm package and run opencomms tui.",
   "uninstall-self":
-    "opencomms uninstall-self --confirm\nRemove only files tracked by the Windows wizard. For Inno Setup use its uninstaller.",
+    "opencomms uninstall-self --confirm\nRemove only files tracked by the legacy Windows wizard. For Inno Setup and the desktop app, use their own uninstallers.",
   update:
     "opencomms update [--check] [--json]\n" +
     "Use --check to compare with the latest stable GitHub release. Only a standalone Linux x86_64 executable can update in place.",
@@ -455,11 +498,13 @@ const installationHelp = {
     "Review the findings, run opencomms doctor --fix for existing integrations, then run doctor again to verify the result.",
 }
 
-/** Handle setup help before the installer, updater or wizard can do any work. */
+/** Handle help before opening an interface or running an installer, updater or wizard. */
 function setupAdvice(tokens: string[]): CliResult | undefined {
   const command = tokens[0]
   if (!command || !Object.hasOwn(installationHelp, command)) return
   const help = tokens.includes("--help") || tokens.includes("-h")
+  if (command === "gui" || command === "tui")
+    return help && tokens.length === 2 ? ok(installationHelp[command]) : undefined
   if (!help && command !== "repair") return
   const message = installationHelp[command as keyof typeof installationHelp]
   return {
@@ -471,10 +516,10 @@ function setupAdvice(tokens: string[]): CliResult | undefined {
 function launchWizard(mode: "install" | "uninstall" = "install", args: string[] = []): CliResult {
   if (!runningAsPackagedExe())
     return fail(
-      "The setup wizard requires the standalone Windows executable. " +
+      "The legacy setup wizard requires the standalone Windows executable. " +
         (mode === "uninstall"
           ? "For npm, run npm uninstall opencomms locally or npm uninstall -g opencomms for a global install."
-          : "For npm or source builds, run opencomms init to configure a project."),
+          : "Use the Windows GUI installer for the desktop app. Run opencomms tui for the terminal or opencomms init to configure a project."),
     )
   if (process.platform !== "win32")
     return fail(
@@ -571,6 +616,7 @@ export function runCli(argv: string[]): CliResult {
         explicitProjectDir,
         flagValue(tokens, "--port"),
         !tokens.includes("--server") && !tokens.includes("--no-open"),
+        tokens.includes("--network") ? "network" : tokens.includes("--providers") ? "runtime-settings" : undefined,
       )
     case "bridge":
       return fail("Bridge command is async: the CLI entry handles it directly.")
@@ -610,7 +656,14 @@ export function runCli(argv: string[]): CliResult {
           "  opencomms init --status --channel <name> --host <host> --id <member> [--json]  # fresh challenge for an active linked member",
           "  opencomms init --verify --channel <name> --host <host> --id <sender> --peer <recipient> --challenge <hex>  # local receipts only",
           "  opencomms init --bind-project --project <original-root> [--revision <reviewed-value> --confirm]",
-          "  opencomms tui [--project <dir>] [--refresh-ms <500..60000>] [--no-color]",
+          "  " + tuiUsage,
+          "    Run opencomms tui --help for terminal options. The desktop app is optional.",
+          "    --network opens shared agent setup without selecting a project unless --project is also given.",
+          "    --providers opens user model settings without selecting a project unless --project is also given.",
+          "  " + guiUsage,
+          "    Run opencomms gui --help for browser options. Use the Windows GUI installer for the desktop app.",
+          "    Open Network or provider settings without restoring a project. Add --project to select one.",
+          "  opencomms runtime <start|stop|status|chat|agents|permissions|tasks|providers|credential|master|settings>  # native agents; runtime --help for details",
           "  opencomms doctor [--project <dir>] [--fix] [--port <number>] [--json]",
           "    Inspect the selected project and adapter files. Only --port tests a loopback port.",
           "    Review before --fix. Rerun doctor after repairs to verify current status.",
@@ -626,9 +679,13 @@ export function runCli(argv: string[]): CliResult {
           `  opencomms mcp-profile <${MCP_PROFILE_HOSTS.join("|")}> --id <member> [--project <dir>] [--server <bundle>] [--node <executable>]  # read-only config export`,
           "  opencomms session create <name> [--max-members <n>] [--rate-limit <n>] [--max-hops <n>] [--project <dir>]",
           "  opencomms session <list|get|save|delete|resume|pause|unpause> [name] [--summary ...] [--as name] [--confirm] [--json]",
+          "  opencomms session push-window <name> --member <OpenCode-id> --minutes <5..1440> --expected-window-ms <ms> --channel-id <id> --expected-roster <revision> [--json]",
           "    Review session get <name> --json before a change. Pin live writes with --channel-id <id> --expected-roster <roster_revision>.",
           "    Use the archive ID for saved sessions. Pin deletion with --channel-id <id> --lifecycle active|saved.",
-          "  opencomms linked <join|inbox|pull|send> <channel> --host <claude-code|codex> [...]  # exact bound host shell, linked --help",
+          "  opencomms linked <join|inbox|pull|send|watch|unwatch|pair> <channel> --host <claude-code|codex> [...]  # exact bound host shell, linked --help",
+          "  opencomms codex-watch <channel> --member <member> --pair <code>  # local queue client after linked pair",
+          "  opencomms service <run|start|status|stop> [--json]  # opt-in per-user service; status never starts one",
+          "  opencomms network <status|init|serve|watch|mcp|help|method> [--json]  # private cross-project messaging",
           "  opencomms task <list|show|assign|transition|reassign|recover|context> [...] [--project <dir>] [--json]",
           "  opencomms task list --board [--query <text>] [--offset <positive> --snapshot <hex>] [--project <dir>] [--json]",
           "    Read one page. Search marks matches in JSON. Continue with the same query until next_offset is null.",
@@ -651,10 +708,9 @@ export function runCli(argv: string[]): CliResult {
           "    Unresolved and resolve check --project or the current directory against the authenticated console.",
           "    For send, resolve or members remove, add --channel-id <id> --expected-roster <roster_revision> from the reviewed channel.",
           "  opencomms members remove <channel> <member> --confirm [--project <dir>] [--json]",
-          "  opencomms gui [--project <dir>] [--port <port>] [--server]  # embedded HTML console",
           "  opencomms bridge [--project <dir>]  # native GUI stdio sidecar",
-          "  opencomms install-wizard             # Windows setup wizard (also launched by double-clicking the exe)",
-          "  opencomms uninstall-self --confirm   # remove only files tracked by the Windows wizard",
+          "  opencomms install-wizard             # legacy Windows standalone wizard",
+          "  opencomms uninstall-self --confirm   # remove only files tracked by the legacy wizard",
           `  opencomms join-command <session> [--host <${JOIN_HOSTS.join("|")}>]`,
           "  opencomms update [--check] [--json]  # GitHub release check, in-place update for Linux x86_64 standalone only",
           "  opencomms agent <list|create|stop|restart|status|recover> [...]  # orchestrator CLI (console must be running)",
@@ -690,6 +746,21 @@ async function dispatchEntry(): Promise<void> {
     process.exitCode = await runLinked(process.argv.slice(3))
     return
   }
+  if (process.argv[2] === "network") {
+    const { runNetwork } = await import("./network.js")
+    process.exitCode = await runNetwork(process.argv.slice(3))
+    return
+  }
+  if (process.argv[2] === "service") {
+    const { runService } = await import("./service.js")
+    process.exitCode = await runService(process.argv.slice(3))
+    return
+  }
+  if (process.argv[2] === "codex-watch") {
+    const { runCodexWatch } = await import("./linked-watch.js")
+    process.exitCode = await runCodexWatch(process.argv.slice(3))
+    return
+  }
   const argv = projectArguments(process.argv.slice(2))
   const advice = setupAdvice(argv)
   if (advice) return emit(advice)
@@ -717,23 +788,27 @@ async function dispatchEntry(): Promise<void> {
     emit(runCli(argv))
   } else if (argv[0] === "tui") {
     const refresh = flagValue(argv, "--refresh-ms")
+    const network = argv.includes("--network")
+    const providers = argv.includes("--providers")
     const valid = () => {
+      if (network && providers) return false
       const seen = new Set<string>()
       for (let i = 1; i < argv.length; i++) {
         const flag = argv[i]!
         if (seen.has(flag)) return false
         seen.add(flag)
-        if (flag === "--no-color") continue
+        if (flag === "--no-color" || flag === "--network" || flag === "--providers") continue
         if (!["--refresh-ms", "--project"].includes(flag) || !argv[++i]?.trim() || argv[i]!.startsWith("--"))
           return false
       }
       return refresh === undefined || (/^\d+$/.test(refresh) && Number(refresh) >= 500 && Number(refresh) <= 60000)
     }
-    if (!valid()) emit({ code: 2, output: "opencomms tui [--project <dir>] [--refresh-ms <500..60000>] [--no-color]" })
+    if (!valid()) emit({ code: 2, output: tuiUsage })
     else {
       const { runTui } = await import("../tui/index.js")
       await runTui({
-        projectDir: projectDirFromFlag(argv, "--project") ?? process.cwd(),
+        projectDir: projectDirFromFlag(argv, "--project") ?? (network || providers ? null : process.cwd()),
+        ...(network ? { view: "Network" } : providers ? { view: "Providers" } : {}),
         ...(refresh ? { refreshMs: Number(refresh) } : {}),
         ...(argv.includes("--no-color") ? { color: false } : {}),
       })
@@ -771,6 +846,9 @@ async function dispatchEntry(): Promise<void> {
       execPath: process.execPath,
       packaged: runningAsPackagedExe(),
     }).then(emit)
+  } else if (argv[0] === "runtime") {
+    const { runRuntimeCommand } = await import("./runtime-cli.js")
+    emit(await runRuntimeCommand(argv.slice(1), projectDirFromFlag(argv, "--project")))
   } else if (supportsOperation(argv)) {
     await runOperation(argv)
       .then(emit)

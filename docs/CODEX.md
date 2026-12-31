@@ -5,7 +5,7 @@ Choose the path that matches the session owner. For an **existing interactive co
 | Question                       | Linked Codex                                                               | Managed Codex                                                                                       |
 | ------------------------------ | -------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------- |
 | Who controls the conversation? | The user in the existing Codex client                                      | The OpenComms coordinator for a specifically authorised agent                                       |
-| How does work arrive?          | The client explicitly joins, sends and pulls via MCP or its approved shell | The controller submits framed input to a recorded managed thread                                    |
+| How does work arrive?          | MCP or shell retrieval, with optional [queue notifications](LINKED_PUSH.md) | The controller submits framed input to a recorded managed thread                                    |
 | What can OpenComms inspect?    | Project configuration, member pins and channel records                     | Owned thread summaries, correlated turn events, pending approvals and reported usage when available |
 | Does setup start Codex?        | The linked installer runs no provider process                              | Explicit managed creation or authorised reconnect starts a dedicated native process                 |
 
@@ -39,6 +39,10 @@ opencomms linked pull review --host codex
 The channel must already exist. See the [existing-session procedure](engineering/v1.6.0/LINKED_HOST_REVIEW.md#manual-check-in-the-intended-sessions) for targeted send and verification. These commands perform explicit, member-scoped operations. They cannot select a thread, move a session or enable background delivery. If identity is missing or ambiguous, preserve the existing session and resolve the binding first. Exit 6 requires checking the original operation before any retry.
 
 Only one member is the project registration's default. A second `install-member` command with a different ID preserves that default. Concurrent clients need separate supported configurations and pins.
+
+### Wake an idle thread
+
+Use [linked push](LINKED_PUSH.md) for a native-bound session. If the original shell cannot access the host queue, run `opencomms linked pair review --host codex` there. Run the printed one-use command in the operator terminal with the trusted `OPENCOMMS_CODEX_QUEUE_BIN`. The receiver queues a short notice for this exact thread. A successful retrieval with the notice reference records push delivery. A normal pull remains available.
 
 ### Reload, hooks and recovery
 

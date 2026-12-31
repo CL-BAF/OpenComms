@@ -1,6 +1,6 @@
 # OpenComms contributor guide
 
-This is the public MIT project. The candidate branch targets **v1.6.0**. Keep the [README](README.md), [documentation index](docs/README.md), [capability matrix](docs/CAPABILITIES.md) and actual implementation aligned. Check source and tests when a guide is ambiguous. Historical checklists describe earlier revisions.
+This is the public MIT project. The candidate branch targets **v2.1.0**. Keep the [README](README.md), [documentation index](docs/README.md), [capability matrix](docs/CAPABILITIES.md) and actual implementation aligned. Check source and tests when a guide is ambiguous. Historical checklists describe earlier revisions.
 
 ## Start work
 
@@ -39,7 +39,7 @@ See [architecture](docs/ARCHITECTURE.md), [protocol](docs/PROTOCOL.md), [operato
 
 ## Build and verify
 
-Use Node.js 22.14.0 to reproduce release builds. The npm runtime accepts Node 22.14.0 or later. The linked OpenCode adapter requires V1 from 1.18.0 to below 2.
+Use Node.js 22.24.0 to reproduce release builds. The npm runtime accepts Node 22.14.0 or later. The linked OpenCode adapter requires V1 from 1.18.0 to below 2.
 
 ```sh
 npm ci

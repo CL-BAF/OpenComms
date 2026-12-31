@@ -189,7 +189,7 @@ async function run(browser, native) {
     await page
       .goto(native ? origin : origin + "/#ticket=" + server.issueTicket())
       .catch(() => assert.fail("Console navigation failed"))
-    await page.locator("#teamStrip").waitFor()
+    await page.waitForFunction(() => document.body.dataset.viewReady === "chat")
 
     const tab = (key) => page.locator('[data-git-filter="' + key + '"]').click()
     const panel = page.locator("#gitResults")

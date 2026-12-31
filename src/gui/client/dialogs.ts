@@ -125,7 +125,8 @@ var modal = function (title, content, submitText, onSubmit) {
     if (e.target === e.currentTarget) close()
   }
   const perform = async (fn) => {
-    if (pending || reviewing || !fn || !form.isConnected) return
+    // A disabled submit button alone does not prevent form.requestSubmit().
+    if (pending || reviewing || !fn || !form.isConnected || form.dataset.requiresRefresh === "true") return
     pending = true
     // Capture FormData before locking the controls. Keep the reviewed
     // inputs unchanged across asynchronous checks and the eventual write.
@@ -155,6 +156,11 @@ var modal = function (title, content, submitText, onSubmit) {
       }
     }
   }
+  // A review can replace the draft under the pointer between the clicks of one double-click.
+  // Keyboard and assistive activations have detail 0 and still work on the first press.
+  form.querySelector('[type="submit"]').addEventListener("click", (e) => {
+    if (e.detail > 1) e.preventDefault()
+  })
   form.onsubmit = function (e) {
     e.preventDefault()
     if (reviewing || !onSubmit) return
@@ -173,6 +179,8 @@ var modal = function (title, content, submitText, onSubmit) {
       ),
     ).filter((el) => el.getClientRects().length && el.tabIndex >= 0)
   dialog.onkeydown = (e) => {
+    if (e.key === "Enter" && e.repeat && !e.isComposing && !e.target.matches("textarea,[contenteditable]"))
+      e.preventDefault()
     if (e.key === "Escape" && !e.isComposing) {
       e.preventDefault()
       if (!e.repeat) {
@@ -197,6 +205,96 @@ var modal = function (title, content, submitText, onSubmit) {
   focus.focus({ preventScroll: true })
   return { form, perform }
 }
+// The modal footer stays visible while the review scrolls underneath it.
+// Offer approval only after the entire review has been on screen, in order. Keep
+// the navigation button separate so the last page turn cannot submit the decision.
+function reviewPages(form) {
+  const dialog = form.closest(".modal"),
+    body = form.querySelector(".modal-body")
+  // formError appends validation feedback underneath the actual review.
+  // A missing check mark must not erase the pages the user already read.
+  const endOfReview = document.createElement("span")
+  endOfReview.setAttribute("aria-hidden", "true")
+  endOfReview.style.display = "block"
+  body.append(endOfReview)
+  const reviewHeight = (rect) => Math.max(0, endOfReview.getBoundingClientRect().top - rect.top)
+  const head = dialog.querySelector(".modal-head"),
+    foot = form.querySelector(".modal-foot")
+  const submit = form.querySelector("[type=submit]")
+  const next = document.createElement("button")
+  next.id = "reviewNext"
+  next.type = "button"
+  next.className = "primary"
+  submit.before(next)
+  let through = 0,
+    layout = ""
+  const measure = () => {
+    if (!form.isConnected || !endOfReview.isConnected || form.dataset.requiresRefresh === "true") {
+      next.hidden = true
+      return false
+    }
+    const rect = body.getBoundingClientRect()
+    const start = Math.max(0, head.getBoundingClientRect().bottom - rect.top)
+    const height = reviewHeight(rect)
+    const end = Math.min(height, foot.getBoundingClientRect().top - rect.top)
+    const size = rect.width + "x" + height
+    if (layout !== size) {
+      through = 0
+      layout = size
+    }
+    const gap = start > through + 1
+    if (!gap) through = Math.max(through, end)
+    const done = height > 0 && through >= height - 1
+    const focused = document.activeElement === next
+    next.hidden = done
+    submit.hidden = !done
+    const label = gap ? "Show skipped text" : "Review next"
+    if (next.textContent !== label) next.textContent = label
+    if (done && focused) form.querySelector("#modalCancel").focus({ preventScroll: true })
+    return done
+  }
+  const advance = () => {
+    if (measure()) return
+    dialog.scrollTop = Math.max(0, through - 20)
+    measure()
+  }
+  next.onclick = advance
+  dialog.addEventListener("scroll", measure)
+  const observer = new ResizeObserver(() => {
+    if (!form.isConnected) return observer.disconnect()
+    measure()
+  })
+  observer.observe(dialog)
+  observer.observe(body)
+  form.addEventListener(
+    "submit",
+    (e) => {
+      if (!measure()) {
+        e.preventDefault()
+        e.stopImmediatePropagation()
+      }
+    },
+    true,
+  )
+  // A double-click or held Enter on the page button cannot also approve.
+  submit.addEventListener("click", (e) => {
+    if (e.detail > 1) e.preventDefault()
+  })
+  dialog.addEventListener("keydown", (e) => {
+    if (e.repeat && (e.key === "Enter" || e.key === " ")) e.preventDefault()
+  })
+  measure()
+  // A decision form can change its fields below the request. Keep the
+  // unchanged facts on record while requiring the new effect to be seen.
+  return (changed) => {
+    const rect = body.getBoundingClientRect()
+    const prefix = Math.max(0, changed.getBoundingClientRect().top - rect.top)
+    through = layout.startsWith(rect.width + "x") ? Math.min(through, prefix) : 0
+    layout = rect.width + "x" + reviewHeight(rect)
+    measure()
+  }
+}
+
 var openProjectModal = async function () {
   if (projectModalPending) return
   projectModalPending = true

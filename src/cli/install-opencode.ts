@@ -2,6 +2,7 @@
 import { readFileSync } from "node:fs"
 import { getAsset, isSea } from "node:sea"
 import { pluginBundlePath } from "./paths.js"
+import { verifyAdapterContents } from "./adapter-resources.js"
 import {
   parseJsonDocument,
   prepareOwnedFiles,
@@ -42,7 +43,12 @@ export function readPluginBundle(opts: BundleOptions): string | null {
   }
   if (!opts.anchorDir) return null
   const found = pluginBundlePath(opts)
-  return found.path && found.basis === "repo" ? readFileSync(found.path, "utf8") : null
+  if (!found.path || found.basis !== "repo") return null
+  try {
+    return readFileSync(found.path, "utf8")
+  } catch {
+    return null
+  }
 }
 
 export function pluginBundleOptions(): BundleOptions {
@@ -147,6 +153,19 @@ function parseConfig(raw: string, file: string) {
   }
 }
 
+export function requiredPluginBundle(opts: BundleOptions = pluginBundleOptions()): string {
+  const contents = readPluginBundle(opts)
+  if (!contents?.trim()) {
+    throw new Error(
+      opts.sea
+        ? "Standalone OpenComms is missing its embedded plugin. Reinstall the executable."
+        : "dist/plugin.bundled.js missing or unreadable. Run npm run build or reinstall OpenComms.",
+    )
+  }
+  verifyAdapterContents(PLUGIN_BUNDLE_PLACEHOLDER, contents, opts)
+  return contents
+}
+
 export function prepareOpencodeInstall(target: string, opts: BundleOptions = pluginBundleOptions()) {
   const json = readProjectFile(target, "opencode.json")
   const jsonc = readProjectFile(target, "opencode.jsonc")
@@ -155,15 +174,7 @@ export function prepareOpencodeInstall(target: string, opts: BundleOptions = plu
   const file = jsonc === null ? "opencode.json" : "opencode.jsonc"
   const raw = json ?? jsonc
   const config = parseConfig(raw ?? "{}", file)
-  const contents = readPluginBundle(opts)
-  if (!contents) {
-    throw new Error(
-      opts.sea
-        ? "Standalone OpenComms is missing its embedded plugin. Reinstall the executable."
-        : "dist/plugin.bundled.js missing. Run npm run build or reinstall OpenComms.",
-    )
-  }
-  const plan = prepareOwnedFiles(target, "opencode", { [OPENCODE_PLUGIN_REL]: contents })
+  const plan = prepareOwnedFiles(target, "opencode", { [OPENCODE_PLUGIN_REL]: () => requiredPluginBundle(opts) })
   // Store only the original setting's shape, never a copy of host configuration.
   const shape = raw === null ? "created" : config.registered ? (plan.variant ?? config.shape) : config.shape
   const configEdit = (install: boolean) => {

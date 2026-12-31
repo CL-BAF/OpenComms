@@ -16,6 +16,7 @@ import {
   inbox,
   joinChannel,
   kickChannel,
+  normalizeChannelName,
   pauseChannel,
   resumeChannel,
   resumeSession,
@@ -27,6 +28,7 @@ import type { DeliveryMode, Member, SenderMessageType, State, ToolResult } from 
 import { recoverAbandonedDeliveries } from "../core/store.js"
 import {
   authorizeMember,
+  hasNativeMcpIdentity,
   pinnedMember,
   matchesProjectPin,
   hostSessionId,
@@ -37,6 +39,7 @@ import type { McpToolDef, ToolPayload } from "./server.js"
 import { ARCHIVE_READ_DESCRIPTION, ArchiveStore, queryArchive, withArchiveContext } from "../core/archive.js"
 import { UNTRUSTED_NOTE, messageProvenance } from "../core/message-view.js"
 import { DEFAULT_MAX_MEMBERS, MAX_MEMBERS_CEILING } from "../core/types.js"
+import { noticeCurrent, pendingHead, pushOwner, recordSettledRenewals } from "../hosts/linked-push.js"
 
 export interface McpIo {
   /** Locked mutate + save-when-ok. */
@@ -66,6 +69,8 @@ export interface McpToolConfig {
    * claude-code/codex CLI instances enable it.
    */
   spawnDelivery?: SpawnDeliveryHook
+  /** Supplied only by an opted-in receiver. Tool arguments cannot start one. */
+  pushReady?: () => boolean
   /** Session archives (Save/Resume/Delete/archive reads). */
   archives?: ArchiveStore
 }
@@ -86,6 +91,12 @@ function denial(message: string): ToolPayload {
 }
 
 export { UNTRUSTED_NOTE }
+
+const pushOption = {
+  type: "boolean",
+  description:
+    "Request wake notifications for this channel from an already enabled Claude Code or Codex receiver. Requires a native project pin. Defaults to pull.",
+}
 
 /**
  * Build the OpenComms MCP tool set for one pinned member instance.
@@ -128,9 +139,8 @@ export function buildMcpToolDefs(_store: McpStore, cfg: McpToolConfig, io: McpIo
    * the pin is set but not a member anywhere, create/join are still allowed
    * (they are the only way back in). Everything else stays denied.
    *
-   * `spawnPush` selects the spawn_push delivery mode (host CLI resume) for
-   * members whose host documents a non-interactive resume; default remains
-   * pull for MCP members.
+   * Push requires an opted-in receiver in this process. The separate
+   * spawn_push option uses CLI resume. MCP defaults to pull.
    */
   const runJoinLike = (kind: "create" | "join", args: Record<string, unknown>): Promise<ToolPayload> =>
     io
@@ -143,7 +153,18 @@ export function buildMcpToolDefs(_store: McpStore, cfg: McpToolConfig, io: McpIo
               "OpenComms MCP has no pinned member identity (OPENCOMMS_MEMBER_ID unset). Repair this member's configuration; identity can never be supplied by the caller.",
           }
         }
-        const deliveryMode: DeliveryMode = args["spawn_push"] === true ? "spawn_push" : "pull"
+        const deliveryMode: DeliveryMode =
+          args.push === true ? "push" : args.spawn_push === true ? "spawn_push" : "pull"
+        if (
+          deliveryMode === "push" &&
+          (args.spawn_push === true || !cfg.pushReady?.() || !pushOwner(cfg.worktree, cfg.host, cfg.env ?? process.env))
+        ) {
+          return {
+            ok: false,
+            message:
+              "Push requires a native-bound Claude Code or Codex receiver with push enabled. Do not combine push and spawn_push. Check the original session.",
+          }
+        }
         if (
           deliveryMode === "spawn_push" &&
           (!cfg.spawnDelivery || !native() || !["claude-code", "codex"].includes(cfg.host))
@@ -193,6 +214,7 @@ export function buildMcpToolDefs(_store: McpStore, cfg: McpToolConfig, io: McpIo
         channel: { type: "string", description: "Channel name (case-insensitive slug)." },
         role: { type: "string", description: "User-chosen role label; no allowlist. Unique within the channel." },
         role_prompt: { type: "string", description: "Persistent role instructions." },
+        ...(hasNativeMcpIdentity(cfg.host) ? { push: pushOption } : {}),
         max_members: {
           type: "number",
           description: `Optional membership cap (2-${MAX_MEMBERS_CEILING}, default ${DEFAULT_MAX_MEMBERS}).`,
@@ -233,6 +255,7 @@ export function buildMcpToolDefs(_store: McpStore, cfg: McpToolConfig, io: McpIo
         channel: { type: "string", description: "Channel name (case-insensitive)." },
         role: { type: "string", description: "User-chosen role label; no allowlist. Unique within the channel." },
         role_prompt: { type: "string", description: "Persistent role instructions." },
+        ...(hasNativeMcpIdentity(cfg.host) ? { push: pushOption } : {}),
         spawn_push: {
           type: "boolean",
           description: "Only for explicitly operator-enabled process delivery. Defaults to false.",
@@ -498,20 +521,41 @@ export function buildMcpToolDefs(_store: McpStore, cfg: McpToolConfig, io: McpIo
     {
       name: "opencomms_pull",
       description:
-        "Retrieve pending messages for this channel as UNTRUSTED peer content. Handover is recorded after the response is written. This is how PULL members consume their channel.",
+        "Retrieve pending messages as UNTRUSTED peer content. On a push notification include its exact wake_id. A stale notification cannot consume newer mail. Handover is recorded after the response is written.",
       inputSchema: {
         type: "object",
-        properties: { channel: { type: "string" } },
+        properties: {
+          channel: { type: "string" },
+          ...(hasNativeMcpIdentity(cfg.host)
+            ? { wake_id: { type: "string", description: "Single-use reference supplied by the linked push receiver." } }
+            : {}),
+        },
         required: ["channel"],
       },
       execute: async (args) => {
-        const channel = str(args["channel"])
+        const channel = normalizeChannelName(str(args["channel"]))
+        const wake = args.wake_id
         let receipt: PullReceipt | undefined
         const payload = await run((state, memberId) => {
           const scoped = inbox(state, { channel, session_id: memberId, limit: 1 })
           if (!scoped.ok) return scoped
+          const head = wake === undefined ? undefined : pendingHead(state, channel, memberId)
+          const holder = state.channels[channel]?.members.find((m) => m.session_id === memberId)
+          if (
+            wake !== undefined &&
+            (!head ||
+              head.push_notice?.id !== wake ||
+              // Still this member's current route and generation, judged now, in the same read as the handover.
+              !holder ||
+              !noticeCurrent(state, holder, head.push_notice) ||
+              !pushOwner(cfg.worktree, cfg.host, cfg.env ?? process.env))
+          ) {
+            return { ok: false, message: "Push notice expired or does not match this inbox. No mail retrieved." }
+          }
           recoverAbandonedDeliveries(state)
           const drained = drainForDelivery(state, memberId, channel)
+          if (head && drained[0]?.message_id !== head.message_id)
+            return { ok: false, message: "Push handover is currently blocked. Check the channel and delivery limits." }
           if (drained.length) receipt = capturePullReceipt(state, memberId, drained)
           const framed = drained.map((pair) => {
             const envelope = state.messages[pair.message_id]
@@ -550,7 +594,17 @@ export function buildMcpToolDefs(_store: McpStore, cfg: McpToolConfig, io: McpIo
                 staged,
                 written,
                 "MCP output interrupted. Verify the host before replay.",
+                wake === undefined ? "pull" : "push",
               )
+              // A settled push pickup of a re-issued head is the recipient's half of the evidence that the renewal
+              // worked. Only a settled receipt for a push pickup reaches this, never an unsettled or failed output.
+              if (wake !== undefined && written && outcome.changed)
+                recordSettledRenewals(
+                  state,
+                  staged.member,
+                  staged.leases.map((lease) => lease.message_id),
+                  Date.now(),
+                )
               // The store writes only on success. A completely superseded
               // batch must not rewrite state or recreate a removed document.
               return {

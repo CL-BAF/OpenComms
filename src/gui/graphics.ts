@@ -4,6 +4,8 @@ export const paths = {
   overview: "M3 3h7v7H3zM14 3h7v7h-7zM3 14h7v7H3zM14 14h7v7h-7z",
   team: "M8 4a3 3 0 1 1 0 6 3 3 0 0 1 0-6Zm8 0a3 3 0 1 1 0 6M2 20v-2a5 5 0 0 1 5-5h2a5 5 0 0 1 5 5v2m2-7a5 5 0 0 1 6 5v2",
   sessions: "M9 3 5 21M19 3l-4 18M4 8h17M3 16h17",
+  network:
+    "M12 3a3 3 0 1 1 0 6 3 3 0 1 1 0-6M5 15a3 3 0 1 1 0 6 3 3 0 1 1 0-6M19 15a3 3 0 1 1 0 6 3 3 0 1 1 0-6M12 9v3m0 0-5 4m5-4 5 4M8 18h8",
   tasks: "M3 6l2 2 4-5M3 14l2 2 4-5M13 6h8M13 14h8M13 20h8M4 20h3",
   workflows: "M3 3h6v6H3zM15 15h6v6h-6zM15 3h6v6h-6zM9 6h6M6 9v5a4 4 0 0 0 4 4h5",
   context: "M4 4h6l2 3h8a1 1 0 0 1 1 1v11a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V5a1 1 0 0 1 1-1ZM3 10h18M7 15h6",

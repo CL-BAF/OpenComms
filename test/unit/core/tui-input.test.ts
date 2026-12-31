@@ -61,6 +61,7 @@ async function draft(t: TestContext) {
   )
   const abort = new AbortController()
   const running = runTui({
+    view: "Overview",
     projectDir,
     input: input as unknown as NodeJS.ReadStream,
     output: output as unknown as NodeJS.WriteStream,
@@ -90,7 +91,11 @@ async function draft(t: TestContext) {
   const messages = () => Object.values(store.load().messages).map((m) => m.content)
   await keys("", /OPENCOMMS/)
   await keys("3m\t", /Message .*required/i)
-  return { keys, messages, frame, output, screen }
+  const approve = async () => {
+    for (const key of "yes") input.write(key)
+    await keys("\r", /queued for Alice/)
+  }
+  return { keys, messages, frame, output, screen, approve }
 }
 
 for (const [name, input] of [
@@ -99,7 +104,7 @@ for (const [name, input] of [
   ["ordinary input burst", "x".repeat(300) + " end"],
 ] as const) {
   test(`TUI rejects input and preserves the previous field after ${name}`, async (t) => {
-    const { keys, screen, frame, output, messages } = await draft(t)
+    const { keys, screen, frame, output, messages, approve } = await draft(t)
     await keys("kept", /kept/)
     await keys(input + "\x13yes\r", /Input rejected|queued for Alice/)
     assert.deepEqual(messages(), [])
@@ -116,13 +121,67 @@ for (const [name, input] of [
     output.rows = 20
     output.emit("resize")
     await keys(" text\x13", /Confirm/)
-    await keys("yes\r", /queued for Alice/)
+    await approve()
     assert.deepEqual(messages(), ["kept text"])
   })
 }
 
-test("TUI accepts the exact field limit and guards an additional typed character", async (t) => {
+test("a project write ignores an answer queued before the confirmation is drawn", async (t) => {
   const { keys, messages, screen } = await draft(t)
+  await keys("inspect before sending\x13yes\r", /Confirm|queued for Alice/)
+  assert.deepEqual(messages(), [])
+  assert.match(screen(), /Confirm/)
+  await keys("\r", /Type yes then Enter/)
+  assert.deepEqual(messages(), [])
+})
+
+for (const burst of ["yes", "yes\r", "ye"]) {
+  test(
+    "a terminal delivering unmarked confirmation text together cannot send a draft " + JSON.stringify(burst),
+    async (t) => {
+      const { keys, messages, screen } = await draft(t)
+      await keys(paste("test draft") + "\x13", /Confirm/)
+      await keys(burst, /one key at a time|queued for Alice|> (ye|yes)/)
+      assert.deepEqual(messages(), [])
+      assert.match(screen(), /one key at a time/)
+      await keys("\r", /Type yes then Enter/)
+      assert.deepEqual(messages(), [])
+      await keys("y", /> y/)
+      await keys("e", /> ye/)
+      await keys("s", /> yes/)
+      await keys("\r", /queued for Alice/)
+      assert.deepEqual(messages(), ["test draft"])
+    },
+  )
+}
+
+test("grouped keys clear a partial answer while a normal draft remains editable", async (t) => {
+  const { keys, messages, approve } = await draft(t)
+  await keys("my draft\x13", /Confirm/)
+  await keys("y", /> y/)
+  await keys("es\r", /one key at a time|queued for Alice/)
+  assert.deepEqual(messages(), [])
+  await keys("e", /> e/)
+  await keys("s", /> es/)
+  await keys("\r", /Type yes then Enter/)
+  assert.deepEqual(messages(), [])
+  await approve()
+  assert.deepEqual(messages(), ["my draft"])
+})
+
+test("a rejected paste in the same read preserves the warning and cannot release a confirmation", async (t) => {
+  const { keys, messages, screen } = await draft(t)
+  await keys("held draft\x13", /Confirm/)
+  await keys("yes\r" + paste("x".repeat(16001)), /Input rejected|queued for Alice/)
+  assert.deepEqual(messages(), [])
+  assert.match(screen(), /Paste exceeds/)
+  await keys("\x1b", /Confirm/)
+  await keys("\r", /Type yes then Enter/)
+  assert.deepEqual(messages(), [])
+})
+
+test("TUI accepts the exact field limit and guards an additional typed character", async (t) => {
+  const { keys, messages, screen, approve } = await draft(t)
   const content = "x".repeat(15998) + "🎯"
   await keys(paste(content), /🎯/)
   await keys("x\x13", /Input rejected|Confirm/)
@@ -130,6 +189,6 @@ test("TUI accepts the exact field limit and guards an additional typed character
   assert.deepEqual(messages(), [])
   await keys("\x1b", /Message .*required/i)
   await keys("\x13", /Confirm/)
-  await keys("yes\r", /queued for Alice/)
+  await approve()
   assert.deepEqual(messages(), [content])
 })

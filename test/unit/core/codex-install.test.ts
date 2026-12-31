@@ -5,9 +5,9 @@ import { mkdtempSync, rmSync, mkdirSync, writeFileSync, readFileSync, existsSync
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 
-test("codex capabilities distinguish usable PULL tools from an unimplemented App Server runtime", () => {
+test("Codex distinguishes default pull, opt-in queue notifications and separate managed threads", () => {
   assert.match(CODEX_CAPABILITIES["delivery"]!, /PULL/i)
-  assert.match(CODEX_CAPABILITIES["existingSessionPush"]!, /UNSUPPORTED/i)
+  assert.match(CODEX_CAPABILITIES["existingSessionPush"]!, /opt-in codex queue/i)
   assert.match(CODEX_CAPABILITIES["managedThreads"]!, /UNSUPPORTED/i)
 })
 

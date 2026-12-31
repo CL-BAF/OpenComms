@@ -13,6 +13,7 @@ import {
   documentRevision,
 } from "../core/atomic-file.js"
 import { projectBinding } from "../core/document.js"
+import { readProjectFile } from "../integrations/owned-files.js"
 import type { State } from "../core/types.js"
 
 export const OPENCOMMS_MEMBER_ID_ENV = "OPENCOMMS_MEMBER_ID"
@@ -100,7 +101,7 @@ export function saveMemberPin(projectDir: string, memberId: string, host: string
   }
 }
 
-function readPin(projectDir: string, expected?: string): PinnedMember | null {
+function inspectPin(projectDir: string, expected?: string): PinnedMember | "different_project" | null {
   try {
     const base = join(projectDir, ".opencomms")
     checkPrivateDirectory(base)
@@ -117,11 +118,14 @@ function readPin(projectDir: string, expected?: string): PinnedMember | null {
       typeof id !== "string" ||
       !isValidMemberId(id) ||
       (expected !== undefined && id !== expected) ||
-      (parsed.project_binding !== undefined && parsed.project_binding !== projectBinding(projectDir)) ||
+      (parsed.project_binding !== undefined &&
+        (typeof parsed.project_binding !== "string" || !/^[a-f0-9]{64}$/.test(parsed.project_binding))) ||
       (parsed.host !== undefined && (!safeKey(parsed.host) || !/^[a-z0-9][a-z0-9_-]{0,63}$/.test(parsed.host))) ||
       (parsed.host_session_id !== undefined && !validNativeSession(parsed.host_session_id))
     )
       return null
+    if (parsed.project_binding !== undefined && parsed.project_binding !== projectBinding(projectDir))
+      return "different_project"
     return {
       member_id: id,
       ...(parsed.principal === "operator" ? { principal: "operator" as const } : {}),
@@ -133,8 +137,23 @@ function readPin(projectDir: string, expected?: string): PinnedMember | null {
   }
 }
 
+function readPin(projectDir: string, expected?: string): PinnedMember | null {
+  const result = inspectPin(projectDir, expected)
+  return result === "different_project" ? null : result
+}
+
 export function loadMemberPin(projectDir: string, memberId: string): PinnedMember | null {
   return isValidMemberId(memberId) ? readPin(projectDir, memberId) : null
+}
+
+/** A valid project binding can outlive a folder move. Diagnostics may share this
+ * fixed advice without exposing pin contents or underlying filesystem errors. */
+export class DifferentProjectPinError extends Error {
+  constructor() {
+    super(
+      "A member pin belongs to a different project. If this project was copied or moved, verify the original folder. Keep the existing pins private and register fresh identities in a clean copy.",
+    )
+  }
 }
 
 /** Inspect the complete project registry while holding the shared lock on
@@ -146,7 +165,13 @@ export function projectPinRegistry(projectDir: string): { pins: PinnedMember[]; 
   checkPrivateDirectory(dir)
   const invalid = () =>
     new Error("The pin registry is invalid or ambiguous. Inspect per-member and legacy pins before continuing.")
-  const legacy = loadProjectPin(projectDir)
+  const checked = (id?: string) => {
+    if (id !== undefined && !isValidMemberId(id)) throw invalid()
+    const pin = inspectPin(projectDir, id)
+    if (pin === "different_project") throw new DifferentProjectPinError()
+    return pin
+  }
+  const legacy = checked()
   if (!legacy && documentRevision(join(base, LEGACY_MEMBER_PIN_FILE), 16384) !== null) throw invalid()
   const pins: PinnedMember[] = []
   if (lstatSync(dir, { throwIfNoEntry: false })) {
@@ -160,7 +185,7 @@ export function projectPinRegistry(projectDir: string): { pins: PinnedMember[]; 
         const normalized = id.toLowerCase()
         if (pins.length >= 2048 || !entry.isFile() || names.has(normalized) || !entry.name.endsWith(".json"))
           throw invalid()
-        const pin = loadMemberPin(projectDir, id)
+        const pin = checked(id)
         if (!pin || !pin.host) throw invalid()
         names.add(normalized)
         pins.push(pin)
@@ -183,6 +208,46 @@ export function reservedByAnother(
   return [...registry.pins, registry.legacy].some(
     (pin) => !!pin && pin.member_id !== member && (!pin.host || pin.host === host) && pin.host_session_id === native,
   )
+}
+
+/** Pin lookup for this command is stricter than generic MCP. Never infer a
+ * member from the current directory, a role, an environment-only ID, or a
+ * legacy registration without the project binding. */
+export function boundNativePin(project: string, host: string, native: string, memberHint?: string) {
+  const registry = projectPinRegistry(project)
+  const candidates = registry.pins.filter((p) => p.host === host && p.host_session_id === native)
+  const id = candidates[0]?.member_id
+  if (
+    !id ||
+    candidates.length !== 1 ||
+    reservedByAnother(registry, id, host, native) ||
+    (memberHint !== undefined && memberHint !== id)
+  )
+    return null
+  const legacy = registry.legacy
+  if (
+    legacy?.member_id.toLowerCase() === id.toLowerCase() &&
+    (legacy.member_id !== id ||
+      legacy.principal === "operator" ||
+      (legacy.host && legacy.host !== host) ||
+      (legacy.host_session_id && legacy.host_session_id !== native))
+  )
+    return null
+  const path = ".opencomms/pins/" + id + ".json"
+  const file = join(project, path)
+  const revision = documentRevision(file, 16384)
+  if (!revision) return null
+  const { parsed } = parseJsonDocument(readProjectFile(project, path) ?? "", "OpenComms member pin")
+  if (
+    documentRevision(file, 16384) !== revision ||
+    parsed.project_binding !== projectBinding(project) ||
+    parsed.host !== host ||
+    parsed.member_id !== id ||
+    parsed.host_session_id !== native ||
+    (parsed.principal !== undefined && parsed.principal !== "member")
+  )
+    return null
+  return { native, id, revision }
 }
 
 export function matchesProjectPin(projectDir: string, member: string, host: string, native: string | null): boolean {

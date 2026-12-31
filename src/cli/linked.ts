@@ -1,20 +1,19 @@
 /** Same-session shell fallback for an existing native-bound, project-local
- * member. The four operations and their receipts are the actual MCP tools. */
+ * member. Message operations and their receipts use the actual MCP tools. */
 import { realpathSync } from "node:fs"
-import { join } from "node:path"
 import { sameWorktree } from "../core/project-path.js"
 import { documentRevision } from "../core/atomic-file.js"
 import { REVIEW_PROJECT } from "./join-command.js"
 import { projectBinding } from "../core/document.js"
 import { handoverRecipient, normalizeChannelName } from "../core/engine.js"
 import { safeKey, validMemberId } from "../core/identity.js"
-import { parseJsonDocument } from "../core/json-document.js"
 import { withProjectLockSync } from "../core/project-lock.js"
 import { StateStore } from "../core/store.js"
 import { writeFrame } from "../core/transport.js"
 import type { State, ToolResult } from "../core/types.js"
-import { readProjectFile } from "../integrations/owned-files.js"
-import { projectPinRegistry } from "../mcp/identity.js"
+import { boundNativePin } from "../mcp/identity.js"
+import { linkedPushMember } from "../hosts/linked-push.js"
+import { changeDelivery } from "./linked-watch.js"
 import { buildMcpToolDefs, UNTRUSTED_NOTE, type McpIo } from "../mcp/opencomms-tools.js"
 import type { ToolPayload } from "../mcp/server.js"
 import { currentShell } from "./current-shell.js"
@@ -22,15 +21,21 @@ import { currentShell } from "./current-shell.js"
 export const LINKED_USAGE = [
   "opencomms linked join <channel> --host <claude-code|codex> --role <label> --role-prompt <text>",
   "opencomms linked inbox <channel> --host <claude-code|codex> [--limit 1..20] [--after-id <message-id>]",
-  "opencomms linked pull <channel> --host <claude-code|codex>",
+  "opencomms linked pull <channel> --host <claude-code|codex> [--wake-id <notice>]",
+  "opencomms linked watch <channel> --host <claude-code|codex>  # foreground, Claude Monitor or OPENCOMMS_CODEX_QUEUE_BIN",
+  "opencomms linked pair <channel> --host codex  # one-use pairing for a local terminal with Codex queue access",
+  "opencomms linked unwatch <channel> --host <claude-code|codex>  # revert this membership to pull",
   "opencomms linked send <channel> --host <claude-code|codex> --to <member> --content <text> [--reply-to <message-id>]",
-  "Run only inside the intended host's approved shell at the original project root after install-member --bind-current. Output is JSON. No provider is started.",
+  "Run inside the intended host's approved shell at the project root after install-member --bind-current. Watch signals the existing session only. No provider is started.",
 ].join("\n")
 
 const fields = {
   join: ["role", "role-prompt"],
   inbox: ["limit", "after-id"],
-  pull: [],
+  pull: ["wake-id"],
+  watch: [],
+  pair: [],
+  unwatch: [],
   send: ["to", "content", "reply-to"],
 }
 type Action = keyof typeof fields
@@ -53,7 +58,7 @@ const wrongIdentity = () =>
 const unavailable = () =>
   new Refusal(
     "route_unavailable",
-    "Check the existing channel, original worktree, active member and pull delivery mode. No new route was created.",
+    "Check the existing channel, original worktree, active member and linked delivery mode. No new route was created.",
     3,
   )
 
@@ -91,6 +96,10 @@ function parse(tokens: string[]): Request {
       if (!safeKey(after)) throw usage()
       args.after_id = after
     }
+  } else if (action === "pull" && options.has("wake-id")) {
+    const wake = options.get("wake-id")!
+    if (!/^[0-9a-f]{32}$/.test(wake)) throw usage()
+    args.wake_id = wake
   } else if (action === "send") {
     const to = options.get("to"),
       content = options.get("content"),
@@ -109,38 +118,10 @@ function identity(project: string, host: Request["host"]) {
   return boundPin(project, host, shell.native, shell.memberHint)
 }
 
-/** Pin lookup for this command is stricter than generic MCP. Never infer a
- * member from the current directory, a role, an environment-only ID, or a
- * legacy registration without the project binding. */
 function boundPin(project: string, host: Request["host"], native: string, memberHint?: string) {
-  const registry = projectPinRegistry(project)
-  const candidates = registry.pins.filter((p) => p.host === host && p.host_session_id === native)
-  const id = candidates[0]?.member_id
-  if (!id || candidates.length !== 1 || (memberHint !== undefined && memberHint !== id)) throw wrongIdentity()
-  const legacy = registry.legacy
-  if (
-    legacy?.member_id.toLowerCase() === id.toLowerCase() &&
-    (legacy.member_id !== id ||
-      legacy.principal === "operator" ||
-      (legacy.host && legacy.host !== host) ||
-      (legacy.host_session_id && legacy.host_session_id !== native))
-  )
-    throw wrongIdentity()
-  const path = ".opencomms/pins/" + id + ".json"
-  const file = join(project, path)
-  const revision = documentRevision(file, 16384)
-  if (!revision) throw wrongIdentity()
-  const { parsed } = parseJsonDocument(readProjectFile(project, path) ?? "", "OpenComms member pin")
-  if (
-    documentRevision(file, 16384) !== revision ||
-    parsed.project_binding !== projectBinding(project) ||
-    parsed.host !== host ||
-    parsed.member_id !== id ||
-    parsed.host_session_id !== native ||
-    (parsed.principal !== undefined && parsed.principal !== "member")
-  )
-    throw wrongIdentity()
-  return { native, id, revision }
+  const actor = boundNativePin(project, host, native, memberHint)
+  if (!actor) throw wrongIdentity()
+  return actor
 }
 
 // Joining another channel cannot bypass a stale or differently bound route.
@@ -151,7 +132,7 @@ function eligibleMemberships(project: string, state: State, host: Request["host"
       if (
         linked.host !== host ||
         linked.surface !== "mcp" ||
-        linked.delivery_mode !== "pull" ||
+        (linked.delivery_mode !== "pull" && !linkedPushMember(linked)) ||
         linked.host_session_id !== actor.native ||
         linked.stale ||
         !sameWorktree(project, row.worktree)
@@ -188,7 +169,7 @@ function checkedState(store: StateStore, request: Request, actor: ReturnType<typ
   const channel = state.channels[name]
   if (!channel || channel.lifecycle !== "active" || !sameWorktree(store.projectDir, channel.worktree))
     throw unavailable()
-  if (action !== "inbox" && (channel.paused || state.coordination_stopped))
+  if (action !== "inbox" && action !== "unwatch" && (channel.paused || state.coordination_stopped))
     throw new Refusal(
       "temporarily_unavailable",
       "Coordination is stopped or the channel is paused. Inspect the channel before continuing.",
@@ -222,7 +203,7 @@ function checkedState(store: StateStore, request: Request, actor: ReturnType<typ
           3,
         )
     }
-  } else if (action === "pull" || action === "inbox") {
+  } else if (action === "pull" || action === "inbox" || action === "watch" || action === "pair") {
     for (const id of state.queues[actor.id] ?? []) {
       const message = state.messages[id]
       if (!message || message.channel_id !== channel.id || message.delivery_status !== "pending") continue
@@ -273,6 +254,15 @@ export async function runLinked(tokens: string[], output: NodeJS.WritableStream 
       const project = realpathSync.native(process.cwd())
       const actor = identity(project, host)
       const store = new StateStore(project)
+      if (action === "watch" || action === "unwatch" || action === "pair")
+        return await changeDelivery(
+          store,
+          action,
+          { ...actor, host },
+          channel,
+          () => checkedState(store, request, actor, false),
+          output,
+        )
       const env = {
         OPENCOMMS_MEMBER_ID: actor.id,
         OPENCOMMS_NO_SPAWN: "1",

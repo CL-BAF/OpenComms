@@ -6,15 +6,13 @@ import { createHash } from "node:crypto"
 import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import { PassThrough, Writable } from "node:stream"
-import { setTimeout as wait } from "node:timers/promises"
+import { terminal } from "./terminal-fixture.js"
 import { logDiagnostic } from "../../../src/core/diagnostics.js"
 import { withProjectLock } from "../../../src/core/project-lock.js"
 import { StateStore } from "../../../src/core/store.js"
 import { OrchestratorStore } from "../../../src/orchestrator/state.js"
 import { openCoordinator, preferences, type Call, type Fields } from "../../../src/tui/backend.js"
 import { TuiController } from "../../../src/tui/controller.js"
-import { runTui } from "../../../src/tui/index.js"
 import { readBoard, readTask } from "../../../src/tui/task-pages.js"
 import { width } from "../../../src/tui/text.js"
 import { dispatchFixture, ok } from "./dispatch-fixture.js"
@@ -31,51 +29,6 @@ function fixture(t: TestContext) {
     rmSync(root, { recursive: true, force: true })
   })
   return project
-}
-
-function terminal(projectDir: string) {
-  // Only the transport is synthetic. Input bytes pass through Node's key
-  // decoder, runTui, the controller and the named coordinator operations.
-  const input = Object.assign(new PassThrough(), {
-    isTTY: true,
-    isRaw: false,
-    setRawMode(raw: boolean) {
-      this.isRaw = raw
-      return this
-    },
-  })
-  const frame: string[] = []
-  let restored = false
-  const output = Object.assign(
-    new Writable({
-      write(chunk, _encoding, done) {
-        const data = chunk.toString()
-        if (data.includes("\x1b[?1049l")) restored = true
-        for (const row of data.matchAll(/\x1b\[(\d+);1H\x1b\[2K([^\x1b]*)/gu)) frame[Number(row[1]) - 1] = row[2]!
-        done()
-      },
-    }),
-    { isTTY: true, columns: 134, rows: 30 },
-  )
-  const stop = new AbortController()
-  const deadline = setTimeout(() => stop.abort(), 15000)
-  const running = runTui({
-    projectDir,
-    color: false,
-    input: input as unknown as NodeJS.ReadStream,
-    output: output as unknown as NodeJS.WriteStream,
-    error: output,
-    signal: stop.signal,
-  }).finally(() => clearTimeout(deadline))
-  async function keys(bytes: string, pattern: RegExp) {
-    if (bytes) input.write(bytes)
-    for (let attempt = 0; attempt < 400; attempt++) {
-      if (pattern.test(frame.slice(0, output.rows).join("\n"))) return
-      await wait(10)
-    }
-    assert.match(frame.slice(0, output.rows).join("\n"), pattern)
-  }
-  return { input, output, frame, keys, running, stop, restored: () => restored }
 }
 
 test("interactive workflow opens a paged task and reaches the final evidence record after resizing", async (t) => {
@@ -145,7 +98,9 @@ test("raw terminal keys prepare multiple proofs, request a fix, and independentl
   try {
     await key("", /OPENCOMMS/)
     await key("4", /Execution · assigned/)
-    await key("aMark running\ryes\r", /Execution · running/)
+    await key("aMark running\ryes\r", /Confirm · Mark running/)
+    assert.equal(task.read().execution_state, "assigned")
+    await tty.confirm("yes", /Execution · running/)
     await key("e", /Draft · Criteria 0\/0/)
     await key("nBuild, test and verify\r", /Draft · Criteria 1\/1/)
     await key("nRetain the receipt\r\t", /Draft · Evidence 0\/0/)
@@ -159,7 +114,9 @@ test("raw terminal keys prepare multiple proofs, request a fix, and independentl
     await key("\x13", /Confirm · Request review/)
     await key("\x1b[200~yes\x1b[201~\r", /Type yes then Enter/)
     assert.equal(task.read().execution_state, "running")
-    await key("yes\r", /Execution · review/)
+    await key("yes\r", /one key at a time/)
+    assert.equal(task.read().execution_state, "running")
+    await tty.confirm("yes", /Execution · review/)
     const first = task.read()
     assert.deepEqual(first.acceptance_criteria, ["Build, test and verify", "Retain the receipt"])
     assert.deepEqual(
@@ -167,16 +124,22 @@ test("raw terminal keys prepare multiple proofs, request a fix, and independentl
       first.acceptance_criteria,
     )
     assert.deepEqual(first.artifacts, ["artifacts/run-one.txt"])
-    await key("aaccept verified\rIndependent reviewer\tInspect both results\raccept\r", /Resolve failing/)
+    await key("aaccept verified\rIndependent reviewer\tInspect both results\r", /Type accept and Enter/)
+    await tty.confirm("accept", /Resolve failing/)
     assert.equal(task.read().review, null)
     await key("\x1b", /Execution · review/)
-    await key("arequest changes\rIndependent reviewer\tFix the failing assertion\ryes\r", /Execution · running/)
+    await key("arequest changes\rIndependent reviewer\tFix the failing assertion\r", /Type yes and Enter/)
+    await tty.confirm("yes", /Execution · running/)
     await key("e\t", /Draft · Evidence 1\/2/)
     await key("e\tfixed.log\tBoth assertions passed\t\x1b[C\r", /PASS · check/)
-    await key("\x13yes\r", /Execution · review/)
-    await key("aaccept verified\rIndependent reviewer\tChecked both logs\ryes\r", /Type accept then Enter/)
+    await key("\x13", /Confirm · Request review/)
+    await tty.confirm("yes", /Execution · review/)
+    await key("aaccept verified\rIndependent reviewer\tChecked both logs\raccept\r", /Type accept and Enter/)
+    await tty.confirm("yes", /Type accept then Enter/)
     assert.equal(task.read().execution_state, "review")
-    await key("accept\r", /Execution · verified_complete/)
+    await key("accept\r", /one key at a time/)
+    assert.equal(task.read().execution_state, "review")
+    await tty.confirm("accept", /Execution · verified_complete/)
     const done = task.read()
     assert.equal(done.execution_state, "verified_complete")
     assert.equal(done.review_rounds, 2)

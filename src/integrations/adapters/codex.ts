@@ -6,6 +6,8 @@ import { MEMBER_PLACEHOLDER, prepareMcpBundle, sharedMcpRemoval } from "../share
 import {
   PLACEHOLDER_ISSUE,
   failureReport,
+  noArtifactRemoval,
+  missingInstallation,
   type HostIntegration,
   type IntegrationContext,
   type IntegrationDetection,
@@ -25,11 +27,7 @@ async function detect(ctx: IntegrationContext): Promise<IntegrationDetection> {
   try {
     projectFile(projectDir, ".opencomms/integration.json")
     const { settings } = codexConfiguration(projectDir)
-    if (!settings) {
-      if (installedVersion) result.issues.push("[mcp_servers.opencomms] missing in .codex/config.toml")
-      else result.status = "absent"
-      return result
-    }
+    if (!settings) return missingInstallation(result, false, false)
     if (settings.orphan)
       result.issues.push(
         "[mcp_servers.opencomms.env] present but [mcp_servers.opencomms] parent absent (partial install)",
@@ -77,7 +75,9 @@ export function uninstallCodex(projectDir: string): IntegrationReport {
       isIntegrationArtifact,
     )
     if (config.settings && !shared.length) warnings.push("Shared or unrecognized MCP bundle preserved.")
-    const actions = [changedFiles.length ? "Removed OpenComms Codex registration." : "uninstall: nothing to remove"]
+    const actions = [
+      changedFiles.length ? "Removed OpenComms Codex registration." : noArtifactRemoval(marker.changes.length > 0),
+    ]
     return { ok: true, actions, warnings, capabilities, changedFiles }
   } catch (error) {
     return failureReport((error as Error).message, capabilities)

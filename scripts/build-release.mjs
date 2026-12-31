@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-/** Build all distributable release artifacts in one reproducible step. */
+/** Build the Windows GUI and terminal package, the Linux release or a private compatibility fixture. */
 import { execFileSync } from "node:child_process"
 import {
   existsSync,
@@ -17,6 +17,15 @@ import { createHash } from "node:crypto"
 import { fileURLToPath } from "node:url"
 import { tmpdir } from "node:os"
 
+const options = process.argv.slice(2)
+const coordinatorOnly = options.length === 1 && options[0] === "--coordinator-only"
+const legacy = options.length === 1 && options[0] === "--legacy-windows"
+if (options.length && !coordinatorOnly && !legacy)
+  throw new Error("Usage: build-release.mjs [--coordinator-only | --legacy-windows]")
+if ((coordinatorOnly || legacy) && (process.platform !== "win32" || process.arch !== "x64"))
+  throw new Error("Build Windows components on Windows x64.")
+const windowsRelease = process.platform === "win32" && !coordinatorOnly && !legacy
+
 const repoRoot = resolve(join(fileURLToPath(new URL("..", import.meta.url))))
 const outDir = resolve(join(repoRoot, "dist-release"))
 const version = JSON.parse(readFileSync(join(repoRoot, "package.json"), "utf8")).version
@@ -32,9 +41,22 @@ const exe = join(outDir, process.platform === "win32" ? "opencomms.exe" : "openc
 if (!existsSync(exe)) throw new Error(`Release executable missing: ${exe}`)
 const checksum = createHash("sha256").update(readFileSync(exe)).digest("hex")
 writeFileSync(join(outDir, `${exe.split(/[\\/]/).pop()}.sha256`), `${checksum}  ${exe.split(/[\\/]/).pop()}\n`, "utf8")
-const releaseArtifacts = [exe]
+const releaseArtifacts = windowsRelease ? [] : [exe]
 
-if (process.platform === "win32") {
+if (windowsRelease) {
+  const run = (script, ...args) =>
+    execFileSync(node, [join(repoRoot, "scripts", script), ...args], { cwd: repoRoot, stdio: "inherit" })
+  run("test-npm-package.mjs", "--retain")
+  run("build-shell-asset.mjs")
+  run("test-native-assets.mjs")
+  run("build-gui-installer.mjs")
+  releaseArtifacts.push(
+    join(outDir, "OpenComms-GUI-Setup-" + version + ".exe"),
+    join(outDir, "opencomms-" + version + ".tgz"),
+  )
+}
+
+if (legacy) {
   execFileSync(node, [join(repoRoot, "scripts", "build-installer.mjs")], { cwd: repoRoot, stdio: "inherit" })
   const installer = join(outDir, `OpenComms-Setup-${version}.exe`)
   const installerChecksum = createHash("sha256").update(readFileSync(installer)).digest("hex")
@@ -45,15 +67,19 @@ if (process.platform === "win32") {
 if (process.platform === "linux") {
   releaseArtifacts.push(buildLinuxTarball(repoRoot, outDir))
 }
-writeFileSync(
-  join(outDir, "SHA256SUMS"),
-  releaseArtifacts
-    .map((file) => `${createHash("sha256").update(readFileSync(file)).digest("hex")}  ${file.split(/[\\/]/).pop()}`)
-    .join("\n") + "\n",
-  "utf8",
-)
+if (!coordinatorOnly)
+  writeFileSync(
+    join(outDir, "SHA256SUMS"),
+    releaseArtifacts
+      .map((file) => `${createHash("sha256").update(readFileSync(file)).digest("hex")}  ${file.split(/[\\/]/).pop()}`)
+      .join("\n") + "\n",
+    "utf8",
+  )
 
-console.log(`[opencomms-release] executable: ${exe}`)
+if (windowsRelease)
+  console.log("[opencomms-release] Windows downloads:", releaseArtifacts.map((file) => basename(file)).join(", "))
+else if (coordinatorOnly) console.log("[opencomms-release] Private coordinator:", exe)
+else console.log("[opencomms-release] executable:", exe)
 
 function buildLinuxTarball(repoRoot, outDir) {
   const temp = realpathSync(tmpdir())

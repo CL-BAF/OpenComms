@@ -186,6 +186,37 @@ test("custom, duplicate or malformed MCP sections are preserved and no partial p
     rmSync(root, { recursive: true, force: true })
   }
 })
+test("copied member pins explain the folder mismatch and do not reserve a new identity", (t) => {
+  const root = temp(),
+    copy = temp()
+  t.after(() => {
+    rmSync(root, { recursive: true, force: true })
+    rmSync(copy, { recursive: true, force: true })
+  })
+  assert.ok(registerProjectMember(root, { host, memberId: "first", nativeSessionId: session }).ok)
+  const file = join(".opencomms", "pins", "first.json")
+  const original = readFileSync(join(root, file))
+  mkdirSync(join(copy, ".opencomms", "pins"), { recursive: true })
+  writeFileSync(join(copy, file), original)
+  assert.equal(loadMemberPin(copy, "first"), null)
+  for (const adapter of ["claude-code", "codex", "gemini-cli", "claude-desktop"]) {
+    const result = runCli(["install-member", "--project", copy, "--host", adapter, "--id", "another"])
+    assert.notEqual(result.code, 0)
+    assert.match(result.output, /copied or moved/i)
+    assert.match(result.output, /original folder/i)
+    assert.ok(!result.output.includes(root) && !result.output.includes(session))
+    assert.deepEqual(readFileSync(join(copy, file)), original)
+    assert.equal(existsSync(join(copy, ".opencomms", "pins", "another.json")), false)
+  }
+  writeFileSync(join(copy, file), "{")
+  const invalid = registerProjectMember(copy, { host, memberId: "another" })
+  assert.equal(invalid.ok, false)
+  if (!invalid.ok) {
+    assert.match(invalid.reason, /pin registry is invalid or ambiguous/i)
+    assert.doesNotMatch(invalid.reason, /copied or moved/i)
+  }
+})
+
 test("pin registries reject directory redirects, reserved keys and placeholder identities", () => {
   const root = temp(),
     other = temp()

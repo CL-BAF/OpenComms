@@ -88,6 +88,8 @@ function compactRoster(rows, complete) {
           esc(Array.from(row.name || "?")[0].toUpperCase()) +
           '</span><div class="grow"><button class="link agent-name" data-agent-ref="' +
           esc(id) +
+          '" data-agent-card="' +
+          esc(cardKey(row)) +
           '">' +
           esc(row.name) +
           "</button>" +
@@ -326,7 +328,7 @@ async function renderOverview() {
   bindAll("[data-total]", (el) => {
     visitTaskGroup(el.dataset.total)
   })
-  bindAll("[data-agent-ref]", (el) => visitAgent(el.dataset.agentRef))
+  bindAll("[data-agent-ref]", (el) => visitAgent(el.dataset.agentRef, el.dataset.agentCard))
   bindAll("[data-pair]", (el) => {
     const p = pending[Number(el.dataset.pair)]
     openNodeApprovalModal(p.node_id || p.id, p)

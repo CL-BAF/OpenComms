@@ -4,12 +4,12 @@ on:
   workflow_dispatch:
     inputs:
       publish:
-        description: Publish on GitHub after verification (leave unchecked to verify only)
+        description: I reviewed the GUI and TUI on this commit and approve publication (leave unchecked to verify only)
         type: boolean
         required: true
         default: false
       version:
-        description: Exact release tag including v (for example v1.6.0)
+        description: Exact release tag including v (for example v2.1.0)
         type: string
         required: true
       commit_sha:
@@ -37,7 +37,7 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: 22.14.0
+          node-version: 22.24.0
       - id: release
         name: Check release version and existing publication
         env:
@@ -61,6 +61,8 @@ jobs:
             echo "::error::A release or draft for $tag already exists. Inspect it manually. Existing downloads will be preserved."
             exit 1
           fi
+          node scripts/test-npm-package.mjs --check-source-links "$CONFIRMED_SHA"
+          node scripts/release-downloads.mjs notes "$version" "$CONFIRMED_SHA" > /dev/null
           echo "version=$version" >> "$GITHUB_OUTPUT"
           echo "pending=true" >> "$GITHUB_OUTPUT"
 
@@ -68,14 +70,14 @@ jobs:
     needs: prepare
     if: needs.prepare.outputs.pending == 'true'
     runs-on: windows-2022
-    timeout-minutes: 60
+    timeout-minutes: 120
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: 22.14.0
+          node-version: 22.24.0
           cache: ${{ inputs.publish && 'npm' || '' }}
           cache-dependency-path: |
             package-lock.json
@@ -104,26 +106,11 @@ jobs:
         run: npm run test:unit
       - name: Run contract tests
         run: npm run test:contract
-      - name: Verify installed npm command and plugin on Windows
-        run: npm run test:package -- --online
-      - name: Locate Inno Setup
-        shell: pwsh
-        run: |
-          $compiler = Join-Path ${env:ProgramFiles(x86)} 'Inno Setup 6\ISCC.exe'
-          if (-not (Test-Path -LiteralPath $compiler)) { throw 'Runner Inno Setup compiler is missing.' }
-          "ISCC_EXE=$compiler" >> $env:GITHUB_ENV
-      - name: Build standalone release
-        run: npm run build:release
-      - name: Test the installed Windows CLI
-        env:
-          OPENCOMMS_DISPOSABLE_WINDOWS_PROFILE: "1"
-        run: npm run test:windows-release
-      - name: Verify optional PATH integration and restoration
-        env:
-          OPENCOMMS_DISPOSABLE_WINDOWS_PROFILE: "1"
-          OPENCOMMS_TEST_INNO_PATH: "1"
-        run: npm run test:windows-release
-      - name: Exercise copied standalone adapters and console
+      - name: Verify Windows npm command, plugin and linked push recovery
+        run: npm run test:package -- --online --windows-linked-recovery
+      - name: Build the private desktop coordinator
+        run: npm run build:coordinator
+      - name: Exercise the bundled coordinator and console
         run: node scripts/test-standalone-artifacts.mjs dist-release/opencomms.exe
       - name: Prepare native assets
         run: node scripts/build-shell-asset.mjs
@@ -136,9 +123,8 @@ jobs:
         run: cargo test --locked
       - name: Verify the native Rust bridge against the Windows release coordinator
         run: node scripts/test-desktop-bridge.mjs --coordinator dist-release/opencomms.exe
-      - name: Build native GUI installer
-        working-directory: desktop
-        run: node node_modules/@tauri-apps/cli/tauri.js build --target x86_64-pc-windows-msvc --bundles nsis -- --locked
+      - name: Build and stage the GUI-only Windows installer
+        run: node scripts/build-gui-installer.mjs
       - name: Install native WebDriver
         run: cargo install tauri-driver --version 2.2.0 --locked
       - name: Smoke-test installed native GUI
@@ -147,13 +133,11 @@ jobs:
           OPENCOMMS_DISPOSABLE_WINDOWS_PROFILE: "1"
           RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
         run: |
-          $installers = @(Get-ChildItem -LiteralPath 'desktop/src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis' -Filter '*.exe')
-          if ($installers.Count -ne 1) { throw 'Expected exactly one freshly built native installer.' }
+          $installer = (Get-Item -LiteralPath "dist-release/OpenComms-GUI-Setup-$env:RELEASE_VERSION.exe" -ErrorAction Stop).FullName
           $driverDir = Join-Path $env:RUNNER_TEMP 'opencomms-webdriver'
           $driver = & ./scripts/prepare-webview-driver.ps1 -OutputDirectory $driverDir
-          node scripts/test-native-release.mjs --installer $installers[0].FullName --native-driver $driver --powershell (Get-Command pwsh.exe).Source
+          node scripts/test-native-release.mjs --installer $installer --native-driver $driver --powershell (Get-Command pwsh.exe).Source
           if ($LASTEXITCODE -ne 0) { throw 'Installed native GUI verification failed.' }
-          Copy-Item -LiteralPath $installers[0].FullName -Destination "dist-release/OpenComms-GUI-Setup-$env:RELEASE_VERSION.exe"
       - name: Retain native verification result
         if: always() && inputs.publish == true
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -162,16 +146,13 @@ jobs:
           if-no-files-found: ignore
           include-hidden-files: true
           path: .verification/native-release-summary.json
-      - name: Upload verified Windows downloads
+      - name: Upload the verified Windows GUI installer
         if: github.ref == 'refs/heads/main' && inputs.publish == true
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-windows
           if-no-files-found: error
-          path: |
-            dist-release/opencomms.exe
-            dist-release/OpenComms-Setup-${{ needs.prepare.outputs.version }}.exe
-            dist-release/OpenComms-GUI-Setup-${{ needs.prepare.outputs.version }}.exe
+          path: dist-release/OpenComms-GUI-Setup-${{ needs.prepare.outputs.version }}.exe
 
   linux:
     needs: prepare
@@ -183,7 +164,7 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: 22.14.0
+          node-version: 22.24.0
           cache: ${{ inputs.publish && 'npm' || '' }}
       - run: npm ci
       - name: Validate and build Linux release
@@ -195,7 +176,7 @@ jobs:
           npm run test:contract
           npm run audit
           npm audit
-          npm run test:package -- --online
+          npm run test:package -- --online --retain
           npm run test:browser
           node scripts/benchmark-tasks.mjs dist --smoke
           node scripts/build-shell-asset.mjs
@@ -204,13 +185,15 @@ jobs:
           node scripts/test-linux-release.mjs
           node scripts/test-standalone-artifacts.mjs dist-release/opencomms
           OPENCOMMS_TEST_STANDALONE=1 python3 scripts/test-terminal-linux.py
-      - name: Upload verified Linux download
+      - name: Upload verified terminal downloads
         if: github.ref == 'refs/heads/main' && inputs.publish == true
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-linux
           if-no-files-found: error
-          path: dist-release/opencomms-linux-${{ needs.prepare.outputs.version }}-x86_64.tar.gz
+          path: |
+            dist-release/opencomms-${{ needs.prepare.outputs.version }}.tgz
+            dist-release/opencomms-linux-${{ needs.prepare.outputs.version }}-x86_64.tar.gz
 
   publish:
     needs: [prepare, windows, linux]
@@ -249,30 +232,32 @@ jobs:
             echo "::error::A release or draft for $tag already exists. Inspect it manually. Existing downloads will be preserved."
             exit 1
           fi
+          node scripts/test-npm-package.mjs --check-source-links "$CONFIRMED_SHA"
+          node scripts/release-downloads.mjs notes "$RELEASE_VERSION" "$CONFIRMED_SHA" > reviewed-notes.md
           cd release-assets
-          test -s opencomms.exe
-          test -s "OpenComms-Setup-$RELEASE_VERSION.exe"
-          test -s "OpenComms-GUI-Setup-$RELEASE_VERSION.exe"
-          test -s "opencomms-linux-$RELEASE_VERSION-x86_64.tar.gz"
-          sha256sum opencomms.exe "OpenComms-Setup-$RELEASE_VERSION.exe" "OpenComms-GUI-Setup-$RELEASE_VERSION.exe" "opencomms-linux-$RELEASE_VERSION-x86_64.tar.gz" > SHA256SUMS
+          node ../scripts/release-downloads.mjs prepare "$RELEASE_VERSION" > ../uploads
+          mapfile -t uploads < ../uploads
+          test "${#uploads[@]}" -eq 4
+          sha256sum -c SHA256SUMS
           if ! gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$tag" --silent; then
             gh api --method POST "repos/$GITHUB_REPOSITORY/git/refs" -f ref="refs/tags/$tag" -f sha="$CONFIRMED_SHA"
           fi
           test "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$tag" --jq '.object.sha')" = "$CONFIRMED_SHA"
-          gh release create "$tag" --verify-tag --draft --target "$CONFIRMED_SHA" --title "OpenComms $tag" --notes-file "../docs/releases/$tag.md"
-          gh release upload "$tag" opencomms.exe "OpenComms-Setup-$RELEASE_VERSION.exe" "OpenComms-GUI-Setup-$RELEASE_VERSION.exe" "opencomms-linux-$RELEASE_VERSION-x86_64.tar.gz" SHA256SUMS
+          gh release create "$tag" --verify-tag --draft --target "$CONFIRMED_SHA" --title "OpenComms $tag" --notes-file ../reviewed-notes.md
+          gh release upload "$tag" "${uploads[@]}"
           id=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" --jq ".[] | select(.tag_name == \"$tag\") | .id")
           [[ "$id" =~ ^[0-9]+$ ]]
           gh api "repos/$GITHUB_REPOSITORY/releases/$id" > ../draft.json
-          jq -e --arg sha "$CONFIRMED_SHA" '.draft and .target_commitish == $sha and (.assets | length == 5)' ../draft.json
-          sha256sum opencomms.exe "OpenComms-Setup-$RELEASE_VERSION.exe" "OpenComms-GUI-Setup-$RELEASE_VERSION.exe" "opencomms-linux-$RELEASE_VERSION-x86_64.tar.gz" SHA256SUMS > ../expected
-          while read -r hash filename; do
-            asset=$(jq -er --arg name "$filename" '.assets[] | select(.name == $name and .state == "uploaded") | .id' ../draft.json)
-            [[ "$asset" =~ ^[0-9]+$ ]]
+          node ../scripts/release-downloads.mjs verify "$RELEASE_VERSION" "$CONFIRMED_SHA" < ../draft.json > ../expected
+          while read -r hash filename asset; do
+            echo "Verifying $filename"
             gh api -H "Accept: application/octet-stream" "repos/$GITHUB_REPOSITORY/releases/assets/$asset" > ../verified-asset
             printf '%s  ../verified-asset\n' "$hash" | sha256sum -c -
           done < ../expected
+          gh api "repos/$GITHUB_REPOSITORY/releases/$id" > ../rechecked.json
+          node ../scripts/release-downloads.mjs verify "$RELEASE_VERSION" "$CONFIRMED_SHA" < ../rechecked.json > ../rechecked
+          cmp ../expected ../rechecked
           test "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq '.object.sha')" = "$CONFIRMED_SHA"
           test "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$tag" --jq '.object.sha')" = "$CONFIRMED_SHA"
           gh api --method PATCH "repos/$GITHUB_REPOSITORY/releases/$id" -F draft=false -f make_latest=true --silent
-          gh release view "$tag" --json url,isDraft,assets --jq '{url,isDraft,assets:[.assets[].name]}'
+          gh release view "$tag" --json url,isDraft,assets --jq '{url,isDraft,assets:[.assets[] | {name,label}]}'

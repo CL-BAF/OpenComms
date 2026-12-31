@@ -19,6 +19,7 @@ const sessionOptions: Record<string, Options> = {
   resume: { arguments: 1, values: "as channel-id" },
   pause: { arguments: 1, values: "channel-id expected-roster" },
   unpause: { arguments: 1, values: "channel-id expected-roster" },
+  "push-window": { arguments: 1, values: "member minutes expected-window-ms channel-id expected-roster" },
 }
 const agentOptions: Record<string, Options> = {
   list: {},
@@ -66,7 +67,7 @@ const baseOptions: Record<string, Options> = {
   install: { arguments: 1 },
   pack: { arguments: 1, switches: "json" },
   uninstall: { arguments: 1 },
-  gui: { values: "port", switches: "server no-open" },
+  gui: { values: "port", switches: "server no-open network providers" },
   serve: { values: "port", switches: "server no-open" },
   bridge: { switches: "bootstrap" },
 }
@@ -180,6 +181,8 @@ export function invalidArguments(argv: string[]): string | undefined {
   const max = options.arguments ?? 0
   if (positional.length > max || positional.length < (options.minArguments ?? max))
     return "Unexpected or missing argument for " + command + ". See opencomms help."
+  if (command === "gui" && seen.has("network") && seen.has("providers"))
+    return "Choose either --network or --providers."
   if (command === "pack" && positional[0] !== "claude-desktop") return "Use opencomms pack claude-desktop."
   if (command === "install-member") {
     if (seen.has("id") && seen.has("name")) return "Choose either --id or --name."

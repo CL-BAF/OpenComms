@@ -1,6 +1,6 @@
 /** The browser and native client use the same command routing and error states. */
 export const REQUESTS = String.raw`
-var app = { route: "sessions", detail: null, workspace: null, connected: false }
+var app = { route: "chat", detail: null, workspace: null, connected: false }
 var viewToken = 0
 const projectResets = new Set()
 var projectEpoch = 0
@@ -178,13 +178,37 @@ var api = async function (path, options) {
       }
       consoleLink.checkTarget(result, selecting && result.ok)
       setConnection(true)
+      // A definite refusal of this window's own selection: nothing changed, so the reads it paused resume. (A success is
+      // taken up by selected(); an uncertain result keeps reads paused until the unconfirmed gate.)
+      if (selecting && result.ok === false && result.outcome !== "uncertain" && result.outcome !== "unknown")
+        consoleLink.refused()
       if (result.ok === false) {
         var state = (result.error && result.error.state) || result.code || "execution_failed"
         var rid = result.request_id || id
-        result.message = (result.message || "Request failed") + " [" + state + " · request " + rid + "]"
+        // A known policy or revision conflict already says what changed and
+        // how to retry. Keep its correlation ID on the response for diagnostics.
+        if (!(
+          path === "/api/network" &&
+          result.code === "snapshot_changed" &&
+          result.data?.network_code === "conflict" &&
+          result.message &&
+          (result.outcome == null || result.outcome === "not_executed")
+        ))
+          result.message = (result.message || "Request failed") + " [" + state + " · request " + rid + "]"
       }
       return result
     } catch (error) {
+      // A read that a project selection invalidated, or a second selection while one is pending: nothing was lost and
+      // nothing is uncertain, and the connection state is not touched.
+      if (error?.obsolete)
+        return { ok: false, stale: true, outcome: "not_executed", message: "A project selection is in progress." }
+      if (error?.competing)
+        return {
+          ok: false,
+          request_id: id,
+          outcome: "not_executed",
+          message: "A project change is already in progress. Wait for it to finish.",
+        }
       if (consoleLink.closed) {
         setConnection(false)
         if (result?.ok === false && result.data?.reason === "workspace_changed")
@@ -256,15 +280,38 @@ var invokeRoute = async function (path, method, body) {
       message:
         "This transport has no supported action for " + method + " " + path + ". Use the CLI for this operation.",
     }
-  const reply = await invokeChecked(action.command, action.args)
-  if (
-    method !== "GET" &&
-    (!reply ||
-      typeof reply.ok !== "boolean" ||
-      (reply.operation !== undefined && reply.operation !== action.command) ||
-      ((reply.id !== undefined || reply.request_id !== undefined) && (!reply.id || reply.id !== reply.request_id)))
-  )
-    return unconfirmedWrite(body.operation_id)
+  const send = async function (args) {
+    const reply = await invokeChecked(action.command, args)
+    if (
+      method !== "GET" &&
+      (!reply ||
+        typeof reply.ok !== "boolean" ||
+        (reply.operation !== undefined && reply.operation !== action.command) ||
+        ((reply.id !== undefined || reply.request_id !== undefined) && (!reply.id || reply.id !== reply.request_id)))
+    )
+      return unconfirmedWrite(body.operation_id)
+    return reply
+  }
+  const before = projectEpoch
+  let reply = await send(action.args)
+  if (action.command !== "runtime_provider" || !reply?.ok || !reply.data?.provider_check_pending) return reply
+
+  // A check can take longer than the serial bridge can safely wait. Only
+  // collect this result. Never send the original test a second time.
+  const check = reply.data.provider_check_pending
+  const deadline = performance.now() + 120000
+  let delay = 100
+  while (reply.ok && reply.data?.provider_check_pending) {
+    if (check !== reply.data.provider_check_pending || typeof check !== "string" || !/^[0-9a-f-]{36}$/.test(check))
+      return unconfirmedWrite(body.operation_id)
+    await new Promise((resolve) => setTimeout(resolve, delay))
+    delay = Math.min(1000, delay * 2)
+    if (consoleLink.closed || before !== projectEpoch || body.__workspace_epoch !== (consoleLink.epoch() || undefined))
+      return { ok: false, stale: true, message: "The workspace changed during this provider check." }
+    if (performance.now() >= deadline)
+      return { ok: false, message: "The provider check did not finish in time. Check the connection and try again." }
+    reply = await send({ action: "check_result", check_id: check, __workspace_epoch: body.__workspace_epoch })
+  }
   return reply
 }
 var loadCapabilities = async function () {

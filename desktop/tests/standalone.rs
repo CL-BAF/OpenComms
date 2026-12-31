@@ -31,6 +31,78 @@ fn channels(project: &Path) -> Value {
     document["channels"].take()
 }
 
+// Exercise the shipped coordinator through the Rust dispatcher, including
+// when WebView2/WebKit cannot start on a build host. Never start a listener.
+fn provision_node(queue: &Dispatch) -> Value {
+    let root = std::env::current_dir().unwrap();
+    assert!(root.parent().unwrap().ends_with("test/output"));
+    assert!(root
+        .file_name()
+        .unwrap()
+        .to_string_lossy()
+        .starts_with("desktop-bridge-"));
+    let profile = root.join("private profile");
+    for key in ["HOME", "USERPROFILE", "LOCALAPPDATA", "APPDATA"] {
+        assert_eq!(std::env::var_os(key).as_deref(), Some(profile.as_os_str()));
+    }
+    assert_eq!(
+        std::env::var_os("OPENCOMMS_CONFIG_DIR").as_deref(),
+        Some(profile.join("settings").as_os_str())
+    );
+    let fresh = data(queue, "network_status", json!({}));
+    assert_eq!(fresh["initialized"], false);
+    let mut setup = json!({
+        "policy":fresh["policy"], "method":"node.init",
+        "params":{"name":"desktop-test","confirm":false}
+    });
+    assert_eq!(call(queue, "network_action", setup.clone())["ok"], false);
+    setup["params"]["confirm"] = json!(true);
+    let node = data(queue, "network_action", setup);
+    assert_eq!(node["host"], "127.0.0.1");
+    assert_eq!(node["listening"], false);
+    assert!(node["node"].is_string());
+    let member = data(
+        queue,
+        "network_action",
+        json!({
+            "policy":node["policy"], "method":"agents.register",
+            "params":{"agent":"writer","confirm":true}
+        }),
+    );
+    let mut channel = json!({
+        "policy":node["policy"], "method":"channels.create",
+        "params":{"channel":"desktop/review","confirm":true}
+    });
+    assert_eq!(
+        call(queue, "network_action", channel.clone())["code"],
+        "snapshot_changed"
+    );
+    channel["policy"] = data(queue, "network_status", json!({}))["policy"].clone();
+    data(queue, "network_action", channel);
+    let status = data(queue, "network_status", json!({}));
+    assert!(status["agents"][0].get("file").is_none());
+    let export = data(
+        queue,
+        "network_profile",
+        json!({
+            "policy":status["policy"], "agent":"writer","client":"api"
+        }),
+    );
+    let options: Value = serde_json::from_str(export["content"].as_str().unwrap()).unwrap();
+    assert_eq!(options["credential"], member["file"]);
+    for operation in ["network_tasks", "network_history"] {
+        let page = data(
+            queue,
+            operation,
+            json!({
+                "policy":status["policy"], "channel":"desktop/review"
+            }),
+        );
+        assert_eq!(page["items"], json!([]));
+    }
+    node["node"].clone()
+}
+
 // Only in the disposable test project, between two coordinator launches.
 // Preserve the real journal version, project and local-node identity.
 fn interrupted_creation(project: &Path) -> String {
@@ -78,6 +150,7 @@ fn standalone_bridge_persists_only_authorized_workspace_changes_and_stops_cleanl
     assert!(queue.submit("unsupported".into(), json!({})).is_err());
     let initial = data(&queue, "workspace_state", json!({}));
     assert!(initial["current_project"].is_null());
+    let node = provision_node(&queue);
     assert_eq!(
         call(&queue, "session_create", json!({"name":"unselected"}))["ok"],
         false
@@ -123,6 +196,10 @@ fn standalone_bridge_persists_only_authorized_workspace_changes_and_stops_cleanl
     let agent_id = interrupted_creation(&second);
     let restarted = launch();
     let workspace = data(&restarted, "workspace_state", json!({}));
+    assert_eq!(data(&restarted, "network_status", json!({}))["node"], node);
+    for project in [&first, &second] {
+        assert!(!project.join(".opencomms/network").exists());
+    }
     assert_eq!(workspace["current_project"], json!(second));
     assert_ne!(workspace["project_epoch"], second_epoch);
     let stale = call(

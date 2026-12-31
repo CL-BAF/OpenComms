@@ -1,6 +1,6 @@
 /** Operator browsing through the real in-process bridge. No provider processes. */
 import assert from "node:assert/strict"
-import { mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs"
+import { existsSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { test, type TestContext } from "node:test"
@@ -8,6 +8,7 @@ import { createChannel, sendOperatorMessage } from "../../../src/core/engine.js"
 import { StateStore } from "../../../src/core/store.js"
 import { integrationAction } from "../../../src/gui/integrations.js"
 import { registerProjectMember } from "../../../src/integrations/member-registration.js"
+import { updateIntegrationMarker } from "../../../src/integrations/versioning.js"
 import { appendContext } from "../../../src/orchestrator/context.js"
 import { OrchestratorStore } from "../../../src/orchestrator/state.js"
 import { openCoordinator } from "../../../src/tui/backend.js"
@@ -15,6 +16,7 @@ import { TuiController } from "../../../src/tui/controller.js"
 import { entries } from "../../../src/tui/data.js"
 import { buildRows } from "../../../src/tui/rows.js"
 import { render } from "../../../src/tui/screen.js"
+import { VERSION } from "../../../src/version.js"
 
 async function fixture(t: TestContext) {
   const project = realpathSync.native(mkdtempSync(join(tmpdir(), "oc-insp-")))
@@ -203,6 +205,29 @@ test("TUI includes managed and manual verification guides without project-file a
     if (connector.id === "codex-managed") assert.match(detail, /Runtime · unknown/)
     if (connector.id === "codex") assert.ok(model.palette.some((a) => a.title === "Install Codex"))
   }
+})
+
+test("TUI offers repair for a lost plugin and waits for confirmation before restoring it", async (t) => {
+  const { project, model, press } = await fixture(t)
+  const file = join(project, ".opencode", "plugins", "plugin.js")
+  updateIntegrationMarker(project, "opencode", { version: VERSION })
+  await press("7")
+  model.index = model.rows.findIndex((row) => row.id === "opencode")
+  const offered = (title: string) => model.palette.some((action) => action.title === title)
+  assert.ok(offered("Repair OpenCode"))
+  assert.equal(offered("Install OpenCode"), false)
+  const repair = () => press("a", "@Repair OpenCode", "return")
+  await repair()
+  await press("escape")
+  assert.equal(existsSync(file), false)
+  await repair()
+  assert.equal(existsSync(file), false)
+  await press("@yes", "return")
+  assert.equal(existsSync(file), false, "pasted text cannot confirm a project write")
+  await press("y", "e", "s", "return")
+  assert.ok(existsSync(file))
+  assert.ok(offered("Verify OpenCode"))
+  assert.equal(offered("Repair OpenCode"), false)
 })
 
 test("TUI explains binding a linked session and withdraws the command if project files need repair", async (t) => {

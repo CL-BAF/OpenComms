@@ -2,6 +2,8 @@
 import { projectFile, removeEmptyDirectory, type prepareOwnedFiles } from "./owned-files.js"
 import {
   failureReport,
+  noArtifactRemoval,
+  missingInstallation,
   type HostIntegration,
   type IntegrationContext,
   type IntegrationDetection,
@@ -41,8 +43,8 @@ export function generatedAdapter(options: GeneratedIntegration): HostIntegration
       const plan = options.prepare(ctx.projectDir, "detect")
       const files = Object.entries(options.files)
       if (plan.missing.length === files.length) {
-        result.status = "absent"
-        return result
+        // A recorded Desktop bundle already required an explicit repair on older clients.
+        return missingInstallation(result, plan.recorded, id !== "claude-desktop" || !plan.recorded)
       }
       for (const [relativePath, label] of files) {
         const path = `${directory}/${relativePath}`
@@ -117,7 +119,9 @@ export function generatedAdapter(options: GeneratedIntegration): HostIntegration
           }
         }
         const actions = [
-          changedFiles.length > 0 ? `Removed ${changedFiles.join(", ")}` : "uninstall: nothing to remove",
+          changedFiles.length > 0
+            ? `Removed ${changedFiles.join(", ")}`
+            : noArtifactRemoval(plan.recorded || marker.changes.length > 0),
         ]
         return { ok: true, actions, warnings, capabilities, changedFiles }
       } catch (error) {

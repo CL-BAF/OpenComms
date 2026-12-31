@@ -4,6 +4,14 @@ import { parseJsonDocument } from "./json-document.js"
 
 export type JsonFrame = { line: string } | { error: "oversized" | "partial" | "utf8" }
 
+/** A JSON value on one line even for readers that split at Unicode line boundaries. No trailing LF. */
+export function jsonLine(value: unknown): string {
+  return JSON.stringify(value).replace(
+    /[\u0085\u2028\u2029]/g,
+    (c) => "\\u" + c.charCodeAt(0).toString(16).padStart(4, "0"),
+  )
+}
+
 interface FrameLimits {
   /** Payload bytes, excluding LF. CR in a CRLF pair still consumes budget. */
   maxBytes: number

@@ -12,6 +12,10 @@ export interface IntegrationContext {
 
 export interface IntegrationDetection {
   status: IntegrationStatus
+  /** No host files or registration survive. Restoration requires an explicit choice. */
+  recordOnly?: true
+  /** Older clients offered Install on a subset of these states. */
+  legacyInstall?: true
   installedVersion?: string | null
   currentVersion?: string | null
   details: string[]
@@ -55,6 +59,13 @@ export interface HostIntegration {
  */
 export const PLACEHOLDER_ISSUE = "member env placeholder not replaced — run opencomms install-member"
 
+/** Classify the adapter's registration warning without exposing its settings or file paths. */
+export function isMcpRegistrationIssue(issue: string): boolean {
+  return /^Custom or mismatched OpenComms (?:MCP settings|entry) in /.test(issue)
+}
+export const MCP_REGISTRATION_ADVICE =
+  "Check the project path, host, command and environment in the MCP registration. A copied or moved project may still point to the original folder. Preserve your changes."
+
 export function emptyDetection(overrides: Partial<IntegrationDetection> = {}): IntegrationDetection {
   return {
     status: "absent",
@@ -64,6 +75,28 @@ export function emptyDetection(overrides: Partial<IntegrationDetection> = {}): I
     issues: [],
     ...overrides,
   }
+}
+
+/** Use only when detection found no host-specific files or registrations.
+ * A shared server or receipt alone cannot identify an installed host. */
+export function missingInstallation(
+  result: IntegrationDetection,
+  recorded: boolean,
+  legacyInstall: boolean,
+): IntegrationDetection {
+  if (!recorded && !result.installedVersion) return { ...result, status: "absent" }
+  return {
+    ...result,
+    status: "broken",
+    recordOnly: true,
+    ...(legacyInstall ? { legacyInstall: true as const } : {}),
+    issues: ["The recorded integration files are missing."],
+  }
+}
+
+/** Marker and receipt files are internal metadata, excluded from changedFiles. */
+export function noArtifactRemoval(recorded: boolean): string {
+  return recorded ? "Removed the saved integration record. No host files remained." : "uninstall: nothing to remove"
 }
 
 export function failureReport(message: string, capabilities: Record<string, string> = {}): IntegrationReport {

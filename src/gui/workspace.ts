@@ -1,6 +1,7 @@
 /** Disposable app preferences; project state remains in each project's .opencomms directory. */
 import { existsSync, readFileSync, statSync, realpathSync } from "node:fs"
-import { homedir } from "node:os"
+import { workspaceConfigDir } from "../core/profile.js"
+export { workspaceConfigDir } from "../core/profile.js"
 import { dirname, join, relative, resolve, sep, isAbsolute } from "node:path"
 import { documentRevision, ensurePrivateDirectory, writePrivateFile } from "../core/atomic-file.js"
 
@@ -15,16 +16,6 @@ export interface WorkspacePreferences {
 }
 
 const MAX_RECENT_PROJECTS = 12
-
-function appDataRoot(): string {
-  if (process.platform === "win32") return process.env["LOCALAPPDATA"] || join(homedir(), "AppData", "Local")
-  return process.env["XDG_CONFIG_HOME"] || join(homedir(), ".config")
-}
-
-export function workspaceConfigDir(): string {
-  if (process.env["OPENCOMMS_CONFIG_DIR"]) return resolve(process.env["OPENCOMMS_CONFIG_DIR"]!)
-  return join(appDataRoot(), "OpenComms")
-}
 
 export function workspaceConfigFile(): string {
   return join(workspaceConfigDir(), "preferences.json")
@@ -119,7 +110,7 @@ export function rememberWorkspaceProject(project: string, pinned = false): Works
   return preferences
 }
 
-export function initialWorkspaceProject(explicit?: string | null): string | null {
+export function initialWorkspaceProject(explicit?: string | null, restore = true): string | null {
   if (explicit) {
     const candidate = normalizeProjectPath(explicit)
     if (candidate && !isInsideInstallDirectory(candidate)) {
@@ -132,6 +123,8 @@ export function initialWorkspaceProject(explicit?: string | null): string | null
     }
     return null
   }
+  // Profile-wide setup should not open the last project or fall back to another recent one.
+  if (!restore) return null
   const preferences = loadWorkspacePreferences()
   const last = preferences.last_project ? normalizeProjectPath(preferences.last_project) : null
   if (last && !isInsideInstallDirectory(last)) return last

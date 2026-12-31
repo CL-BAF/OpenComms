@@ -13,6 +13,7 @@ import { linuxServiceCheck } from "../../../src/cli/doctor-read.js"
 import type { ConnectorVerification } from "../../../src/integrations/verification.js"
 import { IntegrationManager } from "../../../src/integrations/manager.js"
 import { StateStore } from "../../../src/core/store.js"
+import { pinPayload } from "../../../src/mcp/identity.js"
 import { OrchestratorStore } from "../../../src/orchestrator/state.js"
 
 function fixture(t: TestContext) {
@@ -109,6 +110,45 @@ test("sync doctor returns failures for malformed state and pins without printing
   assert.doesNotMatch(output + JSON.stringify(checks), /private-member|never-include-this-value/)
   assert.deepEqual(readdirSync(root, { recursive: true }), entries)
   for (const file of files) assert.equal(readFileSync(file, "utf8"), invalid)
+})
+
+test("doctor distinguishes copied member pins from damaged ones without disclosing or changing them", async (t) => {
+  const dir = fixture(t)
+  const original = join(dir, "private-original")
+  const root = join(dir, ".opencomms")
+  const pins = join(root, "pins")
+  mkdirSync(original)
+  mkdirSync(pins, { recursive: true })
+  const member = "private-member"
+  const payload = pinPayload(original, member, "codex", "private-session")
+  const binding = JSON.parse(payload).project_binding
+  const path = join(pins, member + ".json")
+  for (const [contents, copied] of [
+    [payload, true],
+    [payload.replace(binding, "malformed"), false],
+    [payload.replace('"codex"', '"bad.host"'), false],
+  ] as const) {
+    writeFileSync(path, contents)
+    const rows = await compare(dir, 1)
+    const row = rows.find((entry) => entry.id === "pins")!
+    assert.equal(row.status, "fail")
+    assert.equal(row.fixable, false)
+    const output = runCli(["doctor", "--project", dir]).output
+    for (const detail of [row.detail, output]) {
+      if (copied) {
+        assert.match(detail, /copied or moved/i)
+        assert.match(detail, /original folder/i)
+        assert.match(detail, /clean copy/i)
+      } else {
+        assert.match(detail, /invalid pin/i)
+        assert.doesNotMatch(detail, /copied or moved/i)
+      }
+    }
+    for (const value of [member, "private-session", "private-original", binding])
+      assert.ok(!(output + JSON.stringify(rows)).includes(value))
+    assert.deepEqual(readdirSync(pins), [member + ".json"])
+    assert.equal(readFileSync(path, "utf8"), contents)
+  }
 })
 
 test("sync doctor diagnoses a missing project and never falls back to the working directory", async (t) => {

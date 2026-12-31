@@ -7,6 +7,7 @@ import { tool, type Plugin, type ToolContext } from "@opencode-ai/plugin"
 import type { Event } from "@opencode-ai/sdk"
 import { StateStore } from "./core/store.js"
 import { documentRevision } from "./core/atomic-file.js"
+import { isAbsoluteProjectPath, matchesLiveWorktree } from "./core/project-path.js"
 import { resolve } from "node:path"
 import { createDeliveryController, linkedEndpoint, linkedRoutes } from "./hosts/opencode/delivery.js"
 import { createSpawnDeliveryHook } from "./hosts/spawn-delivery.js"
@@ -95,10 +96,16 @@ function slashSub(raw: string): string {
 }
 
 export const OpenCommsPlugin: Plugin = async ({ client, project, directory, worktree }) => {
+  // OpenCode uses the same global project and "/" marker for unrelated
+  // non-Git directories. Scope those sessions to their verified directory.
+  const globalDirectory = project.id === "global" && worktree === "/"
+  if (globalDirectory && !isAbsoluteProjectPath(directory)) {
+    throw new Error("OpenComms requires an absolute OpenCode project directory.")
+  }
   const store = new StateStore(directory)
   const archives = new ArchiveStore(directory)
   const projectId = project.id
-  const worktreePath = worktree || directory
+  const worktreePath = globalDirectory ? directory : worktree || directory
   const scope = { projectId, worktree: worktreePath }
   const canonical = (path: string) => (process.platform === "win32" ? resolve(path).toLowerCase() : resolve(path))
   let disposed = false
@@ -169,7 +176,7 @@ export const OpenCommsPlugin: Plugin = async ({ client, project, directory, work
         res.data.id !== sessionId ||
         res.data.projectID !== projectId ||
         !res.data.directory ||
-        canonical(res.data.directory) !== canonical(directory)
+        !matchesLiveWorktree(directory, res.data.directory)
       ) {
         return "Root-session verification failed. Check the native session, project and working directory before linking."
       }
