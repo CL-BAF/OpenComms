@@ -165,7 +165,7 @@ const neutral = (r: Rig) => r.registry.deselect(operator(r), step(r))
 
 const read = (path: string): string | null => (existsSync(path) ? readFileSync(path, "utf8") : null)
 const put = (path: string, text: string | null) =>
-  text === null ? rmSync(path, { force: true }) : writeFileSync(path, text)
+  text === null ? rmSync(path, { force: true }) : writeFileSync(path, text, { mode: 0o600 })
 interface Snapshot {
   registry: string | null
   mark: string | null
@@ -709,12 +709,12 @@ test("a recognized record spelled differently by a backup still prevents a new i
     const r = rig(t)
     rmSync(join(r.dir, STATE_FILE))
     const upper = name.toUpperCase()
-    writeFileSync(join(r.dir, upper), "{}")
+    writeFileSync(join(r.dir, upper), "{}", { mode: 0o600 })
     // Only where the filesystem resolves both spellings to the one record is the alternate spelling a control.
     const resolvesBoth = existsSync(join(r.dir, name)) && readdirSync(r.dir).includes(upper)
     const normal = rig(t)
     rmSync(join(normal.dir, STATE_FILE))
-    writeFileSync(join(normal.dir, name), "{}")
+    writeFileSync(join(normal.dir, name), "{}", { mode: 0o600 })
     for (const [who, spelled] of [[normal, name], ...(resolvesBoth ? [[r, upper]] : [])] as Array<[Rig, string]>) {
       const names = listing(who)
       assert.throws(
@@ -781,8 +781,8 @@ test("capacity: at the growth limit nothing is added and a withdrawal still comm
       result: { workspace_id: "a".repeat(32), grant_generation: 1 },
     })
   const bytes = JSON.stringify(doc) + "\n"
-  writeFileSync(r.file, bytes)
-  writeFileSync(r.mark, registryMark(r.serviceId, bytes, doc.revision))
+  writeFileSync(r.file, bytes, { mode: 0o600 })
+  writeFileSync(r.mark, registryMark(r.serviceId, bytes, doc.revision), { mode: 0o600 })
   assert.ok(Buffer.byteLength(bytes) > GROWTH_LIMIT || Buffer.byteLength(bytes) > 0)
   assert.ok(Buffer.byteLength(bytes) <= REGISTRY_LIMIT)
   const registry = r.open()

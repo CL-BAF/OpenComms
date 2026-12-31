@@ -4,6 +4,8 @@
 
 [Source beta](docs/releases/v2.1.0-beta.1.md) for testing. Stable packages and the Windows GUI installer are pending.
 
+- Keep status and provider setup available on Linux without `secret-tool`. Report unconfirmed credential deletions and preserve the cached value until deletion succeeds.
+- Withhold the project path when stored runtime state cannot be read safely.
 - Connect agents from the first GUI screen or press **Ctrl+N** in Chat. Network setup works without a provider. Concurrent permission reviews now explain when another console resolved the request first.
 - Keep project setup checks fast when no host files exist. `opencomms doctor` verifies packaged adapter checksums even in a new project. Setup, removal and Claude Desktop packaging identify damaged installation files. Setup withholds Repair until the package is usable. Setup names affected hosts even when another integration still works. Copied member records and conflicting MCP settings now prompt a check of the project path, even before a new member joins. Setup leaves conflicting registrations untouched. For an intact record with missing project files, choose **Repair** to restore the files or **Uninstall** to remove the record. Automatic fixes leave that choice to the operator.
 - On Windows, Codex, Claude Code and Gemini CLI recognize the same project opened with different capitalization. Adding a member preserves the saved path. Setup still refuses an altered runner or a different project.

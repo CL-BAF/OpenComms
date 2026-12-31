@@ -518,7 +518,9 @@ test("unreadable storage is reported without its content, whatever is wrong with
     assert.equal(data(reply)["activation"], "unreadable")
     assert.equal(data(reply)["ready"], false)
     assert.ok(!JSON.stringify(reply).includes(MARKER), "no stored text in the answer")
-    assert.ok(!JSON.stringify(reply).includes(box.project), "no path in the answer")
+    assert.equal(data(reply)["project"], null)
+    const encodedPath = JSON.stringify(box.project).slice(1, -1)
+    assert.ok(!JSON.stringify(reply).includes(encodedPath), "no path in the answer")
     assert.equal(existsSync(join(box.runtimeDir, "runtime.lock")), false)
   }
   // A link where the runtime folder belongs.

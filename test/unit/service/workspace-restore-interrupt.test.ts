@@ -164,7 +164,7 @@ test("a recovery killed at each step keeps its sources byte for byte and is fini
     const r = rig(t)
     // A disputed set with all three parts, and an earlier valid archive in slot 1 (an occupied slot that must not move).
     rich(r)
-    writeFileSync(join(r.dir, REGISTRY_PENDING_FILE), '{"conflicting":true}\n')
+    writeFileSync(join(r.dir, REGISTRY_PENDING_FILE), '{"conflicting":true}\n', { mode: 0o600 })
     fullSlot(r, 1)
     const sources = sourceBytes(r)
     const slotOne = Object.fromEntries(evidenceNames(r).map((name) => [name, readFileSync(join(r.dir, name), "utf8")]))

@@ -90,7 +90,7 @@ For a conditional CLI update, read `settings_revision` from `opencomms runtime s
 
 There are two kinds: `openai-compatible` and `anthropic`. Both use the same base URL and credential model.
 
-Use `none` if the server needs no key, `env` for a named environment variable or `store` for a named credential. Storage uses Windows DPAPI, the Secret Service on Linux or Keychain on macOS, subject to the [macOS size limit](#quick-start-with-the-cli). Linux needs `secret-tool` in `/usr/bin`, `/bin` or `/usr/local/bin` and a working desktop Secret Service. Keep raw values out of settings, headers and project files.
+Use `none` if the server needs no key, `env` for a named environment variable or `store` for a named credential. Storage uses Windows DPAPI, the Secret Service on Linux or Keychain on macOS, subject to the [macOS size limit](#quick-start-with-the-cli). On Linux, `store` needs `secret-tool` in `/usr/bin`, `/bin` or `/usr/local/bin` and a working desktop Secret Service. If the helper is missing, state reads and `none` or `env` references still work. Stored credentials remain unavailable. A failed deletion leaves the cached credential active and reports an error. Keep raw values out of settings, headers and project files.
 
 Use HTTPS for remote providers. OpenComms checks the address when you save a new connection and again when you use it. It refuses credentials over HTTP outside loopback, and rejects embedded credentials, queries and fragments in the base URL. Check the exact destination before sending any conversation data. A remote HTTP address with a key produces this message.
 

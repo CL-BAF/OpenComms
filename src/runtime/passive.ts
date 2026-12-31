@@ -626,7 +626,7 @@ export function passiveView(
   const dropped = omitted ? Object.values(omitted).reduce((a, b) => a + b, 0) : 0
   return {
     seq: 0,
-    project: projectDir,
+    project: inspection.activation === "unreadable" ? null : projectDir,
     available: false,
     active: false,
     ready: false,

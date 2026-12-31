@@ -618,7 +618,7 @@ test("a grant, and its connection, do not survive a restart, and an old operator
   await until(() => live.isClosed, "the client to be closed by the stop")
   assert.equal(existsSync(join(w.dir, SECURE_OPERATOR_FILE)), false, "the owner removed its own credential")
   // A restored copy of the old credential file is a positively older record of this same service: the new owner retires it.
-  writeFileSync(join(w.dir, SECURE_OPERATOR_FILE), oldFile)
+  writeFileSync(join(w.dir, SECURE_OPERATOR_FILE), oldFile, { mode: 0o600 })
   const next = new ServiceServer({
     dir: w.dir,
     version: "test",
@@ -691,7 +691,7 @@ test("an operator credential record that is foreign, equal-or-later, damaged or 
     ["an extended record", JSON.stringify({ ...good, note: "x" })],
   ]
   for (const [name, text] of cases) {
-    writeFileSync(slot, text)
+    writeFileSync(slot, text, { mode: 0o600 })
     const stateBefore = readFileSync(join(seed.dir, STATE_FILE), "utf8")
     for (let attempt = 0; attempt < 2; attempt++) {
       const server = new ServiceServer({
@@ -714,7 +714,7 @@ test("an operator credential record that is foreign, equal-or-later, damaged or 
     }
   }
   // A positively older record of the same service is the one thing that is retired.
-  writeFileSync(slot, JSON.stringify({ ...good, service_id: identity.service_id, generation: 0 }))
+  writeFileSync(slot, JSON.stringify({ ...good, service_id: identity.service_id, generation: 0 }), { mode: 0o600 })
   const server = new ServiceServer({
     dir: seed.dir,
     version: "test",
@@ -761,7 +761,7 @@ test("every factor is rechecked before an effect: the lease, the access proof, a
     const path = join(w.dir, STATE_FILE)
     const bytes = readFileSync(path)
     unlinkSync(path)
-    writeFileSync(path, bytes) // identical bytes, a different object
+    writeFileSync(path, bytes, { mode: 0o600 }) // identical bytes, a different object
     await assert.rejects(op1.call("service.status"), refused("unavailable"))
   }
 })
@@ -773,7 +773,7 @@ test("the operator credential is one of the protected objects: replacing it stop
   const path = join(w.dir, SECURE_OPERATOR_FILE)
   const bytes = readFileSync(path)
   unlinkSync(path)
-  writeFileSync(path, bytes)
+  writeFileSync(path, bytes, { mode: 0o600 })
   const op1 = await operator(w).catch((error) => error)
   // Either the route is refused at once (the retained subject changed) or the next check stops the service; never a success.
   if (op1 instanceof SecureClient) await assert.rejects(op1.call("service.status"), refused("unavailable"))
@@ -837,7 +837,7 @@ test("a successor's operator credential is preserved by an older owner's cleanup
     ...(JSON.parse(readFileSync(join(w.dir, SECURE_OPERATOR_FILE), "utf8")) as Record<string, unknown>),
     incarnation: "c".repeat(32),
   }
-  writeFileSync(join(w.dir, SECURE_OPERATOR_FILE), JSON.stringify(successor))
+  writeFileSync(join(w.dir, SECURE_OPERATOR_FILE), JSON.stringify(successor), { mode: 0o600 })
   await w.server.stop()
   assert.equal(JSON.parse(readFileSync(join(w.dir, SECURE_OPERATOR_FILE), "utf8")).incarnation, "c".repeat(32))
 })
@@ -1099,7 +1099,7 @@ test("the real CLI: an existing plain owner is left intact by --secure, and a se
   assert.equal((await mainCli(base, ["stop"])).code, 0)
   // A secure initialization that cannot proceed (a damaged credential record is in the way): no service, record intact.
   const slot = join(base, "service", SECURE_OPERATOR_FILE)
-  writeFileSync(slot, "{ not a record")
+  writeFileSync(slot, "{ not a record", { mode: 0o600 })
   const failed = await mainCli(base, ["start", "--secure"])
   assert.equal(failed.code, 24, failed.out)
   assert.equal(readFileSync(slot, "utf8"), "{ not a record")

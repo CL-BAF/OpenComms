@@ -696,7 +696,7 @@ test("ordinary service behavior: a profile without catalog files is untouched, o
     (e) => (e as { code?: string }).code === "malformed_state",
   )
   assert.equal(readdirSync(w.r.dir).includes("state.json"), false, "no identity was created")
-  writeFileSync(file(w, "state.json"), identity)
+  writeFileSync(file(w, "state.json"), identity, { mode: 0o600 })
   rmSync(file(w, AGENTS_MARK_FILE))
   assert.ok(nextGeneration(w.r.dir).generation > 0)
   void sel
@@ -852,7 +852,7 @@ test("a recovery interrupted at every step and RESTARTED before each retry never
     [AGENTS_MARK_FILE]: Buffer.from("{bad mark"),
     [AGENTS_PENDING_FILE]: Buffer.from("{bad intent"),
   }
-  for (const [name, bytes] of Object.entries(records)) writeFileSync(file(w, name), bytes)
+  for (const [name, bytes] of Object.entries(records)) writeFileSync(file(w, name), bytes, { mode: 0o600 })
   let finished = false
   const trail: string[] = []
   for (let attempt = 0; attempt < 24 && !finished; attempt++) {

@@ -251,7 +251,7 @@ test("protection is judged in the last fenced step: a state record replaced with
         const path = join(dir, STATE_FILE)
         const bytes = readFileSync(path)
         unlinkSync(path)
-        writeFileSync(path, bytes)
+        writeFileSync(path, bytes, { mode: 0o600 })
         end()
       })
       return { report: new Promise<AclReport>(() => undefined), settled }
@@ -698,7 +698,7 @@ test("an election lost or a retained record replaced stops the owner with its ow
       const path = join(w.dir, STATE_FILE)
       const bytes = readFileSync(path)
       unlinkSync(path)
-      writeFileSync(path, bytes) // the same bytes, a different object
+      writeFileSync(path, bytes, { mode: 0o600 }) // the same bytes, a different object
     }
     await w.server.whenStopped()
     causes.push(w.server.stopCause!)
@@ -789,7 +789,7 @@ test("foreground: an unexpected exit after a same-byte state replacement is nonz
   const path = join(f.dir, STATE_FILE)
   const bytes = readFileSync(path)
   unlinkSync(path)
-  writeFileSync(path, bytes) // identical bytes over the private state file, after readiness
+  writeFileSync(path, bytes, { mode: 0o600 }) // identical bytes over the private state file, after readiness
   const code = await f.finished
   assert.equal(code, EXIT_CODES.unavailable)
   const lines = f.lines()
@@ -806,7 +806,7 @@ test("foreground: a signal that arrives after the state record was replaced is n
   const path = join(f.dir, STATE_FILE)
   const bytes = readFileSync(path)
   unlinkSync(path)
-  writeFileSync(path, bytes) // identical bytes, a new object, before the service's own watchdog has looked
+  writeFileSync(path, bytes, { mode: 0o600 }) // identical bytes, a new object, before the service's own watchdog has looked
   process.emit("SIGINT")
   const code = await f.finished
   assert.equal(code, EXIT_CODES.incomplete_stop)

@@ -226,9 +226,22 @@ export class MemoryBackend implements SecretBackend {
   }
 }
 
-export function platformBackend(platform = process.platform): SecretBackend | null {
+export function platformBackend(
+  platform = process.platform,
+  locate: typeof credentialProgram = credentialProgram,
+): SecretBackend | null {
   if (platform === "win32") return new WindowsDpapiBackend()
-  if (platform === "linux") return new SecretServiceBackend()
+  if (platform === "linux") {
+    // A headless installation may have no Secret Service client. State reads
+    // and environment references still work, but protected-store operations
+    // must fail explicitly instead of silently choosing a different store.
+    try {
+      locate("secret-tool")
+    } catch {
+      return null
+    }
+    return new SecretServiceBackend()
+  }
   if (platform === "darwin") return new KeychainBackend()
   return null
 }

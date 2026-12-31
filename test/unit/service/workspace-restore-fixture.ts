@@ -180,7 +180,7 @@ export function populate(r: Rig) {
 }
 
 export const slotFile = (r: Rig, slot: number | string, part: string, text = "evidence") =>
-  writeFileSync(join(r.dir, `registry-evidence.${slot}.${part}`), text)
+  writeFileSync(join(r.dir, `registry-evidence.${slot}.${part}`), text, { mode: 0o600 })
 /** A completed evidence slot, exactly as a recovery leaves it: three parts and a marker that records their digests. */
 export const fullSlot = (r: Rig, slot: number, operation = "a".repeat(32)) => {
   const texts: Record<string, string> = {
@@ -189,7 +189,7 @@ export const fullSlot = (r: Rig, slot: number, operation = "a".repeat(32)) => {
     pending: `evidence pending ${slot}`,
   }
   for (const [part, text] of Object.entries(texts))
-    writeFileSync(join(r.dir, `registry-evidence.${slot}.${part}`), text)
+    writeFileSync(join(r.dir, `registry-evidence.${slot}.${part}`), text, { mode: 0o600 })
   const digest = (text: string) => createHash("sha256").update(text).digest("hex")
   const marker = {
     schema_version: 1,
@@ -199,7 +199,7 @@ export const fullSlot = (r: Rig, slot: number, operation = "a".repeat(32)) => {
     set: "b".repeat(64),
     parts: { registry: digest(texts["registry"]!), mark: digest(texts["mark"]!), pending: digest(texts["pending"]!) },
   }
-  writeFileSync(join(r.dir, `registry-evidence.${slot}.done`), JSON.stringify(marker) + "\n")
+  writeFileSync(join(r.dir, `registry-evidence.${slot}.done`), JSON.stringify(marker) + "\n", { mode: 0o600 })
 }
 
 export type Review = {

@@ -237,7 +237,7 @@ test("recover: a disputed set is preserved first, byte for byte, in the lowest f
       "a leftover intent that conflicts",
       (r) => {
         rich(r)
-        writeFileSync(join(r.dir, REGISTRY_PENDING_FILE), '{"conflicting":true}\n')
+        writeFileSync(join(r.dir, REGISTRY_PENDING_FILE), '{"conflicting":true}\n', { mode: 0o600 })
       },
       ["registry", "mark", "pending"],
     ],
@@ -660,7 +660,7 @@ test("a damaged receipt or a damaged completed archive is preserved and held, ne
   for (const [name, reason, damage] of damages) {
     const w = await reviewing(t, (r) => {
       rich(r)
-      writeFileSync(join(r.dir, REGISTRY_PENDING_FILE), '{"conflicting":true}\n')
+      writeFileSync(join(r.dir, REGISTRY_PENDING_FILE), '{"conflicting":true}\n', { mode: 0o600 })
     })
     const review = await w.review()
     await apply(w.operator, review, "recover")
@@ -906,7 +906,7 @@ test("an abandonment killed after its receipt keeps the carried proof byte for b
   const stopper = stopping(null)
   const w = await reviewing(t, (r) => void rich(r), stopper.options)
   // A completed disputed recovery: a receipt that points to an evidence slot.
-  writeFileSync(join(w.r.dir, REGISTRY_PENDING_FILE), '{"conflicting":true}\n')
+  writeFileSync(join(w.r.dir, REGISTRY_PENDING_FILE), '{"conflicting":true}\n', { mode: 0o600 })
   await apply(w.operator, await w.review(), "recover")
   const known = storedDoc(w.r).revision
   assert.equal(evidenceNames(w.r).length, 4)
@@ -958,7 +958,7 @@ const dropSlot = (r: Rig, slot: number) => {
   const kept = slotBytes(r, slot)
   for (const name of Object.keys(kept)) rmSync(join(r.dir, name))
   return () => {
-    for (const [name, bytes] of Object.entries(kept)) writeFileSync(join(r.dir, name), bytes)
+    for (const [name, bytes] of Object.entries(kept)) writeFileSync(join(r.dir, name), bytes, { mode: 0o600 })
   }
 }
 
@@ -970,7 +970,7 @@ test("an interrupted transition is not resumed while the archive its predecessor
         t,
         (r) => {
           rich(r)
-          writeFileSync(join(r.dir, REGISTRY_PENDING_FILE), '{"conflicting":1}\n')
+          writeFileSync(join(r.dir, REGISTRY_PENDING_FILE), '{"conflicting":1}\n', { mode: 0o600 })
         },
         stopper.options,
       )
@@ -979,7 +979,8 @@ test("an interrupted transition is not resumed while the archive its predecessor
       const slotOne = slotBytes(w.r, 1)
       assert.ok(Object.keys(slotOne).length > 0)
       // The next attempt is interrupted.
-      if (purpose === "recover") writeFileSync(join(w.r.dir, REGISTRY_PENDING_FILE), '{"conflicting":2}\n')
+      if (purpose === "recover")
+        writeFileSync(join(w.r.dir, REGISTRY_PENDING_FILE), '{"conflicting":2}\n', { mode: 0o600 })
       let owner = await ownerOf(w.r, stopper)
       stopper.stop.at = step
       await assert.rejects(
@@ -1024,12 +1025,12 @@ test("a cleanup never releases, and only the archive that is still referred to i
     t,
     (r) => {
       rich(r)
-      writeFileSync(join(r.dir, REGISTRY_PENDING_FILE), '{"conflicting":1}\n')
+      writeFileSync(join(r.dir, REGISTRY_PENDING_FILE), '{"conflicting":1}\n', { mode: 0o600 })
     },
     stopper.options,
   )
   await apply(w.operator, await w.review(), "recover") // slot 1
-  writeFileSync(join(w.r.dir, REGISTRY_PENDING_FILE), '{"conflicting":2}\n')
+  writeFileSync(join(w.r.dir, REGISTRY_PENDING_FILE), '{"conflicting":2}\n', { mode: 0o600 })
   let owner = await ownerOf(w.r, stopper)
   const second = (await owner.review()) as Review
   stopper.stop.at = "receipt-written"

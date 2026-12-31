@@ -553,7 +553,10 @@ test("readiness is refused when the first proof spans more than its window, and 
 test("a real start with a one millisecond window is refused before it reports ready", async (t) => {
   const base = root(t)
   const dir = serviceDir(base)
-  const server = new ServiceServer({ dir, version: "test", access: { capMs: 1 } })
+  // A real POSIX inspection can finish in less than a millisecond. Advance
+  // the proof clock across the inspection without relying on machine speed.
+  let clock = 0
+  const server = new ServiceServer({ dir, version: "test", access: { capMs: 1, mono: () => (clock += 2) } })
   await assert.rejects(server.start(), (error: { code?: string }) => error.code === "unavailable")
   assert.ok(
     records(dir).every((name) => name === STATE_FILE),

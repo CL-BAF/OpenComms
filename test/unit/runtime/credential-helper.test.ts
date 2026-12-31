@@ -5,6 +5,7 @@ import {
   credentialEnvironment,
   KeychainBackend,
   CredentialStore,
+  platformBackend,
   SecretServiceBackend,
 } from "../../../src/runtime/credentials.js"
 
@@ -27,6 +28,25 @@ test("only OS and session variables reach credential helpers", () => {
     DBUS_SESSION_BUS_ADDRESS: "fixture session",
     XDG_RUNTIME_DIR: "runtime",
   })
+})
+
+test("Linux without secret-tool permits state reads and environment references only", async () => {
+  const unavailable = platformBackend("linux", () => {
+    throw new Error("missing system helper")
+  })
+  assert.equal(unavailable, null)
+  const store = new CredentialStore(unavailable, { LOCAL_PROVIDER: "local-fixture-environment" })
+  assert.deepEqual(await store.list(), [])
+  assert.equal(await store.resolve({ source: "none" }), null)
+  assert.equal(await store.resolve({ source: "env", name: "LOCAL_PROVIDER" }), "local-fixture-environment")
+  await assert.rejects(store.resolve({ source: "store", name: "LOCAL_PROVIDER" }), /No protected storage/)
+  await assert.rejects(store.set("fixture", "local-fixture-storage"), /No protected storage/)
+  await assert.rejects(store.delete("fixture"), /No protected storage/)
+  const present = platformBackend("linux", (name) => {
+    assert.equal(name, "secret-tool")
+    return "/usr/bin/secret-tool"
+  })
+  assert.equal(present?.id, "secret-service")
 })
 
 test("Secret Service removal only retires a credential after a successful clear", async () => {
