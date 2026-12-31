@@ -640,6 +640,8 @@ try {
   // Finished steps fold away. A step the operator opened or closed stays that way through a refresh.
   await page.locator("#hostSel").selectOption("codex")
   await page.locator("#hostSel").selectOption("claude-code")
+  // The old steps stay visible while the new host is checked. The prompt is disabled until the lookup finishes.
+  await page.locator("#joinPrompt:enabled").waitFor()
   await step("receive").getByText("Configured", { exact: true }).waitFor()
   assert.deepEqual(await openSteps(), ["confirm"])
   await step("join").locator("summary").focus()
