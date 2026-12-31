@@ -1,7 +1,12 @@
 import assert from "node:assert/strict"
 import { test } from "node:test"
 import { join, dirname } from "node:path"
-import { credentialEnvironment, KeychainBackend, CredentialStore } from "../../../src/runtime/credentials.js"
+import {
+  credentialEnvironment,
+  KeychainBackend,
+  CredentialStore,
+  SecretServiceBackend,
+} from "../../../src/runtime/credentials.js"
 
 test("only OS and session variables reach credential helpers", () => {
   const file = join("system", "tools", "program")
@@ -22,6 +27,45 @@ test("only OS and session variables reach credential helpers", () => {
     DBUS_SESSION_BUS_ADDRESS: "fixture session",
     XDG_RUNTIME_DIR: "runtime",
   })
+})
+
+test("Secret Service removal only retires a credential after a successful clear", async () => {
+  const ref = { source: "store", name: "fixture" } as const
+  const secret = "local-fixture-removal-only"
+  let exit: number | null = 1
+  let lookups = 0
+  const backend = new SecretServiceBackend(async (command, args, input) => {
+    assert.equal(command, "secret-tool")
+    assert.equal(input, "")
+    assert.deepEqual(args.slice(1), ["service", "opencomms", "account", ref.name])
+    if (args[0] === "lookup") {
+      lookups++
+      return { code: lookups === 1 ? 0 : 1, stdout: lookups === 1 ? secret : "", stderr: "" }
+    }
+    assert.equal(args[0], "clear")
+    return { code: exit, stdout: secret, stderr: "private diagnostic" }
+  })
+  const store = new CredentialStore(backend, {})
+  assert.equal(await store.resolve(ref), secret)
+  const marker = store.marker(ref)
+  assert.ok(marker)
+  for (exit of [1, null]) {
+    await assert.rejects(store.delete(ref.name), {
+      name: "CredentialError",
+      message: "The Secret Service could not confirm that the credential was deleted.",
+    })
+    assert.equal(store.marker(ref), marker)
+    assert.deepEqual(store.activeSecrets(), [secret])
+    assert.equal(await store.resolve(ref), secret)
+    assert.equal(lookups, 1)
+  }
+  exit = 0
+  await store.delete(ref.name)
+  assert.equal(store.marker(ref), null)
+  assert.deepEqual(store.activeSecrets(), [])
+  assert.deepEqual(store.knownSecrets(), [secret])
+  assert.equal(await store.resolve(ref), null)
+  assert.equal(lookups, 2)
 })
 
 test("Keychain writes use one bounded stdin command and no secret in process arguments", async () => {

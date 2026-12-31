@@ -143,14 +143,15 @@ export class WindowsDpapiBackend implements SecretBackend {
 
 /** libsecret's secret-tool. The secret is passed on stdin. */
 export class SecretServiceBackend implements SecretBackend {
+  constructor(private readonly invoke: typeof run = run) {}
   readonly id = "secret-service" as const
   readonly description = "Secret Service (secret-tool)"
   async get(name: string): Promise<string | null> {
-    const result = await run("secret-tool", ["lookup", "service", "opencomms", "account", name], "")
+    const result = await this.invoke("secret-tool", ["lookup", "service", "opencomms", "account", name], "")
     return result.code === 0 ? result.stdout : null
   }
   async set(name: string, secret: string): Promise<void> {
-    const result = await run(
+    const result = await this.invoke(
       "secret-tool",
       ["store", "--label=OpenComms " + name, "service", "opencomms", "account", name],
       secret,
@@ -158,10 +159,12 @@ export class SecretServiceBackend implements SecretBackend {
     if (result.code !== 0) throw new CredentialError("The Secret Service refused the credential.")
   }
   async delete(name: string): Promise<void> {
-    await run("secret-tool", ["clear", "service", "opencomms", "account", name], "")
+    const result = await this.invoke("secret-tool", ["clear", "service", "opencomms", "account", name], "")
+    if (result.code !== 0)
+      throw new CredentialError("The Secret Service could not confirm that the credential was deleted.")
   }
   async list(): Promise<string[]> {
-    const result = await run("secret-tool", ["search", "--all", "service", "opencomms"], "")
+    const result = await this.invoke("secret-tool", ["search", "--all", "service", "opencomms"], "")
     return [...result.stdout.matchAll(/^attribute\.account = (.+)$/gm)]
       .map((m) => m[1]!.trim())
       .filter((n) => NAME.test(n))
