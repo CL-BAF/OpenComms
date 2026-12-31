@@ -438,7 +438,7 @@ async function settingsChange(host: RuntimeHost, args: Args): Promise<Applied> {
 }
 
 function credentials(host: RuntimeHost): CredentialStore {
-  return host.open?.credentials ?? new CredentialStore()
+  return host.open?.credentials ?? host.dependencies.credentials ?? new CredentialStore()
 }
 
 const DEPLOY_FIELDS = [

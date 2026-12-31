@@ -10,6 +10,7 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { pathToFileURL } from "node:url"
 import { startGuiServer } from "../dist/gui/server.js"
+import { CredentialStore, MemoryBackend } from "../dist/runtime/credentials.js"
 import { inSerialTransport } from "../dist/runtime/operations.js"
 import { dispatchBridgeCommand } from "../dist/orchestrator/bridge.js"
 import { settingsFile } from "../dist/runtime/settings.js"
@@ -122,6 +123,9 @@ async function exercise(native) {
   mkdirSync(project)
   process.env.OPENCOMMS_CONFIG_DIR = join(root, "config-" + mode)
   const fake = await startFakeProvider(mode)
+  // Keep synthetic credentials out of the user's keyring, including on hosts without a desktop session.
+  const backend = new MemoryBackend()
+  const credentials = new CredentialStore(backend, {})
   let host
   const server = await startGuiServer({
     projectDir: project,
@@ -130,6 +134,7 @@ async function exercise(native) {
     lifecycle: {
       onStopped() {},
       runtimeHost(value) {
+        value.options.deps = { ...value.options.deps, credentials }
         host = value
       },
     },
@@ -908,6 +913,7 @@ async function exercise(native) {
     await page.locator('#rtCredForm input[name="secret"]').fill("test-secret-value")
     await page.locator("#rtCredForm button[type=submit]").click()
     await page.locator("#toastRoot .toast").filter({ hasText: /saved/i }).waitFor()
+    assert.equal(await backend.get("FAKE_KEY"), "test-secret-value")
     await page.locator('#rtProviderForm input[name="id"]').fill("fake")
     await page.locator('#rtProviderForm input[name="base_url"]').fill(fake.base)
     await page.locator('#rtProviderForm input[name="default_model"]').fill("fake-model")

@@ -5,9 +5,37 @@ import {
   credentialEnvironment,
   KeychainBackend,
   CredentialStore,
+  MemoryBackend,
   platformBackend,
   SecretServiceBackend,
 } from "../../../src/runtime/credentials.js"
+import { RuntimeHost } from "../../../src/runtime/host.js"
+import { handleRuntimeCommand } from "../../../src/runtime/operations.js"
+
+test("credential commands use the host store before a project is open", async () => {
+  const backend = new MemoryBackend()
+  const credentials = new CredentialStore(backend, {})
+  const host = new RuntimeHost({ deps: { credentials } })
+  const name = "FIXTURE_CREDENTIAL"
+  const secret = "private-test-value-12345"
+  try {
+    await credentials.set(name, secret)
+    const list = await handleRuntimeCommand(host, "runtime_credential", { action: "list" })
+    assert.equal(list.ok, true)
+    assert.deepEqual(list.data, { backend: backend.description, credentials: [{ name, backend: backend.id }] })
+    assert.ok(!JSON.stringify(list).includes(secret))
+    assert.equal((await handleRuntimeCommand(host, "runtime_credential", { action: "delete", name })).ok, true)
+    assert.equal(await backend.get(name), null)
+    const saved = await handleRuntimeCommand(host, "runtime_credential", { action: "set", name, secret })
+    assert.equal(saved.ok, true)
+    assert.ok(!JSON.stringify(saved).includes(secret))
+    assert.equal(await backend.get(name), secret)
+    assert.equal(host.open, null)
+    assert.equal(host.selected, null)
+  } finally {
+    await host.close()
+  }
+})
 
 test("only OS and session variables reach credential helpers", () => {
   const file = join("system", "tools", "program")
